@@ -1,0 +1,2450 @@
+/// Nous - prototipo P5 do projeto Modelo Bebe
+///
+/// Loop central (v3 + v6) sem tocar ainda nos pesos:
+///   ingest  -> RAW (log de append)
+///   sleep   -> extrair, classificar, contradizer, guardar o falso
+///   ask     -> conversa epistemica (LLM de bancada + grafo)
+///   stats   -> as medicoes do prototipo
+mod actionpol;
+mod anscache;
+mod config;
+mod converse;
+mod coremem;
+mod daemon;
+mod arbitration;
+mod dedupe;
+mod embed;
+mod entities;
+mod face;
+mod evals;
+mod feedback;
+mod filter;
+mod gates;
+mod graph;
+mod graph_edges;
+mod guardrails;
+mod intent;
+mod lint;
+mod llm;
+mod metrics;
+mod migrate;
+mod modelrouter;
+mod neverlose;
+mod raw;
+mod retrieval;
+mod secrets;
+mod sleep;
+mod summaries;
+mod sysmon;
+mod telemetry;
+mod taskrules;
+mod text;
+mod tui;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "nous",
+    version,
+    about = "Nous - prototipo P5: memoria em grafo que classifica, contradiz e guarda o falso"
+)]
+struct Cli {
+    #[arg(long, global = true, default_value = "config.toml")]
+    config: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Criar grafo, RAW e metricas
+    Init,
+    /// Registar uma fonte com o seu score de fiabilidade (0..1)
+    AddSource {
+        name: String,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long, default_value_t = 0.5)]
+        reliability: f64,
+    },
+    /// Colocar texto no buffer RAW (ou ler do stdin)
+    Ingest {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        text: Option<String>,
+        /// v8 (passo 2): contexto de onde vem o texto
+        /// (ex.: "projeto 'AI - Studies'")
+        #[arg(long)]
+        context: Option<String>,
+    },
+    /// Processar o RAW pendente (extrair, classificar, marcar falsos)
+    Sleep,
+    /// Perguntar ao sistema (responde com o grafo + prompt epistemico)
+    Ask {
+        question: String,
+        #[arg(long)]
+        no_record: bool,
+    },
+    /// Listar claims do grafo
+    Claims {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Ver uma claim por id (texto completo, mesmo fora dos primeiros
+    /// 1000 da lista)
+    Claim { id: String },
+    /// Apagar uma claim do grafo (limpeza manual do user)
+    Forget { id: String },
+    /// Dedupe do grafo por origem (neo4j_id da migracao): duplicados
+    /// puros sao apagados (fica o mais antigo), versoes ficam
+    /// superseded (fica a mais recente). Idempotente, zero LLM. O
+    /// daemon tem de estar parado (escritor unico)
+    Dedupe {
+        /// so o relatorio, sem escrever
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Mudar o estado de uma claim (correcao manual; ex.: restaurar
+    /// uma superseded que o sono marcou por engano)
+    SetStatus { id: String, status: String },
+    /// Criar uma claim diretamente no grafo (curadoria manual do
+    /// user, deterministica, zero LLM — o complemento de forget/
+    /// set-status, que so apagavam/mudavam). Ex.: consolidar uma
+    /// regra do user que a extracao do sono tinha fragmentado. O
+    /// daemon tem de estar parado (escritor unico); depois do add,
+    /// correr `embed-warm` para a claim ter vetor na via semantica
+    #[command(name = "claim-add")]
+    ClaimAdd {
+        /// o texto da claim
+        text: String,
+        /// dominio (default "geral" = transversal a projetos)
+        #[arg(long, default_value = "geral")]
+        domain: String,
+        /// tipo (fact|preference|decision|lesson|cost); default
+        /// "preference" (regra/estilo do user)
+        #[arg(long, default_value = "preference")]
+        kind: String,
+        /// fonte (default "user" — a palavra do dono)
+        #[arg(long, default_value = "user")]
+        source: String,
+        /// estado (default "verified" = entra no ranking ja)
+        #[arg(long, default_value = "verified")]
+        status: String,
+        /// score 0..1 (default 1.0 — a palavra do user e maxima)
+        #[arg(long, default_value_t = 1.0)]
+        score: f64,
+        /// atributos (JSON; default "{}") — para registos que o
+        /// sistema procura por marcador (ex.: o registo de
+        /// identidade, attrs {"tipo":"identidade","username":"..."})
+        #[arg(long, default_value = "{}")]
+        attrs: String,
+    },
+    /// Ver as ligacoes de uma claim (ambos os sentidos, qualquer tipo)
+    Relates { id: String },
+    /// Listar segredos (metadada so - o valor nunca e mostrado)
+    Secrets {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Rotacionar um segredo: valor novo + SUPERSEDES (deterministico,
+    /// sem LLM). A antiga fica superseded e continua descifravel
+    /// para perguntas ao passado (v8: duas temporalidades)
+    #[command(name = "secret-rotate")]
+    SecretRotate { id: String, new: String },
+    /// Destruir o valor de um segredo no cofre (a claim permanece; o
+    /// valor ja nao e recuperavel - "revogado")
+    #[command(name = "secret-revoke")]
+    SecretRevoke { id: String },
+    /// 6.7: a passphrase mestra do cofre:
+    /// status | enable | unlock | rotate (a passphrase vai em
+    /// --passphrase). enable e a transicao unica aleatorio ->
+    /// passphrase (com o daemon parado): cria o salt no grafo e
+    /// re-encrypta tudo. Apos isso o daemon arranca BLOQUEADO e a
+    /// sessao de 30min abre com unlock
+    #[command(name = "vault")]
+    Vault {
+        /// status | enable | unlock | rotate
+        op: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// 7: warmup da cache de embeds (o daemon corre em fio a fundo;
+    /// retomavel — o que ja subiu salta)
+    EmbedWarm,
+    /// 7: migrar a camada de conhecimento do RAG (Neo4j) para este
+    /// grafo: <path> e a pasta do export (neo4j_nodes.json,
+    /// neo4j_supersedes.json, neo4j_entities.json). O daemon tem de
+    /// estar parado (escritor unico). Deterministico, zero LLM
+    Migrate { path: String },
+    /// Ver os gates (v5): nivel 1 no config, nivel 2 no grafo
+    Gates,
+    /// build 2 (g): a politica de acao — as excecoes no grafo (o que
+    /// fica auto-aprovado). Por defeito TUDO pede autorizacao; as
+    /// excecoes crescem so com o "sempre" no momento da aprovar
+    Rules,
+    /// build 3: a lista de modelos do upstream a fresco (GET /models
+    /// do provider, renovacao forcada) + capacidades declaradas +
+    /// metricas por modelo (sucesso, falhas, latencia, breaker)
+    Models,
+    /// build 4: instalador por user (sem administradores): copia o
+    /// exe para %LOCALAPPDATA%\Programs\nous, junta o diretorio ao
+    /// PATH do user, cria o config default em %LOCALAPPDATA%\Nous
+    /// (de ./config.toml ou config.example.toml) e regista o
+    /// auto-arranque do daemon no logon (Task Scheduler; o daemon
+    /// tem a guarda "ja ha um = sai"). Depois: `nous` funciona de
+    /// qualquer diretorio (sem argumentos = o chat)
+    Install,
+    /// Adicionar um gate do nivel 2 (regra de comportamento que o
+    /// bebe segue; pode acrescentar, nunca relaxa o nivel 1).
+    /// 4.5: nasce PROPOSED (fora do prompt) ate `gate-approve`
+    #[command(name = "gate-add")]
+    GateAdd {
+        text: String,
+        /// passar a guarda anti-duplicado
+        #[arg(long)]
+        force: bool,
+    },
+    /// 4.5: aprovar um gate proposed (passa a verified e entra no
+    /// prompt do bebe)
+    #[command(name = "gate-approve")]
+    GateApprove { id: String },
+    /// 4.5: corrigir um gate — nova versao; a antiga fica
+    /// superseded (nunca apagada)
+    #[command(name = "gate-fix")]
+    GateFix { id: String, text: String },
+    /// 4.1: feedback num ask (a chave e o "nous_ask_id" da resposta):
+    /// accept | reject | edit. reject/edit com --reason ou --edited
+    /// viram error log + amostra golden (4.2/4.3)
+    #[command(name = "feedback")]
+    Feedback {
+        ask_id: String,
+        /// accept | reject | edit
+        action: String,
+        /// motivo da rejeicao (palavras do user; entra no prompt)
+        #[arg(long)]
+        reason: Option<String>,
+        /// texto da correcao (action=edit)
+        #[arg(long)]
+        edited: Option<String>,
+    },
+    /// 4.4: contradicoes abertas (pares CONTRADICTS) — "qual manda?"
+    Conflicts,
+    /// 4.4: resolver uma contradicao (o user escolhe o vencedor; o
+    /// perdedor fica superseded, nunca apagado)
+    Arbitrate {
+        winner: String,
+        loser: String,
+        #[arg(long)]
+        motivo: Option<String>,
+    },
+    /// Listar as fontes registadas (com o score de fiabilidade 0..1
+    /// que as claims novas herdam no sono)
+    Sources,
+    /// Ver as metricas do prototipo
+    Stats,
+    /// Lint do grafo a zero LLM (3.5, plano RAG): ciclos de
+    /// supersedes, flags obsoletas, provenancia orfa + decaimento
+    /// reversivel (3.6). Com a casa a correr mostra o ultimo
+    /// relatorio (o sono corre o lint no fim); sem a casa, corre
+    /// agora
+    Lint,
+    /// Correr o eval do golden set (fase 1, plano RAG): medicao da
+    /// acuracia, um ask real por amostra. So funciona com a casa
+    /// a correr (o eval e medicao, nao conversacao)
+    Eval,
+    /// 6.2: o bloco de memoria core (sempre primeiro no prompt):
+    /// show | set | replace | rollback
+    Core {
+        /// show | set | replace | rollback
+        op: String,
+        /// texto completo (op=set; teto 2000 chars)
+        #[arg(long)]
+        text: Option<String>,
+        /// substring a substituir (op=replace; tem de ser UNICA)
+        #[arg(long)]
+        old: Option<String>,
+        /// texto da substituicao (op=replace)
+        #[arg(long)]
+        new: Option<String>,
+    },
+    /// A casa (P6): daemon residente com API local e sono autonomo
+    Daemon,
+    /// pista B: REPL interativo — o agente na cara do user, em
+    /// qualquer diretorio (CWD -> projeto). Texto + acoes (comando
+    /// com autorizacao, canvas, browser); o daemon e o executor
+    Chat,
+}
+
+/// A casa esta a correr? Se sim, a CLI opera ATRAVES da API: o store do
+/// grafo tem escritor unico (o daemon), por isso o CLI nao o pode abrir.
+fn daemon_base(cfg: &config::Config) -> Option<String> {
+    let base = format!("http://localhost:{}", cfg.api.port);
+    let ok = reqwest::blocking::get(format!("{base}/health"))
+        .ok()
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    if ok {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// pista B: POST JSON na casa (rotas nativas do REPL). Timeout largo:
+/// um ask real leva 15-25s no 8B.
+fn post_json(base: &str, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let v: serde_json::Value = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()?
+        .post(format!("{base}{path}"))
+        .json(body)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    Ok(v)
+}
+
+/// pista B: CWD -> projeto — sobe a arvore ate um marcador
+/// deterministico (zero LLM). Devolve (nome, marcador); vazio se
+/// nenhum. O nome e o diretorio da raiz do projeto.
+fn detect_project(cwd: &std::path::Path) -> (String, String) {
+    const MARKERS: [&str; 6] = [
+        ".git",
+        "Cargo.toml",
+        "package.json",
+        "pom.xml",
+        "go.mod",
+        "build.gradle",
+    ];
+    let mut dir: Option<&std::path::Path> = Some(cwd);
+    while let Some(d) = dir {
+        let nome = d
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        for m in MARKERS {
+            if d.join(m).exists() {
+                return (nome, m.to_string());
+            }
+        }
+        let tem_sln = d
+            .read_dir()
+            .map(|mut r| {
+                r.any(|e| {
+                    e.as_ref()
+                        .ok()
+                        .map(|e| e.file_name().to_string_lossy().ends_with(".sln"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if tem_sln {
+            return (nome, "sln".to_string());
+        }
+        dir = d.parent();
+    }
+    (String::new(), String::new())
+}
+
+/// pista B: comando do user no REPL — a cara da politica (g): por
+/// DEFECTO o Nous pede autorizacao antes de agir. No autorizado =
+/// nada e executado (nem o daemon e consultado).
+fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
+    if cmd.is_empty() {
+        face.linha(face::Tomo::Meta, "uso: ! <comando>");
+        return Ok(());
+    }
+    face.linha(
+        face::Tomo::Meta,
+        &format!("o Nous vai executar no shell: {cmd}"),
+    );
+    let resp = face.pergunta("autorizar? (s/N) ")?;
+    if !matches!(
+        resp.to_lowercase().as_str(),
+        "s" | "sim" | "y" | "yes"
+    ) {
+        face.linha(face::Tomo::Meta, "nao autorizado — nada foi executado.");
+        return Ok(());
+    }
+    let v = post_json(
+        base,
+        "/v1/run",
+        &serde_json::json!({ "cmd": cmd, "approved": true }),
+    )?;
+    if v.get("ok") == Some(&serde_json::json!(true)) {
+        face.linha(face::Tomo::Saida, v["saida"].as_str().unwrap_or(""));
+        linha_exit(face, v["exit"].as_i64().unwrap_or(-1));
+    } else if v.get("ok") == Some(&serde_json::json!(false)) {
+        face.linha(face::Tomo::Saida, v["saida"].as_str().unwrap_or(""));
+    } else {
+        face.linha(
+            face::Tomo::Erro,
+            &format!(
+                "erro: {}",
+                v["error"].as_str().unwrap_or("falha ao executar")
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// build 5: a linha [exit N] — verde em 0, vermelho no resto
+fn linha_exit(face: &mut dyn face::Face, exit: i64) {
+    let s = format!("[exit {exit}]");
+    if exit == 0 {
+        face.linha(face::Tomo::Ok, &s);
+    } else {
+        face.linha(face::Tomo::Erro, &s);
+    }
+}
+
+/// build 2: o loop de agente no REPL — o Nous recebe a tarefa e
+/// decide os comandos (1 chamada ao kernel por passo, no daemon);
+/// a politica de acao vale em cada um: por defeito pedir (s=uma
+/// vez, sempre, N=recusar). O "sempre" cria a excecao no grafo
+/// (claim action-rule, visivel com `nous rules`); o recusado volta
+/// ao transcript e o 8B adapta-se. Teto de passos = guarda
+/// anti doom-loop.
+fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> Result<()> {
+    const MAX_STEPS: usize = 5;
+    // o comando corre ONDE O USER ESTA (o REPL e "em qualquer
+    // diretorio"); vazio = CWD do daemon
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let mut task = task.to_string();
+    'tentativa: loop {
+        let mut passos: Vec<serde_json::Value> = Vec::new();
+        face.linha(
+            face::Tomo::Titulo,
+            &format!("tarefa: {task} (max {MAX_STEPS} passos)"),
+        );
+        for passo in 1..=MAX_STEPS {
+        face.pensar("a pensar");
+        let v = post_json(
+            base,
+            "/v1/agent/step",
+            &serde_json::json!({"tarefa": &task, "ctx": ctx, "passos": &passos}),
+        )?;
+        face.parar_pensar();
+        let tipo = v["tipo"].as_str().unwrap_or("fim");
+        if tipo == "fim" {
+            let ans = v["resposta"].as_str().unwrap_or("").to_string();
+            if !ans.trim().is_empty() {
+                face.linha(face::Tomo::Corpo, &ans);
+            }
+            // build 3: o painel de revisao so responde nas tarefas
+            // pesadas com execucao (o daemon decide); o painel so
+            // mostra as duvidas — a ultima palavra e do user
+            match review_final_word(base, face, &task, &passos, &ans)? {
+                ReviewWord::Aceitar | ReviewWord::Abandonar => return Ok(()),
+                ReviewWord::OutraVia(duvidas) => {
+                    task = format!(
+                        "{task}\n\nO painel de revisao tem duvidas \
+(sao tu que dás a ultima palavra; responde as duvidas uma a uma): \
+{duvidas}"
+                    );
+                    continue 'tentativa;
+                }
+            }
+        }
+        // consulta de memoria: o grafo responde (leitura, sem
+        // autorizacao); o par pergunta/resposta vai ao transcript
+        if tipo == "memoria" {
+            let q = v["pergunta"].as_str().unwrap_or("").to_string();
+            let r = v["resposta"].as_str().unwrap_or("").to_string();
+            face.linha(face::Tomo::Memoria, &format!("[memoria] {q}"));
+            face.linha(face::Tomo::Corpo, &r);
+            let cap = crate::daemon::AGENT_SAIDA_CAP;
+            let mut s = r;
+            if s.chars().count() > cap {
+                s = s.chars().take(cap).collect::<String>() + "...";
+            }
+            passos.push(serde_json::json!({
+                "cmd": q, "memoria": true, "aprovado": true, "saida": s
+            }));
+            continue;
+        }
+        let cmd = v["cmd"].as_str().unwrap_or("").to_string();
+        if cmd.is_empty() {
+            face.linha(face::Tomo::Meta, "(o Nous devolveu uma acao vazia; a parar)");
+            return Ok(());
+        }
+        face.linha(
+            face::Tomo::Meta,
+            &format!("passo {passo}/{MAX_STEPS} — o Nous quer executar:"),
+        );
+        face.linha(face::Tomo::Titulo, &cmd);
+        let pol: serde_json::Value =
+            post_json(base, "/v1/policy", &serde_json::json!({"cmd": cmd, "cwd": cwd}))?;
+        // build 4: guard de backup — comando destrutivo ganha a
+        // sugestao; o user decide (o sistema faz / eu faco / nao
+        // agora). Nunca bloqueia: o "nao agora" segue o comando
+        // (a autorizacao em si e a pergunta seguinte)
+        if let Some(b) = pol.get("backup") {
+            backup_dialog(base, face, &cmd, &cwd, b)?;
+        }
+        let mut aprovado = pol["autorizado"].as_bool().unwrap_or(false);
+        if aprovado {
+            face.linha(
+                face::Tomo::Meta,
+                &format!(
+                    "(auto-aprovado pela regra {} no grafo)",
+                    pol["regra"].as_str().unwrap_or("?")
+                ),
+            );
+        } else {
+            let resp = face.pergunta("autorizar? (s=uma vez, sempre, N=recusar) ")?;
+            match resp.to_lowercase().as_str() {
+                "s" | "sim" | "y" | "yes" => aprovado = true,
+                "sempre" | "a" | "always" => {
+                    let r = post_json(
+                        base,
+                        "/v1/rules/add",
+                        &serde_json::json!({"cmd": cmd}),
+                    )?;
+                    if r["ok"].as_bool().unwrap_or(false) {
+                        face.linha(
+                            face::Tomo::Ok,
+                            &format!(
+                                "excecao criada: {} (este comando passa a ser auto-aprovado)",
+                                r["id"].as_str().unwrap_or("?")
+                            ),
+                        );
+                        aprovado = true;
+                    } else {
+                        face.linha(
+                            face::Tomo::Aviso,
+                            &format!(
+                                "nao criei a excecao ({}); executo uma vez",
+                                r["error"].as_str().unwrap_or("duplicado")
+                            ),
+                        );
+                        aprovado = true;
+                    }
+                }
+                _ => {
+                    face.linha(
+                        face::Tomo::Meta,
+                        "recusado — o Nous adapta-se (o passo fica no transcript)",
+                    );
+                    passos.push(serde_json::json!({"cmd": cmd, "aprovado": false}));
+                    continue;
+                }
+            }
+        }
+        let r = post_json(
+            base,
+            "/v1/run",
+            &serde_json::json!({"cmd": cmd, "approved": aprovado, "cwd": cwd}),
+        )?;
+        let saida = r["saida"].as_str().unwrap_or("").to_string();
+        let exit = r["exit"].as_i64().unwrap_or(-1);
+        if !saida.is_empty() {
+            face.linha(face::Tomo::Saida, &saida);
+        }
+        linha_exit(face, exit);
+        // o cap do transcript (daemon::AGENT_SAIDA_CAP) vale no
+        // prompt; o REPL so guarda o que o daemon vai usar
+        let cap = crate::daemon::AGENT_SAIDA_CAP;
+        let mut s = saida;
+        if s.chars().count() > cap {
+            s = s.chars().take(cap).collect::<String>() + "...";
+        }
+        passos.push(serde_json::json!({
+            "cmd": cmd, "aprovado": true, "exit": exit, "saida": s
+        }));
+        }
+        face.linha(
+            face::Tomo::Aviso,
+            &format!("(limite de {MAX_STEPS} passos atingido; a tarefa fica em suspenso)"),
+        );
+        return Ok(());
+    }
+}
+
+/// build 3: a palavra final do user apos o painel de revisao. O
+/// painel NUNCA corrige em silencio (o user e quem da a ultima
+/// palavra): mostra as duvidas e pergunta — aceitar, reexecutar com
+/// as duvidas ("outra via") ou abandonar. Sem review (tarefa leve,
+/// sem revisor sadio) = aceitar, sem pergunta
+enum ReviewWord {
+    Aceitar,
+    OutraVia(String),
+    Abandonar,
+}
+
+fn review_final_word(
+    base: &str,
+    face: &mut dyn face::Face,
+    task: &str,
+    passos: &[serde_json::Value],
+    ans: &str,
+) -> Result<ReviewWord> {
+    face.pensar("o painel a rever");
+    let rv: serde_json::Value = post_json(
+        base,
+        "/v1/agent/review",
+        &serde_json::json!({"tarefa": task, "passos": passos, "resposta": ans}),
+    )?;
+    face.parar_pensar();
+    if rv["review"].as_bool() != Some(true) {
+        return Ok(ReviewWord::Aceitar);
+    }
+    face.linha(
+        face::Tomo::Revisao,
+        &format!(
+            "[revisao] painel ({} modelos diferentes do autor):",
+            rv["revisores"].as_array().map(|a| a.len()).unwrap_or(0)
+        ),
+    );
+    let mut duvidas: Vec<String> = Vec::new();
+    if let Some(res) = rv["resultados"].as_array() {
+        for r in res {
+            let m = r["modelo"].as_str().unwrap_or("?");
+            let d = r["duvidas"].as_array().cloned().unwrap_or_default();
+            if d.is_empty() {
+                face.linha(face::Tomo::Meta, &format!("{m}: sem duvidas"));
+            } else {
+                for p in d {
+                    let p = p.as_str().unwrap_or("").to_string();
+                    face.linha(face::Tomo::Revisao, &format!("{m}: {p}"));
+                    duvidas.push(p);
+                }
+            }
+        }
+    }
+    if duvidas.is_empty() {
+        face.linha(face::Tomo::Meta, "(nenhuma duvida — a resposta fica)");
+        return Ok(ReviewWord::Aceitar);
+    }
+    loop {
+        let r = face.pergunta(
+            "palavra final (aceitar / outra via = reexecutar com as \
+duvidas / abandonar): ",
+        )?;
+        match r.to_lowercase().as_str() {
+            "" | "aceitar" | "a" => return Ok(ReviewWord::Aceitar),
+            "outra via" | "v" => return Ok(ReviewWord::OutraVia(duvidas.join("; "))),
+            "abandonar" | "b" | "n" => return Ok(ReviewWord::Abandonar),
+            _ => face.linha(face::Tomo::Meta, "(usa aceitar, outra via ou abandonar)"),
+        }
+    }
+}
+
+/// build 4: a sugestao do guard de backup (gate nivel 2 do user:
+/// "o sistema pode sugerir e depois eu é que digo"). Opcoes:
+/// 1 = o sistema faz (/v1/backup: commit no git ou copia para
+/// temp), 2 = o user faz (o REPL espera o Enter), 3 = nao agora
+/// (segue sem backup). Nunca bloqueia: ha sempre a saida 3 e a
+/// falha do backup avisa e segue
+fn backup_dialog(
+    base: &str,
+    face: &mut dyn face::Face,
+    cmd: &str,
+    cwd: &str,
+    b: &serde_json::Value,
+) -> Result<()> {
+    match b["modo"].as_str().unwrap_or("") {
+        "git" => face.linha(
+            face::Tomo::Guard,
+            &format!(
+                "[guard] comando destrutivo. Repo git ({}): {} ficheiros por commit.",
+                b["repo"].as_str().unwrap_or("?"),
+                b["por_commitar"].as_u64().unwrap_or(0)
+            ),
+        ),
+        _ => face.linha(
+            face::Tomo::Guard,
+            &format!(
+                "[guard] comando destrutivo. Este diretorio nao e git: \nposso copiar {cwd} para uma pasta temp."
+            ),
+        ),
+    }
+    face.linha(
+        face::Tomo::Guard,
+        "[guard] backup antes de executar? (1=o sistema faz, 2=eu faco, 3=nao agora)",
+    );
+    loop {
+        let r = face.pergunta("[guard] ")?;
+        match r.to_lowercase().as_str() {
+            "1" | "s" | "sistema" => {
+                face.pensar("a proteger");
+                let v = post_json(
+                    base,
+                    "/v1/backup",
+                    &serde_json::json!({"cmd": cmd, "cwd": cwd}),
+                )?;
+                face.parar_pensar();
+                if v["ok"].as_bool().unwrap_or(false) {
+                    face.linha(
+                        face::Tomo::Ok,
+                        &format!("[guard] {}", v["info"].as_str().unwrap_or("backup feito")),
+                    );
+                } else {
+                    face.linha(
+                        face::Tomo::Guard,
+                        &format!(
+                            "[guard] o backup falhou ({}): sigo sem ele \n(o guard sugere, nunca bloqueia).",
+                            v["error"].as_str().unwrap_or("erro desconhecido")
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+            "2" | "e" | "eu" => {
+                face.linha(
+                    face::Tomo::Guard,
+                    "[guard] faz o teu backup; pressiona Enter quando estiver pronto.",
+                );
+                face.pergunta("")?;
+                return Ok(());
+            }
+            "3" | "n" | "nao" => {
+                face.linha(
+                    face::Tomo::Meta,
+                    "[guard] sem backup (a tua escolha; o comando segue se o autorizares)",
+                );
+                return Ok(());
+            }
+            _ => face.linha(face::Tomo::Meta, "[guard] usa 1, 2 ou 3"),
+        }
+    }
+}
+
+/// build 4: instalador por user (sem administradores). O desenho:
+/// tudo em %LOCALAPPDATA% (o lar per-user do Windows) — o exe em
+/// Programs\nous, o config e os dados em Nous\. O auto-arranque e a
+/// task "NousDaemon" no logon; o daemon tem a guarda propria
+/// (ja ha um a escutar = sai limpo), portanto a task nunca duplica
+/// a casa
+fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe.parent().context("caminho do exe atual desconhecido")?;
+
+    // 1. o exe para %LOCALAPPDATA%\Programs\nous
+    let dest_dir =
+        config::installed_exe_dir().context("LOCALAPPDATA nao definido (so Windows)")?;
+    std::fs::create_dir_all(&dest_dir)?;
+    let dest_exe = dest_dir.join("nous.exe");
+    if dest_exe != exe {
+        if dest_exe.exists() {
+            // daemon a correr a partir daqui = exe bloqueado: o
+            // Windows permite apagar o exe em uso; a copia vai por cima
+            std::fs::remove_file(&dest_exe).ok();
+        }
+        std::fs::copy(&exe, &dest_exe)
+            .with_context(|| format!("copia do exe para {}", dest_exe.display()))?;
+    }
+    println!("exe:    {} (instalado/actualizado)", dest_exe.display());
+
+    // 2. o config default para %LOCALAPPDATA%\Nous\config.toml
+    //    (so se ainda nao existir: o instalado e do user, nunca se
+    //    pisa sem pedir)
+    let home =
+        config::installed_home().context("LOCALAPPDATA nao definido (so Windows)")?;
+    std::fs::create_dir_all(&home)?;
+    let dest_cfg = home.join("config.toml");
+    if !dest_cfg.exists() {
+        let src = ["config.toml", "config.example.toml"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .or_else(|| {
+                let p = exe_dir.join("config.example.toml");
+                p.exists().then_some(p)
+            });
+        let src = src.context(
+            "sem origem para o config default: roda `nous install` \
+num diretorio com config.toml ou config.example.toml",
+        )?;
+        std::fs::copy(&src, &dest_cfg)?;
+        println!(
+            "config: {} (criado a partir de {})",
+            dest_cfg.display(),
+            src.display()
+        );
+    } else {
+        println!("config: {} (ja existe — nao tocado)", dest_cfg.display());
+    }
+
+    // 2b. os dados: JUNCTION para a fonte real (uma unica fonte de
+    //     verdade — o grafo, o RAW e a cache nunca se duplicam nem
+    //     se orphaam; o daemon instalado ve o mesmo grafo do dev).
+    //     Se o lar instalado ja tem um data proprio, nao se toca
+    // o alvo do junction tem de ser ABSOLUTO (um alvo relativo e
+    // ambiguo; o link vive noutro sitio)
+    let data_abs = if data.is_absolute() {
+        data.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(data)
+    };
+    let data_link = home.join("data");
+    if !data_link.exists() && data_abs.exists() {
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &data_link.to_string_lossy(),
+                &data_abs.to_string_lossy(),
+            ])
+            .status()?;
+        if st.success() {
+            println!(
+                "data:   {} -> junction para {} (fonte unica de verdade)",
+                data_link.display(),
+                data.display()
+            );
+        } else {
+            println!(
+                "data:   falha na junction ({st}) — o daemon instalado \
+comecara com dados novos (repara a mao: mklink /J)"
+            );
+        }
+    }
+
+    // 3. o PATH do user (idempotente; valido nos terminais novos)
+    let dir_s = dest_dir.to_string_lossy().replace('\'', "");
+    let pwsh_cmd = format!(
+        r#"$d='{dir}'; $p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $p) {{ $p='' }}; if ($p -split ';' -notcontains $d) {{ [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $d), 'User') }}"#,
+        dir = dir_s
+    );
+    let st = std::process::Command::new("pwsh")
+        .args(["-NoProfile", "-Command", &pwsh_cmd])
+        .status()?;
+    if !st.success() {
+        anyhow::bail!("falha ao actualizar o PATH do user ({st})");
+    }
+    println!("path:   {dir_s} no PATH do user (terminais novos)");
+
+    // 4. o auto-arranque no logon: o .bat na pasta Startup do user
+    //    (o mecanismo per-user standard do Windows, sem
+    //    administradores — o schtasks /sc onlogon pede elevacao).
+    //    O CWD do .bat e a pasta Startup; o fallback do config
+    //    cobre qualquer CWD. O daemon tem a guarda propria, logo o
+    //    arranque no logon nunca duplica a casa
+    let startup = std::env::var_os("APPDATA")
+        .map(|a| PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"))
+        .context("APPDATA nao definido (so Windows)")?;
+    std::fs::create_dir_all(&startup)?;
+    let bat = startup.join("nous-daemon.bat");
+    let content = format!("@echo off\r\n\"{}\" daemon\r\n", dest_exe.to_string_lossy());
+    std::fs::write(&bat, &content)?;
+    println!("arranque: {} (no logon; o daemon sai se ja ha um)", bat.display());
+
+    // 5. arrancar o daemon agora, se a casa nao estiver habitada
+    let probe = format!("http://127.0.0.1:{}/v1/stats", cfg.api.port);
+    if reqwest::blocking::get(&probe)
+        .and_then(|r| r.error_for_status())
+        .is_ok()
+    {
+        println!(
+            "daemon: ja a correr (porta {}) — para o novo binario \
+valer, para o antigo e roda `nous daemon`",
+            cfg.api.port
+        );
+    } else {
+        let mut c = std::process::Command::new(&dest_exe);
+        c.arg("daemon");
+        #[cfg(windows)]
+        c.creation_flags(0x00000008 | 0x08000000); // DETACHED_PROCESS | CREATE_NO_WINDOW
+        c.spawn()?;
+        println!("daemon: a arrancar agora (porta {})", cfg.api.port);
+    }
+    println!("pronto. Fecha este terminal e roda `nous` (sem argumentos = o chat).");
+    Ok(())
+}
+
+/// pista B: canvas sob demanda — a superficie visual do agente
+/// (o daemon gera o HTML com o nome do user e abre o browser).
+fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()> {
+    let v = post_json(base, "/v1/canvas", &serde_json::json!({ "msg": msg }))?;
+    if v.get("ok") == Some(&serde_json::json!(true)) {
+        face.linha(face::Tomo::Meta, "(canvas aberto no browser)");
+    } else {
+        face.linha(
+            face::Tomo::Erro,
+            &format!("erro no canvas: {}", v["error"].as_str().unwrap_or("falha")),
+        );
+    }
+    Ok(())
+}
+
+/// pista B: pergunta do REPL — ask nativo (status + resposta). A
+/// conversa fica no RAW (o sono consolida depois).
+fn repl_ask(base: &str, face: &mut dyn face::Face, ctx: &str, line: &str) -> Result<()> {
+    face.pensar("a pensar");
+    let v = post_json(
+        base,
+        "/v1/ask",
+        &serde_json::json!({ "pergunta": line, "ctx": ctx }),
+    )?;
+    face.parar_pensar();
+    match v["resposta"].as_str() {
+        Some(ans) => {
+            if let Some(st) = v["status"].as_str() {
+                if st != "ok" {
+                    face.linha(face::Tomo::Aviso, &format!("[status: {st}]"));
+                }
+            }
+            face.linha(face::Tomo::Corpo, ans);
+        }
+        None => face.linha(
+            face::Tomo::Erro,
+            &format!("erro: {}", v["error"].as_str().unwrap_or("falha no ask")),
+        ),
+    }
+    Ok(())
+}
+
+/// build 5: a cara de texto — o REPL de sempre, para pipe, ssh,
+/// log e como fallback quando a TUI nao corre. A logica nao vive
+/// aqui: vive em conversa() (o cerebro), partilhada com a TUI.
+fn repl(base: &str) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let (projeto, marker) = detect_project(&cwd);
+    let ctx = format!(
+        "CLI interativa (REPL). CWD: {}{}",
+        cwd.display(),
+        if projeto.is_empty() {
+            String::new()
+        } else {
+            format!(". Projeto atual: {projeto} (detetado por {marker})")
+        }
+    );
+    println!("nous — somos tu e a memoria");
+    println!("estamos em: {}", cwd.display());
+    if projeto.is_empty() {
+        println!("projeto: (nenhum marcador neste diretorio)");
+    } else {
+        println!("projeto: {projeto} (por {marker})");
+    }
+    println!("ajuda para os comandos; a conversa fica no grafo.");
+    let mut face = face::Texto;
+    conversa(base, &mut face, &ctx)
+}
+
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  ajuda          esta ajuda\n  sair           encerra";
+
+/// build 5: o cerebro da conversa — a unica logica, usada pelas
+/// duas caras (o texto e a TUI). A entrada e a saida passam pela
+/// face; o daemon continua a ser o executor de tudo
+fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str) -> Result<()> {
+    loop {
+        let line = match face.entrada()? {
+            Some(l) => l,
+            None => break, // EOF (a cara de texto: Ctrl+D)
+        };
+        if line.is_empty() {
+            continue;
+        }
+        match line.as_str() {
+            "sair" | "exit" | "quit" | "q" => break,
+            "ajuda" | "help" | "?" => {
+                face.linha(face::Tomo::Meta, AJUDA);
+                continue;
+            }
+            _ => {}
+        }
+        // acoes diretas do user (o user as pediu = estao autorizadas)
+        if let Some(cmd) = line.strip_prefix('!') {
+            cmd_action(base, face, cmd.trim())?;
+            continue;
+        }
+        // build 2: tarefa para o loop de agente — o Nous decide os
+        // comandos; a politica vale em cada um (por defeito pede)
+        if let Some(task) = line.strip_prefix('@') {
+            let task = task.trim();
+            if task.is_empty() {
+                face.linha(
+                    face::Tomo::Meta,
+                    "uso: @ <tarefa>  (o Nous decide os comandos e pede cada um)",
+                );
+            } else {
+                agent_task(base, face, ctx, task)?;
+            }
+            continue;
+        }
+        if line == "canvas" || line.starts_with("canvas ") {
+            let msg = line.strip_prefix("canvas").unwrap().trim().to_string();
+            canvas_action(
+                base,
+                face,
+                if msg.is_empty() { "Em que te posso ajudar?" } else { &msg },
+            )?;
+            continue;
+        }
+        if let Some(url) = line.strip_prefix("abrir ") {
+            let url = url.trim();
+            if url.is_empty() {
+                face.linha(face::Tomo::Meta, "uso: abrir <url>");
+            } else if let Err(e) = crate::daemon::open_in_browser(url) {
+                face.linha(face::Tomo::Erro, &format!("erro: {e}"));
+            } else {
+                face.linha(face::Tomo::Meta, &format!("(aberto no browser: {url})"));
+            }
+            continue;
+        }
+        // saudação: o cenario de aceitacao ("ola" -> canvas com um
+        // sorriso). O ask e deterministico (sem LLM) e deixa a
+        // conversa no RAW; o canvas so em saudação (nao em tchau
+        // nem em obrigado).
+        if intent::classify(&line) == intent::Intent::Greeting {
+            repl_ask(base, face, ctx, &line)?;
+            let n = crate::text::norm_pt(&line);
+            let despedida = n.contains("tchau") || n.contains("adeus");
+            let agradecimento =
+                n.contains("obrigado") || n.contains("obrigada") || n.contains("valeu");
+            if !despedida && !agradecimento {
+                canvas_action(base, face, "Em que te posso ajudar?")?;
+            }
+            continue;
+        }
+        repl_ask(base, face, ctx, &line)?;
+    }
+    face.linha(face::Tomo::Meta, "ate a proxima.");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    // build 4: `nous` sem argumentos = o chat (a cara do user). O
+    // clap nao aceita default no subcommand; o pre-processamento so
+    // no caso exato de zero argumentos (flags nunca disparam)
+    let mut args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        args.push("chat".to_string());
+    }
+    let cli = Cli::parse_from(args);
+    let cfg = config::Config::load(&cli.config)?;
+    // build 4: guarda contra arranque duplicado do daemon — e TEM
+    // de ser antes de abrir o grafo: a segunda abertura morre no
+    // storage lock (erro enganoso) e, pior, MEDIDO: com sonda unica
+    // no destino, o 2o daemon nao via o 1o a bindar e as duas casas
+    // correram ao mesmo tempo. O auto-arranque no logon e o cenario
+    // real: o .bat do Startup pode correr com a casa ja a ligar
+    if matches!(cli.cmd, Cmd::Daemon) {
+        let probe = format!("http://127.0.0.1:{}/v1/stats", cfg.api.port);
+        let mut ocupada = false;
+        for _ in 0..15 {
+            if reqwest::blocking::get(&probe)
+                .and_then(|r| r.error_for_status())
+                .is_ok()
+            {
+                ocupada = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if ocupada {
+            println!(
+                "ja ha um daemon a escutar na porta {} — a casa esta \
+habitada; a sair.",
+                cfg.api.port
+            );
+            return Ok(());
+        }
+    }
+    // data_dir relativo = relativo ao ficheiro do config (nao ao CWD),
+    // para o executavel funcionar de qualquer sitio
+    let mut data = cfg.data_dir.clone();
+    if !data.is_absolute() {
+        if let Some(parent) = std::path::Path::new(&cli.config).parent() {
+            if !parent.as_os_str().is_empty() {
+                data = parent.join(data);
+            }
+        }
+    }
+    std::fs::create_dir_all(&data)?;
+    let raw = raw::RawLog::open(data.join("raw.jsonl"));
+    let mpath = data.join("metrics.json");
+    // A casa a correr = ela tem o store (escritor unico). A CLI so abre
+    // o grafo para comandos que O precisam e que a casa nao faz pela
+    // API (add-source, forget, daemon); os outros passam pela API.
+    let house = daemon_base(&cfg);
+    let graph: Option<graph::Graph> = match &cli.cmd {
+        // o eval e so medicao (nao abre o grafo; corre dentro da
+        // casa); o install nao abre o grafo (a casa pode estar
+        // habitada: o .rl fica locked)
+        Cmd::Init | Cmd::Ingest { .. } | Cmd::Eval | Cmd::Install => None,
+        Cmd::Daemon
+        | Cmd::AddSource { .. }
+        | Cmd::Forget { .. }
+        | Cmd::Dedupe { .. }
+        | Cmd::SetStatus { .. }
+        | Cmd::ClaimAdd { .. }
+        | Cmd::SecretRotate { .. }
+        | Cmd::SecretRevoke { .. }
+        | Cmd::Migrate { .. } => Some(graph::Graph::open(
+            &data.join("nous.rl").to_string_lossy(),
+        )?),
+        _ => {
+            if house.is_some() {
+                None
+            } else {
+                Some(graph::Graph::open(&data.join("nous.rl").to_string_lossy())?)
+            }
+        }
+    };
+    // v8: cofre de segredos (chave criada no primeiro uso). 6.7: se a
+    // passphrase mestra esta ativa (a claim vault-salt existe no
+    // grafo), o processo abre BLOQUEADO (fail-closed): o daemon so
+    // desbloqueia com `nous vault unlock --passphrase <pp>` (sessao de
+    // 30min) e a CLI falha alto em vez de descifrar com chave errada.
+    let vault = match &graph {
+        Some(g) if secrets::SecretStore::read_salt(g).is_some() => {
+            secrets::SecretStore::open_locked(&data)?
+        }
+        _ => secrets::SecretStore::open(&data)?,
+    };
+
+    match cli.cmd {
+        Cmd::Init => {
+            let m = metrics::Metrics::load(&mpath);
+            m.save(&mpath)?;
+            println!("nous inicializado.");
+            println!("  grafo:   {}", data.join("nous.rl").display());
+            println!("  raw:     {}", data.join("raw.jsonl").display());
+            println!("  metricas: {}", mpath.display());
+            println!("proximo passo: nous add-source <nome> --reliability 0.8");
+        }
+        Cmd::AddSource { name, domain, reliability } => {
+            let domain = domain.unwrap_or_else(|| "desconhecido".into());
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            g.add_source(&name, &domain, reliability)?;
+            println!("fonte '{name}' registada (dominio: {domain}, reliability {reliability}).");
+        }
+        Cmd::Ingest { source, text, context } => {
+            let text = match text {
+                Some(t) => t,
+                None => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+            };
+            let n = raw.append(&source, context.as_deref(), &text)?;
+            println!("RAW #{n} no buffer (fonte: {source}). O sono processa-o com: nous sleep");
+        }
+        Cmd::Sleep => {
+            if let Some(base) = daemon_base(&cfg) {
+                // a casa dorme em fio a fundo e responde logo (202);
+                // o CLI segue o sono pelo /v1/stats ate ao fim.
+                // O ts do ultimo sono e lido ANTES do POST: o sono
+                // novo (ou o ja em curso) sempre tera ts mais alto.
+                let stats_client = reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()?;
+                let prev = stats_client
+                    .get(format!("{base}/v1/stats"))
+                    .send()
+                    .ok()
+                    .and_then(|r| r.json::<serde_json::Value>().ok());
+                let prev_ts = prev
+                    .as_ref()
+                    .and_then(|s| s["ultimo_sono"]["ts"].as_u64())
+                    .unwrap_or(0);
+                let v: serde_json::Value = stats_client
+                    .post(format!("{base}/v1/sleep"))
+                    .send()?
+                    .error_for_status()?
+                    .json()?;
+                if v["status"].as_str() == Some("nada_para_dormir") {
+                    println!("nada para dormir (o buffer esta limpo).");
+                    return Ok(());
+                }
+                println!("o bebe foi dormir; a acompanhar...");
+                // max ~30min: 180 sondagens a 10s. Termina quando o
+                // ultimo_sono e mais novo que o de antes do POST OU
+                // quando o buffer esvaziou sem sono em curso (cobertura
+                // para a corrida em que o sono termina antes da 1ª sondagem)
+                let mut done: Option<serde_json::Value> = None;
+                for _ in 0..180 {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    let s: serde_json::Value = stats_client
+                        .get(format!("{base}/v1/stats"))
+                        .send()?
+                        .error_for_status()?
+                        .json()?;
+                    let ts = s["ultimo_sono"]["ts"].as_u64().unwrap_or(0);
+                    let sleeping = s["a_dormir"].as_bool().unwrap_or(false);
+                    let pending = s["pending_raw"].as_u64().unwrap_or(u64::MAX);
+                    if !sleeping && (ts > prev_ts || pending == 0) {
+                        done = Some(s["ultimo_sono"].clone());
+                        break;
+                    }
+                }
+                let ls = match done {
+                    Some(l) => l,
+                    None => anyhow::bail!("timeout: 30min a esperar pelo sono"),
+                };
+                if let Some(erro) = ls["erro"].as_str() {
+                    anyhow::bail!("o sono falhou: {erro}");
+                }
+                println!(
+                    "sono (via a casa): {} entradas | {} claims extraidas | {} criadas | {} consolidadas | {} suportadas | {} contradicoes | {} marcadas falsas | {} segredos | {} ligacoes | {} substituidas",
+                    ls["entries"], ls["claims_extracted"], ls["created"],
+                    ls["duplicates"], ls["supports"], ls["contradictions"],
+                    ls["marked_false"], ls["secrets"], ls["related"],
+                    ls["superseded"]
+                );
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let llm = llm::Llm::new(
+                &cfg.llm.base_url,
+                &cfg.llm.model,
+                &cfg.api_key()?,
+                cfg.llm.context_length,
+                cfg.llm.max_tokens,
+                &cfg.guardrails,
+            )?;
+            let gates = gates::Gates::from_config(&cfg.gates);
+            gates.check_startup(&cfg.llm.base_url)?;
+            let mut m = metrics::Metrics::load(&mpath);
+            // fase 1: fora da casa, o sono nao regista telemetria
+            // (tracker vazio = nunca "instavel"); so serve a CLI
+            let ops = telemetry::OpTracker::new();
+            let rep = sleep::run(
+                &cfg,
+                g,
+                &raw,
+                &llm,
+                &mut m,
+                None,
+                &vault,
+                &gates,
+                &ops,
+                &data.join("lint.jsonl"),
+            )?;
+            m.raw_entries = raw.total()?;
+            m.save(&mpath)?;
+            println!(
+                "sono: {} entradas | {} claims extraidas | {} criadas | {} consolidadas | {} suportadas | {} contradicoes | {} marcadas falsas | {} segredos | {} ligacoes | {} substituidas | {} filtradas | {} dedupadas | {} chamadas LLM | {} issues lint | {} doom-loops",
+                rep.entries, rep.claims_extracted, rep.created, rep.duplicates,
+                rep.supports, rep.contradictions, rep.marked_false, rep.secrets,
+                rep.related, rep.superseded, rep.filtered, rep.deduped,
+                rep.llm_calls, rep.lint_issues, rep.doom_loops
+            );
+        }
+        Cmd::Ask { question, no_record } => {
+            if let Some(base) = daemon_base(&cfg) {
+                // 8: "nous" agora e o proxy de agente (upstream); a
+                // CLI pergunta ao ORACULO local, que e o que esta
+                // documentado (caminho epistemico)
+                let body = serde_json::json!({
+                    "model": "nous-oracle",
+                    "messages": [{"role": "user", "content": question}]
+                });
+                let v: serde_json::Value = reqwest::blocking::Client::new()
+                    .post(format!("{base}/v1/chat/completions"))
+                    .header("X-Nous-Context", "CLI (linha de comandos)")
+                    .json(&body)
+                    .send()?
+                    .error_for_status()?
+                    .json()?;
+                let answer = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("Nao sei.")
+                    .to_string();
+                println!("{answer}");
+                println!("(via a casa, porta {})", cfg.api.port);
+                // a conversa ja ficou no RAW pelo daemon (v6)
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let llm = llm::Llm::new(
+                &cfg.llm.base_url,
+                &cfg.llm.model,
+                &cfg.api_key()?,
+                cfg.llm.context_length,
+                cfg.llm.max_tokens,
+                &cfg.guardrails,
+            )?;
+            let gates = gates::Gates::from_config(&cfg.gates);
+            gates.check_startup(&cfg.llm.base_url)?;
+            let mut m = metrics::Metrics::load(&mpath);
+            let out = converse::ask(&cfg, g, &llm, &mut m, &vault, &gates, &question)?;
+            m.save(&mpath)?;
+            // v8: o valor do segredo descifra AQUI, localmente - o modelo
+            // ja devolveu a resposta com o token [[SEGREDO:cID]].
+            // 6.7: sem contexto (CLI local = o dono da casa)
+            let answer = secrets::resolve_tokens(&vault, &out.answer, "desconhecido");
+            if out.known {
+                println!("{answer}");
+            } else {
+                println!("Nao sei. (o grafo nao suporta uma resposta)");
+            }
+            if !out.grounded.is_empty() {
+                println!("(base: {})", out.grounded.join(", "));
+            }
+            if !no_record {
+                // passo 2: intercambio estruturado — o RAW guarda a
+                // resposta COM O TOKEN (nunca o valor): o segredo nao
+                // se propaga pelo sistema
+                let status = if out.known { "ok" } else { "dont_know" };
+                raw.append_answer("conversa", None, &question, Some(&out.answer), Some(status))?;
+            }
+        }
+        Cmd::Claims { status } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/claims"))?
+                        .error_for_status()?
+                        .json()?;
+                for line in v["claims"].as_array().cloned().unwrap_or_default() {
+                    let l = line.as_str().unwrap_or_default();
+                    let keep = status
+                        .as_deref()
+                        .map(|s| l.contains(&format!("] [{s}] [score")))
+                        .unwrap_or(true);
+                    if keep {
+                        println!("{l}");
+                    }
+                }
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let claims = g.list_claims(10000)?;
+            // linha detalhada (sensibilidade + criado/atualizado);
+            // so o prompt do LLM usa a versao magra
+            for c in claims
+                .into_iter()
+                .filter(|c| status.as_deref().map(|s| c.status == s).unwrap_or(true))
+            {
+                println!("{}", graph::claim_line_full(&c));
+            }
+        }
+        Cmd::Claim { id } => {
+            // uma claim por id (a lista so alcancos as mais recentes)
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/claims?id={id}"))?
+                        .error_for_status()?
+                        .json()?;
+                if let Some(e) = v["error"].as_str() {
+                    anyhow::bail!("{e}");
+                }
+                println!("{}", v["claim"].as_str().unwrap_or_default());
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            match g.claim(&id)? {
+                Some(c) => println!("{}", graph::claim_line_full(&c)),
+                None => anyhow::bail!("claim '{id}' nao existe"),
+            }
+        }
+        Cmd::Sources => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/sources"))?
+                        .error_for_status()?
+                        .json()?;
+                let items = v["sources"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    println!("(nenhuma fonte)");
+                }
+                for s in &items {
+                    println!(
+                        "[{}] [dominio: {}] [reliability {:.2}]",
+                        s["name"].as_str().unwrap_or("?"),
+                        s["domain"].as_str().unwrap_or("?"),
+                        s["reliability"].as_f64().unwrap_or(0.0),
+                    );
+                }
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let items = g.list_sources()?;
+            if items.is_empty() {
+                println!("(nenhuma fonte)");
+            }
+            for s in &items {
+                println!("[{}] [dominio: {}] [reliability {:.2}]", s.name, s.domain, s.reliability);
+            }
+        }
+        Cmd::Forget { id } => {
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            if g.claim(&id)?.is_none() {
+                anyhow::bail!("claim '{id}' nao existe");
+            }
+            g.delete_claim(&id)?;
+            // se era um segredo, o valor nao fica orphanado no cofre
+            vault.delete(&id).ok();
+            println!("claim '{id}' apagada do grafo.");
+        }
+        Cmd::SetStatus { id, status } => {
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            if g.claim(&id)?.is_none() {
+                anyhow::bail!("claim '{id}' nao existe");
+            }
+            g.update_claim(&id, Some(&status), None)?;
+            println!("claim '{id}' agora esta '{status}'.");
+        }
+        Cmd::ClaimAdd { text, domain, kind, source, status, score, attrs } => {
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            if text.trim().is_empty() {
+                anyhow::bail!("texto vazio");
+            }
+            if !(0.0..=1.0).contains(&score) {
+                anyhow::bail!("score fora de 0..1: {score}");
+            }
+            if serde_json::from_str::<serde_json::Value>(&attrs).is_err() {
+                anyhow::bail!("attrs nao e JSON valido: {attrs}");
+            }
+            let id = g.next_claim_id()?;
+            let draft = graph::ClaimDraft {
+                text: text.clone(),
+                status: status.clone(),
+                score,
+                source: source.clone(),
+                domain: domain.clone(),
+                kind: kind.clone(),
+                sensitivity: "personal".to_string(),
+                attrs,
+                event_time: 0,
+            };
+            g.create_claim(&id, &draft)?;
+            println!(
+                "claim {id} criada (tipo {kind}, dominio {domain}). Depois: `nous embed-warm` para o vetor da via semantica."
+            );
+        }
+        Cmd::Relates { id } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/relations?id={id}"))?
+                        .error_for_status()?
+                        .json()?;
+                for r in v["relations"].as_array().cloned().unwrap_or_default() {
+                    println!(
+                        "[{id} -{}-> {}] {}",
+                        r["tipo"], r["claim"], r["motivo"]
+                    );
+                }
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            for (o, k, rr) in g.relations(&id)? {
+                println!("[{id} -{k}-> {o}] {rr}");
+            }
+        }
+        Cmd::Secrets { status } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let url = if status.is_none() {
+                    format!("{base}/v1/secrets")
+                } else {
+                    format!("{base}/v1/secrets?status={}", status.as_deref().unwrap_or(""))
+                };
+                let v: serde_json::Value =
+                    reqwest::blocking::get(url)?.error_for_status()?.json()?;
+                let items = v["secrets"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    println!("(nenhum segredo)");
+                }
+                for s in &items {
+                    println!(
+                        "[{}] [{}] [dominio: {}] {}",
+                        s["id"].as_str().unwrap_or("?"),
+                        s["estado"].as_str().unwrap_or("?"),
+                        s["dominio"].as_str().unwrap_or("?"),
+                        s["texto"].as_str().unwrap_or("")
+                    );
+                }
+                println!("(valores: nunca mostrados aqui - use a API/ask para o user os obter)");
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let items: Vec<_> = g
+                .list_claims(1000)?
+                .into_iter()
+                .filter(|c| c.kind == "secret")
+                .filter(|c| status.as_deref().is_none_or(|s| c.status == s))
+                .collect();
+            if items.is_empty() {
+                println!("(nenhum segredo)");
+            }
+            for c in &items {
+                println!("[{}] [{}] [dominio: {}] {}", c.id, c.status, c.domain, c.text);
+            }
+            println!("(valores: nunca mostrados aqui - use a API/ask para o user os obter)");
+        }
+        Cmd::SecretRotate { id, new } => {
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let old = g
+                .claim(&id)?
+                .ok_or_else(|| anyhow::anyhow!("claim '{id}' nao existe"))?;
+            if old.kind != "secret" {
+                anyhow::bail!("a claim '{id}' nao e um segredo (tipo: {})", old.kind);
+            }
+            // rotacao deterministica (sem LLM): nova claim com a mesma
+            // metadada + valor novo + SUPERSEDES (nova -> antiga)
+            let nid = g.next_claim_id()?;
+            let draft = graph::ClaimDraft {
+                text: old.text.clone(),
+                status: "verified".into(),
+                score: 1.0,
+                source: "user".into(),
+                domain: old.domain.clone(),
+                kind: "secret".into(),
+                sensitivity: "secret".into(),
+                attrs: old.attrs.clone(),
+                event_time: raw::now_ts() as i64,
+            };
+            g.create_claim(&nid, &draft)?;
+            // 6.7: o escopo (dominio) do segredo antigo segue para o novo
+            vault.store_scoped(&nid, &old.domain, &new)?;
+            g.add_edge(&nid, &id, "SUPERSEDES", "rotacao de segredo (valor novo substitui o antigo)")?;
+            g.update_claim(&id, Some("superseded"), None)?;
+            let mut m = metrics::Metrics::load(&mpath);
+            m.superseded += 1;
+            m.secrets += 1;
+            m.save(&mpath).ok();
+            println!("segredo rotacionado: {id} (antiga, superseded) -> {nid} (nova).");
+            println!("a antiga continua descifravel para perguntas ao passado.");
+        }
+        Cmd::SecretRevoke { id } => {
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let c = g
+                .claim(&id)?
+                .ok_or_else(|| anyhow::anyhow!("claim '{id}' nao existe"))?;
+            if c.kind != "secret" {
+                anyhow::bail!("a claim '{id}' nao e um segredo (tipo: {})", c.kind);
+            }
+            vault.delete(&id)?;
+            println!("valor do segredo '{id}' destruido no cofre.");
+            println!("a claim permanece (o bebe sabe que existe); o valor ja nao e recuperavel.");
+        }
+        Cmd::Vault { op, passphrase } => {
+            match op.as_str() {
+                "status" => {
+                    if let Some(base) = daemon_base(&cfg) {
+                        let v: serde_json::Value =
+                            reqwest::blocking::get(format!("{base}/v1/vault"))?
+                                .error_for_status()?
+                                .json()?;
+                        println!("modo:      {}", v["modo"].as_str().unwrap_or("?"));
+                        println!("bloqueado: {}", v["bloqueado"].as_bool().unwrap_or(false));
+                        if let Some(s) = v["sessao_expira_em"].as_u64() {
+                            if s > 0 {
+                                println!("sessao:    expira em {s}s");
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let g = graph.as_ref().expect("grafo nao aberto?");
+                    if secrets::SecretStore::read_salt(g).is_some() {
+                        println!("modo:      passphrase (salt no grafo, claim vault-salt)");
+                        println!("bloqueado: sim — o daemon arranca bloqueado");
+                        println!("desbloquear: nous vault unlock --passphrase <pp>");
+                    } else {
+                        println!("modo:      aleatorio (v8; chave em data/secret.key)");
+                        println!("bloqueado: nao");
+                        println!("proteger o cofre: nous vault enable --passphrase <pp> (com o daemon parado)");
+                    }
+                }
+                "enable" => {
+                    if daemon_base(&cfg).is_some() {
+                        anyhow::bail!(
+                            "para o daemon primeiro (o grafo tem escritor unico); \
+depois: nous vault enable --passphrase <pp>"
+                        );
+                    }
+                    let pp = passphrase
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("falta a passphrase: nous vault enable --passphrase <pp>")
+                        })?;
+                    let g = graph.as_ref().expect("grafo nao aberto?");
+                    secrets::enable_passphrase(g, &vault, pp)?;
+                    println!("passphrase mestra ativada: tudo re-encryptado (rotacao) e o salt ficou no grafo.");
+                    println!("o proximo arranque do daemon fica BLOQUEADO (fail-closed no restart); desbloquear com:");
+                    println!("  nous vault unlock --passphrase <pp>  (sessao de 30min)");
+                }
+                "unlock" => {
+                    let base = daemon_base(&cfg).ok_or_else(|| {
+                        anyhow::anyhow!("o daemon precisa estar a correr (a sessao de 30min vive nele)")
+                    })?;
+                    let pp = passphrase
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("falta a passphrase: nous vault unlock --passphrase <pp>")
+                        })?;
+                    let v: serde_json::Value = reqwest::blocking::Client::new()
+                        .post(format!("{base}/v1/vault/unlock"))
+                        .json(&serde_json::json!({"passphrase": pp}))
+                        .send()?
+                        .error_for_status()?
+                        .json()?;
+                    println!(
+                        "cofre desbloqueado (sessao de {}s).",
+                        v["sessao_segundos"].as_u64().unwrap_or(secrets::SESSION_TTL_SECS as u64)
+                    );
+                }
+                "rotate" => {
+                    if let Some(base) = daemon_base(&cfg) {
+                        // a casa re-encrypta (escritor unico do cofre)
+                        let v: serde_json::Value = reqwest::blocking::Client::new()
+                            .post(format!("{base}/v1/vault/rotate"))
+                            .json(&serde_json::json!({
+                                "passphrase": passphrase.as_deref().unwrap_or("")
+                            }))
+                            .send()?
+                            .error_for_status()?
+                            .json()?;
+                        println!(
+                            "rotacao: {}",
+                            v["modo"].as_str().unwrap_or("cofre re-encryptado")
+                        );
+                        return Ok(());
+                    }
+                    let g = graph.as_ref().expect("grafo nao aberto?");
+                    if secrets::SecretStore::read_salt(g).is_some() {
+                        let pp = passphrase
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("modo passphrase: falta --passphrase <pp> para a rotacao")
+                            })?;
+                        secrets::rotate_passphrase(g, &vault, pp)?;
+                        println!("rotacao: tudo re-encryptado; salt novo no grafo.");
+                    } else {
+                        vault.rotate(None, None)?;
+                        println!("rotacao: chave nova em data/secret.key (tudo re-encryptado).");
+                    }
+                }
+                other => {
+                    anyhow::bail!("op desconhecida '{other}' (status | enable | unlock | rotate)")
+                }
+            }
+        }
+        Cmd::EmbedWarm => {
+            let base = daemon_base(&cfg).ok_or_else(|| {
+                anyhow::anyhow!("daemon parado (o warmup corre dentro da casa)")
+            })?;
+            let v: serde_json::Value = reqwest::blocking::Client::new()
+                .post(format!("{base}/v1/embed-warm"))
+                .send()?
+                .error_for_status()?
+                .json()?;
+            match v["status"].as_str().unwrap_or("desconhecido") {
+                "started" => println!(
+                    "embed-warm iniciado (fio a fundo) — segue em /v1/stats \
+                     (warmup_em_curso, cache_entries) e no daemon.log"
+                ),
+                "em_curso" => println!("embed-warm ja esta em curso"),
+                other => println!("embed-warm: {other}"),
+            }
+        }
+        Cmd::Migrate { path } => {
+            if house.is_some() {
+                anyhow::bail!("daemon a correr: para-o antes de migrar (escritor unico)");
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (o daemon esta a correr?)");
+            let dir = std::path::Path::new(&path);
+            let nodes: Vec<migrate::ExportNode> = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("neo4j_nodes.json"))
+                    .map_err(|e| anyhow::anyhow!("neo4j_nodes.json: {e}"))?,
+            )?;
+            // supersedes e entidades sao opcionais (export parcial)
+            let read_opt = |name: &str| -> String {
+                std::fs::read_to_string(dir.join(name)).unwrap_or_default()
+            };
+            let supers: Vec<migrate::SupPair> =
+                serde_json::from_str(&read_opt("neo4j_supersedes.json")).unwrap_or_default();
+            let ents: Vec<migrate::EntName> =
+                serde_json::from_str(&read_opt("neo4j_entities.json")).unwrap_or_default();
+            let rep = migrate::run(g, &nodes, &supers, &ents, &data)?;
+            println!(
+                "migracao: {} nos lidos | {} claims criadas | {} dedupe | \
+                 {} sem texto | {} superseded | {} entidades novas | \
+                 {} gates | {} decisoes | {} preferencias | {} factos",
+                rep.nodes, rep.created, rep.deduped, rep.skipped_no_text,
+                rep.superseded, rep.entities_added, rep.gates,
+                rep.decisions, rep.preferences, rep.facts
+            );
+        }
+        Cmd::Dedupe { dry_run } => {
+            // o dry-run so le (pode correr com o daemon no ar); o
+            // apply escreve (escritor unico — como a migrate)
+            if !dry_run && house.is_some() {
+                anyhow::bail!(
+                    "daemon a correr: para-o antes do dedupe (escritor \
+                     unico) — ou corre primeiro com --dry-run"
+                );
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (o daemon esta a correr?)");
+            let rep = dedupe::run(g, dry_run)?;
+            println!(
+                "dedupe{}: {} claims no total | {} grupos | {} puros \
+                 ({} apagadas) | {} versoes ({} superseded) | {} grupos \
+                 com secret (ignorados)",
+                if dry_run { " [dry-run]" } else { "" },
+                rep.total,
+                rep.groups,
+                rep.pure,
+                rep.deleted,
+                rep.versioned,
+                rep.superseded,
+                rep.skipped_secret
+            );
+            if dry_run {
+                println!(
+                    "nada foi escrito; para aplicar, corre sem \
+                     --dry-run com o daemon parado"
+                );
+            }
+        }
+        Cmd::Gates => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/gates"))?
+                        .error_for_status()?
+                        .json()?;
+                println!("nivel 1 (config [gates]) - obrigatorios, nunca ultrapassar:");
+                for item in v["level1"].as_array().cloned().unwrap_or_default() {
+                    let on = item["ativo"].as_bool().unwrap_or(false);
+                    println!("  [{}] {}", if on { "ON" } else { "off" }, item["id"].as_str().unwrap_or("?"));
+                    println!("      {}", item["descricao"].as_str().unwrap_or(""));
+                }
+                if v["allow_remote_llm"].as_bool().unwrap_or(false) {
+                    println!("  (allow_remote_llm = true)");
+                }
+                println!("nivel 2 (grafo) - o bebe os aprende; so acrescentam, nunca relaxam o nivel 1:");
+                let l2 = v["level2"].as_array().cloned().unwrap_or_default();
+                if l2.is_empty() {
+                    println!("  (nenhum) - adicionar com: nous gate-add <regra>");
+                }
+                for g in &l2 {
+                    let est = g["estado"].as_str().unwrap_or("?");
+                    let estado = match est {
+                        "doxa" => "proposed (fora do prompt)",
+                        "verified" => "ATIVO (no prompt)",
+                        other => other,
+                    };
+                    println!("  - [{}] {} {}", g["id"].as_str().unwrap_or("?"), estado, g["texto"].as_str().unwrap_or(""));
+                }
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let gates = gates::Gates::from_config(&cfg.gates);
+            println!("nivel 1 (config [gates]) - obrigatorios, nunca ultrapassar:");
+            for (id, desc, on) in gates.list_level1() {
+                println!("  [{}] {id}", if on { "ON" } else { "off" });
+                println!("      {desc}");
+            }
+            if gates.allow_remote() {
+                println!("  (allow_remote_llm = true)");
+            }
+            println!("nivel 2 (grafo) - o bebe os aprende; so acrescentam, nunca relaxam o nivel 1:");
+            let l2: Vec<_> = g.list_claims(400)?.into_iter().filter(|c| c.kind == "gate").collect();
+            if l2.is_empty() {
+                println!("  (nenhum) - adicionar com: nous gate-add <regra>");
+            }
+            for c in l2 {
+                let estado = match c.status.as_str() {
+                    "doxa" => "proposed (fora do prompt)",
+                    "verified" => "ATIVO (no prompt)",
+                    other => other,
+                };
+                println!("  - [{}] {} {}", c.id, estado, c.text);
+            }
+        }
+        Cmd::Rules => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/claims?limit=100000"))?
+                        .error_for_status()?
+                        .json()?;
+                let claims: Vec<serde_json::Value> = v["claims"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let l: Vec<&str> = claims
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|l| l.contains("[tipo: action-rule]"))
+                    .collect();
+                if l.is_empty() {
+                    println!("(sem excecoes: por defeito tudo pede autorizacao)");
+                }
+                for line in l {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let items: Vec<_> = g
+                .list_claims(100_000)?
+                .into_iter()
+                .filter(|c| c.kind == actionpol::KIND)
+                .collect();
+            if items.is_empty() {
+                println!("(sem excecoes: por defeito tudo pede autorizacao)");
+            }
+            for c in items {
+                println!("{}", graph::claim_line_full(&c));
+            }
+        }
+        Cmd::Models => {
+            let base = daemon_base(&cfg).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "daemon em curso nao encontrado (arranca com `nous daemon`)"
+                )
+            })?;
+            let v: serde_json::Value =
+                reqwest::blocking::get(format!("{base}/v1/model-catalog"))?
+                    .error_for_status()?
+                    .json()?;
+            if let Some(e) = v.get("erro") {
+                anyhow::bail!("{e}");
+            }
+            let ok = v["renovacao_ok"].as_bool().unwrap_or(false);
+            println!(
+                "catalogo do provider ({}): {} modelos",
+                if ok { "renovado agora" } else { "cache local — a renovacao falhou" },
+                v["catalogo"].as_array().map(|a| a.len()).unwrap_or(0)
+            );
+            if let Some(e) = v["erro_renovacao"].as_str() {
+                println!("  (erro: {e})");
+            }
+            if let Some(p) = v["preferred"].as_str() {
+                println!("preferido: {p}");
+            }
+            let caps = v["capacidades"].clone();
+            if let Some(a) = caps["visao"].as_array() {
+                if !a.is_empty() {
+                    println!("visao:    {}", a.iter().map(|x| x.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", "));
+                }
+            }
+            if let Some(a) = caps["rapido"].as_array() {
+                if !a.is_empty() {
+                    println!("rapido:   {}", a.iter().map(|x| x.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", "));
+                }
+            }
+            if let Some(ms) = v["metricas"].as_object() {
+                if !ms.is_empty() {
+                    println!("metricas por modelo:");
+                    for (id, s) in ms {
+                        println!(
+                            "  - {id}: {} pedidos, {} falhas, taxa {:.2}, media {}ms, breaker={}",
+                            s["n"],
+                            s["falhas"],
+                            s["taxa_falhas"].as_f64().unwrap_or(0.0),
+                            s["media_ms_sucesso"].as_u64().unwrap_or(0),
+                            s["breaker"].as_bool().unwrap_or(false)
+                        );
+                    }
+                }
+            }
+        }
+        Cmd::GateAdd { text, force } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value = reqwest::blocking::Client::new()
+                    .post(format!("{base}/v1/gates/add"))
+                    .json(&serde_json::json!({"text": text, "force": force}))
+                    .send()?
+                    .json()?;
+                if let Some(err) = v.get("error") {
+                    anyhow::bail!("{err}");
+                }
+                println!("gate nivel 2 {} proposto (PROPOSED — fora do prompt).", v["id"]);
+                println!("aprovar com: nous gate-approve {}", v["id"]);
+                return Ok(());
+            }
+            // 4.5: nasce proposed (doxa) — so a aprovacao explicita
+            // (gate-approve) o torna ativo no prompt
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let c = taskrules::propose(g, &text, force)?;
+            println!("gate nivel 2 {} proposto (PROPOSED — fora do prompt).", c.id);
+            println!("aprovar com: nous gate-approve {}", c.id);
+        }
+        Cmd::GateApprove { id } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value = reqwest::blocking::Client::new()
+                    .post(format!("{base}/v1/gates/approve"))
+                    .json(&serde_json::json!({"id": id}))
+                    .send()?
+                    .json()?;
+                if let Some(err) = v.get("error") {
+                    anyhow::bail!("{err}");
+                }
+                println!("gate {id} aprovado: agora e ATIVO e o bebe o segue nos asks.");
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            taskrules::approve(g, &id)?;
+            println!("gate {id} aprovado: agora e ATIVO e o bebe o segue nos asks.");
+        }
+        Cmd::GateFix { id, text } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value = reqwest::blocking::Client::new()
+                    .post(format!("{base}/v1/gates/fix"))
+                    .json(&serde_json::json!({"id": id, "text": text}))
+                    .send()?
+                    .json()?;
+                if let Some(err) = v.get("error") {
+                    anyhow::bail!("{err}");
+                }
+                println!("nova versao {} criada; a {} fica superseded (nunca apagada).", v["id"], id);
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let c = taskrules::correct(g, &id, &text)?;
+            println!("nova versao {} criada; a {id} fica superseded (nunca apagada).", c.id);
+        }
+        Cmd::Feedback { ask_id, action, reason, edited } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value = reqwest::blocking::Client::new()
+                    .post(format!("{base}/v1/feedback"))
+                    .json(&serde_json::json!({
+                        "ask_id": ask_id,
+                        "action": action,
+                        "reason": reason,
+                        "edited": edited,
+                    }))
+                    .send()?
+                    .error_for_status()?
+                    .json()?;
+                println!("feedback {} guardado no ask {ask_id}.", v["action"]);
+                return Ok(());
+            }
+            // sem a casa: o mesmo caminho, localmente (os ficheiros
+            // do loop de aprendizagem estao no data_dir)
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let ask_log = feedback::AskLog::open(data.join("ask_log.jsonl"));
+            let error_log = feedback::ErrorLog::open(data.join("error_log.jsonl"));
+            let record = ask_log.lookup(&ask_id).ok_or_else(|| {
+                anyhow::anyhow!("ask '{ask_id}' desconhecido (fora do log ou rotacionado)")
+            })?;
+            let reason = reason.unwrap_or_default();
+            let edited = edited.unwrap_or_default();
+            if action == "edit" && edited.trim().is_empty() {
+                anyhow::bail!("action=edit sem --edited");
+            }
+            if !["accept", "reject", "edit"].contains(&action.as_str()) {
+                anyhow::bail!("action invalida (accept|reject|edit)");
+            }
+            let ts = raw::now_ts() as i64;
+            g.store_feedback(&format!("fb-{ask_id}"), &ask_id, ts, &action, &reason, &edited)?;
+            {
+                let mut m = metrics::Metrics::load(&mpath);
+                m.feedback_total += 1;
+                match action.as_str() {
+                    "accept" => m.feedback_accept += 1,
+                    "reject" => m.feedback_reject += 1,
+                    "edit" => m.feedback_edit += 1,
+                    _ => {}
+                }
+                m.save(&mpath).ok();
+            }
+            let delta = match action.as_str() {
+                "accept" => 0.05,
+                "reject" => -0.05,
+                _ => -0.025,
+            };
+            for cid in &record.claim_ids {
+                if let Ok(Some(c)) = g.claim(cid) {
+                    if c.source != "user" {
+                        let cur = g.source_reliability(&c.source).unwrap_or(0.5);
+                        g.set_source_reliability(&c.source, cur + delta).ok();
+                    }
+                }
+            }
+            if action == "accept" {
+                let gids: Vec<String> = record
+                    .claim_ids
+                    .iter()
+                    .filter_map(|cid| g.claim(cid).ok().flatten())
+                    .filter(|c| c.kind == "gate" && c.status == "verified")
+                    .map(|c| c.id)
+                    .collect();
+                taskrules::on_accept(g, &gids).ok();
+            }
+            let correcao = if action == "edit" { edited.as_str() } else { reason.as_str() };
+            if action != "accept" && !correcao.trim().is_empty() {
+                error_log.append(&feedback::ErrorEntry {
+                    key: ask_id.clone(),
+                    ts,
+                    pergunta: record.pergunta.clone(),
+                    correcao: correcao.trim().to_string(),
+                }).ok();
+                if let Some(s) = feedback::golden_sample(&record, correcao) {
+                    feedback::upsert_golden(&data.join("golden.json"), &s).ok();
+                    println!("amostra golden {} criada (4.3: o conjunto cresce com o uso).", s.id);
+                }
+            }
+            println!("feedback {action} guardado no ask {ask_id}.");
+        }
+        Cmd::Conflicts => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/conflicts"))?
+                        .error_for_status()?
+                        .json()?;
+                let abertos = v["abertos"].as_array().cloned().unwrap_or_default();
+                if abertos.is_empty() {
+                    println!("sem contradicoes abertas.");
+                    return Ok(());
+                }
+                for p in &abertos {
+                    println!("{}", p["pergunta"].as_str().unwrap_or(""));
+                    println!("  A: [{}] {} ({}, score {})", p["a"]["id"], p["a"]["texto"], p["a"]["fonte"], p["a"]["score"]);
+                    println!("  B: [{}] {} ({}, score {})", p["b"]["id"], p["b"]["texto"], p["b"]["fonte"], p["b"]["score"]);
+                    println!("resolver com: nous arbitrate <vencedor> <perdedor> [--motivo ...]");
+                }
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let pairs = arbitration::open_pairs(g)?;
+            if pairs.is_empty() {
+                println!("sem contradicoes abertas.");
+                return Ok(());
+            }
+            for p in &pairs {
+                println!("{}", arbitration::question(p));
+                println!("  A: [{}] {} ({}, score {})", p.a.id, p.a.text, p.a.source, p.a.score);
+                println!("  B: [{}] {} ({}, score {})", p.b.id, p.b.text, p.b.source, p.b.score);
+                println!("resolver com: nous arbitrate <vencedor> <perdedor> [--motivo ...]");
+            }
+        }
+        Cmd::Arbitrate { winner, loser, motivo } => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value = reqwest::blocking::Client::new()
+                    .post(format!("{base}/v1/conflicts/resolve"))
+                    .json(&serde_json::json!({
+                        "winner": winner, "loser": loser,
+                        "motivo": motivo,
+                    }))
+                    .send()?
+                    .json()?;
+                if let Some(err) = v.get("error") {
+                    anyhow::bail!("{err}");
+                }
+                println!("decisao {} registada: {winner} manda; {loser} fica superseded (nunca apagada).", v["decisao"]);
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let c = arbitration::resolve(g, &winner, &loser, &motivo.unwrap_or_default(), "user")?;
+            println!("decisao {} registada: {winner} manda; {loser} fica superseded (nunca apagada).", c.id);
+        }
+        Cmd::Stats => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    reqwest::blocking::get(format!("{base}/v1/stats"))?
+                        .error_for_status()?
+                        .json()?;
+                println!("entradas RAW:       {}", v["raw_entries"]);
+                println!("sonos executados:   {}", v["sleep_runs"]);
+                println!("claims no grafo:    {}", v["claims_total"]);
+                println!("  doxa:       {}", v["by_status"]["doxa"]);
+                println!("  verified:   {}", v["by_status"]["verified"]);
+                println!("  disputed:   {}", v["by_status"]["disputed"]);
+                println!("  false:      {}", v["by_status"]["false"]);
+                println!("  superseded: {}", v["by_status"]["superseded"]);
+                println!("  deprecated: {}", v["by_status"]["deprecated"]);
+                println!("pendentes no buffer: {}", v["pending_raw"]);
+                println!("perguntas:          {}", v["asks"]);
+                println!("  'nao sei':        {}", v["dont_know"]);
+                println!("segredos guardados: {}", v["secrets"]);
+                println!("ligacoes criadas:   {}", v["related"]);
+                println!("substituidas:       {}", v["superseded"]);
+                println!("feedback (4.1):     {} total ({} aceitos, {} rejeitados, {} editados)",
+                    v["feedback_total"], v["feedback_accept"], v["feedback_reject"], v["feedback_edit"]);
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let m = metrics::Metrics::load(&mpath);
+            let total = g.total_claims()?;
+            let raw_total = raw.total()?;
+            println!("entradas RAW:       {raw_total}");
+            println!("sonos executados:   {}", m.sleep_runs);
+            println!("claims no grafo:    {total}");
+            println!("  doxa:       {}", g.count_by_status("doxa")?);
+            println!("  verified:   {}", g.count_by_status("verified")?);
+            println!("  disputed:   {}", g.count_by_status("disputed")?);
+            println!("  false:      {}", g.count_by_status("false")?);
+            println!("  superseded: {}", g.count_by_status("superseded")?);
+            println!("  deprecated: {}", g.count_by_status("deprecated")?);
+            println!("criadas no sono:    {}", m.claims_new);
+            println!("duplicadas:         {}", m.duplicates);
+            println!("suportes:           {}", m.supports);
+            println!("contradicoes:       {}", m.contradictions);
+            println!("marcadas falsas:    {}", m.marked_false);
+            println!("perguntas:          {}", m.asks);
+            println!("  'nao sei':        {}", m.dont_know);
+            println!("segredos guardados: {}", m.secrets);
+            println!("ligacoes criadas:   {}", m.related);
+            println!("substituidas:       {}", m.superseded);
+            // aviso (P6): buffer por dormir ha demasiado tempo
+            let cursor = g.meta_value("raw_cursor")?;
+            let pending = raw_total.saturating_sub(cursor as u64);
+            let last_sleep = g.meta_value("last_sleep_ts")?;
+            let now = raw::now_ts();
+            let stale = (cfg.idle.warn_stale_hours * 3600) as i64;
+            if pending > 0 && last_sleep > 0 && (now - last_sleep) > stale {
+                println!(
+                    "AVISO: o bebe tem {pending} entradas sem dormir ha {}h \
+                     - revisa a seccao [idle] do config (log: data/daemon.log)",
+                    (now - last_sleep) / 3600
+                );
+            }
+        }
+        Cmd::Lint => {
+            if let Some(base) = daemon_base(&cfg) {
+                // a casa e a escritora do grafo: o lint corre no fim
+                // de cada sono; aqui mostra-se o ultimo relatorio
+                let v: serde_json::Value = reqwest::blocking::get(format!("{base}/v1/lint"))?
+                    .error_for_status()?
+                    .json()?;
+                print_lint_report(&v);
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .expect("grafo nao aberto (a casa esta a correr?)");
+            let r = lint::run(g)?;
+            let path = data.join("lint.jsonl");
+            lint::store(&path, &r)?;
+            let v = serde_json::to_value(&r)?;
+            print_lint_report(&v);
+        }
+        Cmd::Eval => {
+            let Some(base) = daemon_base(&cfg) else {
+                anyhow::bail!("o eval corre dentro da casa (medicao, nao conversacao); arranca com: nous daemon");
+            };
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+            // o ts do ultimo eval antes do POST: a corrida nova (ou a ja
+            // em curso) sempre tera ts mais alto
+            let prev_ts = client
+                .get(format!("{base}/v1/evals/stats"))
+                .send()
+                .ok()
+                .and_then(|r| r.json::<serde_json::Value>().ok())
+                .and_then(|s| s["ultimo"]["ts"].as_u64())
+                .unwrap_or(0);
+            let resp = client.post(format!("{base}/v1/evals/run")).send()?;
+            let code = resp.status().as_u16();
+            if code == 409 {
+                println!("ja ha um eval a correr; a acompanhar...");
+            } else {
+                println!("eval arrancado (cada amostra e um ask real, ~15-25s); a acompanhar...");
+            }
+            // max ~20min: 120 sondagens a 10s
+            let mut done: Option<serde_json::Value> = None;
+            for _ in 0..120 {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let s: serde_json::Value = client
+                    .get(format!("{base}/v1/evals/stats"))
+                    .send()?
+                    .error_for_status()?
+                    .json()?;
+                let running = s["a_correr"].as_bool().unwrap_or(false);
+                let ts = s["ultimo"]["ts"].as_u64().unwrap_or(0);
+                if !running && ts > prev_ts {
+                    done = Some(s["ultimo"].clone());
+                    break;
+                }
+            }
+            let r = match done {
+                Some(r) => r,
+                None => anyhow::bail!("timeout: 20min a esperar pelo eval"),
+            };
+            if let Some(erro) = r["erro"].as_str() {
+                anyhow::bail!("o eval falhou: {erro}");
+            }
+            println!(
+                "eval: {}/{} amostras passaram (pass rate {:.1}%, media {:.2}, recall medio {:.2})",
+                r["passed"].as_u64().unwrap_or(0),
+                r["total"].as_u64().unwrap_or(0),
+                r["pass_rate"].as_f64().unwrap_or(0.0) * 100.0,
+                r["avg_overall"].as_f64().unwrap_or(0.0),
+                r["avg_recall"].as_f64().unwrap_or(0.0),
+            );
+            for s in r["samples"].as_array().cloned().unwrap_or_default() {
+                let mark = if s["passed"].as_bool().unwrap_or(false) { "OK  " } else { "FALH" };
+                println!(
+                    "  [{mark}] {} (overall {:.2}, recall {:.1}, naosei {:.1})",
+                    s["id"].as_str().unwrap_or("?"),
+                    s["overall"].as_f64().unwrap_or(0.0),
+                    s["recall"].as_f64().unwrap_or(0.0),
+                    s["naosei"].as_f64().unwrap_or(0.0),
+                );
+            }
+        }
+        Cmd::Core { op, text, old, new } => {
+            // 6.2: bloco de memoria core. Escrita: so o daemon (o
+            // sono tambem escreve no reabastecimento — escritor
+            // unico); sem a casa, a CLI toca no ficheiro diretamente.
+            if op == "show" {
+                if let Some(base) = daemon_base(&cfg) {
+                    let v: serde_json::Value =
+                        reqwest::blocking::get(format!("{base}/v1/core_memory"))?
+                            .error_for_status()?
+                            .json()?;
+                    print_core_view(
+                        v["texto"].as_str().unwrap_or(""),
+                        v["versao"].as_u64().unwrap_or(0),
+                    );
+                } else {
+                    let m = coremem::CoreStore::open(&data).load()?;
+                    print_core_view(&m.texto, m.versao as u64);
+                }
+                return Ok(());
+            }
+            if let Some(base) = daemon_base(&cfg) {
+                let body = serde_json::json!({
+                    "op": op,
+                    "texto": text,
+                    "old": old,
+                    "new": new,
+                });
+                let v: serde_json::Value = reqwest::blocking::Client::new()
+                    .post(format!("{base}/v1/core_memory"))
+                    .json(&body)
+                    .send()?
+                    .json()?;
+                if let Some(err) = v.get("error") {
+                    anyhow::bail!("{err}");
+                }
+                println!(
+                    "bloco atualizado (v{}, {} chars)",
+                    v["versao"].as_u64().unwrap_or(0),
+                    v["texto"].as_str().unwrap_or("").chars().count()
+                );
+            } else {
+                let store = coremem::CoreStore::open(&data);
+                let ts = crate::raw::now_ts();
+                let m = match op.as_str() {
+                    "set" => {
+                        let t = text
+                            .ok_or_else(|| anyhow::anyhow!("falta --text (op=set)"))?;
+                        store.set(&t, ts)?
+                    }
+                    "replace" => {
+                        let o = old
+                            .ok_or_else(|| anyhow::anyhow!("falta --old (op=replace)"))?;
+                        let n = new
+                            .ok_or_else(|| anyhow::anyhow!("falta --new (op=replace)"))?;
+                        store.replace(&o, &n, ts)?
+                    }
+                    "rollback" => store.rollback(ts)?,
+                    other => anyhow::bail!("op desconhecida: {other} (show|set|replace|rollback)"),
+                };
+                println!(
+                    "bloco atualizado (v{}, {} chars)",
+                    m.versao,
+                    m.texto.chars().count()
+                );
+            }
+        }
+        Cmd::Install => {
+            // build 4: o instalador (nao toca o grafo: a casa pode
+            // estar habitada ou a ser instalada pela primeira vez)
+            run_install(&cfg, &data)?;
+        }
+        Cmd::Chat => {
+            // pista B: o chat opera ATRAVES da casa (o daemon e o
+            // escritor unico do grafo e o executor das acoes).
+            // build 5: duas caras — a TUI quando ha terminal de
+            // verdade (o user esta na frente); a cara de texto no
+            // resto (pipe, ssh, log). A TUI falha a arrancar =
+            // queda limpa para o texto
+            let base = daemon_base(&cfg).ok_or_else(|| {
+                anyhow::anyhow!("a casa nao esta a correr: arranca o `nous daemon` primeiro")
+            })?;
+            use std::io::IsTerminal;
+            if std::io::stdout().is_terminal() {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let (projeto, marker) = detect_project(&cwd);
+                if let Err(e) =
+                    tui::run(&base, &cwd.display().to_string(), &projeto, &marker)
+                {
+                    println!("(TUI: {e} — a cair para o modo texto)");
+                    repl(&base)?;
+                }
+            } else {
+                repl(&base)?;
+            }
+        }
+        Cmd::Daemon => {
+            // build 4: a guarda contra arranque duplicado vive no
+            // main, ANTES da abertura do grafo (uma segunda abertura
+            // morre no storage lock com erro enganoso; MEDIDO: duas
+            // casas a correr ao mesmo tempo com sonda unica)
+            let g = graph.expect("daemon precisa do grafo");
+            let llm = llm::Llm::new(
+                &cfg.llm.base_url,
+                &cfg.llm.model,
+                &cfg.api_key()?,
+                cfg.llm.context_length,
+                cfg.llm.max_tokens,
+                &cfg.guardrails,
+            )?;
+            let d = daemon::Daemon::new(&cfg, g, raw, llm, &data, vault)?;
+            d.run()?;
+        }
+    }
+    Ok(())
+}
+
+/// 6.2: mostrar o bloco de memoria core (API e CLI direta usam a
+/// mesma forma)
+fn print_core_view(text: &str, versao: u64) {
+    if text.is_empty() {
+        println!(
+            "(bloco vazio - o sono reabastece com as claims de score \
+mais alto, ou: nous core set --text <texto>)"
+        );
+        return;
+    }
+    println!("versao: {versao}");
+    println!("{text}");
+}
+
+/// 3.5 (plano RAG): mostrar o relatorio de lint (JSON igual ao que
+/// fica em data/lint.jsonl e no GET /v1/lint)
+fn print_lint_report(v: &serde_json::Value) {
+    println!(
+        "lint: {} claims | {} issues | {} contradicoes abertas | {} rebaixadas | {} deadline vencidas",
+        v["claims"],
+        v["issues"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0),
+        v["open_contradictions"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0),
+        v["demoted"],
+        v["deprecated"],
+    );
+    for i in v["issues"].as_array().cloned().unwrap_or_default() {
+        println!(
+            "  [{}] {} ({}x): {}",
+            i["severity"],
+            i["code"],
+            i["count"],
+            i["samples"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|s| s.as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+    }
+    for q in v["open_contradictions"].as_array().cloned().unwrap_or_default() {
+        println!("  contradicao aberta: {} — qual manda?", q.as_str().unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_project;
+
+    /// dir temporario unico com os ficheiros dados
+    fn tmp_proj(nome: &str, ficheiros: &[&str]) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "nous_repl_test_{}_{nome}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for f in ficheiros {
+            std::fs::write(base.join(f), "").unwrap();
+        }
+        base
+    }
+
+    #[test]
+    fn detect_project_acha_o_cargotoml() {
+        let dir = tmp_proj("cargo", &["Cargo.toml"]);
+        let (nome, marker) = detect_project(&dir);
+        assert!(nome.ends_with("_cargo"), "nome errado: {nome}");
+        assert_eq!(marker, "Cargo.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_project_sobe_para_a_raiz_do_projeto() {
+        // o CWD pode ser um subdiretorio; a deteccao sobe ate o
+        // marcador (a raiz do projeto)
+        let dir = tmp_proj("sobe", &["Cargo.toml"]);
+        let sub = dir.join("src").join("modules");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (nome, marker) = detect_project(&sub);
+        assert_eq!(marker, "Cargo.toml");
+        // o nome e o da raiz (onde vive o marcador), nao do CWD
+        assert!(nome.ends_with("sobe"), "nome errado: {nome}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_project_sem_marcador_devolve_vazio() {
+        let dir = tmp_proj("vazio", &["leia-me.txt"]);
+        let (nome, marker) = detect_project(&dir);
+        assert!(nome.is_empty(), "nao deveria achar projeto: {nome}");
+        assert!(marker.is_empty(), "nao deveria achar marcador: {marker}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

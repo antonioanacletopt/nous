@@ -1,0 +1,61 @@
+# Nous - configuracao
+# Copia este ficheiro para config.toml e ajusta.
+# O config.toml nunca vai para o VCS (tem dados de acesso).
+
+[llm]
+# Qualquer endpoint compativel com a API OpenAI
+# (OpenAI, Ollama local, llama.cpp server, ...)
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+# nome da variavel de ambiente com a chave
+api_key_env = "OPENAI_API_KEY"
+# contexto pedido por requisicao (num_ctx). O Ollama com o qwen3:8b
+# por defeito so da 4096 e TRAVA (sem erro) quando o prompt + o
+# "pensar" do modelo passam disso; 8192 e um bom valor.
+context_length = 8192
+
+[policy]
+# score (0..1) a partir do qual uma claim passa a "verified"
+verify_threshold = 0.7
+
+[gates]
+# v5: gates do NIVEL 1 - obrigatorios, definidos pelo USER (o dono
+# desta lista), aplicados em CODIGO (nao no prompt): uma violacao
+# bloqueia a chamada afetada e fica no daemon.log. A lista pode
+# crescer; o modelo propoe, o user aprova.
+level1 = ["secrets-never-in-prompt", "secrets-never-in-response", "llm-local-only"]
+# permite um endpoint LLM remoto (hibrido P3) - os valores dos
+# segredos nunca saem da maquina, em qualquer caso
+allow_remote_llm = false
+
+[api]
+# porta da API local (compativel OpenAI) - qualquer uma serve
+port = 8642
+
+[idle]
+# limiares do sono autonomo (P6). O daemon avisa (daemon.log e stats)
+# se o buffer anda por dormir ha mais tempo que warn_stale_hours
+# com estes limiares - e para o user os reajustar.
+check_interval_secs = 60    # intervalo entre verificacoes
+cpu_max_percent = 25        # CPU abaixo disto = inativa
+ram_free_min_percent = 60   # RAM livre acima disto = disponivel
+idle_for_minutes = 10       # inatividade sustentada para dormir
+sleep_max_entries = 50      # maximo de entradas por sono
+warn_stale_hours = 12       # horas por dormir antes de avisar
+archive_raw = true          # mover o processado para raw-archive.jsonl (Q17)
+# 3.1 (plano RAG): caps por sono — o que sobrar fica pendente
+max_llm_calls = 300         # teto de chamadas LLM por sono
+max_merges = 50             # teto de consolidacoes (duplicates) por sono
+max_invalidations = 25      # teto de supersedes/contradicts por sono
+
+[guardrails]
+# fase 5 (plano RAG): guardrails mecanicos (zero LLM). O
+# travamento silencioso do Ollama passa a ser evento contado.
+breaker_threshold = 5       # 5.1: falhas seguidas que abrem o breaker
+breaker_cooldown_secs = 30  # 5.1: cooldown antes da probe (half-open)
+llm_timeout_secs = 30       # 5.2: timeout por tentativa (1 retry p/ connect/timeout)
+sleep_llm_min_interval_secs = 1.0  # 5.4: ritmo minimo entre chamadas do sono
+embed_model = "nomic-embed-text"   # 6.6: embeds locais (Ollama)
+
+# onde ficam os dados (grafo .rl, RAW, metricas)
+data_dir = "data"

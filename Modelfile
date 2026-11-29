@@ -1,0 +1,18 @@
+# Variantes do kernel do Nous (pesos partilhados com qwen3:8b, sem
+# copia extra). Recriar: ollama create nous-qwen3-8b -f Modelfile
+#
+# O Ollama IGNORA options no endpoint OpenAI (verificado, fase 24):
+# por isso num_ctx/num_predict/keep_alive vivem AQUI, no modelo, e
+# nao no request.
+#
+# num_ctx 8192: o default (4096) TRAVA sem erro quando o prompt + o
+#   "pensar" do qwen3 passam disso.
+# num_predict 2048: em algumas perguntas o "pensar" entra em loop e
+#   come todo o contexto; o teto corta o loop.
+# keep_alive (7): NAO e PARAMETER valido nesta versao do Ollama
+#   (0.40.16, "unknown parameter"). A evicao apos 5min de inatividade
+#   e tratada no daemon: um keep-warm de 1 token a cada 4 min no
+#   endpoint nativo (o keep_alive so funciona la, nao na rota OpenAI).
+FROM qwen3:8b
+PARAMETER num_ctx 8192
+PARAMETER num_predict 2048
