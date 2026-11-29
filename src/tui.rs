@@ -324,6 +324,15 @@ reparado; estado: {input:?}",
                     self.cur_col = 0;
                 }
             }
+            // build 5.3.2: ir para o inicio/fim da conversa de uma
+            // vez (o user mediu: com pgup a 10 linhas de cada vez,
+            // uma conversa longa levava sempre). O valor grande e
+            // limitado no desenho a total-vis; as teclas chegam
+            // com o modificador nativo no Windows e no Linux
+            KeyCode::Home if ctrl => {
+                self.tras = self.tras.saturating_add(1_000_000)
+            }
+            KeyCode::End if ctrl => self.tras = 0,
             KeyCode::Home => self.cur_col = 0,
             KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
             KeyCode::Esc => {
@@ -567,9 +576,13 @@ fn caixa_input(tui: &Tui, w: usize, max_linhas: usize) -> (Vec<String>, usize, u
             continue;
         }
         let wrapped = envolver(&ch, w);
-        // o cursor (byte offset na linha logica) -> char index
-        let target = linha[..tui.cur_col].chars().count();
         if idx == tui.cur_line {
+            // build 5.3.2 (panic medido no screenshot do user): o
+            // target so existe para a linha do cursor. Antes
+            // aplicava-se o offset do cursor a TODAS as linhas —
+            // com a linha 1 mais curta que o offset da linha 2, o
+            // slice "linha[..cur_col]" panico fora da guarda
+            let target = linha[..tui.cur_col].chars().count();
             let mut achou = false;
             for (k, (chars, start, cons)) in wrapped.iter().enumerate() {
                 if target < start + cons {
@@ -639,46 +652,17 @@ fn spans_de(chars: &[(char, Style)]) -> Vec<Span<'static>> {
     spans
 }
 
-/// desenha um frame (a TUI so desenha; nao decide nada)
-///
-/// build 5.3: as mensagens sao quebradas a NIVEAL de char na
-/// largura do ecrã ANTES do draw (o ratatui faz wrap por linha
-/// logica e o scroll contava logicas, nao desenhadas — uma
-/// resposta longa nao se via por inteiro, nem pelo fim). O
-/// scroll (PgUp/PgDn) passa a contar LINHAS DESENHADAS. A caixa
-/// de entrada cresce (1..4 linhas) conforme o texto.
-fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
-    // build 5.3.1: o estado e reparado ANTES de qualquer uso — a
-    // TUI nunca panica sobre a entrada (a log do sanear apanha o
-    // gatilho se a dessincronizacao voltar a acontecer)
-    tui.sanear();
-    let area = t.size()?; // o size e (w,h); o layout quer um Rect
-    // a caixa primeiro: a sua altura muda o layout das mensagens
-    const MAX_IN: usize = 4;
-    let (in_linhas, cur_disp, cur_col) = caixa_input(tui, area.width as usize, MAX_IN);
-    let partes = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(2),
-            Constraint::Length(in_linhas.len() as u16),
-            Constraint::Length(1),
-        ])
-        .split(ratatui::layout::Rect::new(0, 0, area.width, area.height));
-    let cab = Line::from(vec![
-        Span::styled(
-            "nous",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" — somos tu e a memoria", Style::default().add_modifier(Modifier::DIM)),
-    ]);
-    // as mensagens logicas (as do user com a tag "tu"; as do
-    // modelo com a tag "nous" + o markdown; as de estado com o
-    // estilo do tom)
+/// build 5.3.2: as linhas logicas das mensagens (funcao pura,
+/// testavel sem terminal). Entre duas mensagens va SEMPRE uma
+/// linha em branco — o user mediu no ecran: sem espaco, o fim de
+/// uma resposta colava com a pergunta seguinte e nao se via onde
+/// uma acabava e a outra comecava.
+fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
     let mut logicas: Vec<Line<'static>> = Vec::new();
-    for m in &tui.msgs {
+    for m in msgs {
+        if !logicas.is_empty() {
+            logicas.push(Line::default()); // o espaco entre mensagens
+        }
         match m.tomo {
             Tomo::Tu => {
                 logicas.push(Line::from(vec![
@@ -734,6 +718,45 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
             }
         }
     }
+    logicas
+}
+
+/// desenha um frame (a TUI so desenha; nao decide nada)
+///
+/// build 5.3: as mensagens sao quebradas a NIVEAL de char na
+/// largura do ecrã ANTES do draw (o ratatui faz wrap por linha
+/// logica e o scroll contava logicas, nao desenhadas — uma
+/// resposta longa nao se via por inteiro, nem pelo fim). O
+/// scroll (PgUp/PgDn) passa a contar LINHAS DESENHADAS. A caixa
+/// de entrada cresce (1..4 linhas) conforme o texto.
+fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
+    // build 5.3.1: o estado e reparado ANTES de qualquer uso — a
+    // TUI nunca panica sobre a entrada (a log do sanear apanha o
+    // gatilho se a dessincronizacao voltar a acontecer)
+    tui.sanear();
+    let area = t.size()?; // o size e (w,h); o layout quer um Rect
+    // a caixa primeiro: a sua altura muda o layout das mensagens
+    const MAX_IN: usize = 4;
+    let (in_linhas, cur_disp, cur_col) = caixa_input(tui, area.width as usize, MAX_IN);
+    let partes = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(in_linhas.len() as u16),
+            Constraint::Length(1),
+        ])
+        .split(ratatui::layout::Rect::new(0, 0, area.width, area.height));
+    let cab = Line::from(vec![
+        Span::styled(
+            "nous",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" — somos tu e a memoria", Style::default().add_modifier(Modifier::DIM)),
+    ]);
+    let logicas = linhas_mensagens(&tui.msgs);
     // quebrar a largura do ecrã (linhas desenhadas) e a janela de
     // scroll (0 = no fim)
     let w = partes[1].width as usize;
@@ -809,7 +832,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     let dica = if tui.input.len() > 1 {
         "shift+enter nova linha; pgup/pgdn scroll; esc limpar; enter envia"
     } else {
-        "ajuda para os comandos; ! cmd, @ tarefa, canvas, abrir, sair"
+        "pgup/pgdn scroll; ctrl+home inicio; ctrl+end fim; ajuda p/ comandos"
     };
     let rodape = if let Some((rotulo, _)) = &tui.pergunta {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
@@ -1175,5 +1198,66 @@ mod tests {
         assert_eq!(t.input.len(), 2);
         assert_eq!(t.cur_line, 1);
         assert!(t.msgs.is_empty());
+    }
+
+    // ===== build 5.3.2: o 2o panic (offset a todas as linhas), o
+    // espaco entre mensagens, o scroll as pontas =====
+
+    #[test]
+    fn cursor_na_linha_2_nao_toca_a_linha_1_mais_curta() {
+        // O caso exato do screenshot do user: 2 linhas na entrada,
+        // a 1a mais curta que o offset do cursor na 2a. O mapping
+        // aplicava o offset a TODAS as linhas (o slice fora da
+        // guarda) e panico com "byte index 59 is out of bounds of
+        // 'a que ele armazena'". Sem panico e o split do desenho
+        // funciona:
+        let mut t = Tui::novo();
+        t.input = vec![
+            "a que ele armazena".to_string(),
+            "os dados em forma de grafos onde os nos representam as entidades".to_string(),
+        ];
+        t.cur_line = 1;
+        t.cur_col = 59; // valido na linha 2, alem da linha 1
+        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        let chs: Vec<char> = linhas[cur_disp].chars().collect();
+        let _antes: String = chs[..cur_col].iter().collect();
+        let _depois: String = chs[cur_col..].iter().collect();
+        // o cursor fica dentro da linha desenhada
+        assert!(cur_col <= chs.len());
+    }
+
+    #[test]
+    fn ha_linha_em_branca_entre_mensagens() {
+        // o user mediu no ecran: sem espaco, a resposta colava com
+        // a pergunta seguinte e nao se via onde uma acabava
+        let duas = vec![
+            Msg { tomo: Tomo::Tu, texto: "ola".into() },
+            Msg { tomo: Tomo::Corpo, texto: "tudo bem".into() },
+        ];
+        let l = linhas_mensagens(&duas);
+        assert_eq!(l.len(), 3, "tu + espaco + nous: {l:?}");
+        assert!(l[1].spans.is_empty(), "a linha do meio e branca");
+        let uma = vec![Msg { tomo: Tomo::Tu, texto: "ola".into() }];
+        assert_eq!(linhas_mensagens(&uma).len(), 1);
+        assert!(linhas_mensagens(&[]).is_empty());
+    }
+
+    #[test]
+    fn ctrl_home_e_ctrl_end_vao_as_pontas_da_conversa() {
+        let mut t = Tui::novo();
+        t.tras = 5;
+        t.tecla(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
+        // o desenho limita a total-vis; aqui so confere que foi
+        // para o "maximo" (um scroll grande de uma vez)
+        assert!(t.tras > 1000, "deve ir ao inicio de uma vez");
+        t.tecla(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(t.tras, 0, "ctrl+end volta ao fim");
+        // o Home/End SEM ctrl continuam no cursor da entrada
+        t.input = vec!["abc".to_string()];
+        t.cur_col = 1;
+        t.tecla(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(t.cur_col, 0);
+        t.tecla(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(t.cur_col, 3);
     }
 }
