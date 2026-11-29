@@ -7,7 +7,10 @@
 
 use crate::face::{Face, Tomo};
 use anyhow::Result;
-use crossterm::event::{Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -107,6 +110,14 @@ struct Tui {
     // em milissegundos; um user real nao chega a 30ms entre
     // teclas)
     ultimo: Instant,
+    // build 5.3.3 (design do user): o foco — false = prompt
+    // (editar/enviar), true = resposta (scroll). TAB alterna;
+    // assim as setas servem para o historico no prompt e para
+    // linha a linha na resposta, sem conflito
+    foco: bool,
+    // as rows da area de mensagens do ultimo frame (o tamanho da
+    // pagina no scroll por pgup/pgdn)
+    vis: usize,
     fim: bool,
 }
 
@@ -124,6 +135,8 @@ impl Tui {
             pensando: None,
             tras: 0,
             ultimo: Instant::now(),
+            foco: false,
+            vis: 20,
             fim: false,
         }
     }
@@ -232,6 +245,11 @@ reparado; estado: {input:?}",
             KeyCode::Char('c') if ctrl => {
                 self.fim = true;
             }
+            // build 5.3.3: TAB alterna o foco (design do user):
+            // prompt <-> resposta. No prompt as setas sao o
+            // historico; na resposta, o scroll linha a linha
+            KeyCode::Tab => self.foco = !self.foco,
+            _ if self.foco => self.tecla_resposta(&k),
             KeyCode::Enter => {
                 if k.modifiers.contains(KeyModifiers::SHIFT) || rajada {
                     self.nova_linha();
@@ -324,15 +342,6 @@ reparado; estado: {input:?}",
                     self.cur_col = 0;
                 }
             }
-            // build 5.3.2: ir para o inicio/fim da conversa de uma
-            // vez (o user mediu: com pgup a 10 linhas de cada vez,
-            // uma conversa longa levava sempre). O valor grande e
-            // limitado no desenho a total-vis; as teclas chegam
-            // com o modificador nativo no Windows e no Linux
-            KeyCode::Home if ctrl => {
-                self.tras = self.tras.saturating_add(1_000_000)
-            }
-            KeyCode::End if ctrl => self.tras = 0,
             KeyCode::Home => self.cur_col = 0,
             KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
             KeyCode::Esc => {
@@ -358,8 +367,28 @@ reparado; estado: {input:?}",
             }
             KeyCode::Up => self.hist_prev(),
             KeyCode::Down => self.hist_next(),
-            KeyCode::PageUp => self.tras = self.tras.saturating_add(10),
-            KeyCode::PageDown => self.tras = self.tras.saturating_sub(10),
+            // build 5.3.3: no prompt nao ha scroll (o user propoeu
+            // o foco: tab vai para a resposta, e la que se scrolla)
+            _ => {}
+        }
+    }
+
+    /// build 5.3.3 (design do user): o foco esta na RESPOSTA.
+    /// PgUp/PgDn = pagina a pagina; Up/Down = linha a linha;
+    /// Home/End = ao inicio/fim da conversa; Esc = voltar ao
+    /// prompt. Qualquer outra tecla nao faz nada (o prompt nao
+    /// e tocado por engano a ler a resposta)
+    fn tecla_resposta(&mut self, k: &KeyEvent) {
+        let page = (self.vis / 2).max(5);
+        match k.code {
+            KeyCode::PageUp => self.tras = self.tras.saturating_add(page),
+            KeyCode::PageDown => self.tras = self.tras.saturating_sub(page),
+            KeyCode::Up => self.tras = self.tras.saturating_add(1),
+            KeyCode::Down => self.tras = self.tras.saturating_sub(1),
+            // o valor grande e limitado no desenho a total-vis
+            KeyCode::Home => self.tras = self.tras.saturating_add(1_000_000),
+            KeyCode::End => self.tras = 0,
+            KeyCode::Esc => self.foco = false,
             _ => {}
         }
     }
@@ -758,8 +787,10 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     ]);
     let logicas = linhas_mensagens(&tui.msgs);
     // quebrar a largura do ecrã (linhas desenhadas) e a janela de
-    // scroll (0 = no fim)
-    let w = partes[1].width as usize;
+    // scroll (0 = no fim). build 5.3.3: a coluna mais a direita da
+    // area e a barra de scroll (1 col), por isso a largura do
+    // texto e width-1
+    let w = (partes[1].width.saturating_sub(1)).max(1) as usize;
     let mut disp: Vec<Vec<(char, Style)>> = Vec::new();
     for l in &logicas {
         let ch = chars_de(l);
@@ -772,6 +803,8 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         }
     }
     let vis = partes[1].height as usize;
+    // a pagina do scroll (pgup/pgdn no foco resposta)
+    tui.vis = vis;
     let total = disp.len();
     let tras = tui.tras.min(total.saturating_sub(vis));
     let inicio = total.saturating_sub(vis).saturating_sub(tras);
@@ -780,6 +813,8 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         .iter()
         .map(|chars| Line::from(spans_de(chars)))
         .collect();
+    // a barra de scroll (nao ha overflow = nao ha barra)
+    let barra = scrollbar(total, vis, inicio);
     // a caixa de entrada (o cursor e um bloco; a decisao pendente
     // fica em amarelo; as linhas continuas alinham sob o "> ")
     let decisor = tui.pergunta.is_some();
@@ -829,10 +864,12 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         .collect();
     // o rodape: a decisao pendente, o indicador, ou a dica
     // (com a entrada multi-linha as teclas mudam — a dica diz)
-    let dica = if tui.input.len() > 1 {
-        "shift+enter nova linha; pgup/pgdn scroll; esc limpar; enter envia"
+    let dica = if tui.foco {
+        "tab: voltar ao prompt; pgup/pgdn: pagina; setas: linha; home/end: pontas"
+    } else if tui.input.len() > 1 {
+        "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia"
     } else {
-        "pgup/pgdn scroll; ctrl+home inicio; ctrl+end fim; ajuda p/ comandos"
+        "tab: ler a resposta; roda do rato: scroll; ajuda p/ comandos"
     };
     let rodape = if let Some((rotulo, _)) = &tui.pergunta {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
@@ -850,10 +887,36 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     t.draw(|frame| {
         frame.render_widget(Paragraph::new(cab), partes[0]);
         frame.render_widget(Paragraph::new(janela), partes[1]);
+        // build 5.3.3: a barra (o polegar e proporcional ao que se
+        // ve; a posicao acompanha a janela)
+        if let Some((thumb, top)) = barra {
+            let bx = partes[1].x + partes[1].width - 1;
+            for r in 0..vis {
+                let c = if (top..top + thumb).contains(&r) { '█' } else { '░' };
+                frame.buffer_mut()[(bx, partes[1].y + r as u16)]
+                    .set_char(c)
+                    .set_style(Style::default().add_modifier(Modifier::DIM));
+            }
+        }
         frame.render_widget(Paragraph::new(entrada), partes[2]);
         frame.render_widget(Paragraph::new(rodape), partes[3]);
     })?;
     Ok(())
+}
+
+/// build 5.3.3: a geometria da barra de scroll (funcao pura,
+/// testavel): sem overflow = None; com, o tamanho do polegar
+/// (proporcional a vis/total, minimo 2) e a row do topo,
+/// proporcional a posicao da janela. O polegar nunca passa do
+/// fim da barra
+fn scrollbar(total: usize, vis: usize, inicio: usize) -> Option<(usize, usize)> {
+    if vis == 0 || total <= vis {
+        return None;
+    }
+    let thumb = ((vis * vis) / total).max(2).min(vis);
+    let max_top = vis.saturating_sub(thumb);
+    let top = inicio.saturating_mul(max_top) / (total - vis);
+    Some((thumb, top))
 }
 
 /// build 5: a porta da TUI. Falha se nao ha terminal (o caller
@@ -862,7 +925,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
 pub fn run(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()> {
     let res = run_interno(base, cwd, projeto, marker);
     let mut out = std::io::stdout();
-    execute!(out, LeaveAlternateScreen).ok();
+    execute!(out, LeaveAlternateScreen, DisableMouseCapture).ok();
     disable_raw_mode().ok();
     res
 }
@@ -870,7 +933,12 @@ pub fn run(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()> {
 fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()> {
     enable_raw_mode()?;
     let mut out = std::io::stdout();
-    execute!(out, EnterAlternateScreen)?;
+    // build 5.3.3: a captura do rato e do user (a roda faz scroll
+    // na area de mensagens). Troca medida e comunicada: no
+    // Windows Terminal o clique-direito-para-colar deixa de ser
+    // do terminal (o rato passa a ser nosso); o Ctrl+V continua a
+    // colar (o console trata-o em baixo do modo de rato)
+    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let mut terminal = ratatui::Terminal::new(backend)?;
     // a logica da conversa corre no seu fio (o ask demora 15-25s
@@ -884,10 +952,16 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
         }
     );
     let base_own = base.to_string();
+    let cwd_own = cwd.to_string();
     let (tx, rx) = mpsc::channel::<Pedido>();
     std::thread::spawn(move || {
         let mut face = Remota { tx };
-        let r = crate::conversa(&base_own, &mut face, &ctx);
+        let r = crate::conversa(
+            &base_own,
+            &mut face,
+            &ctx,
+            std::path::Path::new(&cwd_own),
+        );
         if let Err(e) = r {
             face.linha(Tomo::Erro, &format!("erro: {e}"));
         }
@@ -904,8 +978,16 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                 Pedido::Linha(tomo, s) => tui.msg(tomo, s),
                 Pedido::Pensar(s) => tui.pensando = Some((s, Instant::now())),
                 Pedido::PararPensar => tui.pensando = None,
-                Pedido::Entrada { dev } => tui.entrada = Some(dev),
-                Pedido::Pergunta { rotulo, dev } => tui.pergunta = Some((rotulo, dev)),
+                // o cerebro pede a palavra ao user: o foco volta
+                // ao prompt (design 5.3.3)
+                Pedido::Entrada { dev } => {
+                    tui.entrada = Some(dev);
+                    tui.foco = false;
+                }
+                Pedido::Pergunta { rotulo, dev } => {
+                    tui.pergunta = Some((rotulo, dev));
+                    tui.foco = false;
+                }
                 Pedido::Fim => break,
             }
         }
@@ -921,6 +1003,15 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
         while tem {
             match crossterm::event::read() {
                 Ok(CEvent::Key(k)) => tui.tecla(k),
+                // build 5.3.3: a roda do rato scrolla as mensagens
+                // (3 linhas por entada; o clamp e no desenho).
+                // Funciona com o foco em qualquer sitio — a roda
+                // nao e ambigua
+                Ok(CEvent::Mouse(m)) => match m.kind {
+                    MouseEventKind::ScrollUp => tui.tras = tui.tras.saturating_add(3),
+                    MouseEventKind::ScrollDown => tui.tras = tui.tras.saturating_sub(3),
+                    _ => {}
+                },
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -1242,22 +1333,81 @@ mod tests {
         assert!(linhas_mensagens(&[]).is_empty());
     }
 
+    // ===== build 5.3.3: foco (design do user) =====
+
     #[test]
-    fn ctrl_home_e_ctrl_end_vao_as_pontas_da_conversa() {
+    fn tab_altera_o_foco() {
         let mut t = Tui::novo();
-        t.tras = 5;
-        t.tecla(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
-        // o desenho limita a total-vis; aqui so confere que foi
-        // para o "maximo" (um scroll grande de uma vez)
-        assert!(t.tras > 1000, "deve ir ao inicio de uma vez");
-        t.tecla(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
-        assert_eq!(t.tras, 0, "ctrl+end volta ao fim");
-        // o Home/End SEM ctrl continuam no cursor da entrada
-        t.input = vec!["abc".to_string()];
-        t.cur_col = 1;
+        assert!(!t.foco);
+        t.tecla(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(t.foco);
+        t.tecla(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!t.foco);
+    }
+
+    #[test]
+    fn no_foco_resposta_as_setas_sao_scroll_linha_a_linha() {
+        let mut t = Tui::novo();
+        t.foco = true;
+        t.tecla(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(t.tras, 1);
+        t.tecla(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.tras, 0);
+        // no fim nao vai para negativo
+        t.tecla(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.tras, 0);
+    }
+
+    #[test]
+    fn no_foco_resposta_pgup_pagina_e_home_end_vao_as_pontas() {
+        let mut t = Tui::novo();
+        t.foco = true;
+        t.vis = 20; // a pagina e metade da area, minimo 5
+        t.tecla(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(t.tras, 10, "pgup = meia pagina");
         t.tecla(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
-        assert_eq!(t.cur_col, 0);
+        assert!(t.tras > 1000, "home vai ao inicio de uma vez (clamp no desenho)");
         t.tecla(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        assert_eq!(t.cur_col, 3);
+        assert_eq!(t.tras, 0, "end volta ao fim");
+    }
+
+    #[test]
+    fn no_foco_resposta_escrever_nao_toca_o_prompt() {
+        let mut t = Tui::novo();
+        t.foco = true;
+        t.tecla(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        t.tecla(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(t.input, vec![String::new()]);
+        assert!(t.msgs.is_empty());
+        // esc volta ao prompt
+        t.tecla(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!t.foco);
+    }
+
+    #[test]
+    fn no_foco_prompt_editar_e_historico_continuam() {
+        let mut t = Tui::novo();
+        t.input = vec!["ola".to_string()];
+        t.cur_col = 3;
+        t.tecla(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.input[0], "olax");
+        // up = historico (o scroll ja nao compete)
+        t.historico = vec!["pergunta anterior".to_string()];
+        t.tecla(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(t.input, vec!["pergunta anterior".to_string()]);
+    }
+
+    #[test]
+    fn a_barra_de_scroll_so_existe_com_overflow() {
+        assert!(scrollbar(10, 20, 0).is_none(), "sem overflow, sem barra");
+        assert_eq!(scrollbar(20, 20, 0), None);
+        // 100 linhas, 20 visiveis: polegar de 4 (20*20/100)
+        let (thumb, top) = scrollbar(100, 20, 0).unwrap();
+        assert_eq!((thumb, top), (4, 0));
+        // no meio e no fim o polegar acompanha sem passar do fim
+        let (_, meio) = scrollbar(100, 20, 40).unwrap();
+        let (thumb, fim_top) = scrollbar(100, 20, 80).unwrap();
+        assert!(meio > 0 && meio < 16);
+        assert_eq!(fim_top + thumb, 20, "no fim, o polegar encosta ao fundo");
     }
 }

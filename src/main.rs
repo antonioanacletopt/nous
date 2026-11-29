@@ -880,13 +880,114 @@ fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()>
 
 /// pista B: pergunta do REPL — ask nativo (status + resposta). A
 /// conversa fica no RAW (o sono consolida depois).
-fn repl_ask(base: &str, face: &mut dyn face::Face, ctx: &str, line: &str) -> Result<()> {
+/// build 5.4: deteccao de caminhos de imagem na entrada (funcao
+/// pura). O user cola ou arrasta o caminho de um screenshot; o
+/// token e um candidato se terminar numa extensao de imagem
+/// conhecida (com algo antes do ponto). URLs nao sao caminhos
+/// locais (fora de ambito: so ficheiros). O filtro final e a
+/// EXISTENCIA em imagens_de — o texto que so parece caminho
+/// (ex.: "a extensao .png") fica no lugar
+const IMG_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+fn eh_caminho_imagem(t: &str) -> bool {
+    let tl = t.to_lowercase();
+    if tl.starts_with("http://") || tl.starts_with("https://") {
+        return false;
+    }
+    match tl.rsplit_once('.') {
+        Some((antes, ext)) => !antes.is_empty() && IMG_EXTS.contains(&ext),
+        None => false,
+    }
+}
+
+/// tokeniza respeitando as aspas duplas (o Windows Terminal
+/// arranca o caminho com aspas quando tem espacos)
+fn candidatos_imagem(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        if chars[i] == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+        }
+        let tok: String = chars[start..i].iter().collect();
+        let limpo = tok.trim_matches('"').to_string();
+        if eh_caminho_imagem(&limpo) {
+            out.push(limpo);
+        }
+    }
+    out
+}
+
+/// build 5.4: separa a entrada em (texto limpo, caminhos de
+/// imagem validos). O caminho so sai do texto se o ficheiro EXISTE
+/// (relativos resolvem no CWD do user; absolutos como estao). Sem
+/// texto restante = pergunta de defeito (o user so arrancou a
+/// imagem)
+fn imagens_de(cwd: &Path, input: &str) -> (String, Vec<String>) {
+    let mut texto = input.to_string();
+    let mut ok: Vec<String> = Vec::new();
+    for c in candidatos_imagem(input) {
+        let p = if Path::new(&c).is_absolute() {
+            PathBuf::from(&c)
+        } else {
+            cwd.join(&c)
+        };
+        if p.is_file() {
+            ok.push(p.to_string_lossy().to_string());
+            // tira o caminho do texto (a primeira ocorrencia)
+            if let Some(pos) = texto.find(&c) {
+                let mut novo = String::new();
+                novo.push_str(&texto[..pos]);
+                novo.push(' ');
+                novo.push_str(&texto[pos + c.len()..]);
+                texto = novo;
+            }
+        }
+    }
+    if !ok.is_empty() {
+        // as aspas do caminho arrancado deixaram restos isolados
+        texto = texto.replace('"', " ");
+    }
+    let texto: String = texto.split_whitespace().collect::<Vec<_>>().join(" ");
+    let pergunta = if texto.trim().is_empty() {
+        "analisa esta imagem".to_string()
+    } else {
+        texto
+    };
+    (pergunta, ok)
+}
+
+fn repl_ask(
+    base: &str,
+    face: &mut dyn face::Face,
+    ctx: &str,
+    line: &str,
+    imagens: &[String],
+) -> Result<()> {
     face.pensar("a pensar");
-    let v = post_json(
-        base,
-        "/v1/ask",
-        &serde_json::json!({ "pergunta": line, "ctx": ctx }),
-    )?;
+    let mut body = serde_json::json!({ "pergunta": line, "ctx": ctx });
+    if !imagens.is_empty() {
+        body["imagens"] = serde_json::json!(imagens);
+    }
+    let v = post_json(base, "/v1/ask", &body)?;
     face.parar_pensar();
     match v["resposta"].as_str() {
         Some(ans) => {
@@ -929,15 +1030,18 @@ fn repl(base: &str) -> Result<()> {
     }
     println!("ajuda para os comandos; a conversa fica no grafo.");
     let mut face = face::Texto;
-    conversa(base, &mut face, &ctx)
+    conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
-/// face; o daemon continua a ser o executor de tudo
-fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str) -> Result<()> {
+/// face; o daemon continua a ser o executor de tudo.
+/// build 5.4: cwd entra para resolver os caminhos de imagem
+/// relativos (o user esta aqui; o daemon pode estar em qualquer
+/// CWD)
+fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Result<()> {
     loop {
         let line = match face.entrada()? {
             Some(l) => l,
@@ -993,12 +1097,26 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str) -> Result<()> {
             }
             continue;
         }
+        // build 5.4: a linha pode ter caminhos de imagem (colados ou
+        // arrastados). Separa em texto + caminhos validos; o texto
+        // limpo vai ao modelo e os caminhos ao daemon (que le e
+        // codifica). Uma linha com imagem NAO e saudação nem
+        // comando: e visao. Sem imagem = o caminho exato de antes
+        let (pergunta, imgs) = imagens_de(cwd, &line);
+        if !imgs.is_empty() {
+            face.linha(
+                face::Tomo::Meta,
+                &format!("a enviar {} imagem(ns) ao modelo de visao", imgs.len()),
+            );
+            repl_ask(base, face, ctx, &pergunta, &imgs)?;
+            continue;
+        }
         // saudação: o cenario de aceitacao ("ola" -> canvas com um
         // sorriso). O ask e deterministico (sem LLM) e deixa a
         // conversa no RAW; o canvas so em saudação (nao em tchau
         // nem em obrigado).
         if intent::classify(&line) == intent::Intent::Greeting {
-            repl_ask(base, face, ctx, &line)?;
+            repl_ask(base, face, ctx, &line, &[])?;
             let n = crate::text::norm_pt(&line);
             let despedida = n.contains("tchau") || n.contains("adeus");
             let agradecimento =
@@ -1008,7 +1126,7 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str) -> Result<()> {
             }
             continue;
         }
-        repl_ask(base, face, ctx, &line)?;
+        repl_ask(base, face, ctx, &line, &[])?;
     }
     face.linha(face::Tomo::Meta, "ate a proxima.");
     Ok(())
@@ -2400,7 +2518,7 @@ fn print_lint_report(v: &serde_json::Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_project;
+    use super::{candidatos_imagem, detect_project, imagens_de};
 
     /// dir temporario unico com os ficheiros dados
     fn tmp_proj(nome: &str, ficheiros: &[&str]) -> std::path::PathBuf {
@@ -2446,5 +2564,66 @@ mod tests {
         assert!(nome.is_empty(), "nao deveria achar projeto: {nome}");
         assert!(marker.is_empty(), "nao deveria achar marcador: {marker}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== build 5.4: deteccao de caminhos de imagem =====
+
+    #[test]
+    fn candidatos_reconhece_extensoes_e_ignora_o_resto() {
+        assert_eq!(
+            candidatos_imagem("analisa C:\\a\\b\\erro.png"),
+            vec!["C:\\a\\b\\erro.png".to_string()]
+        );
+        // extensao maiuscula: o mesmo caminho
+        assert_eq!(
+            candidatos_imagem("olha foto.JPG"),
+            vec!["foto.JPG".to_string()]
+        );
+        // sem extensao de imagem: nenhum
+        assert!(candidatos_imagem("ver o ficheiro C:\\a\\b\\x.txt").is_empty());
+        // URL nao e caminho local
+        assert!(candidatos_imagem("ver https://x.com/a.png").is_empty());
+        // ".png" so (nada antes do ponto): nao e caminho
+        assert!(candidatos_imagem("a extensao .png").is_empty());
+        // sem imagem: vazio
+        assert!(candidatos_imagem("ola como estas").is_empty());
+    }
+
+    #[test]
+    fn candidatos_respeita_as_aspas_do_arrastar() {
+        // o Windows Terminal arranca o caminho com espacos
+        assert_eq!(
+            candidatos_imagem(r#"olha "C:\meu dir\foto.png" aqui"#),
+            vec!["C:\\meu dir\\foto.png".to_string()]
+        );
+        // sem aspas: o token parte no espaco; "C:\a" nem e
+        // candidato (sem ponto), o resto so conta se existir — o
+        // filtro de imagens_de e que protege
+        assert_eq!(
+            candidatos_imagem("ver C:\\a b\\x.png"),
+            vec!["b\\x.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn imagens_de_separa_texto_e_caminhos_validos() {
+        let d = tmp_proj("img", &["erro.png", "nota.txt"]);
+        // caminho absoluto que existe: sai do texto, entra na lista
+        let p = d.join("erro.png").to_string_lossy().to_string();
+        let (q, imgs) = imagens_de(&d, &format!("analisa {p} por favor"));
+        assert_eq!(q, "analisa por favor");
+        assert_eq!(imgs, vec![p.clone()]);
+        // relativo ao CWD: resolve
+        let (q2, imgs2) = imagens_de(&d, "olha erro.png");
+        assert_eq!(q2, "olha");
+        assert_eq!(imgs2, vec![d.join("erro.png").to_string_lossy().to_string()]);
+        // caminho que NAO existe: fica no texto (nao inventamos)
+        let (q3, imgs3) = imagens_de(&d, "ver C:\\nao\\existe.png ok");
+        assert_eq!(q3, "ver C:\\nao\\existe.png ok");
+        assert!(imgs3.is_empty());
+        // so a imagem: pergunta de defeito
+        let (q4, _i4) = imagens_de(&d, &p);
+        assert_eq!(q4, "analisa esta imagem");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1709,27 +1709,60 @@ raw-archive.jsonl (buffer fica so com o pendente)"
         if q.trim().is_empty() {
             return (json!({"error": "falta o campo pergunta"}), 400);
         }
+        // build 5.4: imagens anexas (caminhos locais; o cliente ja
+        // verificou a existencia). O kernel local nao tem visao, por
+        // isso estas NAO passam pelo ask_once — o pedido vai ao
+        // upstream (o canal de modelos remotos, a fase 8)
+        let imagens: Vec<String> = v
+            .get("imagens")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let ctx = v
             .get("ctx")
             .and_then(|x| x.as_str())
             .unwrap_or("desconhecido")
             .to_string();
         let rid = format!("cli{}", now_ts());
-        // pista B (h): memoria de sessao — a cauda nao processada do
-        // RAW e a conversa em curso (entra no prompt; o oraculo
-        // lembra-se do que se disse nesta sessao)
-        let session_entries = self.session_pending();
-        // 6.4: cache ATIVA no ask da CLI (e um ask real, como os do
-        // proxy): reenvio da mesma pergunta = mesma resposta, sem
-        // segundo LLM (idempotencia; o eval que faz bypass)
-        let (ans, raw, ok, ids, _pc, status, error) = ask_once(
-            &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
-            &self.core, &self.entities, Some(&self.cache),
-            self.embed.as_deref(), &self.embed_cache, &rid,
-            None, &q, &ctx, &[],
-            Some(&session_entries),
-            &|msg| append_log(&self.log_path, msg),
-        );
+        // o RAW guarda os caminhos das imagens junto da pergunta
+        // (a memoria da sessao sabe que houve uma imagem; o modelo
+        // recebe so o texto limpo)
+        let raw_q = if imagens.is_empty() {
+            q.clone()
+        } else {
+            format!("{q} (com imagens: {})", imagens.join(", "))
+        };
+        // (resposta, versao bruta para o RAW, ok, ids, status, erro)
+        let (ans, raw, ok, ids, status, error): (String, String, bool, Vec<String>, String, Option<String>) =
+            if imagens.is_empty() {
+                // pista B (h): memoria de sessao — a cauda nao
+                // processada do RAW e a conversa em curso (entra no
+                // prompt; o oraculo lembra-se do que se disse nesta
+                // sessao)
+                let session_entries = self.session_pending();
+                // 6.4: cache ATIVA no ask da CLI (e um ask real,
+                // como os do proxy): reenvio da mesma pergunta =
+                // mesma resposta, sem segundo LLM (idempotencia; o
+                // eval que faz bypass)
+                let (ans, raw, ok, ids, _pc, status, error) = ask_once(
+                    &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
+                    &self.core, &self.entities, Some(&self.cache),
+                    self.embed.as_deref(), &self.embed_cache, &rid,
+                    None, &q, &ctx, &[],
+                    Some(&session_entries),
+                    &|msg| append_log(&self.log_path, msg),
+                );
+                (ans, raw, ok, ids, status, error)
+            } else {
+                // build 5.4: visao (design do user, aprovado)
+                let (ans, ok, ids, status, error) = self.ask_visao(&q, &imagens, &rid);
+                (ans.clone(), ans, ok, ids, status, error)
+            };
         // pista B (h): guardar o intercambio COM a resposta (a
         // sessao no RAW); ask falhado fica so com a pergunta.
         // passo 2: a resposta e a versao COM O TOKEN (o valor
@@ -1737,10 +1770,10 @@ raw-archive.jsonl (buffer fica so com o pendente)"
         // sessoes seguintes via o bloco de sessao)
         if ok {
             self.raw
-                .append_answer("cli", Some(&ctx), &q, Some(&raw), Some(&status))
+                .append_answer("cli", Some(&ctx), &raw_q, Some(&raw), Some(&status))
                 .ok();
         } else {
-            self.raw.append("cli", Some(&ctx), &q).ok();
+            self.raw.append("cli", Some(&ctx), &raw_q).ok();
         }
         if ok {
             (
@@ -1753,6 +1786,129 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 500,
             )
         }
+    }
+
+    /// build 5.4: ask com imagem (design do user, aprovado). O
+    /// kernel local nao tem visao, por isso o pedido vai ao
+    /// UPSTREAM (o canal de modelos remotos, a fase 8) em formato
+    /// multimodal OpenAI. Sem claims nem retrieval: a imagem e o
+    /// dado, e a resposta nao tem de estar ancorada em memoria.
+    /// Ordem dos modelos:
+    ///   1. declarados no config (capacidades.visao — o override)
+    ///   2. o preferido (a experiencia diaria do user com o modelo)
+    ///   3. os MEDIDOS pela descoberta empirica (model_vision.json)
+    /// Todos rejeitarem = sonda bounded do catalogo (a descoberta),
+    /// persistida, com claim no grafo (telemetria como sempre)
+    fn ask_visao(
+        &self,
+        q: &str,
+        imgs: &[String],
+        rid: &str,
+    ) -> (String, bool, Vec<String>, String, Option<String>) {
+        let fail = |msg: String| -> (String, bool, Vec<String>, String, Option<String>) {
+            (
+                msg.clone(),
+                false,
+                vec![],
+                "error".to_string(),
+                Some(msg),
+            )
+        };
+        let up = match &self.upstream {
+            Some(u) => u.clone(),
+            None => {
+                return fail("visao: o upstream nao esta configurado ([upstream])".into())
+            }
+        };
+        // gate nivel 1: o valor de um segredo nunca vai ao modelo
+        if self.gates.enabled(gates::GATE_SECRETS_PROMPT) {
+            let hit = self.secrets.value_ids_in(q);
+            if !hit.is_empty() {
+                let msg = format!(
+                    "gate nivel 1 'secrets-never-in-prompt' VIOLADO: \
+valores {} na pergunta",
+                    hit.join(", ")
+                );
+                self.log(&format!("{rid}: {msg}"));
+                return fail(msg);
+            }
+        }
+        // ler e codificar (base64) as imagens
+        let mut imgs_b64: Vec<(String, String)> = Vec::new();
+        for p in imgs {
+            match carregar_imagem(p) {
+                Ok(x) => imgs_b64.push(x),
+                Err(e) => return fail(e.to_string()),
+            }
+        }
+        // a ordem dos candidatos (o design do user)
+        let cands = self
+            .models
+            .as_ref()
+            .map(|r| r.visao_candidados(&up.model))
+            .unwrap_or_else(|| vec![up.model.clone()]);
+        let t0 = Instant::now();
+        let mut ultimo_err: String = String::new();
+        let mut tentar = |m: &str| -> Option<String> {
+            match tentar_visao(&up, self.models.as_deref(), q, &imgs_b64, m, &t0, &|msg| {
+                self.log(msg)
+            }) {
+                Ok(txt) => Some(txt),
+                Err(e) => {
+                    ultimo_err = e.to_string();
+                    None
+                }
+            }
+        };
+        for m in &cands {
+            if let Some(txt) = tentar(m) {
+                self.log(&format!(
+                    "ask {rid} (visao {m}, {}ms): {}",
+                    t0.elapsed().as_millis(),
+                    txt.lines().next().unwrap_or("").chars().take(120).collect::<String>()
+                ));
+                return (txt, true, vec![], "visao".to_string(), None);
+            }
+        }
+        // todos os conhecidos rejeitaram: a descoberta empirica
+        if let Some(r) = &self.models {
+            if crate::modelrouter::deve_descobrir(now_ts(), &r.vision_cache()) {
+                self.log(&format!(
+                    "{rid}: visao: nenhum modelo conhecido aceitou — \
+sonda bounded do catalogo (max {})",
+                    crate::modelrouter::PROBE_LIMIT
+                ));
+                let (visao, _ran) = r.discover_vision();
+                self.log(&format!(
+                    "{rid}: visao: descoberta concluida — modelos medidos: {}",
+                    if visao.is_empty() { "nenhum".to_string() } else { visao.join(", ") }
+                ));
+                // o facto medido chega ao grafo (telemetria; a casa
+                // aprende sozinha, por decisao do user)
+                match upsert_vision_claim(&self.graph, r) {
+                    Ok(Some(id)) => self.log(&format!("visao: claim {id} criada no grafo")),
+                    Ok(None) => {}
+                    Err(e) => self.log(&format!("visao: sync da claim falhou: {e}")),
+                }
+                for m in visao.iter() {
+                    if cands.iter().any(|c| c == m) {
+                        continue; // ja foi tentado
+                    }
+                    if let Some(txt) = tentar(m) {
+                        self.log(&format!(
+                            "ask {rid} (visao {m}, {}ms): {}",
+                            t0.elapsed().as_millis(),
+                            txt.lines().next().unwrap_or("").chars().take(120).collect::<String>()
+                        ));
+                        return (txt, true, vec![], "visao".to_string(), None);
+                    }
+                }
+            }
+        }
+        fail(format!(
+            "visao: nenhum modelo aceitou a imagem (ultimo erro: {})",
+            ultimo_err.chars().take(160).collect::<String>()
+        ))
     }
 
     /// pista B: canvas sob demanda — gera o HTML (sorriso +
@@ -4908,6 +5064,21 @@ impl SleepWatcher {
                             &format!("telemetria-modelos: sync falhou: {e}"),
                         ),
                     }
+                    // build 5.4: a visao medida (a descoberta e a
+                    // sonda acontecem no ask; aqui o sync periodico)
+                    if r.vision_cache().last_probe > 0 {
+                        match upsert_vision_claim(&self.graph, r) {
+                            Ok(Some(id)) => append_log(
+                                &self.log_path,
+                                &format!("telemetria-visao: claim {id} criada no grafo"),
+                            ),
+                            Ok(None) => {}
+                            Err(e) => append_log(
+                                &self.log_path,
+                                &format!("telemetria-visao: sync falhou: {e}"),
+                            ),
+                        }
+                    }
                 }
             }
 
@@ -5347,6 +5518,192 @@ fn parse_review_reply(text: &str) -> Vec<String> {
 /// (convencao da casa: nova -> antiga) e a antiga fica superseded.
 /// Resumo igual = nada acontece (o grafo nao e spam de contadores).
 /// Os contadores vivos ficam no model_metrics.json e no /v1/stats;
+// ===== build 5.4: visao (funcoes puras ao lado; testaveis) =====
+
+/// o teto de uma imagem por ask (base64 infla 4/3; 10 MB de
+/// ficheiro = ~13 MB no corpo — seguro para o proxy)
+const MAX_IMAGEM_BYTES: u64 = 10 * 1024 * 1024;
+
+/// o mime pelo fim do nome (funcao pura). So os formatos que o
+/// contrato OpenAI aceita em data-URL
+fn mime_imagem(p: &str) -> Option<&'static str> {
+    let tl = p.to_lowercase();
+    if tl.ends_with(".png") {
+        Some("image/png")
+    } else if tl.ends_with(".jpg") || tl.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if tl.ends_with(".gif") {
+        Some("image/gif")
+    } else if tl.ends_with(".webp") {
+        Some("image/webp")
+    } else if tl.ends_with(".bmp") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+/// ler + validar + codificar uma imagem local (o daemon e quem
+/// toca o ficheiro; o cliente so passa o caminho)
+fn carregar_imagem(p: &str) -> Result<(String, String)> {
+    use base64::Engine;
+    let md = std::fs::metadata(p)
+        .map_err(|e| anyhow::anyhow!("nao encontrei a imagem '{p}': {e}"))?;
+    if !md.is_file() {
+        anyhow::bail!("'{p}' nao e um ficheiro");
+    }
+    let mime = mime_imagem(p).ok_or_else(|| {
+        anyhow::anyhow!(
+            "formato nao suportado ('{p}'); uso png, jpg, jpeg, gif, webp, bmp"
+        )
+    })?;
+    if md.len() > MAX_IMAGEM_BYTES {
+        anyhow::bail!("imagem acima do limite (10 MB): {p}");
+    }
+    let bytes = std::fs::read(p).map_err(|e| anyhow::anyhow!("nao li a imagem '{p}': {e}"))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok((mime.to_string(), b64))
+}
+
+/// o corpo OpenAI multimodal (funcao pura): texto + uma parte
+/// image_url por imagem, em data-URL (o base64 ja veio codificado)
+fn corpo_visao(q: &str, imgs: &[(String, String)]) -> serde_json::Value {
+    let mut parts: Vec<serde_json::Value> =
+        vec![serde_json::json!({"type": "text", "text": q})];
+    for (mime, b64) in imgs {
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{mime};base64,{b64}")}
+        }));
+    }
+    serde_json::json!({
+        "model": "",
+        "stream": false,
+        "messages": [{"role": "user", "content": parts}]
+    })
+}
+
+/// o texto da resposta (funcao pura): content pode ser string ou
+/// array de partes (o formato OpenAI varia por provider)
+fn conteudo_visao(r: &serde_json::Value) -> String {
+    let c = r
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"));
+    match c {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// uma tentativa de visao: monta o corpo (com os extras do config,
+/// como o proxy) e chama o upstream. Telemetria por modelo — a
+/// mesma das chamadas normais do proxy
+fn tentar_visao(
+    up: &Upstream,
+    router: Option<&crate::modelrouter::ModelRouter>,
+    q: &str,
+    imgs: &[(String, String)],
+    m: &str,
+    t0: &Instant,
+    log: &dyn Fn(&str),
+) -> Result<String> {
+    let mut b = corpo_visao(q, imgs);
+    b["model"] = serde_json::json!(m);
+    b["stream"] = serde_json::json!(false);
+    if let (Some(target), Some(extra)) = (b.as_object_mut(), up.config.body.as_ref()) {
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                target.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    match up.call(&b) {
+        Ok(r) => {
+            if let Some(rt) = router {
+                rt.on_success(m, t0.elapsed().as_millis() as u64);
+            }
+            let txt = conteudo_visao(&r);
+            if txt.trim().is_empty() {
+                anyhow::bail!("resposta vazia do modelo");
+            }
+            Ok(txt)
+        }
+        Err(e) => {
+            if let Some(rt) = router {
+                rt.on_failure(m, &e.to_string());
+            }
+            let msg = e.to_string();
+            log(&format!(
+                "visao: {m} rejeitou: {}",
+                msg.chars().take(160).collect::<String>()
+            ));
+            Err(anyhow::anyhow!("{msg}"))
+        }
+    }
+}
+
+/// a claim da visao medida (o mesmo padrao da telemetria de
+/// modelos: texto estavel, supersede o antigo; o grafo nao recebe
+/// spam)
+const VISION_CLAIM_PREFIX: &str = "[telemetria-visao]";
+
+fn upsert_vision_claim(
+    graph: &Graph,
+    router: &crate::modelrouter::ModelRouter,
+) -> Result<Option<String>, String> {
+    let vc = router.vision_cache();
+    let lista = if vc.visao.is_empty() {
+        "nenhum modelo do catalogo aceitou a sonda de imagem"
+            .to_string()
+    } else {
+        vc.visao.join("; ")
+    };
+    let full = format!(
+        "{VISION_CLAIM_PREFIX} modelos medidos por aceitarem imagens \
+(descoberta empirica; data/model_vision.json): {lista}"
+    );
+    let current = graph
+        .list_claims(100_000)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|c| c.text.starts_with(VISION_CLAIM_PREFIX))
+        .max_by_key(|c| c.created);
+    if let Some(c) = &current {
+        if c.text == full && c.status != "superseded" && c.status != "false" {
+            return Ok(None); // em dia
+        }
+    }
+    let id = graph.next_claim_id().map_err(|e| e.to_string())?;
+    let draft = ClaimDraft {
+        text: full,
+        status: "verified".into(),
+        score: 0.95,
+        source: "nous-telemetria".into(),
+        domain: "ai-studies".into(),
+        kind: "fact".into(),
+        sensitivity: "public".into(),
+        attrs: r#"{"tipo": "telemetria-visao"}"#.into(),
+        event_time: crate::raw::now_ts(),
+    };
+    graph.create_claim(&id, &draft).map_err(|e| e.to_string())?;
+    if let Some(c) = current {
+        graph
+            .add_edge(&id, &c.id, "SUPERSEDES", "nova medicao da visao do provider")
+            .map_err(|e| e.to_string())?;
+        graph
+            .update_claim(&c.id, Some("superseded"), None)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Some(id))
+}
+
 /// a claim guarda o conhecimento estavel, que o agente usa na
 /// conversa ("que modelos do plano dao 402?")
 const TELEMETRY_CLAIM_PREFIX: &str = "[telemetria-modelos]";
@@ -6378,6 +6735,114 @@ mod tests {
                 .unwrap()
                 .text
                 .contains("fora do plano (402 gold_only)")
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    // ===== build 5.4: visao (funcoes puras) =====
+
+    #[test]
+    fn mime_pelo_fim_do_nome() {
+        assert_eq!(mime_imagem("C:\\a\\b\\x.png"), Some("image/png"));
+        assert_eq!(mime_imagem("foto.JPG"), Some("image/jpeg"));
+        assert_eq!(mime_imagem("x.JPEG"), Some("image/jpeg"));
+        assert_eq!(mime_imagem("x.gif"), Some("image/gif"));
+        assert_eq!(mime_imagem("x.webp"), Some("image/webp"));
+        assert_eq!(mime_imagem("x.bmp"), Some("image/bmp"));
+        // sem extensao de imagem: None (o caller diz o que suporta)
+        assert_eq!(mime_imagem("x.txt"), None);
+        assert_eq!(mime_imagem("sem-extensao"), None);
+    }
+
+    #[test]
+    fn corpo_multimodal_texto_e_imagens_em_data_url() {
+        let imgs = vec![
+            ("image/png".to_string(), "AAA".to_string()),
+            ("image/jpeg".to_string(), "BBB".to_string()),
+        ];
+        let b = corpo_visao("que ha aqui?", &imgs);
+        let msg = &b["messages"][0];
+        assert_eq!(msg["role"], "user");
+        let parts = msg["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "que ha aqui?");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAA");
+        assert_eq!(parts[2]["image_url"]["url"], "data:image/jpeg;base64,BBB");
+        assert_eq!(b["stream"], false);
+    }
+
+    #[test]
+    fn conteudo_lido_de_string_e_de_array() {
+        let r1 = serde_json::json!({"choices":[{"message":{"content":"ola"}}]});
+        assert_eq!(conteudo_visao(&r1), "ola");
+        let r2 = serde_json::json!({"choices":[{"message":{"content":[
+            {"type":"text","text":"parte1 "},
+            {"type":"text","text":"parte2"}
+        ]}}]});
+        assert_eq!(conteudo_visao(&r2), "parte1 parte2");
+        let vazio = serde_json::json!({});
+        assert_eq!(conteudo_visao(&vazio), "");
+    }
+
+    #[test]
+    fn carregar_imagem_valida_formato_e_ficheiro() {
+        let d = std::env::temp_dir().join(format!(
+            "nous-visao-{}-{}",
+            std::process::id(),
+            crate::telemetry::now_ms()
+        ));
+        std::fs::create_dir_all(&d).ok();
+        let ok = d.join("x.png");
+        std::fs::write(&ok, b"\x89PNG").unwrap();
+        // formato bom: codifica
+        let (mime, b64) = carregar_imagem(ok.to_str().unwrap()).unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(!b64.is_empty());
+        // sem extensao de imagem: erro claro
+        let mal = d.join("x.txt");
+        std::fs::write(&mal, b"x").unwrap();
+        assert!(carregar_imagem(mal.to_str().unwrap()).is_err());
+        // inexistente: erro claro
+        assert!(carregar_imagem(d.join("nao-ha.png").to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_claim_de_visao_entra_no_grafo_e_supera() {
+        let d = std::env::temp_dir().join(format!(
+            "nous-visao-claim-{}-{}",
+            std::process::id(),
+            crate::telemetry::now_ms()
+        ));
+        std::fs::create_dir_all(&d).ok();
+        let g = crate::graph::Graph::open(d.join("g.rl").to_str().unwrap()).unwrap();
+        let caps = crate::config::Capabilities::default();
+        let r = crate::modelrouter::ModelRouter::new(
+            "http://127.0.0.1:1/v1",
+            "preferred",
+            "k",
+            &caps,
+            &d,
+            &crate::config::GuardrailsConfig::default(),
+        );
+        // nunca sondou (last_probe 0, lista vazia): escreve o facto
+        // estavel "nenhum modelo aceitou"
+        let id1 = upsert_vision_claim(&g, &r).unwrap().unwrap();
+        let c1 = g.claim(&id1).unwrap().unwrap();
+        assert!(c1.text.starts_with(VISION_CLAIM_PREFIX), "{}", c1.text);
+        assert!(c1.text.contains("nenhum modelo do catalogo"));
+        // em dia: nada (sem spam)
+        assert!(upsert_vision_claim(&g, &r).unwrap().is_none());
+        // medicao nova (achei um modelo): claim nova + a antiga
+        // superseded
+        r.set_vision(vec!["modelo-v".into()]);
+        let id2 = upsert_vision_claim(&g, &r).unwrap().unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(g.claim(&id1).unwrap().unwrap().status, "superseded");
+        assert!(
+            g.claim(&id2).unwrap().unwrap().text.contains("modelo-v")
         );
         std::fs::remove_dir_all(&d).ok();
     }

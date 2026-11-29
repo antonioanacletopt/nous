@@ -30,6 +30,47 @@ use crate::config::{Capabilities, GuardrailsConfig};
 /// intervalo da renovação do catalogo (segundos)
 pub const REFRESH_SECS: u64 = 900;
 
+/// build 5.4: descoberta empirica de visao. O GET /models nao expoe
+/// capacidades (medido: so id e nome), por isso a lista de modelos
+/// que aceitam imagens e MEDIDA: uma sonda de imagem minima por
+/// modelo. Bounded (PROBE_LIMIT por rodada) e com cooldown — o
+/// catalogo nao muda de dia para dia. O resultado persiste em
+/// model_vision.json (sobrevive ao restart; o config visao=[] = auto,
+/// visao nao vazio = override do user, como acordado)
+pub const VISION_COOLDOWN_SECS: i64 = 6 * 3600;
+/// sem nenhum modelo encontrado a janela e mais curta (o catalogo
+/// pode ter novos modelos; 1h e a paciencia maxima)
+pub const VISION_EMPTY_SECS: i64 = 3600;
+/// teto de sondas por rodada de descoberta
+pub const PROBE_LIMIT: usize = 8;
+/// a sonda: um PNG de 1x1 pixel (o minimo que e imagem)
+const PROBE_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VisionCache {
+    /// modelos MEDIDOS por aceitarem a sonda de imagem
+    #[serde(default)]
+    pub visao: Vec<String>,
+    /// ts da ultima rodada de descoberta (0 = nunca)
+    #[serde(default)]
+    pub last_probe: i64,
+}
+
+/// build 5.4: deve rodar a descoberta? (funcao pura — o relogio
+/// entra por parametro, testavel sem tempo real)
+pub fn deve_descobrir(agora: i64, cache: &VisionCache) -> bool {
+    if cache.last_probe == 0 {
+        return true;
+    }
+    let janela = if cache.visao.is_empty() {
+        VISION_EMPTY_SECS
+    } else {
+        VISION_COOLDOWN_SECS
+    };
+    agora.saturating_sub(cache.last_probe) >= janela
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct ModelStats {
     n: u64,
@@ -58,6 +99,9 @@ pub struct ModelRouter {
     catalog: Arc<Mutex<Vec<String>>>,
     metrics: Arc<Mutex<MetricsFile>>,
     metrics_path: PathBuf,
+    /// build 5.4: capacidades MEDIDAS (descoberta empirica de visao)
+    vision: Arc<Mutex<VisionCache>>,
+    vision_path: PathBuf,
     breaker: Arc<crate::guardrails::CircuitBreaker>,
     /// instante da ultima tentativa de renovação (sucesso OU falha —
     /// nunca martelar o provider num erro)
@@ -74,6 +118,7 @@ impl ModelRouter {
         guard: &GuardrailsConfig,
     ) -> Self {
         let metrics_path = data_dir.join("model_metrics.json");
+        let vision_path = data_dir.join("model_vision.json");
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
@@ -93,6 +138,13 @@ impl ModelRouter {
                     .unwrap_or_default(),
             )),
             metrics_path,
+            vision: Arc::new(Mutex::new(
+                std::fs::read_to_string(&vision_path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default(),
+            )),
+            vision_path,
             breaker: Arc::new(crate::guardrails::CircuitBreaker::new(
                 guard.breaker_threshold,
                 guard.breaker_cooldown_secs,
@@ -151,6 +203,131 @@ impl ModelRouter {
         self.catalog.lock().unwrap().clone()
     }
 
+    /// build 5.4: a leitura da cache empirica (para o /v1/stats e a
+    /// claim de telemetria)
+    pub fn vision_cache(&self) -> VisionCache {
+        self.vision.lock().unwrap().clone()
+    }
+
+    /// so para os testes de outros modulos (a escrita real e so da
+    /// descoberta)
+    #[cfg(test)]
+    pub fn set_vision(&self, v: Vec<String>) {
+        self.vision.lock().unwrap().visao = v;
+    }
+
+    fn call(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let resp = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(body)
+            .send()?;
+        let status = resp.status();
+        let text = resp.text()?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "HTTP {status}: {}",
+                text.chars().take(200).collect::<String>()
+            );
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("JSON invalido: {e}"))
+    }
+
+    /// build 5.4: a sonda de visao — uma imagem minima (1x1) para o
+    /// modelo. Aceitou = facto MEDIDO (o catalogo nao diz). Telemetria
+    /// justa: sucesso conta como qualquer chamada; falha de visao NAO
+    /// e falha do modelo (o "nao suporta imagem" e o comportamento
+    /// correto de um modelo de texto) — so o 402 conta, como facto
+    /// estavel do plano
+    pub fn probe_model(&self, model: &str) -> (bool, String) {
+        let body = serde_json::json!({
+            "model": model,
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "ok"},
+                    {"type": "image_url", "image_url": {
+                        "url": format!("data:image/png;base64,{PROBE_PNG_B64}")
+                    }}
+                ]
+            }]
+        });
+        let t0 = std::time::Instant::now();
+        match self.call(&body) {
+            Ok(_) => {
+                self.on_success(model, t0.elapsed().as_millis() as u64);
+                (true, String::new())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("402") || msg.contains("gold_only") {
+                    self.record(model, false, 0, true);
+                }
+                (false, msg.chars().take(120).collect())
+            }
+        }
+    }
+
+    /// build 5.4: a descoberta empirica (design do user, aprovado):
+    /// o preferred rejeitou a imagem -> sonda o catalogo, bounded,
+    /// na ordem do provider. Nunca sonda o preferred (se estamos
+    /// aqui, ele acabou de rejeitar) nem modelos ja provados. O
+    /// resultado junta-se aos conhecidos e persiste; a rodada inteira
+    /// fica com o carimbo no cooldown
+    pub fn discover_vision(&self) -> (Vec<String>, bool) {
+        let agora = crate::raw::now_ts();
+        let cache = self.vision.lock().unwrap().clone();
+        if !deve_descobrir(agora, &cache) {
+            return (cache.visao, false);
+        }
+        let _ = self.refresh();
+        let cat = self.catalog();
+        let conhecidos: std::collections::BTreeSet<&str> =
+            cache.visao.iter().map(String::as_str).collect();
+        // os declarados no config ja sao a escolha do user: nao
+        // gastam uma sonda
+        let declarados: std::collections::BTreeSet<&str> =
+            self.caps.visao.iter().map(String::as_str).collect();
+        let candidatos: Vec<String> = cat
+            .into_iter()
+            .filter(|m| m != &self.preferred)
+            .filter(|m| !conhecidos.contains(m.as_str()))
+            .filter(|m| !declarados.contains(m.as_str()))
+            .take(PROBE_LIMIT)
+            .collect();
+        // as falhas de sonda por modelo ficam nas metricas (402
+        // contado; o resto nao e falha do modelo — ver probe_model);
+        // o daemon da o log da rodada inteira
+        let mut achados: Vec<String> = Vec::new();
+        for m in &candidatos {
+            let (ok, _det) = self.probe_model(m);
+            if ok {
+                achados.push(m.clone());
+            }
+        }
+        let mut visao = cache.visao;
+        for a in &achados {
+            if !visao.contains(a) {
+                visao.push(a.clone());
+            }
+        }
+        let novo = VisionCache {
+            visao: visao.clone(),
+            last_probe: agora,
+        };
+        if let Ok(t) = serde_json::to_string_pretty(&novo) {
+            let _ = std::fs::create_dir_all(
+                self.vision_path.parent().unwrap_or(std::path::Path::new(".")),
+            );
+            let _ = std::fs::write(&self.vision_path, t);
+        }
+        *self.vision.lock().unwrap() = novo;
+        (visao, true)
+    }
+
     fn key(m: &str) -> String {
         format!("model:{m}")
     }
@@ -162,6 +339,23 @@ impl ModelRouter {
         cat.iter().any(|c| c == m) && !self.breaker.is_open(&Self::key(m))
     }
 
+    /// build 5.4: quem entende imagens — os declarados no config
+    /// primeiro (a escolha do user manda), depois os MEDIDOS (a
+    /// descoberta empirica; sem config = o preferred decide, por
+    /// experiencia do user com o modelo diario)
+    pub fn visao_candidados(&self, preferred: &str) -> Vec<String> {
+        if !self.caps.visao.is_empty() {
+            return self.caps.visao.clone();
+        }
+        let mut out = vec![preferred.to_string()];
+        for m in self.vision.lock().unwrap().visao.iter() {
+            if !out.contains(m) {
+                out.push(m.clone());
+            }
+        }
+        out
+    }
+
     /// a escolha do pedido: (modelo primario, fallback opcional).
     /// auto=false ou sem router = (preferred, None) — o comportamento
     /// atual, byte a byte.
@@ -171,11 +365,9 @@ impl ModelRouter {
         }
         self.maybe_refresh();
         let primary = if has_image {
-            self.caps
-                .visao
-                .iter()
+            self.visao_candidados(&self.preferred)
+                .into_iter()
                 .find(|m| self.healthy(m))
-                .cloned()
                 .unwrap_or_else(|| self.preferred.clone())
         } else if !complex {
             self.caps
@@ -195,6 +387,7 @@ impl ModelRouter {
         }
         cands.extend(self.caps.rapido.iter().cloned());
         cands.extend(self.caps.visao.iter().cloned());
+        cands.extend(self.vision.lock().unwrap().visao.iter().cloned());
         let fb = cands
             .into_iter()
             .find(|m| m != &primary && self.healthy(m));
@@ -313,11 +506,16 @@ impl ModelRouter {
                 )
             })
             .collect();
+        let vc = self.vision_cache();
         serde_json::json!({
             "preferred": self.preferred,
             "catalogo": self.catalog(),
             "capacidades": {
                 "visao": self.caps.visao,
+                // build 5.4: as duas fontes lado a lado (o user ve
+                // o que e declaracao e o que e medicao)
+                "visao_empirica": vc.visao,
+                "ultima_sonda": vc.last_probe,
                 "rapido": self.caps.rapido,
             },
             "metricas": modelos,
@@ -512,5 +710,114 @@ mod tests {
         }
         r3.on_failure("s", "timeout");
         assert!(r3.state_summary().contains("s: sadio"));
+    }
+
+    // ===== build 5.4: visao (descoberta empirica) =====
+
+    /// router com config vazio (visao=[]): o modo auto do user
+    fn router_auto() -> (ModelRouter, PathBuf) {
+        let d = tempfile_dir();
+        let caps = Capabilities::default();
+        let r = ModelRouter::new(
+            "http://127.0.0.1:1/v1",
+            "preferred",
+            "k",
+            &caps,
+            &d,
+            &GuardrailsConfig::default(),
+        );
+        (r, d)
+    }
+
+    #[test]
+    fn deve_descobrir_respeita_o_cooldown() {
+        // nunca sondou: sim
+        assert!(deve_descobrir(1_000_000, &VisionCache::default()));
+        // rodou ha pouco e achou: nao
+        let c = VisionCache {
+            visao: vec!["a".into()],
+            last_probe: 1_000_000,
+        };
+        assert!(!deve_descobrir(1_000_000 + 100, &c));
+        assert!(!deve_descobrir(1_000_000 + VISION_COOLDOWN_SECS - 1, &c));
+        // passou o cooldown: sim
+        assert!(deve_descobrir(1_000_000 + VISION_COOLDOWN_SECS, &c));
+        // sem resultados a janela e mais curta
+        let vazio = VisionCache {
+            visao: vec![],
+            last_probe: 1_000_000,
+        };
+        assert!(!deve_descobrir(1_000_000 + 100, &vazio));
+        assert!(deve_descobrir(1_000_000 + VISION_EMPTY_SECS, &vazio));
+        // relatorio antes da primeira sonda: nunca (sem panics)
+        assert!(!deve_descobrir(0, &VisionCache {
+            visao: vec![],
+            last_probe: 1_000_000
+        }));
+    }
+
+    #[test]
+    fn visao_candidados_preferred_primeiro_sem_config() {
+        let (r, _d) = router_auto();
+        // config vazio: preferred primeiro, depois os medidos
+        r.vision.lock().unwrap().visao = vec!["medido-1".into(), "medido-2".into()];
+        assert_eq!(
+            r.visao_candidados("preferred"),
+            vec!["preferred".to_string(), "medido-1".to_string(), "medido-2".to_string()]
+        );
+        // sem cache: so o preferred
+        let (r2, _d2) = router_auto();
+        assert_eq!(r2.visao_candidados("preferred"), vec!["preferred".to_string()]);
+    }
+
+    #[test]
+    fn visao_candidados_config_e_o_override() {
+        let (r, _d) = router();
+        // config declarado: manda (nem o preferred entra)
+        assert_eq!(r.visao_candidados("preferred"), vec!["visao-a".to_string()]);
+    }
+
+    #[test]
+    fn select_de_imagem_usa_a_cache_empirica() {
+        // config vazio: o preferred manda enquanto estiver sadio
+        let (r2, _d2) = router_auto();
+        fill(&r2, &["preferred", "medido-1"]);
+        r2.vision.lock().unwrap().visao = vec!["medido-1".into()];
+        assert_eq!(r2.select(true, true, false).0, "preferred".to_string());
+        // o preferred fora do catalogo: o medido sadio entra
+        let (r3, _d3) = router_auto();
+        fill(&r3, &["medido-1"]);
+        r3.vision.lock().unwrap().visao = vec!["medido-1".into()];
+        assert_eq!(r3.select(true, true, false).0, "medido-1".to_string());
+        // sem nada (config vazio, cache vazia): preferred, sempre
+        let (r, _d) = router_auto();
+        fill(&r, &["preferred"]);
+        assert_eq!(r.select(true, true, false).0, "preferred".to_string());
+    }
+
+    #[test]
+    fn a_cache_empirica_persiste_e_herda() {
+        let (_r, d) = router_auto();
+        std::fs::create_dir_all(&d).ok();
+        // o mesmo formato que discover_vision escreve
+        let t = serde_json::to_string_pretty(&VisionCache {
+            visao: vec!["medido-1".into()],
+            last_probe: 42,
+        })
+        .unwrap();
+        std::fs::write(d.join("model_vision.json"), t).unwrap();
+        // nova instancia: herda (a descoberta nao se repete)
+        let r2 = ModelRouter::new(
+            "http://x",
+            "preferred",
+            "k",
+            &Capabilities::default(),
+            &d,
+            &GuardrailsConfig::default(),
+        );
+        assert_eq!(r2.vision_cache().visao, vec!["medido-1".to_string()]);
+        assert_eq!(r2.vision_cache().last_probe, 42);
+        assert_eq!(r2.json()["capacidades"]["visao_empirica"][0], "medido-1");
+        std::fs::remove_dir_all(&d).ok();
     }
 }
