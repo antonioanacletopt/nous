@@ -140,6 +140,42 @@ impl Tui {
         self.hist = None;
     }
 
+    /// build 5.3.1 (panic medido no screenshot do user): o cursor
+    /// pode dessincronizar da linha real (o console entrega
+    /// artefactos de paste, ex.: \r como char visivel mas invisivel
+    /// no desenho). Reparar antes de usar e registar o estado que
+    /// dessincronizou — a TUI NUNCA panica sobre estado de entrada;
+    /// a log e a pista para apanhar o gatilho se voltar
+    fn sanear(&mut self) {
+        if self.input.is_empty() {
+            self.input = vec![String::new()];
+            self.cur_line = 0;
+            self.cur_col = 0;
+            return;
+        }
+        if self.cur_line >= self.input.len() {
+            eprintln!(
+                "tui: cursor dessincronizado (linha {} com {} linhas) — \
+reparado; estado: {input:?}",
+                self.cur_line,
+                self.input.len(),
+                input = self.input
+            );
+            self.cur_line = self.input.len() - 1;
+        }
+        let max = self.input[self.cur_line].len();
+        if self.cur_col > max {
+            eprintln!(
+                "tui: cursor dessincronizado (coluna {} em linha de \
+{} bytes) — reparado; estado: {input:?}",
+                self.cur_col,
+                max,
+                input = self.input
+            );
+            self.cur_col = max;
+        }
+    }
+
     /// o texto da entrada tal como vai para o cerebro (linhas
     /// juntas com \n; o trim so nas pontas)
     fn texto_input(&self) -> String {
@@ -180,6 +216,9 @@ impl Tui {
         if k.kind == KeyEventKind::Release {
             return;
         }
+        // build 5.3.1: antes de qualquer operacao, o estado do
+        // cursor tem de ser valido (reparar + registar se nao for)
+        self.sanear();
         // build 5.3: o Enter de uma RAJADA (paste) nao envia —
         // vira nova linha. MEDIDO: o console do Windows entrega o
         // texto colado como centenas de KEY_EVENT em milissegundos
@@ -224,6 +263,18 @@ impl Tui {
                 self.hist = None;
             }
             KeyCode::Char(c) => {
+                // build 5.3.1: \r como char e um artefacto de paste
+                // de alguns terminais (invisivel no desenho mas
+                // conta nos offsets) — descarta-se; \n como char e a
+                // quebra de linha de outros terminais (incl. paste
+                // no Linux) — vira linha logica, nunca literal
+                if c == '\r' {
+                    return;
+                }
+                if c == '\n' {
+                    self.nova_linha();
+                    return;
+                }
                 let mut l = self.input[self.cur_line].clone();
                 l.insert(self.cur_col, c);
                 self.input[self.cur_line] = l;
@@ -522,19 +573,27 @@ fn caixa_input(tui: &Tui, w: usize, max_linhas: usize) -> (Vec<String>, usize, u
             let mut achou = false;
             for (k, (chars, start, cons)) in wrapped.iter().enumerate() {
                 if target < start + cons {
-                    let txt: String = chars.iter().map(|(c, _)| *c).collect();
+                    // build 5.3.1: a posicao desenhada e contada em
+                    // CHARS (aqui contava-se o clamp em BYTES —
+                    // txt.len(): um acento e 2 bytes mas 1 char, e o
+                    // cursor ficava alem do fim da linha desenhada;
+                    // o split em desenhar panico — o bug que o user
+                    // mediu). lead = os espacos iniciais consumidos
+                    // (a linha desenhada comeca em start+lead, nao
+                    // em start)
+                    let lead = cons - chars.len();
                     cur_disp = disp.len() + k;
-                    cur_col = (target - start).min(txt.len());
+                    cur_col = target.saturating_sub(start + lead).min(chars.len());
                     achou = true;
                     break;
                 }
             }
             if !achou {
-                // cursor alem do fim (ex.: so espacos no fim)
+                // cursor alem do fim (ex.: so espacos no fim) — em
+                // CHARS (5.3.1: o mesmo bug de bytes acima)
                 if let Some((chars, _, _)) = wrapped.last() {
-                    let txt: String = chars.iter().map(|(c, _)| *c).collect();
                     cur_disp = disp.len() + wrapped.len() - 1;
-                    cur_col = txt.len();
+                    cur_col = chars.len();
                 }
             }
         }
@@ -588,7 +647,11 @@ fn spans_de(chars: &[(char, Style)]) -> Vec<Span<'static>> {
 /// resposta longa nao se via por inteiro, nem pelo fim). O
 /// scroll (PgUp/PgDn) passa a contar LINHAS DESENHADAS. A caixa
 /// de entrada cresce (1..4 linhas) conforme o texto.
-fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
+fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
+    // build 5.3.1: o estado e reparado ANTES de qualquer uso — a
+    // TUI nunca panica sobre a entrada (a log do sanear apanha o
+    // gatilho se a dessincronizacao voltar a acontecer)
+    tui.sanear();
     let area = t.size()?; // o size e (w,h); o layout quer um Rect
     // a caixa primeiro: a sua altura muda o layout das mensagens
     const MAX_IN: usize = 4;
@@ -723,8 +786,13 @@ fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
             };
             if k == cur_disp {
                 let chs: Vec<char> = txt.chars().collect();
-                let antes: String = chs[..cur_col].iter().collect();
-                let depois: String = chs[cur_col..].iter().collect();
+                // guarda final (5.3.1): o cursor nunca excede a
+                // linha desenhada; com o mapeamento em chars este
+                // min nunca dispara — se disparar, a log do sanear
+                // ja registou o estado
+                let cc = cur_col.min(chs.len());
+                let antes: String = chs[..cc].iter().collect();
+                let depois: String = chs[cc..].iter().collect();
                 Line::from(vec![
                     prompt,
                     Span::styled(antes, estilo_input.clone()),
@@ -835,7 +903,7 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
             }
             tem = crossterm::event::poll(Duration::from_millis(0)).unwrap_or(false);
         }
-        desenhar(&mut terminal, &tui)?;
+        desenhar(&mut terminal, &mut tui)?;
         if tui.fim {
             break;
         }
@@ -1024,6 +1092,88 @@ mod tests {
         t.ultimo = Instant::now() - Duration::from_millis(500);
         t.tecla(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert_eq!(t.input.len(), 2);
+        assert!(t.msgs.is_empty());
+    }
+
+    // ===== build 5.3.1: o panic medido (cursor em bytes vs chars) =====
+
+    #[test]
+    fn acento_no_fim_da_linha_nao_parte_o_cursor() {
+        // O caso exato do screenshot do user: "ol" + "á". O á e
+        // 2 bytes / 1 char; o cursor no fim fica no offset 4 (bytes)
+        // mas a linha desenhada tem 3 CHARS — o split do desenho
+        // panico com "range start index 4 out of range for slice of
+        // length 3". Agora o mapeamento e em chars
+        let mut t = Tui::novo();
+        t.input = vec!["olá".to_string()];
+        t.cur_line = 0;
+        t.cur_col = "olá".len(); // 4 bytes
+        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        // o split que panico, exatamente como em desenhar:
+        let chs: Vec<char> = linhas[cur_disp].chars().collect();
+        let _antes: String = chs[..cur_col].iter().collect();
+        let _depois: String = chs[cur_col..].iter().collect();
+        // e o cursor esta mesmo no fim da linha desenhada
+        assert_eq!(cur_col, chs.len());
+    }
+
+    #[test]
+    fn acento_no_meio_da_linha_quebrada_fica_a_ver() {
+        // acentos em texto longo que quebra: o mapeamento tem de
+        // ser contiguo (o cursor em qualquer byte fronteira cai
+        // numa coluna valida da linha desenhada)
+        let mut t = Tui::novo();
+        let longa = "está a correr o diagnóstico do kernel português?";
+        t.input = vec![longa.to_string()];
+        t.cur_line = 0;
+        for fronteira in longa.char_indices().map(|(i, _)| i) {
+            t.cur_col = fronteira;
+            let (linhas, cur_disp, cur_col) = caixa_input(&t, 12, 4);
+            let chs: Vec<char> = linhas[cur_disp].chars().collect();
+            let _antes: String = chs[..cur_col].iter().collect();
+            let _depois: String = chs[cur_col..].iter().collect();
+        }
+    }
+
+    #[test]
+    fn sanear_repara_coluna_alem_do_fim() {
+        let mut t = Tui::novo();
+        t.input = vec!["ab".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 99;
+        t.sanear();
+        assert_eq!(t.cur_col, "ab".len());
+        // e a caixa continua a funcionar sem panico
+        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        assert!(cur_col <= linhas[cur_disp].len());
+    }
+
+    #[test]
+    fn sanear_repara_linha_alem_do_fim() {
+        let mut t = Tui::novo();
+        t.input = vec!["a".to_string(), "b".to_string()];
+        t.cur_line = 5;
+        t.cur_col = 0;
+        t.sanear();
+        assert_eq!(t.cur_line, 1);
+    }
+
+    #[test]
+    fn cr_de_paste_nao_entra_na_entrada() {
+        let mut t = Tui::novo();
+        t.tecla(KeyEvent::new(KeyCode::Char('\r'), KeyModifiers::NONE));
+        assert_eq!(t.input, vec![String::new()]);
+        assert_eq!(t.cur_col, 0);
+    }
+
+    #[test]
+    fn quebra_de_linha_como_char_vira_linha_logica() {
+        let mut t = Tui::novo();
+        t.input = vec!["a".to_string()];
+        t.cur_col = 1;
+        t.tecla(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE));
+        assert_eq!(t.input.len(), 2);
+        assert_eq!(t.cur_line, 1);
         assert!(t.msgs.is_empty());
     }
 }
