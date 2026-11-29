@@ -878,6 +878,34 @@ fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()>
     Ok(())
 }
 
+/// build 5.6: web <url> — a web como fonte da memoria. O daemon
+/// (que tem internet; o kernel nao) busca a pagina, extrai o
+/// texto e guarda no grafo como claims [fonte: web]. A pergunta
+/// sobre o tema e respondida a partir da memoria.
+fn web_action(base: &str, face: &mut dyn face::Face, url: &str) -> Result<()> {
+    face.pensar("a buscar a pagina");
+    let v = post_json(base, "/v1/web", &serde_json::json!({ "url": url }))?;
+    face.parar_pensar();
+    match v["claim_ids"].as_array() {
+        Some(ids) => {
+            let chars = v["chars"].as_u64().unwrap_or(0);
+            face.linha(
+                face::Tomo::Meta,
+                &format!(
+                    "memoria: pagina guardada ({chars} chars, {} pedaco(s)) — \
+posso responder sobre ela",
+                    ids.len()
+                ),
+            );
+        }
+        None => face.linha(
+            face::Tomo::Erro,
+            &format!("web: {}", v["error"].as_str().unwrap_or("falha na busca")),
+        ),
+    }
+    Ok(())
+}
+
 /// pista B: pergunta do REPL — ask nativo (status + resposta). A
 /// conversa fica no RAW (o sono consolida depois).
 /// build 5.4: deteccao de caminhos de imagem na entrada (funcao
@@ -905,6 +933,58 @@ fn eh_caminho_imagem(t: &str) -> bool {
 fn candidatos_imagem(input: &str) -> Vec<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut out = Vec::new();
+    // build 5.6.1: o terminal cola o caminho SEM aspas; com
+    // espacos ("AI - Studies") a tokenizacao de baixo parte-o em
+    // pedacos que ja nao parecem caminho. Regra simples: dentro de
+    // cada linha, o sufixo que comeca numa unidade (X:\) ou UNC
+    // (\\) e termina numa extensao de imagem E o caminho inteiro
+    for linha in input.lines() {
+        let l = linha.trim_end();
+        let c: Vec<char> = l.chars().collect();
+        let mut j = 0;
+        while j < c.len() {
+            let unida = (c[j] == '\\' && j + 1 < c.len() && c[j + 1] == '\\')
+                || (c[j].is_ascii_alphabetic()
+                    && j + 2 < c.len()
+                    && c[j + 1] == ':'
+                    && c[j + 2] == '\\');
+            if unida {
+                let resto: String = l[j..].to_string();
+                // o caminho pode ser seguido de texto na mesma
+                // linha: o candidato e o prefixo mais longo que
+                // termina numa extensao conhecida em fronteira de
+                // palavra (espaco, aspa ou fim)
+                let mut melhor: Option<String> = None;
+                for ext in IMG_EXTS {
+                    let m = format!(".{ext}");
+                    if let Some(pos) = resto.rfind(&m) {
+                        let fim = pos + m.len();
+                        let fronteira = resto[fim..]
+                            .chars()
+                            .next()
+                            .map(|ch| ch.is_whitespace() || ch == '"')
+                            .unwrap_or(true);
+                        if fronteira {
+                            let cand = resto[..fim].to_string();
+                            if eh_caminho_imagem(&cand)
+                                && melhor
+                                    .as_ref()
+                                    .map(|x| x.len() < cand.len())
+                                    .unwrap_or(true)
+                            {
+                                melhor = Some(cand);
+                            }
+                        }
+                    }
+                }
+                if let Some(cand) = melhor {
+                    out.push(cand);
+                }
+                break;
+            }
+            j += 1;
+        }
+    }
     let mut i = 0;
     while i < chars.len() {
         while i < chars.len() && chars[i].is_whitespace() {
@@ -933,7 +1013,15 @@ fn candidatos_imagem(input: &str) -> Vec<String> {
             out.push(limpo);
         }
     }
-    out
+    // as duas vias (junta + tokenizada) podem apanhar o mesmo
+    // caminho: manter a ordem e tirar repetidos
+    let mut v = Vec::new();
+    for x in out {
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    }
+    v
 }
 
 /// build 5.4: separa a entrada em (texto limpo, caminhos de
@@ -1033,7 +1121,7 @@ fn repl(base: &str) -> Result<()> {
     conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
@@ -1094,6 +1182,20 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                 face.linha(face::Tomo::Erro, &format!("erro: {e}"));
             } else {
                 face.linha(face::Tomo::Meta, &format!("(aberto no browser: {url})"));
+            }
+            continue;
+        }
+        // build 5.6: a web como fonte da memoria — o daemon busca
+        // a pagina e guarda no grafo; depois a memoria responde
+        if let Some(u) = line.strip_prefix("web ") {
+            let url = u.trim();
+            if url.is_empty() {
+                face.linha(
+                    face::Tomo::Meta,
+                    "uso: web <url>  (busca a pagina e guarda na memoria)",
+                );
+            } else {
+                web_action(base, face, url)?;
             }
             continue;
         }
@@ -2596,12 +2698,12 @@ mod tests {
             candidatos_imagem(r#"olha "C:\meu dir\foto.png" aqui"#),
             vec!["C:\\meu dir\\foto.png".to_string()]
         );
-        // sem aspas: o token parte no espaco; "C:\a" nem e
-        // candidato (sem ponto), o resto so conta se existir — o
-        // filtro de imagens_de e que protege
+        // build 5.6.1: sem aspas e com espacos — o terminal cola o
+        // caminho cru; a via "junta" apanha o inteiro (o resto so
+        // conta se existir — o filtro de imagens_de e que protege)
         assert_eq!(
             candidatos_imagem("ver C:\\a b\\x.png"),
-            vec!["b\\x.png".to_string()]
+            vec!["C:\\a b\\x.png".to_string(), "b\\x.png".to_string()]
         );
     }
 
@@ -2624,6 +2726,13 @@ mod tests {
         // so a imagem: pergunta de defeito
         let (q4, _i4) = imagens_de(&d, &p);
         assert_eq!(q4, "analisa esta imagem");
+        // build 5.6.1: caminho colado SEM aspas e COM espacos
+        // (o paste do terminal): o inteiro e a imagem
+        let fp = d.join("meu shot.png");
+        std::fs::write(&fp, b"x").unwrap();
+        let (q5, i5) = imagens_de(&d, &format!("olha {} pf", fp.to_string_lossy()));
+        assert_eq!(i5, vec![fp.to_string_lossy().to_string()]);
+        assert_eq!(q5, "olha pf");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -53,7 +53,9 @@ nao inventas data.
 7. Responde SEMPRE em portugues de Portugal (pt-PT), nunca em pt-BR: \
 \"telemovel\" (nao \"celular\"), \"ecra\" (nao \"tela\"), \"ficheiro\" \
 (nao \"arquivo\"), \"utilizador\" (nao \"usuario\"). Curto, em texto \
-simples (sem JSON).
+simples (sem JSON). Poemas e versos: um verso por linha (quebras de \
+linha entre versos); NUNCA repitas o mesmo verso ou bloco — repetir \
+ate ao fim e um erro.
 8. A claim [ctx] (e a linha \"Contexto do chamador\") e um facto sobre o \
 contexto em que o user esta a falar: pode ser usado como base para \
 responder perguntas sobre o contexto (\"em que projeto estamos\", \
@@ -86,7 +88,12 @@ de OUTROS sistemas (ex.: search_knowledge, manage_playbooks, \
 execute_graph_query): isso e DADO a reportar, nao algo que tu \
 podes fazer nem um lugar para o user \"consultar\". Nao digas \
 \"consulta a KB\" ou \"usa a ferramenta X\" — reporta o conteudo \
-das claims.";
+das claims. \
+14. O sistema Nous TEM acesso a internet: o comando \"web <url>\" \
+da TUI busca uma pagina e guarda o conteudo na memoria. Nao digas \
+nunca que nao tens acesso a internet — esse acesso existe. Se a \
+memoria nao tem o que o user pede, o conteudo e obtido pela web e \
+guardado na memoria; responde a partir dele.";
 
 /// 8: o modelo upstream do proxy de agente (configuravel). Tem o seu
 /// proprio breaker: um Acme caido nao abre o circuito do kernel
@@ -771,11 +778,23 @@ raw-archive.jsonl (buffer fica so com o pendente)"
         // o daemon NAO pode morrer em silencio: regista, espera e
         // volta a escutar na mesma porta
         let mut first = true;
+        // 5.6.2: 1 casa, N chats. O user corre varios projetos em
+        // simultaneo = varios TUIs a falar com a mesma casa ao
+        // mesmo tempo. MEDIDO: com o loop sequencial, um ask (ou o
+        // eval do sono) ocupava o loop 4-45s e os outros pedidos
+        // ficavam em fila ate o timeout do cliente ("error sending
+        // request" no TUI). Cada requisicao passa a correr na sua
+        // thread: o estado partilhado ja e seguro (o grafo e usado
+        // em paralelo pelo vigia do sono e pelo eval; a cache 6.4 e
+        // o log ja recebem escrita de varias threads). O Ollama e
+        // que limita a geracao em paralelo (num_parallel) — as
+        // threads so esperam no HTTP.
+        let daemon = std::sync::Arc::new(self);
         loop {
             let server = match tiny_http::Server::http(("127.0.0.1", port)) {
                 Ok(s) => s,
                 Err(e) => {
-                    self.log(&format!("api: nao liguei a porta {port}: {e}; retry em 5s"));
+                    daemon.log(&format!("api: nao liguei a porta {port}: {e}; retry em 5s"));
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 }
@@ -785,9 +804,18 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 first = false;
             }
             for request in server.incoming_requests() {
-                self.handle(request);
+                let d = std::sync::Arc::clone(&daemon);
+                // o request e movido para a thread; se o spawn falhar
+                // (esgotamento de recursos — quase impossivel), so
+                // resta registar e largar a ligacao
+                if let Err(e) = std::thread::Builder::new()
+                    .name("nous-req".into())
+                    .spawn(move || d.handle(request))
+                {
+                    daemon.log(&format!("api: nao consegui dar thread ao pedido: {e}"));
+                }
             }
-            self.log("api: o server terminou inesperadamente (erro de ligacao); a voltar a escutar em 3s");
+            daemon.log("api: o server terminou inesperadamente (erro de ligacao); a voltar a escutar em 3s");
             std::thread::sleep(Duration::from_secs(3));
         }
     }
@@ -956,6 +984,13 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             // pista B: ask nativo da CLI (status + resposta + ids)
             let (payload, status) = match Self::read_body(&mut request) {
                 Some(b) => self.handle_ask(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/web" {
+            // build 5.6: a web como fonte da memoria
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_web(&b),
                 None => (json!({"error": "corpo ilegivel"}), 400),
             };
             Self::respond_json(request, payload, status);
@@ -1853,7 +1888,16 @@ valores {} na pergunta",
             match tentar_visao(&up, self.models.as_deref(), q, &imgs_b64, m, &t0, &|msg| {
                 self.log(msg)
             }) {
-                Ok(txt) => Some(txt),
+                Ok(txt) => {
+                    // build 5.5: a mesma guarda do kernel
+                    let (t, era) = cortar_repeticao(&txt);
+                    if era {
+                        self.log(&format!(
+                            "{rid}: loop de repeticao cortado (visao {m})"
+                        ));
+                    }
+                    Some(t)
+                }
                 Err(e) => {
                     ultimo_err = e.to_string();
                     None
@@ -1932,6 +1976,125 @@ sonda bounded do catalogo (max {})",
         }
         (
             json!({"ok": true, "ficheiro": path.to_string_lossy(), "nome": name}),
+            200,
+        )
+    }
+
+    /// build 5.6: a web como fonte da memoria. O user da a URL
+    /// (comando `web <url>` na TUI); o daemon — que tem internet
+    /// (o kernel nao) — busca a pagina, extrai o texto e guarda no
+    /// grafo em pedacos ([fonte: web], 1 pedaco = 1 claim, attrs
+    /// com a URL). Re-buscar a mesma URL = supersede (a mesma
+    /// disciplina da telemetria). A pergunta sobre o tema da
+    /// pagina passa a ser respondida da memoria (regra 1) com a
+    /// fonte — o "nao tenho acesso a internet" do kernel deixa de
+    /// ser verdade: o acesso e este.
+    fn handle_web(&self, body: &str) -> (J, u16) {
+        let v: J = serde_json::from_str(body).unwrap_or_default();
+        let url = v
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let falhar = |msg: String, code: u16| -> (J, u16) {
+            self.log(&format!("web: {msg}"));
+            (json!({"error": msg}), code)
+        };
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return falhar("uso: web <url http ou https>".to_string(), 400);
+        }
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent("Mozilla/5.0 (compatible; nous; memoria pessoal)")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return falhar(format!("http: {e}"), 500),
+        };
+        let resp = match client.get(&url).send() {
+            Ok(r) => r,
+            Err(e) => return falhar(format!("fetch: {e}"), 502),
+        };
+        if !resp.status().is_success() {
+            return falhar(
+                format!("http: status {} no servidor", resp.status().as_str()),
+                502,
+            );
+        }
+        let bytes = match resp.bytes() {
+            Ok(b) => b,
+            Err(e) => return falhar(format!("fetch: {e}"), 502),
+        };
+        if bytes.len() > WEB_MAX_BYTES {
+            return falhar("pagina acima do teto (5 MB)".to_string(), 413);
+        }
+        let texto = extrair_texto_html(&String::from_utf8_lossy(&bytes));
+        if texto.chars().count() < WEB_MIN_CHARS {
+            return falhar(
+                "sem texto extraiivel na pagina (so JS?)".to_string(),
+                422,
+            );
+        }
+        let texto: String = texto.chars().take(WEB_MAX_CHARS).collect();
+        let pedacos = cortar_em_pedacos(&texto, WEB_CHUNK_CHARS);
+        let host = url
+            .split("://")
+            .nth(1)
+            .and_then(|h| h.split('/').next())
+            .unwrap_or("web")
+            .to_string();
+        // os pedacos antigos desta URL: re-busca = supersede
+        let velhos: Vec<String> = self
+            .graph
+            .list_claims(100_000)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| {
+                c.source == "web"
+                    && crate::graph::claim_attr(&c, "url").as_deref() == Some(url.as_str())
+                    && c.status != "false"
+            })
+            .map(|c| c.id)
+            .collect();
+        let agora = crate::raw::now_ts();
+        let mut ids: Vec<String> = Vec::new();
+        for (n, p) in pedacos.iter().enumerate() {
+            let id = match self.graph.next_claim_id() {
+                Ok(id) => id,
+                Err(e) => return falhar(format!("grafo: {e}"), 500),
+            };
+            let draft = ClaimDraft {
+                text: p.clone(),
+                status: "verified".into(),
+                score: 0.9,
+                source: "web".into(),
+                domain: host.clone(),
+                kind: "fact".into(),
+                sensitivity: "public".into(),
+                attrs: serde_json::json!({"url": url, "chunk": n}).to_string(),
+                event_time: agora,
+            };
+            if let Err(e) = self.graph.create_claim(&id, &draft) {
+                return falhar(format!("grafo: {e}"), 500);
+            }
+            ids.push(id);
+        }
+        for v in &velhos {
+            for n in &ids {
+                let _ = self
+                    .graph
+                    .add_edge(n, v, "SUPERSEDES", "re-busca da mesma url");
+            }
+            let _ = self.graph.update_claim(v, Some("superseded"), None);
+        }
+        self.log(&format!(
+            "web: {url} -> {} pedaco(s), {} chars (host: {host})",
+            ids.len(),
+            texto.chars().count()
+        ));
+        (
+            json!({"ok": true, "claim_ids": ids, "chars": texto.chars().count(), "host": host}),
             200,
         )
     }
@@ -3531,6 +3694,19 @@ este nome).\n"));
             ));
         }
     }
+    // build 5.6.1: facto do sistema (a ponte, incondicional).
+    // MEDIDO: o prior treinado do 8B dizia "nao tenho acesso
+    // direto a internet" mesmo com a regra 14 no prompt — e a
+    // pergunta que dispara a negacao NAO toca o lexico de
+    // internet ("mostra um poema"), por isso a ponte nao pode
+    // depender do texto. No fim do prompt porque e o fim que o
+    // 8B segue (a mesma licao das pontes de cima). MEDIDO (o
+    // primeiro deploy da ponte): o bloco e DINAMICO e ficava fora
+    // do fingerprint da cache 6.4 — a cache serviu a resposta
+    // obsoleta a um prompt ja com a ponte; por isso a parte
+    // estatica vive em const e entra no prompt_template() (a
+    // mesma licao da ponte [AGORA] em 6.4).
+    out.push_str(TAIL_INTERNET);
     out
 }
 
@@ -3570,11 +3746,29 @@ A CONVERSA: se a pergunta e sobre o que se falou ou perguntou nesta \
 sessao, responde a partir destes intercambios — e o teu material, \
 nao abstenhas por cobertura da memoria baixa.\n";
 
+/// build 5.6.1: a ponte de capacidade — o sistema TEM acesso a
+/// internet (o daemon busca paginas; o kernel responde da memoria).
+/// MEDIDO: o prior treinado do 8B dizia "nao tenho acesso a
+/// internet" mesmo com a regra 14 no meio do prompt; e o que
+/// dispara a negacao ("mostra um poema") NAO toca o lexico de
+/// internet, por isso a ponte e incondicional e vai no FIM do
+/// prompt (o fim e o que o 8B segue — a licao das pontes de
+/// identidade). Estatica (muda so com o codigo): por isso entra no
+/// prompt_template() e no fingerprint da cache 6.4 (sem isto a
+/// cache serviu a resposta obsoleta a um prompt ja com a ponte).
+const TAIL_INTERNET: &str = "\nO sistema em que tu andas TEM acesso \
+a internet: o daemon busca paginas web (comando web <url> na TUI) e \
+guarda o conteudo na memoria; tu respondes a partir da memoria. \
+NUNCA digas que nao tens acesso a internet — esse acesso existe.\n";
+
 /// 6.4 (hardening): o template do prompt de ask (as partes estaticas
 /// que mudam so com o codigo). Entra no fingerprint da cache junto
 /// das claims: mudar o prompt e mudar a memoria — invalida o mesmo.
 fn prompt_template() -> String {
-    format!("{}{}{}", EPISTEMIC_API, LINGUAGEM_FEW_SHOT, SESSION_HEADER)
+    format!(
+        "{}{}{}{}",
+        EPISTEMIC_API, LINGUAGEM_FEW_SHOT, SESSION_HEADER, TAIL_INTERNET
+    )
 }
 
 /// pista B (h): quantos intercambios recentes da sessao entram no
@@ -3870,6 +4064,249 @@ fn truncate_chars(s: &str, max: usize) -> String {
         let cut: String = s.chars().take(max).collect();
         format!("{cut}...")
     }
+}
+
+/// build 5.5 (MEDIDO na TUI, dois casos do kernel 8B a pedir um
+/// poema): o kernel cai em loop de repeticao — (1) a estrofe com
+/// quebras de linha repetida 56x ate ao limite de tokens, (2) o
+/// mesmo verso 4x seguidas SEM quebras de linha (texto corrido).
+/// Corta no fim do PRIMEIRO bloco (guarda o que foi dito uma vez).
+/// Dois niveis: linha (periodo 1..=pmax; comparacao normalizada:
+/// espacos colapsados + lower) e, se a linha nao achar, palavra
+/// (periodo 2..=pmax; alfanumericos em lower). pmax = n/3,
+/// teto 60 (MEDIDO: o verso do kernel tem 23 palavras — um teto
+/// fixo pequeno deixava-o escapar). Repeticao forte = o MESMO
+/// bloco 3x seguidas (2x pode ser refrao legitimo). Sem
+/// repeticao forte, o texto sai byte a byte igual. Funcao pura:
+/// testavel.
+fn cortar_repeticao(s: &str) -> (String, bool) {
+    // 1. nivel de linha
+    let linhas: Vec<String> = s
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+        .collect();
+    let n = linhas.len();
+    if n >= 3 {
+        let mut melhor: Option<usize> = None; // linhas a guardar
+        let pmax = (n / 3).min(60);
+        for p in 1..=pmax {
+            for i in 0..=n - 3 * p {
+                if (0..p).all(|k| (0..3).all(|r| linhas[i + k] == linhas[i + r * p + k])) {
+                    let cortar = i + p;
+                    if melhor.map_or(true, |m| cortar < m) {
+                        melhor = Some(cortar);
+                    }
+                }
+            }
+        }
+        if let Some(cortar) = melhor {
+            let t = s
+                .lines()
+                .take(cortar)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim_end()
+                .to_string();
+            return (t, true);
+        }
+    }
+    // 2. nivel de palavra (o caso sem quebras de linha)
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut words: Vec<(usize, usize)> = Vec::new(); // (byte start, byte fim)
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].1.is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let st = chars[i].0;
+        while i < chars.len() && !chars[i].1.is_whitespace() {
+            i += 1;
+        }
+        let fim = if i < chars.len() { chars[i].0 } else { s.len() };
+        words.push((st, fim));
+    }
+    let norm: Vec<String> = words
+        .iter()
+        .map(|&(a, b)| {
+            s[a..b]
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect()
+        })
+        .collect();
+    let n = norm.len();
+    if n >= 6 {
+        let mut melhor: Option<usize> = None; // palavras a guardar
+        let pmax = (n / 3).min(60);
+        for p in 2..=pmax {
+            for i in 0..=n - 3 * p {
+                if (0..p).all(|k| (0..3).all(|r| norm[i + k] == norm[i + r * p + k])) {
+                    let cortar = i + p;
+                    if melhor.map_or(true, |m| cortar < m) {
+                        melhor = Some(cortar);
+                    }
+                }
+            }
+        }
+        if let Some(cortar) = melhor {
+            let t = s[..words[cortar - 1].1].trim_end().to_string();
+            return (t, true);
+        }
+    }
+    (s.to_string(), false)
+}
+
+/// build 5.6: a web como fonte da memoria — tetos e o tamanho do
+/// pedaco (1 pedaco = 1 claim: o retrieval escolhe o pedaco
+/// relevante para a pergunta e o kernel ve so aquele — uma pagina
+/// de 12k chars nao explodiria o contexto do 8B)
+const WEB_MAX_BYTES: usize = 5 * 1024 * 1024;
+const WEB_MIN_CHARS: usize = 50;
+const WEB_MAX_CHARS: usize = 12_000;
+const WEB_CHUNK_CHARS: usize = 1_500;
+
+/// build 5.6: extrair o texto legivel de uma pagina HTML (funcao
+/// pura, testavel). Pipeline simples e robusto, zero dependencias
+/// novas: tira <script>/<style> (com o conteudo), transforma os
+/// limites de bloco em quebras de linha (o formato do poema
+/// sobrevive a extracao), remove as tags, decodifica as entidades
+/// comuns e colapsa espacos. Nao e um parser HTML completo — e o
+/// suficiente para o conteudo de uma pagina entrar na memoria.
+fn extrair_texto_html(html: &str) -> String {
+    let low: Vec<char> = html.to_lowercase().chars().collect();
+    let chars: Vec<char> = html.chars().collect();
+    let mut t = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if low[i] == '<' {
+            if let Some(rel) = low[i..].iter().position(|&c| c == '>') {
+                let fim = i + rel;
+                let tag: String = low[(i + 1)..fim].iter().collect();
+                let nome = tag.split_whitespace().next().unwrap_or("");
+                if nome == "script" || nome == "style" {
+                    // saltar ate o fechador </nome>
+                    let pat: Vec<char> = format!("/{nome}").chars().collect();
+                    let mut j = fim + 1;
+                    let mut saltar_ate = low.len();
+                    while j + pat.len() <= low.len() {
+                        if low[j..j + pat.len()] == pat {
+                            while j < low.len() && low[j] != '>' {
+                                j += 1;
+                            }
+                            saltar_ate = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = saltar_ate;
+                    continue;
+                }
+                // limite de bloco -> quebra de linha (o br e vazio)
+                if matches!(
+                    nome,
+                    "p" | "div"
+                        | "br"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "li"
+                        | "tr"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "table"
+                ) {
+                    t.push('\n');
+                }
+                i = fim + 1;
+                continue;
+            }
+        }
+        t.push(chars[i]);
+        i += 1;
+    }
+    // entidades (o &amp; vai POR ULTIMO: "&amp;lt;" decodifica para
+    // "&lt;" e para la — uma unica passagem)
+    t = t.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    // colapsar espacos (max 2 quebras = espaco de paragrafo)
+    let mut out = String::with_capacity(t.len());
+    let mut espacos = 0usize;
+    let mut quebras = 0usize;
+    for c in t.chars() {
+        match c {
+            ' ' | '\t' | '\r' => {
+                if quebras == 0 {
+                    espacos += 1;
+                    if espacos == 1 {
+                        out.push(' ');
+                    }
+                }
+            }
+            '\n' => {
+                espacos = 0;
+                quebras += 1;
+                if quebras <= 2 {
+                    out.push('\n');
+                }
+            }
+            _ => {
+                espacos = 0;
+                quebras = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// build 5.6: partir o texto extraiido em pedacos (funcao pura).
+/// Quebra em fronteiras de linha (nunca no meio de uma linha — o
+/// verso do poema nao se parte); uma linha so sozinha acima do
+/// maximo parte-se la. As linhas do mesmo pedaco juntam-se com
+/// quebra de linha (o formato original fica visivel no kernel).
+fn cortar_em_pedacos(texto: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut out: Vec<String> = Vec::new();
+    let mut atual = String::new();
+    for linha in texto.lines() {
+        let mut resto = linha;
+        // uma linha acima do maximo: parte-se sozinha
+        while resto.chars().count() > max {
+            if !atual.trim().is_empty() {
+                out.push(std::mem::take(&mut atual));
+            }
+            let corte: String = resto.chars().take(max).collect();
+            out.push(corte.clone());
+            resto = &resto[corte.len()..];
+        }
+        if atual.trim().is_empty() {
+            atual = resto.to_string();
+        } else if atual.chars().count() + 1 + resto.chars().count() <= max {
+            atual.push('\n');
+            atual.push_str(resto);
+        } else {
+            out.push(std::mem::take(&mut atual));
+            atual = resto.to_string();
+        }
+    }
+    if !atual.trim().is_empty() {
+        out.push(atual);
+    }
+    out
 }
 
 /// pista B (h): meta-pergunta sobre a conversa EM CURSO ("do que
@@ -4858,6 +5295,14 @@ valores {} no prompt (bug de codigo)",
             // o modelo pode escapar ao few-shot nas longas; o
             // contrato (regra 7) nao
             let mut answer = plainify(&out.text);
+            // build 5.5: o loop de repeticao medido no kernel
+            // (verso repetido 56x) — corta o que se repete e
+            // guarda o primeiro bloco; sem loop, byte a byte igual
+            let (cortado, era_loop) = cortar_repeticao(&answer);
+            if era_loop {
+                log(&format!("{rid}: loop de repeticao cortado (kernel)"));
+                answer = cortado;
+            }
             let empty = empty_policy(1, &answer) == "abstain";
             if empty {
                 log(&format!(
@@ -6166,12 +6611,16 @@ mod tests {
             b.contains("Contexto atual do user: CLI interativa. Projeto: nous"),
             "falta o contexto: {b}"
         );
-        // sem registo + contexto desconhecido = vazio (fail-soft)
+        // sem registo + contexto desconhecido: so a ponte
+        // incondicional de 5.6.1 (o resto e fail-soft)
         let g2 = crate::graph::Graph::open(":memory:").unwrap();
-        assert!(agora_tail_block(&g2, "desconhecido", "qual e a arquitetura?").is_empty());
-        // contexto conhecido sem registo: so o contexto
+        let b1 = agora_tail_block(&g2, "desconhecido", "qual e a arquitetura?");
+        assert!(b1.contains("TEM acesso a internet"), "falta a ponte: {b1}");
+        assert!(!b1.contains("Contexto atual"), "nao deve haver ctx: {b1}");
+        // contexto conhecido sem registo: contexto + ponte
         let b2 = agora_tail_block(&g2, "projeto X", "qual e a arquitetura?");
         assert!(b2.contains("Contexto atual do user: projeto X"));
+        assert!(b2.contains("TEM acesso a internet"), "falta a ponte: {b2}");
         assert!(!b2.contains("Anacleto"), "nao deve haver identidade: {b2}");
     }
 
@@ -6283,6 +6732,134 @@ mod tests {
         );
         // marcador de lista sem espaco a seguir nao e lista
         assert_eq!(plainify("-item"), "-item");
+    }
+
+    // os versos abaixo sao os MEDIDOS no kernel 8B (pedir um
+    // poema na TUI): o mesmo verso, com e sem quebras de linha
+    const VERSO_MEDIDO: &str = "sob o efeito do infinito que me \
+envolve e me abraça com o silencio do meu peito sinto a alma do \
+meu ser";
+
+    #[test]
+    fn repeticao_corta_o_loop_de_linhas() {
+        // MEDIDO 1 (56 repeticoes ate ao limite de tokens): aqui
+        // 4 estrofes com quebras + a ultima truncada
+        let estrofe = "sob o efeito do infinito\nque me envolve e \
+me abraça\ncom o silencio do meu peito\nsinto a alma do meu ser";
+        let loop_ = format!(
+            "{estrofe}\n\n{estrofe}\n\n{estrofe}\n\n{estrofe}\nque me envol"
+        );
+        let (t, era) = cortar_repeticao(&loop_);
+        assert!(era);
+        // guarda so o que foi dito uma vez: a primeira estrofe
+        assert_eq!(t, estrofe);
+    }
+
+    #[test]
+    fn repeticao_corta_o_loop_de_palavras_sem_quebras() {
+        // MEDIDO 2 (texto corrido): o verso (23 palavras) 4x
+        // seguidas, sem nenhum \n
+        let loop_ = format!("{VERSO_MEDIDO} {VERSO_MEDIDO} {VERSO_MEDIDO} {VERSO_MEDIDO}");
+        let (t, era) = cortar_repeticao(&loop_);
+        assert!(era);
+        assert_eq!(t, VERSO_MEDIDO);
+    }
+
+    #[test]
+    fn repeticao_dois_blocos_nao_corta() {
+        // 2x seguidos pode ser refrao legitimo: nao cortar
+        let verso = "a rosa e a rosa e tambem o amor e a paz";
+        let t2 = format!("{verso} {verso}");
+        assert_eq!(cortar_repeticao(&t2), (t2.clone(), false));
+        // em linhas tambem
+        let t2l = format!("{verso}\n{verso}");
+        assert_eq!(cortar_repeticao(&t2l), (t2l.clone(), false));
+    }
+
+    #[test]
+    fn repeticao_sem_loop_sai_byte_a_byte() {
+        // resposta de eval (estilo golden): nao pode mexer
+        let t = "O comando correto e dotnet test CLOAK.sln --no-build. \
+O Anacleto prefere o ambiente WSL (Ubuntu) em Windows, pois \
+considera que e mais confiavel.";
+        assert_eq!(cortar_repeticao(t), (t.to_string(), false));
+    }
+
+    #[test]
+    fn repeticao_preserva_a_parte_antes_do_loop() {
+        // loop que comeca a meio: guarda a introducao + 1 bloco
+        let t = "Aqui vai:\nsim sim sim\nsim sim sim\nsim sim sim\nfim";
+        let (t2, era) = cortar_repeticao(&t);
+        assert!(era);
+        assert_eq!(t2, "Aqui vai:\nsim sim sim");
+    }
+
+    #[test]
+    fn repeticao_normaliza_casos_e_pontuacao() {
+        // o 8B varia a pontuacao/casos dentro do loop: a
+        // comparacao normalizada apanha
+        let t = "Ola mundo! ola mundo. OLA MUNDO!!";
+        let (t2, era) = cortar_repeticao(t);
+        assert!(era);
+        assert_eq!(t2, "Ola mundo!");
+    }
+
+    // build 5.6: a web como fonte da memoria
+
+    #[test]
+    fn web_extrai_o_texto_e_tira_script_e_style() {
+        let html = "<html><head><title>t</title>\
+<style>body {{ color: red; }}</style>\
+<script>var x = 1; console.log('oi')</script></head>\
+<body><h1>poema</h1><p>linha um</p><p>linha dois</p></body></html>";
+        let t = extrair_texto_html(html);
+        assert!(!t.contains("color: red"), "{t}");
+        assert!(!t.contains("console.log"), "{t}");
+        assert!(t.contains("poema"), "{t}");
+        assert!(t.contains("linha um"), "{t}");
+        assert!(t.contains("linha dois"), "{t}");
+    }
+
+    #[test]
+    fn web_decodifica_entidades_e_colapsa_espacos() {
+        let html = "<p>a&nbsp;b&amp;c</p><div>  x\t\t y </div>";
+        let t = extrair_texto_html(html);
+        assert!(t.contains("a b&c"), "{t}");
+        assert!(t.contains("x y"), "{t}");
+        assert!(!t.contains("  "), "{t}");
+        // &amp;lt; decodifica UMA vez (para "&lt;", nao para "<")
+        assert_eq!(
+            extrair_texto_html("<p>&amp;lt;</p>"),
+            "&lt;"
+        );
+    }
+
+    #[test]
+    fn web_mantem_as_quebras_de_linha_do_bloco() {
+        // o formato do poema tem de sobreviver a extracao
+        let html = "<div><p>sob o efeito</p><p>do infinito</p></div>";
+        let t = extrair_texto_html(html);
+        assert!(t.contains("sob o efeito\ndo infinito") || t.contains("sob o efeito\n\ndo infinito"), "{t}");
+    }
+
+    #[test]
+    fn web_pedacos_respeitam_o_maximo_sem_perder_texto() {
+        let texto = "abc def\nghi jkl\nmno pqr";
+        let p = cortar_em_pedacos(&texto, 12);
+        assert_eq!(p, vec!["abc def", "ghi jkl", "mno pqr"]);
+        // tudo chega (nada se perde na particao)
+        let juntado = p.join(" ");
+        for w in ["abc", "def", "ghi", "jkl", "mno", "pqr"] {
+            assert!(juntado.contains(w), "faltou {w}: {juntado}");
+        }
+    }
+
+    #[test]
+    fn web_uma_linha_gigante_parte_se_no_maximo() {
+        let longa: String = "x".repeat(30);
+        let p = cortar_em_pedacos(&longa, 10);
+        assert_eq!(p.len(), 3);
+        assert!(p.iter().all(|x| x.chars().count() == 10));
     }
 
     #[test]

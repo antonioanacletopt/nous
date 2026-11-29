@@ -9,7 +9,7 @@ use crate::face::{Face, Tomo};
 use anyhow::Result;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers, MouseEventKind,
+    KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -118,6 +118,10 @@ struct Tui {
     // as rows da area de mensagens do ultimo frame (o tamanho da
     // pagina no scroll por pgup/pgdn)
     vis: usize,
+    // build 5.5: mensagem de estado transitoria no rodape (F8 sem
+    // imagem no clipboard, etc.) — (texto, quando); o desenho a
+    // mostra 4s e limpa
+    msg_estado: Option<(String, Instant)>,
     fim: bool,
 }
 
@@ -137,6 +141,7 @@ impl Tui {
             ultimo: Instant::now(),
             foco: false,
             vis: 20,
+            msg_estado: None,
             fim: false,
         }
     }
@@ -221,6 +226,124 @@ reparado; estado: {input:?}",
         self.hist = None;
     }
 
+    /// build 5.5: clique na caixa de entrada (feedback medido do
+    /// user: so as setas para posicionar o cursor era pouco
+    /// pratico). (row, col) em coordenadas DESENHADAS da caixa
+    /// (col ja desconta o prompt "> "); mapeo = por linha
+    /// desenhada (linha logica, char inicial, espacos iniciais
+    /// ocultos) — a mesma quebra do desenho. Foca o prompt e
+    /// posiciona o cursor; clicar fora da caixa nao faz nada.
+    fn clique(&mut self, row: usize, col: usize, mapeo: &[(usize, usize, usize)]) {
+        self.foco = false;
+        let Some(&(linha, start, lead)) = mapeo.get(row) else {
+            return;
+        };
+        let texto = self.input.get(linha).cloned().unwrap_or_default();
+        let max = texto.chars().count();
+        let alvo = (start + lead + col).min(max);
+        self.cur_line = linha;
+        self.cur_col = texto[..alvo].len();
+        self.hist = None;
+    }
+
+    /// build 5.5/5.6.1: ler o clipboard por ficheiro PowerShell.
+    /// O clipboard so se le num processo STA (o console e MTA):
+    /// PowerShell -Sta. MEDIDO: o comando tem de correr por
+    /// FICHEIRO (-File) — via -Command, o CreateProcess re-cita o
+    /// argumento com aspas e o tipo [System.Windows.Forms.Clipboard]
+    /// nao resolve; o Add-Type tambem e obrigatorio (o host nao
+    /// pre-carrega WinForms). Imagem = guardar o bitmap em PNG no
+    /// destino; o resultado diz o que havia (Imagem/Texto/Nada).
+    fn ler_clipboard(&self, destino: &std::path::Path) -> Colado {
+        let script = destino.parent().unwrap().join("clip.ps1");
+        let ps = "param([string]$destino)\r\n\
+try {\r\n\
+  Add-Type -AssemblyName System.Windows.Forms\r\n\
+  $i = [System.Windows.Forms.Clipboard]::GetImage()\r\n\
+  if ($null -ne $i) {\r\n\
+    $i.Save($destino, [System.Drawing.Imaging.ImageFormat]::Png)\r\n\
+    'IMG'\r\n\
+    exit 0\r\n\
+  }\r\n\
+} catch {}\r\n\
+try {\r\n\
+  Add-Type -AssemblyName System.Windows.Forms\r\n\
+  $t = [System.Windows.Forms.Clipboard]::GetText()\r\n\
+  if (-not [string]::IsNullOrEmpty($t)) { 'TXT'; exit 0 }\r\n\
+} catch {}\r\n\
+'NADA'\r\n\
+exit 1\r\n";
+        if std::fs::write(&script, ps).is_err() {
+            return Colado::Nada;
+        }
+        let saida = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Sta",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.to_string_lossy().as_ref(),
+                destino.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .to_string()
+                    .into()
+            })
+            .unwrap_or_default();
+        if saida.starts_with("IMG") && destino.exists() {
+            Colado::Imagem
+        } else if saida.starts_with("TXT") {
+            Colado::Texto
+        } else {
+            Colado::Nada
+        }
+    }
+
+    fn inserir_no_cursor(&mut self, s: &str) {
+        let mut l = self.input[self.cur_line].clone();
+        l.insert_str(self.cur_col, s);
+        self.input[self.cur_line] = l;
+        self.cur_col += s.len();
+        self.foco = false;
+        self.hist = None;
+    }
+
+    /// build 5.5/5.6.1: colar do clipboard. Se ha IMAGEM, guarda em
+    /// PNG temporario e mete o caminho (entre aspas) no cursor; a
+    /// deteção de imagem do cerebro trata do resto. Com o flag
+    /// `texto_por_terminal=true` (o Ctrl+V), o caso Texto fica em
+    /// branco: o terminal ja entrega o texto colado como teclas
+    /// (a rajada), e lerlo tambem duplicaria. Sem imagem (F8) =
+    /// dica no rodape.
+    fn colar_clipboard(&mut self, texto_por_terminal: bool) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join("nous");
+        let _ = std::fs::create_dir_all(&dir);
+        let destino = dir.join(format!("clip-{ts}.png"));
+        match self.ler_clipboard(&destino) {
+            Colado::Imagem => self.inserir_no_cursor(&format!(
+                "\"{}\"",
+                destino.to_string_lossy()
+            )),
+            Colado::Texto if texto_por_terminal => {}
+            _ => {
+                self.msg_estado = Some((
+                    "clipboard: sem imagem (F8 ou Ctrl+V colam screenshots)"
+                        .to_string(),
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
     fn tecla(&mut self, k: KeyEvent) {
         // MEDIDO (screenshot do user): no Windows o crossterm
         // entrega a tecla DUAS vezes (Press e Release no campo
@@ -245,6 +368,13 @@ reparado; estado: {input:?}",
             KeyCode::Char('c') if ctrl => {
                 self.fim = true;
             }
+            // build 5.5: F8 cola a IMAGEM do clipboard
+            KeyCode::F(8) => self.colar_clipboard(false),
+            // build 5.6.1: Ctrl+V com screenshot no clipboard cola
+            // a IMAGEM (o terminal so entrega texto; o bitmap o
+            // TUI tira do clipboard). Com texto, fica em branco:
+            // o terminal entrega o texto como teclas (a rajada)
+            KeyCode::Char('v') if ctrl => self.colar_clipboard(true),
             // build 5.3.3: TAB alterna o foco (design do user):
             // prompt <-> resposta. No prompt as setas sao o
             // historico; na resposta, o scroll linha a linha
@@ -581,15 +711,56 @@ fn envolver(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, u
     out
 }
 
+/// o que ha no clipboard (build 5.6.1; a resposta do PowerShell
+/// so tem ASCII — sem problema de codificacao no stdout)
+#[derive(PartialEq, Debug)]
+enum Colado {
+    Imagem,
+    Texto,
+    Nada,
+}
+
+/// a altura maxima (em linhas) da caixa de entrada (5.3; o
+/// clique do rato em 5.5 precisa do mesmo valor: o layout e o
+/// mesmo)
+const MAX_IN: usize = 4;
+
+/// build 5.5: o layout da ecran (cabecalho, mensagens, entrada,
+/// rodape) — partilhado pelo desenhar e pelo clique do rato (o
+/// clique tem de saber onde esta a caixa de entrada; as
+/// constrangas nao se duplicam)
+fn layout_tela(
+    area: ratatui::layout::Rect,
+    n_in: usize,
+) -> std::rc::Rc<[ratatui::layout::Rect]> {
+    Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(n_in as u16),
+            Constraint::Length(1),
+        ])
+        .split(area)
+}
+
 /// build 5.3: a caixa de entrada desenhada (as linhas logicas
 /// quebradas na largura w, margem 3 para o prompt "> ") + o
 /// mapeamento do cursor: (linhas desenhadas, linha desenhada do
 /// cursor, coluna do cursor nessa linha, altura total). A janela
 /// visivel (max_linhas) e calculada para o cursor ficar sempre a
-/// ver.
-fn caixa_input(tui: &Tui, w: usize, max_linhas: usize) -> (Vec<String>, usize, usize) {
+/// ver. build 5.5: o 4o elemento e, por linha desenhada da
+/// janela, (linha logica, char inicial nessa linha, espacos
+/// iniciais ocultos) — o mapeio inverso que o clique do rato usa
+/// para posicionar o cursor.
+fn caixa_input(
+    tui: &Tui,
+    w: usize,
+    max_linhas: usize,
+) -> (Vec<String>, usize, usize, Vec<(usize, usize, usize)>) {
     let w = w.saturating_sub(3).max(1);
     let mut disp: Vec<String> = Vec::new();
+    let mut mapeo: Vec<(usize, usize, usize)> = Vec::new();
     let mut cur_disp = 0usize;
     let mut cur_col = 0usize;
     for (idx, linha) in tui.input.iter().enumerate() {
@@ -602,6 +773,7 @@ fn caixa_input(tui: &Tui, w: usize, max_linhas: usize) -> (Vec<String>, usize, u
         }
         if ch.is_empty() {
             disp.push(String::new());
+            mapeo.push((idx, 0, 0));
             continue;
         }
         let wrapped = envolver(&ch, w);
@@ -639,8 +811,9 @@ fn caixa_input(tui: &Tui, w: usize, max_linhas: usize) -> (Vec<String>, usize, u
                 }
             }
         }
-        for (chars, _, _) in wrapped {
+        for (chars, start, cons) in wrapped {
             disp.push(chars.iter().map(|(c, _)| *c).collect());
+            mapeo.push((idx, start, cons - chars.len()));
         }
     }
     let total = disp.len();
@@ -650,7 +823,12 @@ fn caixa_input(tui: &Tui, w: usize, max_linhas: usize) -> (Vec<String>, usize, u
         0
     };
     let fim = (inicio + max_linhas).min(total);
-    (disp[inicio..fim].to_vec(), cur_disp - inicio, cur_col)
+    (
+        disp[inicio..fim].to_vec(),
+        cur_disp - inicio,
+        cur_col,
+        mapeo[inicio..fim].to_vec(),
+    )
 }
 
 /// os chars de uma linha (com o estilo de cada span) — a ponte
@@ -763,19 +941,18 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     // TUI nunca panica sobre a entrada (a log do sanear apanha o
     // gatilho se a dessincronizacao voltar a acontecer)
     tui.sanear();
+    // build 5.5: a dica de estado (F8 sem imagem, etc.) dura 4s
+    if let Some((_, d)) = &tui.msg_estado {
+        if Instant::now().duration_since(*d) >= Duration::from_secs(4) {
+            tui.msg_estado = None;
+        }
+    }
     let area = t.size()?; // o size e (w,h); o layout quer um Rect
     // a caixa primeiro: a sua altura muda o layout das mensagens
-    const MAX_IN: usize = 4;
-    let (in_linhas, cur_disp, cur_col) = caixa_input(tui, area.width as usize, MAX_IN);
-    let partes = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(2),
-            Constraint::Length(in_linhas.len() as u16),
-            Constraint::Length(1),
-        ])
-        .split(ratatui::layout::Rect::new(0, 0, area.width, area.height));
+    let (in_linhas, cur_disp, cur_col, _mapeo) =
+        caixa_input(tui, area.width as usize, MAX_IN);
+    let partes =
+        layout_tela(ratatui::layout::Rect::new(0, 0, area.width, area.height), in_linhas.len());
     let cab = Line::from(vec![
         Span::styled(
             "nous",
@@ -879,6 +1056,10 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
             format!("{r}{}", ".".repeat(t as usize)),
             Style::default().add_modifier(Modifier::DIM),
         ))
+    } else if let Some((m, _)) = &tui.msg_estado {
+        // build 5.5: a dica de estado (F8 sem imagem) tem
+        // precedencia sobre a dica normal
+        Line::from(Span::styled(m.clone(), Style::default().add_modifier(Modifier::DIM)))
     } else {
         Line::from(Span::styled(dica, Style::default().add_modifier(Modifier::DIM)))
     };
@@ -1010,6 +1191,34 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                 Ok(CEvent::Mouse(m)) => match m.kind {
                     MouseEventKind::ScrollUp => tui.tras = tui.tras.saturating_add(3),
                     MouseEventKind::ScrollDown => tui.tras = tui.tras.saturating_sub(3),
+                    // build 5.5: o clique esquerdo NA caixa de
+                    // entrada posiciona o cursor (feedback medido:
+                    // so as setas era lento). Fora da caixa nao
+                    // faz nada (a roda continua global)
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Ok(area) = terminal.size() {
+                            let (in_linhas, _, _, mapeo) =
+                                caixa_input(&tui, area.width as usize, MAX_IN);
+                            let partes = layout_tela(
+                                ratatui::layout::Rect::new(0, 0, area.width, area.height),
+                                in_linhas.len(),
+                            );
+                            let caixa = partes[2];
+                            if m.row >= caixa.y
+                                && m.row < caixa.y + caixa.height
+                                && m.column >= caixa.x
+                                && m.column < caixa.x + caixa.width
+                            {
+                                // o prompt "> " (2 chars) antecede
+                                // o texto na linha desenhada
+                                tui.clique(
+                                    (m.row - caixa.y) as usize,
+                                    (m.column - caixa.x).saturating_sub(2) as usize,
+                                    &mapeo,
+                                );
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 Ok(_) => {}
@@ -1132,7 +1341,7 @@ mod tests {
         t.input = vec![longa.to_string()];
         t.cur_line = 0;
         t.cur_col = longa.len();
-        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
         assert!(linhas.len() > 1, "tem de quebrar: {linhas:?}");
         // o cursor no fim do texto fica na ultima linha desenhada
         assert_eq!(cur_disp, linhas.len() - 1);
@@ -1152,7 +1361,7 @@ mod tests {
         t.input = vec![longa.to_string()];
         t.cur_line = 0;
         t.cur_col = 10; // perto do inicio
-        let (linhas, cur_disp, _) = caixa_input(&t, 20, 4);
+        let (linhas, cur_disp, _, _) = caixa_input(&t, 20, 4);
         // a janela (4 linhas) tem de conter a linha do cursor
         assert!(cur_disp < linhas.len());
     }
@@ -1222,7 +1431,7 @@ mod tests {
         t.input = vec!["olá".to_string()];
         t.cur_line = 0;
         t.cur_col = "olá".len(); // 4 bytes
-        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
         // o split que panico, exatamente como em desenhar:
         let chs: Vec<char> = linhas[cur_disp].chars().collect();
         let _antes: String = chs[..cur_col].iter().collect();
@@ -1242,7 +1451,7 @@ mod tests {
         t.cur_line = 0;
         for fronteira in longa.char_indices().map(|(i, _)| i) {
             t.cur_col = fronteira;
-            let (linhas, cur_disp, cur_col) = caixa_input(&t, 12, 4);
+            let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 12, 4);
             let chs: Vec<char> = linhas[cur_disp].chars().collect();
             let _antes: String = chs[..cur_col].iter().collect();
             let _depois: String = chs[cur_col..].iter().collect();
@@ -1258,7 +1467,7 @@ mod tests {
         t.sanear();
         assert_eq!(t.cur_col, "ab".len());
         // e a caixa continua a funcionar sem panico
-        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
         assert!(cur_col <= linhas[cur_disp].len());
     }
 
@@ -1309,7 +1518,7 @@ mod tests {
         ];
         t.cur_line = 1;
         t.cur_col = 59; // valido na linha 2, alem da linha 1
-        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
         let chs: Vec<char> = linhas[cur_disp].chars().collect();
         let _antes: String = chs[..cur_col].iter().collect();
         let _depois: String = chs[cur_col..].iter().collect();
@@ -1409,5 +1618,69 @@ mod tests {
         let (thumb, fim_top) = scrollbar(100, 20, 80).unwrap();
         assert!(meio > 0 && meio < 16);
         assert_eq!(fim_top + thumb, 20, "no fim, o polegar encosta ao fundo");
+    }
+
+    // build 5.5: o clique posiciona o cursor (feedback medido do
+    // user: so as setas era pouco pratico)
+
+    #[test]
+    fn o_clique_no_meio_da_linha_posiciona_o_cursor() {
+        let mut t = Tui::novo();
+        t.input = vec!["ola mundo".to_string()];
+        t.cur_col = 8; // no fim
+        let (_, _, _, mapeo) = caixa_input(&t, 40, 4);
+        // clicar depois do 2o char desenhado ("ol|a mundo")
+        t.clique(0, 2, &mapeo);
+        assert_eq!(t.cur_line, 0);
+        assert_eq!(t.cur_col, "ol".len());
+        // o que se escreve a seguir cai no ponto clicado
+        t.tecla(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(t.input[0], "olXa mundo");
+    }
+
+    #[test]
+    fn o_clique_na_linha_quebrada_vai_a_linha_logica() {
+        // a linha logica longa e quebrada em desenhadas: o clique
+        // na 2a desenhada posiciona o cursor na logica, depois do
+        // conteudo visivel das duas
+        let mut t = Tui::novo();
+        let longa = "uma pergunta muito longa que ocupa varias linhas do ecran certo";
+        t.input = vec![longa.to_string()];
+        let (linhas, _, _, mapeo) = caixa_input(&t, 20, 4);
+        assert!(linhas.len() > 1, "tem de quebrar: {linhas:?}");
+        t.clique(1, linhas[1].len(), &mapeo);
+        assert_eq!(t.cur_line, 0, "a linha quebrada e a mesma logica");
+        // escrever no ponto: cai no fim do 2o pedaco visivel
+        // (antes do espaco de quebra, que existe na linha logica)
+        t.tecla(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(
+            t.input[0],
+            "uma pergunta muito longa queX ocupa varias linhas do ecran certo"
+        );
+    }
+
+    #[test]
+    fn o_clique_fora_da_janela_nao_toca_o_cursor() {
+        let mut t = Tui::novo();
+        t.input = vec!["ola".to_string()];
+        t.cur_col = 3;
+        let (_, _, _, mapeo) = caixa_input(&t, 40, 4);
+        t.clique(5, 0, &mapeo); // a row 5 nao existe na caixa
+        assert_eq!(t.cur_line, 0);
+        assert_eq!(t.cur_col, 3);
+    }
+
+    #[test]
+    fn o_clique_volta_o_foco_para_o_prompt() {
+        // o user esta a ler a resposta (foco resposta) e clica na
+        // entrada: volta ao prompt com o cursor no ponto
+        let mut t = Tui::novo();
+        t.foco = true;
+        t.input = vec!["ola mundo".to_string()];
+        t.cur_col = 8;
+        let (_, _, _, mapeo) = caixa_input(&t, 40, 4);
+        t.clique(0, 3, &mapeo);
+        assert!(!t.foco);
+        assert_eq!(t.cur_col, "ola".len());
     }
 }
