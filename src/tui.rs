@@ -15,7 +15,7 @@ use crossterm::execute;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 
 // o tipo do ecrã (no ratatui 0.29 o modulo terminal e privado; o
 // Terminal e re-exportado a raiz, generico no backend)
@@ -78,11 +78,19 @@ struct Msg {
 
 /// o estado desenhavel da TUI (a logica da conversa NUNCA toca
 /// nele directamente: so os Pedidos do cerebro e as teclas)
+///
+/// build 5.3: a entrada e MULTI-LINHA (Vec de linhas logicas) —
+/// texto longo e visivel por inteiro (quebrado a palavra na
+/// largura do ecrã) e editavel; o historico guarda o texto
+/// juntado (o mesmo que vai para o cerebro).
 struct Tui {
     msgs: Vec<Msg>,
-    input: String,
-    // byte offset do cursor (sempre em fronteira de char)
-    cursor: usize,
+    // linhas logicas da entrada (o \n visivel e uma fronteira)
+    input: Vec<String>,
+    // cursor: linha logica + byte offset dentro dela (fronteira
+    // de char)
+    cur_line: usize,
+    cur_col: usize,
     historico: Vec<String>,
     hist: Option<usize>,
     // a decisao pendente do cerebro (o rotulo vai para o rodape)
@@ -91,8 +99,14 @@ struct Tui {
     entrada: Option<mpsc::Sender<Option<String>>>,
     // o indicador "a pensar" (rotulo + quando comecou)
     pensando: Option<(String, Instant)>,
-    // linhas de scroll para tras (0 = no fim)
+    // linhas de scroll para tras na area de mensagens
+    // (0 = no fim; unidades: LINHAS DESENHADAS, ver envolver)
     tras: usize,
+    // quando chegou a ultima tecla (detecao de rajada de paste:
+    // no Windows o paste chega como centenas de eventos de tecla
+    // em milissegundos; um user real nao chega a 30ms entre
+    // teclas)
+    ultimo: Instant,
     fim: bool,
 }
 
@@ -100,14 +114,16 @@ impl Tui {
     fn novo() -> Self {
         Tui {
             msgs: Vec::new(),
-            input: String::new(),
-            cursor: 0,
+            input: vec![String::new()],
+            cur_line: 0,
+            cur_col: 0,
             historico: Vec::new(),
             hist: None,
             pergunta: None,
             entrada: None,
             pensando: None,
             tras: 0,
+            ultimo: Instant::now(),
             fim: false,
         }
     }
@@ -117,13 +133,25 @@ impl Tui {
         self.tras = 0; // uma mensagem nova volta ao fim
     }
 
-    /// Enter: a linha vai para a decisao pendente (se ha) ou para
+    fn limpar_input(&mut self) {
+        self.input = vec![String::new()];
+        self.cur_line = 0;
+        self.cur_col = 0;
+        self.hist = None;
+    }
+
+    /// o texto da entrada tal como vai para o cerebro (linhas
+    /// juntas com \n; o trim so nas pontas)
+    fn texto_input(&self) -> String {
+        let t = self.input.join("\n");
+        t.trim().to_string()
+    }
+
+    /// Enter: o texto vai para a decisao pendente (se ha) ou para
     /// a entrada principal do cerebro
     fn enviar(&mut self) {
-        let linha = self.input.trim().to_string();
-        self.input.clear();
-        self.cursor = 0;
-        self.hist = None;
+        let linha = self.texto_input();
+        self.limpar_input();
         if !linha.is_empty() {
             self.historico.push(linha.clone());
             self.msg(Tomo::Tu, linha.clone());
@@ -135,6 +163,15 @@ impl Tui {
         }
     }
 
+    /// Shift+Enter (ou o Enter de uma rajada de paste): nova
+    /// linha logica na entrada
+    fn nova_linha(&mut self) {
+        self.input.insert(self.cur_line + 1, String::new());
+        self.cur_line += 1;
+        self.cur_col = 0;
+        self.hist = None;
+    }
+
     fn tecla(&mut self, k: KeyEvent) {
         // MEDIDO (screenshot do user): no Windows o crossterm
         // entrega a tecla DUAS vezes (Press e Release no campo
@@ -143,53 +180,121 @@ impl Tui {
         if k.kind == KeyEventKind::Release {
             return;
         }
+        // build 5.3: o Enter de uma RAJADA (paste) nao envia —
+        // vira nova linha. MEDIDO: o console do Windows entrega o
+        // texto colado como centenas de KEY_EVENT em milissegundos
+        // (as quebras de linha como VK_RETURN); um Enter humano
+        // vem sempre >30ms depois da tecla anterior
+        let agora = Instant::now();
+        let rajada = agora.duration_since(self.ultimo) < Duration::from_millis(30);
+        self.ultimo = agora;
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('c') if ctrl => {
                 self.fim = true;
             }
-            KeyCode::Enter => self.enviar(),
+            KeyCode::Enter => {
+                if k.modifiers.contains(KeyModifiers::SHIFT) || rajada {
+                    self.nova_linha();
+                } else {
+                    self.enviar();
+                }
+            }
             KeyCode::Backspace => {
-                if self.cursor > 0 {
-                    let start = self.input[..self.cursor]
+                let linha = self.input[self.cur_line].clone();
+                if self.cur_col > 0 {
+                    let start = linha[..self.cur_col]
                         .char_indices()
                         .next_back()
                         .map(|(i, _)| i)
                         .unwrap_or(0);
-                    self.input.replace_range(start..self.cursor, "");
-                    self.cursor = start;
+                    let mut l = linha;
+                    l.replace_range(start..self.cur_col, "");
+                    self.input[self.cur_line] = l;
+                    self.cur_col = start;
+                } else if self.cur_line > 0 {
+                    // junta a linha anterior (apaga o \n)
+                    let atual = self.input.remove(self.cur_line);
+                    let prev = self.cur_line - 1;
+                    let fim_prev = self.input[prev].len();
+                    self.input[prev].push_str(&atual);
+                    self.cur_line = prev;
+                    self.cur_col = fim_prev;
                 }
                 self.hist = None;
             }
             KeyCode::Char(c) => {
-                self.input.insert(self.cursor, c);
-                self.cursor += c.len_utf8();
+                let mut l = self.input[self.cur_line].clone();
+                l.insert(self.cur_col, c);
+                self.input[self.cur_line] = l;
+                self.cur_col += c.len_utf8();
                 self.hist = None;
             }
+            KeyCode::Delete => {
+                let linha = self.input[self.cur_line].clone();
+                if self.cur_col < linha.len() {
+                    let len = linha[self.cur_col..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    let mut l = linha;
+                    l.replace_range(self.cur_col..self.cur_col + len, "");
+                    self.input[self.cur_line] = l;
+                } else if self.cur_line + 1 < self.input.len() {
+                    let prox = self.input.remove(self.cur_line + 1);
+                    self.input[self.cur_line].push_str(&prox);
+                }
+            }
             KeyCode::Left => {
-                if self.cursor > 0 {
-                    let start = self.input[..self.cursor]
+                if self.cur_col > 0 {
+                    let start = self.input[self.cur_line][..self.cur_col]
                         .char_indices()
                         .next_back()
                         .map(|(i, _)| i)
                         .unwrap_or(0);
-                    self.cursor = start;
+                    self.cur_col = start;
+                } else if self.cur_line > 0 {
+                    self.cur_line -= 1;
+                    self.cur_col = self.input[self.cur_line].len();
                 }
             }
             KeyCode::Right => {
-                if self.cursor < self.input.len() {
-                    let next = self.input[self.cursor..]
+                let linha = &self.input[self.cur_line];
+                if self.cur_col < linha.len() {
+                    let next = linha[self.cur_col..]
                         .char_indices()
                         .next()
                         .map(|(_, c)| c.len_utf8())
                         .unwrap_or(1);
-                    self.cursor += next;
+                    self.cur_col += next;
+                } else if self.cur_line + 1 < self.input.len() {
+                    self.cur_line += 1;
+                    self.cur_col = 0;
                 }
             }
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Home => self.cur_col = 0,
+            KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
             KeyCode::Esc => {
-                self.input.clear();
-                self.cursor = 0;
+                self.input = vec![String::new()];
+                self.cur_line = 0;
+                self.cur_col = 0;
+            }
+            KeyCode::Up if ctrl => {
+                if self.cur_line > 0 {
+                    self.cur_line -= 1;
+                    self.cur_col = self
+                        .cur_col
+                        .min(self.input[self.cur_line].len());
+                }
+            }
+            KeyCode::Down if ctrl => {
+                if self.cur_line + 1 < self.input.len() {
+                    self.cur_line += 1;
+                    self.cur_col = self
+                        .cur_col
+                        .min(self.input[self.cur_line].len());
+                }
             }
             KeyCode::Up => self.hist_prev(),
             KeyCode::Down => self.hist_next(),
@@ -197,6 +302,17 @@ impl Tui {
             KeyCode::PageDown => self.tras = self.tras.saturating_sub(10),
             _ => {}
         }
+    }
+
+    /// carrega uma entrada do historico para a caixa (o texto
+    /// juntado volta a ser linhas no \n)
+    fn carregar_hist(&mut self, i: usize) {
+        self.input = self.historico[i]
+            .split('\n')
+            .map(|s| s.to_string())
+            .collect();
+        self.cur_line = self.input.len() - 1;
+        self.cur_col = self.input[self.cur_line].len();
     }
 
     fn hist_prev(&mut self) {
@@ -210,20 +326,19 @@ impl Tui {
             None => n - 1,
         };
         self.hist = Some(i);
-        self.input = self.historico[i].clone();
-        self.cursor = self.input.len();
+        self.carregar_hist(i);
     }
 
     fn hist_next(&mut self) {
         if let Some(i) = self.hist {
             if i == 0 {
                 self.hist = None;
-                self.input.clear();
-                self.cursor = 0;
+                self.input = vec![String::new()];
+                self.cur_line = 0;
+                self.cur_col = 0;
             } else {
                 self.hist = Some(i - 1);
-                self.input = self.historico[i - 1].clone();
-                self.cursor = self.input.len();
+                self.carregar_hist(i - 1);
             }
         }
     }
@@ -338,15 +453,152 @@ fn inline(s: &str) -> Vec<Span<'static>> {
     spans
 }
 
+/// build 5.3: quebra a palavra de uma linha de caracteres numa
+/// largura w. Devolve, por linha desenhada: (chars da linha,
+/// indice do 1o char consumido na linha original, quantos chars
+/// foram consumidos). O espaco usado como ponto de quebra e
+/// consumido mas nao desenhado (quebra a palavra); um token
+/// inquebravel mais largo que w corta por caracteres. Funcao pura:
+/// testavel sem terminal (o scroll das mensagens e a caixa de
+/// entrada assentam no mapeamento que esta devolucao garante).
+fn envolver(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, usize)> {
+    let mut out: Vec<(Vec<(char, Style)>, usize, usize)> = Vec::new();
+    if ch.is_empty() {
+        return out;
+    }
+    let w = w.max(1);
+    let mut i = 0usize;
+    while i < ch.len() {
+        let start = i;
+        // espacos no inicio da linha desenhada: consumidos, ocultos
+        while i < ch.len() && ch[i].0 == ' ' {
+            i += 1;
+        }
+        if i >= ch.len() {
+            break;
+        }
+        let fim_char = (i + w).min(ch.len());
+        let fim = if fim_char == ch.len() {
+            fim_char
+        } else {
+            match (i..fim_char).rev().find(|&p| ch[p].0 == ' ') {
+                Some(p) if p > i => p,
+                _ => fim_char,
+            }
+        };
+        out.push((ch[i..fim].to_vec(), start, fim - start));
+        i = fim;
+    }
+    out
+}
+
+/// build 5.3: a caixa de entrada desenhada (as linhas logicas
+/// quebradas na largura w, margem 3 para o prompt "> ") + o
+/// mapeamento do cursor: (linhas desenhadas, linha desenhada do
+/// cursor, coluna do cursor nessa linha, altura total). A janela
+/// visivel (max_linhas) e calculada para o cursor ficar sempre a
+/// ver.
+fn caixa_input(tui: &Tui, w: usize, max_linhas: usize) -> (Vec<String>, usize, usize) {
+    let w = w.saturating_sub(3).max(1);
+    let mut disp: Vec<String> = Vec::new();
+    let mut cur_disp = 0usize;
+    let mut cur_col = 0usize;
+    for (idx, linha) in tui.input.iter().enumerate() {
+        let ch: Vec<(char, Style)> = linha
+            .chars()
+            .map(|c| (c, Style::default()))
+            .collect();
+        if idx == tui.cur_line {
+            cur_disp = disp.len();
+        }
+        if ch.is_empty() {
+            disp.push(String::new());
+            continue;
+        }
+        let wrapped = envolver(&ch, w);
+        // o cursor (byte offset na linha logica) -> char index
+        let target = linha[..tui.cur_col].chars().count();
+        if idx == tui.cur_line {
+            let mut achou = false;
+            for (k, (chars, start, cons)) in wrapped.iter().enumerate() {
+                if target < start + cons {
+                    let txt: String = chars.iter().map(|(c, _)| *c).collect();
+                    cur_disp = disp.len() + k;
+                    cur_col = (target - start).min(txt.len());
+                    achou = true;
+                    break;
+                }
+            }
+            if !achou {
+                // cursor alem do fim (ex.: so espacos no fim)
+                if let Some((chars, _, _)) = wrapped.last() {
+                    let txt: String = chars.iter().map(|(c, _)| *c).collect();
+                    cur_disp = disp.len() + wrapped.len() - 1;
+                    cur_col = txt.len();
+                }
+            }
+        }
+        for (chars, _, _) in wrapped {
+            disp.push(chars.iter().map(|(c, _)| *c).collect());
+        }
+    }
+    let total = disp.len();
+    let inicio = if total > max_linhas {
+        cur_disp.saturating_sub(max_linhas - 1)
+    } else {
+        0
+    };
+    let fim = (inicio + max_linhas).min(total);
+    (disp[inicio..fim].to_vec(), cur_disp - inicio, cur_col)
+}
+
+/// os chars de uma linha (com o estilo de cada span) — a ponte
+/// entre o markdown renderizado e o envolver
+fn chars_de(l: &Line<'static>) -> Vec<(char, Style)> {
+    l.spans
+        .iter()
+        .flat_map(|s| s.content.as_ref().chars().map(move |c| (c, s.style)))
+        .collect()
+}
+
+/// junta chars consecutivos do mesmo estilo num unico span
+/// (desenhar char-a-char seria centenas de spans por linha)
+fn spans_de(chars: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (c, st) in chars {
+        if let Some(s) = spans.last_mut() {
+            if s.style == *st {
+                if let std::borrow::Cow::Owned(mut t) = s.content.clone() {
+                    t.push(*c);
+                    s.content = std::borrow::Cow::Owned(t);
+                    continue;
+                }
+            }
+        }
+        spans.push(Span::styled(c.to_string(), *st));
+    }
+    spans
+}
+
 /// desenha um frame (a TUI so desenha; nao decide nada)
+///
+/// build 5.3: as mensagens sao quebradas a NIVEAL de char na
+/// largura do ecrã ANTES do draw (o ratatui faz wrap por linha
+/// logica e o scroll contava logicas, nao desenhadas — uma
+/// resposta longa nao se via por inteiro, nem pelo fim). O
+/// scroll (PgUp/PgDn) passa a contar LINHAS DESENHADAS. A caixa
+/// de entrada cresce (1..4 linhas) conforme o texto.
 fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
     let area = t.size()?; // o size e (w,h); o layout quer um Rect
+    // a caixa primeiro: a sua altura muda o layout das mensagens
+    const MAX_IN: usize = 4;
+    let (in_linhas, cur_disp, cur_col) = caixa_input(tui, area.width as usize, MAX_IN);
     let partes = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(in_linhas.len() as u16),
             Constraint::Length(1),
         ])
         .split(ratatui::layout::Rect::new(0, 0, area.width, area.height));
@@ -359,13 +611,14 @@ fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
         ),
         Span::styled(" — somos tu e a memoria", Style::default().add_modifier(Modifier::DIM)),
     ]);
-    // as mensagens (as do user com a tag "tu"; as do modelo com a
-    // tag "nous" + o markdown; as de estado com o estilo do tom)
-    let mut linhas: Vec<Line<'static>> = Vec::new();
+    // as mensagens logicas (as do user com a tag "tu"; as do
+    // modelo com a tag "nous" + o markdown; as de estado com o
+    // estilo do tom)
+    let mut logicas: Vec<Line<'static>> = Vec::new();
     for m in &tui.msgs {
         match m.tomo {
             Tomo::Tu => {
-                linhas.push(Line::from(vec![
+                logicas.push(Line::from(vec![
                     Span::styled(
                         "tu  ",
                         Style::default()
@@ -390,11 +643,11 @@ fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
                             Span::raw(" "),
                         ];
                         spans.extend(first);
-                        linhas.push(Line::from(spans));
-                        linhas.extend(it);
+                        logicas.push(Line::from(spans));
+                        logicas.extend(it);
                     }
                     None => {
-                        linhas.push(Line::from(vec![Span::styled(
+                        logicas.push(Line::from(vec![Span::styled(
                             "nous ",
                             Style::default()
                                 .fg(Color::Green)
@@ -406,10 +659,10 @@ fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
             other => {
                 let parts: Vec<&str> = m.texto.lines().collect();
                 if parts.is_empty() {
-                    linhas.push(Line::default());
+                    logicas.push(Line::default());
                 } else {
                     for p in parts {
-                        linhas.push(Line::from(Span::styled(
+                        logicas.push(Line::from(Span::styled(
                             p.to_string(),
                             estilo(other),
                         )));
@@ -418,38 +671,78 @@ fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
             }
         }
     }
+    // quebrar a largura do ecrã (linhas desenhadas) e a janela de
+    // scroll (0 = no fim)
+    let w = partes[1].width as usize;
+    let mut disp: Vec<Vec<(char, Style)>> = Vec::new();
+    for l in &logicas {
+        let ch = chars_de(l);
+        if ch.is_empty() {
+            disp.push(Vec::new());
+            continue;
+        }
+        for (linha, _, _) in envolver(&ch, w) {
+            disp.push(linha);
+        }
+    }
     let vis = partes[1].height as usize;
-    let inicio = linhas.len().saturating_sub(vis).saturating_sub(tui.tras);
-    let janela: Vec<Line<'static>> = linhas[inicio..].to_vec();
+    let total = disp.len();
+    let tras = tui.tras.min(total.saturating_sub(vis));
+    let inicio = total.saturating_sub(vis).saturating_sub(tras);
+    let fim = (inicio + vis).min(total);
+    let janela: Vec<Line<'static>> = disp[inicio..fim]
+        .iter()
+        .map(|chars| Line::from(spans_de(chars)))
+        .collect();
     // a caixa de entrada (o cursor e um bloco; a decisao pendente
-    // fica em amarelo)
+    // fica em amarelo; as linhas continuas alinham sob o "> ")
     let decisor = tui.pergunta.is_some();
     let estilo_input = if decisor {
         Style::default().fg(Color::Yellow)
     } else {
         Style::default()
     };
-    let antes: String = tui.input[..tui.cursor].chars().collect();
-    let depois: String = tui.input[tui.cursor..].chars().collect();
-    let entrada = Line::from(vec![
-        Span::styled(
-            "> ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(antes, estilo_input.clone()),
-        Span::styled(
-            "█",
-            Style::default().bg(if decisor {
-                Color::Yellow
+    let bloco_bg = if decisor {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+    let entrada: Vec<Line<'static>> = in_linhas
+        .iter()
+        .enumerate()
+        .map(|(k, txt)| {
+            let prompt = if k == 0 {
+                Span::styled(
+                    "> ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
-                Color::DarkGray
-            }),
-        ),
-        Span::styled(depois, estilo_input),
-    ]);
+                Span::raw("  ")
+            };
+            if k == cur_disp {
+                let chs: Vec<char> = txt.chars().collect();
+                let antes: String = chs[..cur_col].iter().collect();
+                let depois: String = chs[cur_col..].iter().collect();
+                Line::from(vec![
+                    prompt,
+                    Span::styled(antes, estilo_input.clone()),
+                    Span::styled("█", Style::default().bg(bloco_bg)),
+                    Span::styled(depois, estilo_input.clone()),
+                ])
+            } else {
+                Line::from(vec![prompt, Span::styled(txt.clone(), estilo_input.clone())])
+            }
+        })
+        .collect();
     // o rodape: a decisao pendente, o indicador, ou a dica
+    // (com a entrada multi-linha as teclas mudam — a dica diz)
+    let dica = if tui.input.len() > 1 {
+        "shift+enter nova linha; pgup/pgdn scroll; esc limpar; enter envia"
+    } else {
+        "ajuda para os comandos; ! cmd, @ tarefa, canvas, abrir, sair"
+    };
     let rodape = if let Some((rotulo, _)) = &tui.pergunta {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
     } else if let Some((r, desde)) = &tui.pensando {
@@ -459,19 +752,13 @@ fn desenhar(t: &mut TScreen, tui: &Tui) -> Result<()> {
             Style::default().add_modifier(Modifier::DIM),
         ))
     } else {
-        Line::from(Span::styled(
-            "ajuda para os comandos; ! cmd, @ tarefa, canvas, abrir, sair",
-            Style::default().add_modifier(Modifier::DIM),
-        ))
+        Line::from(Span::styled(dica, Style::default().add_modifier(Modifier::DIM)))
     };
     // um unico draw por iteracao do loop (o ratatui so pinta
     // dentro do frame)
     t.draw(|frame| {
         frame.render_widget(Paragraph::new(cab), partes[0]);
-        frame.render_widget(
-            Paragraph::new(janela).wrap(Wrap { trim: true }),
-            partes[1],
-        );
+        frame.render_widget(Paragraph::new(janela), partes[1]);
         frame.render_widget(Paragraph::new(entrada), partes[2]);
         frame.render_widget(Paragraph::new(rodape), partes[3]);
     })?;
@@ -534,10 +821,19 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
         if tui.fim {
             break;
         }
-        if crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false) {
-            if let CEvent::Key(k) = crossterm::event::read()? {
-                tui.tecla(k);
+        // build 5.3: esvaziar TODOS os eventos pendentes antes de
+        // redesenhar. Um paste e milhares de eventos; trata-los um
+        // por frame (50ms + draw) demorava minutos e fazia o
+        // ecran tremer. A leitura humana (uma tecla por frame) nao
+        // muda; o paste chega inteiro num frame
+        let mut tem = crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false);
+        while tem {
+            match crossterm::event::read() {
+                Ok(CEvent::Key(k)) => tui.tecla(k),
+                Ok(_) => {}
+                Err(_) => break,
             }
+            tem = crossterm::event::poll(Duration::from_millis(0)).unwrap_or(false);
         }
         desenhar(&mut terminal, &tui)?;
         if tui.fim {
@@ -606,5 +902,128 @@ mod tests {
         assert_eq!(s[0].content.as_ref(), "ç");
         assert_eq!(s[1].content.as_ref(), " é ");
         assert_eq!(s[2].content.as_ref(), "õ");
+    }
+
+    // ===== build 5.3: envolver, caixa multi-linha, paste =====
+
+    fn chs(s: &str) -> Vec<(char, Style)> {
+        s.chars().map(|c| (c, Style::default())).collect()
+    }
+
+    fn txt(w: &[(Vec<(char, Style)>, usize, usize)]) -> Vec<String> {
+        w.iter()
+            .map(|(c, _, _)| c.iter().map(|(x, _)| x).collect())
+            .collect()
+    }
+
+    #[test]
+    fn envolver_quebra_a_palavra_e_nao_deixa_espaco_na_frente() {
+        // "ola mundo bonito" com w=8: quebra no ultimo espaco que
+        // couber; as linhas seguintes comecam com a palavra (sem
+        // espaco a frente)
+        let w = envolver(&chs("ola mundo bonito"), 8);
+        assert_eq!(txt(&w), vec!["ola", "mundo", "bonito"]);
+        // o mapeamento cobre todos os chars (contiguo, sem buracos)
+        let fim: usize = w.iter().map(|(_, s, c)| s + c).max().unwrap_or(0);
+        assert_eq!(fim, "ola mundo bonito".len());
+    }
+
+    #[test]
+    fn envolver_corta_token_inquebravel() {
+        // uma URL longa nao tem espacos: corta por caracteres
+        let w = envolver(&chs("abcdefghij"), 3);
+        assert_eq!(txt(&w), vec!["abc", "def", "ghi", "j"]);
+    }
+
+    #[test]
+    fn envolver_curto_e_vazio() {
+        assert_eq!(txt(&envolver(&chs("oi"), 8)), vec!["oi"]);
+        assert!(envolver(&[], 8).is_empty());
+    }
+
+    #[test]
+    fn a_caixa_mostra_toda_a_linha_longa_em_varias_linhas() {
+        // o bug do screenshot: uma pergunta longa deixava de se
+        // ver. Agora: quebra a largura e a caixa cresce (max 4)
+        let mut t = Tui::novo();
+        let longa = "qual e a diferenca entre recall e precision num sistema de retrieval";
+        t.input = vec![longa.to_string()];
+        t.cur_line = 0;
+        t.cur_col = longa.len();
+        let (linhas, cur_disp, cur_col) = caixa_input(&t, 30, 4);
+        assert!(linhas.len() > 1, "tem de quebrar: {linhas:?}");
+        // o cursor no fim do texto fica na ultima linha desenhada
+        assert_eq!(cur_disp, linhas.len() - 1);
+        assert_eq!(cur_col, linhas[cur_disp].len());
+        // nenhuma palavra se perde na quebra (o espaco de quebra
+        // e consumido mas nao desenhado)
+        let orig: Vec<&str> = longa.split(' ').collect();
+        let juntado = linhas.join(" ");
+        let desenhadas: Vec<&str> = juntado.split(' ').filter(|s| !s.is_empty()).collect();
+        assert_eq!(orig, desenhadas);
+    }
+
+    #[test]
+    fn o_cursor_no_meio_de_uma_linha_longa_fica_a_ver() {
+        let mut t = Tui::novo();
+        let longa = "uma pergunta muito longa que ocupa varias linhas do ecran certo";
+        t.input = vec![longa.to_string()];
+        t.cur_line = 0;
+        t.cur_col = 10; // perto do inicio
+        let (linhas, cur_disp, _) = caixa_input(&t, 20, 4);
+        // a janela (4 linhas) tem de conter a linha do cursor
+        assert!(cur_disp < linhas.len());
+    }
+
+    #[test]
+    fn backspace_no_inicio_da_linha_junta_a_anterior() {
+        let mut t = Tui::novo();
+        t.input = vec!["ola".into(), "mundo".into()];
+        t.cur_line = 1;
+        t.cur_col = 0;
+        t.tecla(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(t.input.len(), 1);
+        assert_eq!(t.input[0], "olamundo");
+        assert_eq!(t.cur_col, 3);
+    }
+
+    #[test]
+    fn paste_de_enter_vira_linha_e_nao_envia() {
+        // rajada: o Enter a <30ms da tecla anterior (o paste)
+        // nao pode disparar o enviar
+        let mut t = Tui::novo();
+        t.input = vec![String::new()];
+        t.ultimo = Instant::now(); // "ja agora"
+        t.tecla(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        t.ultimo = Instant::now(); // a rajada continua
+        t.tecla(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(t.input.len(), 2, "o Enter do paste vira linha");
+        assert!(t.msgs.is_empty(), "nada foi enviado");
+    }
+
+    #[test]
+    fn enter_lento_envia() {
+        // o Enter humano (>30ms apos a ultima tecla) envia
+        let mut t = Tui::novo();
+        t.input = vec!["ola".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 3;
+        t.ultimo = Instant::now() - Duration::from_millis(100);
+        t.tecla(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(t.msgs.len(), 1);
+        assert_eq!(t.msgs[0].texto, "ola");
+        assert_eq!(t.input, vec![String::new()]);
+    }
+
+    #[test]
+    fn shift_enter_faz_linha_sem_ser_rajada() {
+        let mut t = Tui::novo();
+        t.input = vec!["x".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 1;
+        t.ultimo = Instant::now() - Duration::from_millis(500);
+        t.tecla(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(t.input.len(), 2);
+        assert!(t.msgs.is_empty());
     }
 }
