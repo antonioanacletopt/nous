@@ -182,7 +182,7 @@ pub fn refresh_summaries(
         // (o modelo de embed nao invalida um resumo); o template e o
         // marcador do proprio prompt de resumo (mudar o prompt do
         // resumo invalida os resumos antigos)
-        let gen = crate::anscache::fingerprint(&dclaims, "sumarios", "panorama-v1");
+        let gen = crate::anscache::fingerprint(&dclaims, "sumarios", "panorama-v1", "");
         let cur = list.iter().find(|s| s.domain == domain);
         if !needs_refresh(cur, dclaims.len(), &gen, crate::raw::now_ts()) {
             continue;

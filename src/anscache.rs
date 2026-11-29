@@ -68,7 +68,11 @@ pub struct CacheFile {
 /// [AGORA], o header da sessao) ate as claims mudarem, como se o
 /// prompt nao tivesse mudado. Ordenado por id: o mesmo conjunto da
 /// sempre o mesmo fingerprint, independentemente da ordem da lista.
-pub fn fingerprint(claims: &[Claim], embed_model: &str, template: &str) -> String {
+/// 5.7: o EXTRA (o conjunto de FERRAMENTAS ativas) tambem entra:
+/// muda sem as claims mudarem — a mesma licao das pontes do
+/// prompt (tudo o que e parte da geracao do prompt tem de
+/// invalidar a cache).
+pub fn fingerprint(claims: &[Claim], embed_model: &str, template: &str, extra: &str) -> String {
     let mut items: Vec<(String, String, i64)> = claims
         .iter()
         .map(|c| (c.id.clone(), c.status.clone(), c.updated))
@@ -78,6 +82,8 @@ pub fn fingerprint(claims: &[Claim], embed_model: &str, template: &str) -> Strin
     h.update(embed_model.as_bytes());
     h.update(b"\n");
     h.update(template.as_bytes());
+    h.update(b"\n");
+    h.update(extra.as_bytes());
     h.update(b"\n");
     for (id, st, up) in &items {
         h.update(id.as_bytes());
@@ -264,7 +270,7 @@ mod tests {
     fn fingerprint_ignora_a_ordem_da_lista() {
         let a = vec![claim("c1", "verified", 1), claim("c2", "verified", 2)];
         let b = vec![claim("c2", "verified", 2), claim("c1", "verified", 1)];
-        assert_eq!(fingerprint(&a, "m", "t"), fingerprint(&b, "m", "t"));
+        assert_eq!(fingerprint(&a, "m", "t", ""), fingerprint(&b, "m", "t", ""));
     }
 
     #[test]
@@ -273,15 +279,18 @@ mod tests {
         let mutado_status = vec![claim("c1", "false", 1)];
         let mutado_ts = vec![claim("c1", "verified", 2)];
         let extra = vec![claim("c1", "verified", 1), claim("c2", "verified", 3)];
-        let f = fingerprint(&base, "m", "t");
-        assert_ne!(f, fingerprint(&mutado_status, "m", "t"));
-        assert_ne!(f, fingerprint(&mutado_ts, "m", "t"));
-        assert_ne!(f, fingerprint(&extra, "m", "t"));
+        let f = fingerprint(&base, "m", "t", "");
+        assert_ne!(f, fingerprint(&mutado_status, "m", "t", ""));
+        assert_ne!(f, fingerprint(&mutado_ts, "m", "t", ""));
+        assert_ne!(f, fingerprint(&extra, "m", "t", ""));
         // 7: trocar o modelo de embed invalida a geracao
-        assert_ne!(f, fingerprint(&base, "outro-modelo", "t"));
+        assert_ne!(f, fingerprint(&base, "outro-modelo", "t", ""));
         // o template do prompt tambem invalida (medido: a cache
         // servia respostas obsoletas apos mudancas de prompt)
-        assert_ne!(f, fingerprint(&base, "m", "outro-template"));
+        assert_ne!(f, fingerprint(&base, "m", "outro-template", ""));
+        // 5.7: o conjunto de ferramentas tambem invalida (muda sem
+        // as claims mudarem)
+        assert_ne!(f, fingerprint(&base, "m", "t", "hash-das-tools"));
         assert_eq!(f.len(), 16); // 8 bytes em hex
     }
 

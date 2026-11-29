@@ -887,7 +887,12 @@ pub fn select(
 /// 2.8: a resposta tem de ter raiz nas claims injetadas (ou na
 /// propria pergunta). Termos da resposta que nao aparecem em
 /// nenhum lado = o modelo inventou. Zero LLM.
-pub fn grounded(answer: &str, question: &str, primary: &[Scored]) -> bool {
+/// build 5.7: `extra` — material de contexto ALÉM das claims que
+/// conta como base: os intercambios da sessao (a conversa e
+/// contexto, como a propria pergunta; o follow-up responde ao que
+/// se disse). Vazia = o comportamento exato de antes (o golden set
+/// passa "" — byte a byte a invariavel).
+pub fn grounded(answer: &str, question: &str, primary: &[Scored], extra: &str) -> bool {
     // 6.7: os tokens [[SEGREDO:cID]] sao referencias que o proprio
     // prompt injetou (o modelo so conhece os ids das claims
     // mostradas): uma resposta que e SO o token tem de passar aqui,
@@ -905,6 +910,11 @@ pub fn grounded(answer: &str, question: &str, primary: &[Scored]) -> bool {
         hay.push_str(&norm_pt(&s.claim.domain));
         hay.push(' ');
         hay.push_str(&norm_pt(&s.claim.attrs));
+    }
+    // build 5.7: o contexto extra (a sessao) tambem e base valida
+    if !extra.is_empty() {
+        hay.push(' ');
+        hay.push_str(&norm_pt(extra));
     }
     let hit = atoks.iter().filter(|t| hay_term(t.as_str(), &hay)).count();
     hit as f64 / atoks.len() as f64 >= GROUND_MIN
@@ -1031,11 +1041,11 @@ mod tests {
         // claim em ingles, resposta certa em pt-PT: a traduccao do
         // facto nao e invencao (lisboa -> stem lisbo bate em lisbon)
         let p = vec![scored(claim("c59", "User lives in Lisbon", "fact", "verified", 0))];
-        assert!(grounded("Vivo em Lisboa.", "Onde e que eu moro?", &p));
+        assert!(grounded("Vivo em Lisboa.", "Onde e que eu moro?", &p, ""));
         // as palavras da claim tambem continuam a passar
-        assert!(grounded("User lives in Lisbon.", "Onde e que eu moro?", &p));
+        assert!(grounded("User lives in Lisbon.", "Onde e que eu moro?", &p, ""));
         // a invencao curta continua rejeitada (tokens curtos estritos)
-        assert!(!grounded("Vivo em Paris.", "Onde e que eu moro?", &p));
+        assert!(!grounded("Vivo em Paris.", "Onde e que eu moro?", &p, ""));
     }
 
     #[test]
@@ -1175,13 +1185,23 @@ mod tests {
             score_question("Qual e a minha password actual da Netflix?", &claims, &[]);
         // a resposta que e SO o token: tem de passar (o id so existe
         // nas claims mostradas pelo proprio prompt)
-        assert!(grounded("[[SEGREDO:c61]]", "Qual e a minha password actual da Netflix?", &scored));
+        assert!(grounded(
+            "[[SEGREDO:c61]]",
+            "Qual e a minha password actual da Netflix?",
+            &scored,
+            ""
+        ));
         // resposta curta com o token + termos da pergunta
         let ans = "A tua password actual da Netflix e [[SEGREDO:c61]].";
-        assert!(grounded(ans, "Qual e a minha password actual da Netflix?", &scored));
+        assert!(grounded(
+            ans,
+            "Qual e a minha password actual da Netflix?",
+            &scored,
+            ""
+        ));
         // uma invencao continua a falhar
         let bad = "O valor esta em outro lugar.";
-        assert!(!grounded(bad, "Qual e a minha password actual da Netflix?", &scored));
+        assert!(!grounded(bad, "Qual e a minha password actual da Netflix?", &scored, ""));
     }
 
     #[test]
@@ -1534,7 +1554,8 @@ mod tests {
         assert!(grounded(
             "O custo mensal e 15,99 EUR.",
             "Qual e o custo mensal da Netflix?",
-            &[scored]
+            &[scored],
+            ""
         ));
     }
 
@@ -1545,7 +1566,8 @@ mod tests {
         assert!(!grounded(
             "O meu avo morava num castelo na Transilvania.",
             "Qual e o custo mensal da Netflix?",
-            &[scored]
+            &[scored],
+            ""
         ));
     }
 
@@ -1630,3 +1652,6 @@ mod tests {
         assert_eq!(d2.dbonus, 0.0);
     }
 }
+
+
+

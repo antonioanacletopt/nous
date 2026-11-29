@@ -122,6 +122,10 @@ struct Tui {
     // imagem no clipboard, etc.) — (texto, quando); o desenho a
     // mostra 4s e limpa
     msg_estado: Option<(String, Instant)>,
+    // build 5.7: imagem ANEXADA (conceito do opencode: o anexo e um
+    // placeholder na caixa — o caminho NUNCA aparece na entrada; vai
+    // com a mensagem no Enter, como linha propria; Esc remove)
+    img_anexada: Option<String>,
     fim: bool,
 }
 
@@ -142,6 +146,7 @@ impl Tui {
             foco: false,
             vis: 20,
             msg_estado: None,
+            img_anexada: None,
             fim: false,
         }
     }
@@ -202,18 +207,45 @@ reparado; estado: {input:?}",
     }
 
     /// Enter: o texto vai para a decisao pendente (se ha) ou para
-    /// a entrada principal do cerebro
+    /// a entrada principal do cerebro. build 5.7: se ha imagem
+    /// ANEXADA, ela vai como linha propria (entre aspas) APOS o
+    /// texto — a deteccao do cerebro extrai o caminho; a caixa, o
+    /// historico e a mensagem mostrada ao user NUNCA mostram o path
+    /// (so o placeholder [img]; conceito do opencode)
     fn enviar(&mut self) {
         let linha = self.texto_input();
         self.limpar_input();
+        // a decisao pendente nao leva imagem (o anexo fica; o user
+        // pode remove-lo com esc ou enviar de seguida)
+        if let Some((_, dev)) = self.pergunta.take() {
+            if !linha.is_empty() {
+                self.historico.push(linha.clone());
+                self.msg(Tomo::Tu, linha.clone());
+            }
+            dev.send(linha).ok();
+            return;
+        }
+        let img = self.img_anexada.take();
+        let a_enviar = match (&linha, &img) {
+            (_, Some(p)) if !linha.is_empty() => format!("{linha}\n\"{p}\""),
+            (_, Some(p)) => format!("\"{p}\""),
+            _ => linha.clone(),
+        };
         if !linha.is_empty() {
             self.historico.push(linha.clone());
-            self.msg(Tomo::Tu, linha.clone());
+            self.msg(
+                Tomo::Tu,
+                if img.is_some() {
+                    format!("{linha} [img]")
+                } else {
+                    linha.clone()
+                },
+            );
+        } else if img.is_some() {
+            self.msg(Tomo::Tu, "[img]".to_string());
         }
-        if let Some((_, dev)) = self.pergunta.take() {
-            dev.send(linha).ok();
-        } else if let Some(dev) = self.entrada.take() {
-            dev.send(Some(linha)).ok();
+        if let Some(dev) = self.entrada.take() {
+            dev.send(Some(a_enviar)).ok();
         }
     }
 
@@ -304,22 +336,16 @@ exit 1\r\n";
         }
     }
 
-    fn inserir_no_cursor(&mut self, s: &str) {
-        let mut l = self.input[self.cur_line].clone();
-        l.insert_str(self.cur_col, s);
-        self.input[self.cur_line] = l;
-        self.cur_col += s.len();
-        self.foco = false;
-        self.hist = None;
-    }
-
-    /// build 5.5/5.6.1: colar do clipboard. Se ha IMAGEM, guarda em
-    /// PNG temporario e mete o caminho (entre aspas) no cursor; a
-    /// deteção de imagem do cerebro trata do resto. Com o flag
-    /// `texto_por_terminal=true` (o Ctrl+V), o caso Texto fica em
-    /// branco: o terminal ja entrega o texto colado como teclas
-    /// (a rajada), e lerlo tambem duplicaria. Sem imagem (F8) =
-    /// dica no rodape.
+    /// build 5.5/5.6.1/5.7: colar do clipboard. Se ha IMAGEM, guarda
+    /// em PNG temporario e ANEXA (build 5.7, conceito do opencode): o
+    /// anexo e um placeholder `[img]` na caixa — o caminho NUNCA
+    /// aparece na entrada (o user nao deve ver o detalhe do temp);
+    /// vai com a mensagem no Enter como linha propria (a deteccao do
+    /// cerebro trata do resto). Um anexo de cada vez (colar outra
+    /// substitui). Com o flag `texto_por_terminal=true` (o Ctrl+V),
+    /// o caso Texto fica em branco: o terminal ja entrega o texto
+    /// colado como teclas (a rajada), e lerlo tambem duplicaria.
+    /// Sem imagem (F8) = dica no rodape.
     fn colar_clipboard(&mut self, texto_por_terminal: bool) {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -329,10 +355,13 @@ exit 1\r\n";
         let _ = std::fs::create_dir_all(&dir);
         let destino = dir.join(format!("clip-{ts}.png"));
         match self.ler_clipboard(&destino) {
-            Colado::Imagem => self.inserir_no_cursor(&format!(
-                "\"{}\"",
-                destino.to_string_lossy()
-            )),
+            Colado::Imagem => {
+                self.img_anexada = Some(destino.to_string_lossy().to_string());
+                self.msg_estado = Some((
+                    "imagem anexada [img] — enter envia; esc remove".to_string(),
+                    Instant::now(),
+                ));
+            }
             Colado::Texto if texto_por_terminal => {}
             _ => {
                 self.msg_estado = Some((
@@ -475,6 +504,17 @@ exit 1\r\n";
             KeyCode::Home => self.cur_col = 0,
             KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
             KeyCode::Esc => {
+                // build 5.7: o Esc remove primeiro o anexo pendente
+                // (o conceito do opencode: Esc cancela o
+                // paste/anexo); sem anexo, limpa a entrada como
+                // antes
+                if self.img_anexada.take().is_some() {
+                    self.msg_estado = Some((
+                        "anexo removido".to_string(),
+                        Instant::now(),
+                    ));
+                    return;
+                }
                 self.input = vec![String::new()];
                 self.cur_line = 0;
                 self.cur_col = 0;
@@ -1005,6 +1045,16 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     } else {
         Color::DarkGray
     };
+    // build 5.7: o placeholder do anexo (conceito do opencode:
+    // [img] depois do texto; o caminho NUNCA se mostra)
+    let chip: Option<Span<'static>> = tui.img_anexada.as_ref().map(|_| {
+        Span::styled(
+            " [img]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::DIM),
+        )
+    });
     let entrada: Vec<Line<'static>> = in_linhas
         .iter()
         .enumerate()
@@ -1019,6 +1069,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
             } else {
                 Span::raw("  ")
             };
+            let chip_aqui = if k == 0 { chip.clone() } else { None };
             if k == cur_disp {
                 let chs: Vec<char> = txt.chars().collect();
                 // guarda final (5.3.1): o cursor nunca excede a
@@ -1028,14 +1079,22 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                 let cc = cur_col.min(chs.len());
                 let antes: String = chs[..cc].iter().collect();
                 let depois: String = chs[cc..].iter().collect();
-                Line::from(vec![
+                let mut spans = vec![
                     prompt,
                     Span::styled(antes, estilo_input.clone()),
                     Span::styled("█", Style::default().bg(bloco_bg)),
                     Span::styled(depois, estilo_input.clone()),
-                ])
+                ];
+                if let Some(c) = chip_aqui {
+                    spans.push(c);
+                }
+                Line::from(spans)
             } else {
-                Line::from(vec![prompt, Span::styled(txt.clone(), estilo_input.clone())])
+                let mut spans = vec![prompt, Span::styled(txt.clone(), estilo_input.clone())];
+                if let Some(c) = chip_aqui {
+                    spans.push(c);
+                }
+                Line::from(spans)
             }
         })
         .collect();
@@ -1060,6 +1119,13 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         // build 5.5: a dica de estado (F8 sem imagem) tem
         // precedencia sobre a dica normal
         Line::from(Span::styled(m.clone(), Style::default().add_modifier(Modifier::DIM)))
+    } else if tui.img_anexada.is_some() {
+        // build 5.7: o anexo ativo tem a sua dica persistente
+        // (so o [img] na caixa; o detalhe do temp nunca aparece)
+        Line::from(Span::styled(
+            "imagem anexada [img] — enter envia; esc remove",
+            Style::default().add_modifier(Modifier::DIM),
+        ))
     } else {
         Line::from(Span::styled(dica, Style::default().add_modifier(Modifier::DIM)))
     };

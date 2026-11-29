@@ -28,6 +28,7 @@ mod lint;
 mod llm;
 mod metrics;
 mod migrate;
+mod mcp;
 mod modelrouter;
 mod neverlose;
 mod raw;
@@ -39,6 +40,7 @@ mod sysmon;
 mod telemetry;
 mod taskrules;
 mod text;
+mod tools;
 mod tui;
 
 use anyhow::{Context, Result};
@@ -305,6 +307,18 @@ fn post_json(base: &str, path: &str, body: &serde_json::Value) -> Result<serde_j
         .build()?
         .post(format!("{base}{path}"))
         .json(body)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    Ok(v)
+}
+
+/// build 5.7: GET simples (a listagem das ferramentas do kernel)
+fn get_json(base: &str, path: &str) -> Result<serde_json::Value> {
+    let v: serde_json::Value = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?
+        .get(format!("{base}{path}"))
         .send()?
         .error_for_status()?
         .json()?;
@@ -906,6 +920,56 @@ posso responder sobre ela",
     Ok(())
 }
 
+/// build 5.7: listar as ferramentas do kernel (GET /v1/tools) — as
+/// builtin (sempre) + as dos servidores MCP e o estado de cada
+/// servidor. E a porta de verificacao do "o user ligou um MCP e o
+/// Nous reconheceu".
+fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
+    let v = get_json(base, "/v1/tools")?;
+    match v["ferramentas"].as_array() {
+        Some(fs) if !fs.is_empty() => {
+            for f in fs {
+                face.linha(
+                    face::Tomo::Meta,
+                    &format!(
+                        "{}: {}",
+                        f["nome"].as_str().unwrap_or("?"),
+                        f["descricao"].as_str().unwrap_or("")
+                    ),
+                );
+            }
+        }
+        _ => face.linha(face::Tomo::Meta, "(sem ferramentas)"),
+    }
+    // o estado dos servidores MCP (vazio = nenhum declarado)
+    if let Some(ms) = v["mcp"].as_array() {
+        if ms.is_empty() {
+            face.linha(
+                face::Tomo::Meta,
+                "mcp: nenhum servidor declarado ([mcp] no config)",
+            );
+        } else {
+            for m in ms {
+                let estado = if m["ativo"].as_bool().unwrap_or(false) {
+                    "ativo"
+                } else {
+                    "caido"
+                };
+                face.linha(
+                    face::Tomo::Meta,
+                    &format!(
+                        "mcp {}: {} ferramenta(s), {}",
+                        m["nome"].as_str().unwrap_or("?"),
+                        m["ferramentas"].as_u64().unwrap_or(0),
+                        estado
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// pista B: pergunta do REPL — ask nativo (status + resposta). A
 /// conversa fica no RAW (o sono consolida depois).
 /// build 5.4: deteccao de caminhos de imagem na entrada (funcao
@@ -1121,7 +1185,7 @@ fn repl(base: &str) -> Result<()> {
     conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
@@ -1197,6 +1261,13 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             } else {
                 web_action(base, face, url)?;
             }
+            continue;
+        }
+        // build 5.7: as ferramentas do kernel (builtin + MCP) — o
+        // user ve o que o Nous tem a sua disposicao (e o estado dos
+        // servidores MCP; o 'reconhecer' dos servers e medivel)
+        if line == "tools" {
+            tools_action(base, face)?;
             continue;
         }
         // build 5.4: a linha pode ter caminhos de imagem (colados ou

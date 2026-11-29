@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as J};
+use sha2::{Digest, Sha256};
 
 use crate::arbitration;
 use crate::config::Config;
@@ -24,6 +26,7 @@ use crate::feedback::{self, AskRecord};
 use crate::gates::{self, Gates};
 use crate::graph::{claim_line, claim_line_full, ClaimDraft, Graph};
 use crate::llm::Llm;
+use crate::mcp;
 use crate::metrics::Metrics;
 use crate::raw::{now_ts, RawLog};
 use crate::retrieval;
@@ -32,6 +35,7 @@ use crate::sleep;
 use crate::sysmon;
 use crate::taskrules;
 use crate::telemetry::{CallLog, OpTracker, RequestTrace, TraceRing};
+use crate::tools;
 
 /// prompt epistemico v4 em formato texto (a API devolve texto, nao JSON)
 const EPISTEMIC_API: &str = "[Nous - regras absolutas]\n\
@@ -89,11 +93,14 @@ execute_graph_query): isso e DADO a reportar, nao algo que tu \
 podes fazer nem um lugar para o user \"consultar\". Nao digas \
 \"consulta a KB\" ou \"usa a ferramenta X\" — reporta o conteudo \
 das claims. \
-14. O sistema Nous TEM acesso a internet: o comando \"web <url>\" \
-da TUI busca uma pagina e guarda o conteudo na memoria. Nao digas \
-nunca que nao tens acesso a internet — esse acesso existe. Se a \
-memoria nao tem o que o user pede, o conteudo e obtido pela web e \
-guardado na memoria; responde a partir dele.";
+14. Tens ferramentas de accao (a lista completa vai no pedido da \
+API; so existem aquelas): web_fetch(url) busca o conteudo de uma \
+pagina web; memoria_procurar(consulta) consulta a memoria quando \
+as claims do prompt nao chegam; e as ferramentas dos servidores \
+MCP configurados. Usa a ferramenta certa quando a memoria nao \
+cobre o pedido e so diz 'Nao sei' depois de a usar. NUNCA digas \
+que nao tens acesso a internet (web_fetch existe) e NUNCA digas \
+que tens uma ferramenta que nao esta na lista.";
 
 /// 8: o modelo upstream do proxy de agente (configuravel). Tem o seu
 /// proprio breaker: um Acme caido nao abre o circuito do kernel
@@ -235,6 +242,16 @@ pub struct Daemon {
     /// upstream (ou chave ausente) = None: o proxy segue apenas com
     /// o modelo preferido.
     models: Option<Arc<crate::modelrouter::ModelRouter>>,
+    /// build 5.7: servidores MCP (stdio; o user declara no config).
+    /// Vazio = sem MCP; o Drop mata os processos no fim do daemon.
+    mcp: crate::mcp::McpRegistry,
+    /// build 5.7 (compaction): o resumo rolante da conversa (o
+    /// conceito do opencode) — em memoria, persistido em
+    /// data/session-compact.json. Mutex: os pedidos correm em
+    /// threads (5.6.2)
+    compact: Arc<Mutex<CompactState>>,
+    /// build 5.7 (compaction): o arquivo do estado
+    compact_path: PathBuf,
 }
 
 impl Daemon {
@@ -271,6 +288,12 @@ impl Daemon {
             },
             None => None,
         };
+        // build 5.7: os servidores MCP (stdio) — fail-soft: um
+        // servidor caido fica logado e sem ferramentas; o daemon
+        // arranca de qualquer forma (o Drop mata os processos)
+        let mcp = crate::mcp::McpRegistry::start(&cfg.mcp.servers, &|m| {
+            append_log(&data_dir.join("daemon.log"), m)
+        });
         // build 3: o router nasce com o upstream (mesma opcionalidade;
         // chave ausente = sem router, o preferred manda)
         let models = upstream.as_ref().and_then(|_| {
@@ -292,6 +315,11 @@ impl Daemon {
             llm,
             upstream,
             models,
+            mcp,
+            compact: Arc::new(Mutex::new(compact_load(
+                &data_dir.join("session-compact.json"),
+            ))),
+            compact_path: data_dir.join("session-compact.json"),
             mpath,
             log_path: data_dir.join("daemon.log"),
             metrics: Arc::new(Mutex::new(m)),
@@ -630,6 +658,11 @@ impl Daemon {
             &self.core, &self.entities, None,
             self.embed.as_deref(), &self.embed_cache, &rid,
             None, pergunta, ctx, &[],
+            None,
+            // build 5.7: debug = medicao pura (sem tools, como o eval)
+            &[],
+            None,
+            // build 5.7: sem conversa longa (debug e one-shot)
             None,
             &|msg| append_log(&self.log_path, msg),
         );
@@ -1639,6 +1672,22 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 None => (json!({"error": "corpo ilegivel"}), 400),
             };
             Self::respond_json(request, payload, status);
+        } else if !is_post && url == "/v1/tools" {
+            // build 5.7: as ferramentas do kernel (builtin + MCP) + o
+            // estado dos servidores MCP — so leitura, o user ve o que
+            // o kernel tem a sua disposicao
+            let defs = self.tool_defs();
+            let payload = json!({
+                "ferramentas": defs.iter().map(|d| {
+                    let f = &d["function"];
+                    json!({
+                        "nome": f["name"],
+                        "descricao": f["description"]
+                    })
+                }).collect::<Vec<_>>(),
+                "mcp": self.mcp.server_status()
+            });
+            Self::respond_json(request, payload, 200);
         } else if url == "/health" || url.starts_with("/health?") {
             // 5.5: health e COMPOSICAO, nao booleano — cada componente
             // tem o seu estado (ok|degraded); o topo e o pior deles.
@@ -1741,9 +1790,6 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
         };
         let q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        if q.trim().is_empty() {
-            return (json!({"error": "falta o campo pergunta"}), 400);
-        }
         // build 5.4: imagens anexas (caminhos locais; o cliente ja
         // verificou a existencia). O kernel local nao tem visao, por
         // isso estas NAO passam pelo ask_once — o pedido vai ao
@@ -1758,6 +1804,13 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                     .collect()
             })
             .unwrap_or_default();
+        // build 5.7: 400 so quando nao ha NEM texto NEM imagem.
+        // Sem texto + imagem = visao: o modelo pergunta o que fazer
+        // com ela (o design do user) — antes do 5.7 este caso morria
+        // na guarda (400) sem chegar ao corpo de visao
+        if q.trim().is_empty() && imagens.is_empty() {
+            return (json!({"error": "falta o campo pergunta"}), 400);
+        }
         let ctx = v
             .get("ctx")
             .and_then(|x| x.as_str())
@@ -1780,19 +1833,41 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 // prompt; o oraculo lembra-se do que se disse nesta
                 // sessao)
                 let session_entries = self.session_pending();
+                // build 5.7 (compaction): o resumo rolante da parte
+                // da conversa que envelheceu para alem da janela
+                // verbatim (o timing do opencode: lazy, antes do
+                // pedido). Fail-soft: qualquer falha = None
+                let conv_summary = self.compact_session(&session_entries);
                 // 6.4: cache ATIVA no ask da CLI (e um ask real,
                 // como os do proxy): reenvio da mesma pergunta =
                 // mesma resposta, sem segundo LLM (idempotencia; o
                 // eval que faz bypass)
-                let (ans, raw, ok, ids, _pc, status, error) = ask_once(
+                let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                     &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
                     &self.core, &self.entities, Some(&self.cache),
                     self.embed.as_deref(), &self.embed_cache, &rid,
                     None, &q, &ctx, &[],
                     Some(&session_entries),
+                    // build 5.7: a porta do user tem as ferramentas
+                    // (web_fetch, memoria_procurar, MCP)
+                    &self.tool_defs(),
+                    Some(&self.mcp),
+                    // build 5.7 (compaction): o resumo rolante da
+                    // conversa que envelheceu para alem da janela
+                    // verbatim (None = sem conversa longa)
+                    conv_summary.as_deref(),
                     &|msg| append_log(&self.log_path, msg),
                 );
-                (ans, raw, ok, ids, status, error)
+                // build 5.7: a continuidade e ESTRUTURAL (o conceito
+                // do opencode): a sessao entra no ask como mensagens
+                // reais (user/assistant) dentro do loop de tools —
+                // o follow-up curto e a proxima mensagem de uma
+                // conversa de verdade, nao um caso especial. A acao
+                // esta no ask_once (mensagens reais + gates de
+                // cobertura respeitam a conversa + grounding aceita
+                // a conversa como base + as tools recuperam o que o
+                // retrieval one-shot nao apanhou).
+                (ans0, raw0, ok0, ids0, status0, error0)
             } else {
                 // build 5.4: visao (design do user, aprovado)
                 let (ans, ok, ids, status, error) = self.ask_visao(&q, &imagens, &rid);
@@ -1821,6 +1896,128 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 500,
             )
         }
+    }
+
+    /// build 5.7 (compaction, o conceito do opencode — lazy, no ask,
+    /// antes de construir o pedido): o resumo ROLANTE da conversa.
+    /// Os intercambios que envelheceram para alem da janela verbatim
+    /// (K=8) entram no resumo (fusao com o anterior; em conflito a
+    /// conversa nova ganha). Devolve o resumo actual (para o system
+    /// do ask) ou None. FAIL-SOFT: qualquer falha (LLM, redact,
+    /// disco) mantem o estado anterior — a conversa segue so com a
+    /// janela verbatim, como antes da compaction existir.
+    fn compact_session(&self, session: &[crate::raw::RawEntry]) -> Option<String> {
+        let exchanges: Vec<&crate::raw::RawEntry> =
+            session.iter().filter(|e| e.answer.is_some()).collect();
+        let mut st = self.compact.lock().unwrap();
+        // fim/inicio de conversa: a cauda cabe na janela verbatim
+        // (o sono consolidou ou a conversa recomecou) — o resumo e
+        // obsoleto: limpar (o estado fica bounded)
+        if exchanges.len() <= SESSION_RECENT_LIMIT {
+            if !st.summary.is_empty() || !st.covered.is_empty() {
+                st.summary.clear();
+                st.covered.clear();
+                compact_save(&self.compact_path, &st, &|m| self.log(m));
+                self.log("compaction: conversa dentro da janela — estado limpo");
+            }
+            return None;
+        }
+        let new_old = compact_select(&exchanges, &st.covered, SESSION_RECENT_LIMIT);
+        if new_old.is_empty() {
+            return if st.summary.is_empty() {
+                None
+            } else {
+                Some(st.summary.clone())
+            };
+        }
+        // gate nivel 1 no INPUT + orcamento de contexto (bounded para
+        // qualquer cerebro): cada parte truncada e o total limitado;
+        // o que nao couber envelhece no proximo ask (o resumo e
+        // ROLANTE — avanca em batches). So o que foi EFETIVAMENTE
+        // incluido e marcado como coberto (o marcador so cobre o que
+        // foi resumido). Qualquer vazamento de segredo = pular a
+        // compaction (o estado anterior continua a valer)
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut included: Vec<usize> = Vec::new();
+        let mut used = 0usize;
+        for &i in &new_old {
+            let e = exchanges[i];
+            let q = plain_truncate(&e.text, COMPACT_PART_MAX);
+            let a = plain_truncate(e.answer.as_deref().unwrap_or(""), COMPACT_PART_MAX);
+            // o primeiro entra mesmo que passe do orcamento (garantia
+            // de progresso); os seguintes so cabendo
+            let cost = q.chars().count() + a.chars().count();
+            if !pairs.is_empty() && used + cost > COMPACT_INPUT_BUDGET {
+                break;
+            }
+            match (self.secrets.redact(&q), self.secrets.redact(&a)) {
+                (Ok(qr), Ok(ar)) => {
+                    pairs.push((qr, ar));
+                    included.push(i);
+                    used += cost;
+                }
+                _ => {
+                    self.log("compaction: entrada com segredo — compaction \
+pulada (estado anterior mantem)");
+                    return if st.summary.is_empty() {
+                        None
+                    } else {
+                        Some(st.summary.clone())
+                    };
+                }
+            }
+        }
+        let (system, user) = compact_prompt(
+            if st.summary.is_empty() {
+                None
+            } else {
+                Some(st.summary.as_str())
+            },
+            &pairs,
+        );
+        let rid = format!("compact{}", now_ts());
+        let out = match self.llm.chat("compact", &rid, &system, &user, true) {
+            Ok(o) => o.text,
+            Err(e) => {
+                self.log(&format!(
+                    "compaction: o LLM falhou ({e}) — estado anterior mantem"
+                ));
+                return if st.summary.is_empty() {
+                    None
+                } else {
+                    Some(st.summary.clone())
+                };
+            }
+        };
+        // gate nivel 1 na SAIDA: o resumo vai para o system de todos
+        // os asks seguintes — cap 1200 chars (bounded); se levar o
+        // valor de um segredo (ou sair vazio), a compaction falha e
+        // o estado anterior continua a valer
+        let summary = match self.secrets.redact(&truncate_chars(out.trim(), 1200)) {
+            Ok(s) if !s.trim().is_empty() => s,
+            _ => {
+                self.log("compaction: saida vazia ou com segredo — estado \
+anterior mantem");
+                return if st.summary.is_empty() {
+                    None
+                } else {
+                    Some(st.summary.clone())
+                };
+            }
+        };
+        for &i in &included {
+            st.covered.push(compact_key(exchanges[i]));
+        }
+        st.summary = summary.clone();
+        compact_save(&self.compact_path, &st, &|m| self.log(m));
+        self.log(&format!(
+            "compaction: resumo rolante actualizado ({} trocas novas, {} \
+cobertas, {} chars)",
+            new_old.len(),
+            st.covered.len(),
+            summary.chars().count()
+        ));
+        Some(summary)
     }
 
     /// build 5.4: ask com imagem (design do user, aprovado). O
@@ -2850,6 +3047,21 @@ Resposta do autor:\n{ans}",
         self.raw.pending(cursor).unwrap_or_default()
     }
 
+    /// build 5.7: as ferramentas do kernel — as builtin (sempre) +
+    /// as dos servidores MCP vivos, no formato do Ollama. O hash da
+    /// lista entra no fingerprint da cache (5.7: o conjunto de
+    /// ferramentas muda sem as claims mudarem).
+    fn tool_defs(&self) -> Vec<J> {
+        let mut defs: Vec<J> = tools::builtin_defs()
+            .iter()
+            .map(|d| d.to_ollama())
+            .collect();
+        for d in self.mcp.tools() {
+            defs.push(d.to_ollama());
+        }
+        defs
+    }
+
     /// 8: as seccoes dinamicas do prompt do agente — tudo vem do
     /// grafo (memoria, base fixa, regras aprovadas, erros recentes):
     /// as regras NAO vivem em ficheiro estatico (decisao do user),
@@ -3100,6 +3312,13 @@ complexo={complex} fallback={})",
                     // passo 2: o fallback ve a mesma sessao do
                     // oraculo (a conversa em curso)
                     Some(&session_entries),
+                    // build 5.7: o fallback e medicao/degradação —
+                    // sem tools (o user interactivo tem na handle_ask)
+                    &[],
+                    None,
+                    // build 5.7: sem tools nao ha resumo rolante
+                    // (o bloco so existe no path de tools)
+                    None,
                     &|s| self.log(s),
                 );
                 if !ok {
@@ -3302,6 +3521,13 @@ modelo {} (fallback automatico).\n\n",
             ctx_label,
             &errors,
             session_entries.as_deref(),
+            // build 5.7: o oraculo do proxy e a memoria para o
+            // agente upstream (que tem as SUAS ferramentas) — sem
+            // tools no kernel local (invariavel do golden set)
+            &[],
+            None,
+            // build 5.7: sem tools nao ha resumo rolante
+            None,
             &|msg| self.log(msg),
         );
         let total_ms = t0.elapsed().as_millis() as u64;
@@ -3507,6 +3733,12 @@ fn eval_thread(
             None, q, "eval (golden set)", &[],
             // pista B (h): None — o eval mede o sistema sem a
             // conversa em curso (medicao pura, como a cache)
+            None,
+            // build 5.7: o eval mede o sistema sem tools (o mesmo
+            // prompt dos asks sem tools — a invariavel golden)
+            &[],
+            None,
+            // build 5.7: o eval e one-shot (sem conversa longa)
             None,
             &|msg| append_log(&log_path, msg),
         );
@@ -3740,11 +3972,16 @@ garante o estado, garantindo a persistencia.' Exemplo do que \
 FAZES: 'Os componentes sao o daemon e o grafo; o daemon garante o \
 estado e a persistencia.'\n";
 
+// build 5.7: o header vale para os DOIS paths — no path sem tools
+// os intercambios seguem no bloco SESSAO ATUAL (abaixo); no path de
+// tools eles sao MENSAGENS REAIS da conversa (o loop). Por isso a
+// referencia e a "conversa" em geral, nao a "estes intercambios".
 const SESSION_HEADER: &str = "\nSESSAO ATUAL (a conversa em curso, \
-ainda nao consolidada pelo sono). O que foi dito aqui e facto SOBRE \
-A CONVERSA: se a pergunta e sobre o que se falou ou perguntou nesta \
-sessao, responde a partir destes intercambios — e o teu material, \
-nao abstenhas por cobertura da memoria baixa.\n";
+ainda nao consolidada pelo sono). O que foi dito na conversa e \
+facto SOBRE A CONVERSA: se a pergunta e sobre o que se falou ou \
+perguntou nesta sessao, ou uma resposta curta a uma pergunta que tu \
+fizeste, a conversa e o teu material — nao abstenhas por cobertura \
+da memoria baixa.\n";
 
 /// build 5.6.1: a ponte de capacidade — o sistema TEM acesso a
 /// internet (o daemon busca paginas; o kernel responde da memoria).
@@ -3757,9 +3994,10 @@ nao abstenhas por cobertura da memoria baixa.\n";
 /// prompt_template() e no fingerprint da cache 6.4 (sem isto a
 /// cache serviu a resposta obsoleta a um prompt ja com a ponte).
 const TAIL_INTERNET: &str = "\nO sistema em que tu andas TEM acesso \
-a internet: o daemon busca paginas web (comando web <url> na TUI) e \
-guarda o conteudo na memoria; tu respondes a partir da memoria. \
-NUNCA digas que nao tens acesso a internet — esse acesso existe.\n";
+a internet: tens a ferramenta web_fetch (busca o conteudo de uma \
+pagina web) e o comando web <url> da TUI guarda o conteudo na \
+memoria. NUNCA digas que nao tens acesso a internet — esse acesso \
+existe e tu podes usa-lo.\n";
 
 /// 6.4 (hardening): o template do prompt de ask (as partes estaticas
 /// que mudam so com o codigo). Entra no fingerprint da cache junto
@@ -3826,6 +4064,227 @@ fn shared_tail_sections(session: Option<&[crate::raw::RawEntry]>) -> String {
     }
     s.push_str(LINGUAGEM_FEW_SHOT);
     s
+}
+
+/// build 5.7 (continuidade estrutural, conceito do opencode): a
+/// sessao como MENSAGENS REAIS — os K intercambios mais recentes
+/// (pares user/assistant) viram a conversa que o modelo ve no loop
+/// de tools, em vez de um bloco de texto no system. O follow-up
+/// curto ("sim quero") e a proxima mensagem dessa conversa: o
+/// modelo continua o fio sem pipeline especial. Puro (testavel).
+/// A redacao e fail-soft: se ALGUMA parte vazar um segredo, o
+/// historico inteiro e descartado (o ask segue sem conversa — o
+/// caminho conservador, one-shot; o segredo nunca entra no prompt,
+/// gate nivel 1). A mesma janela do bloco SESSAO ATUAL
+/// (SESSION_RECENT_LIMIT; o prompt nao cresce sem limite) e a mesma
+/// truncacao (400 chars por parte).
+fn session_messages(
+    secrets: &SecretStore,
+    session: Option<&[crate::raw::RawEntry]>,
+) -> Vec<J> {
+    let es = match session {
+        Some(es) => es,
+        None => return Vec::new(),
+    };
+    let with_answer: Vec<&crate::raw::RawEntry> =
+        es.iter().filter(|e| e.answer.is_some()).collect();
+    if with_answer.is_empty() {
+        return Vec::new();
+    }
+    // os mais recentes, em ordem cronologica
+    let mut recent: Vec<&crate::raw::RawEntry> = with_answer
+        .iter()
+        .rev()
+        .take(SESSION_RECENT_LIMIT)
+        .copied()
+        .collect();
+    recent.reverse();
+    let mut msgs = Vec::new();
+    for e in &recent {
+        let q = match secrets.redact(&plain_truncate(&e.text, 400)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        let a = match secrets.redact(&plain_truncate(
+            e.answer.as_deref().unwrap_or(""),
+            400,
+        )) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        msgs.push(json!({"role": "user", "content": q}));
+        msgs.push(json!({"role": "assistant", "content": a}));
+    }
+    msgs
+}
+
+// ====================================================================
+// build 5.7: compaction da conversa — o conceito do opencode: o
+// resumo ROLANTE. A parte da conversa que envelheceu para alem da
+// janela verbatim (K=8 intercambios) e resumida; o resumo anterior e
+// fundido e descartado (o que nao se carrega para o novo e perdido);
+// onde ha conflito, a conversa nova ganha (e mais recente).
+// Lazy (no ask, antes de construir o pedido) e fail-soft (falha =
+// estado anterior; a conversa segue so com a janela verbatim).
+// ====================================================================
+
+/// build 5.7: o estado do resumo rolante. `summary` = o resumo
+/// actual (a parte da conversa ja alem da janela verbatim);
+/// `covered` = o que foi EFETIVAMENTE resumido. O marcador e
+/// (ts, hash do texto): robusto ao archive do sono (os indices do
+/// log mudam) e a colisoes de segundo (2 TUIs no mesmo ts)
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CompactState {
+    summary: String,
+    covered: Vec<CompactCovered>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CompactCovered {
+    ts: i64,
+    h: String,
+}
+
+/// build 5.7: hash curto e estavel (8 hex, sha256 truncado — a
+/// mesma tecnica do fingerprint da cache anscache)
+fn compact_hash(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    let d = h.finalize();
+    format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+}
+
+/// build 5.7: o marcador de um intercambio (ts + hash do texto da
+/// pergunta — a identidade do intercambio; a resposta e derivada)
+fn compact_key(e: &crate::raw::RawEntry) -> CompactCovered {
+    CompactCovered {
+        ts: e.ts,
+        h: compact_hash(&e.text),
+    }
+}
+
+/// build 5.7: quais intercambios OLD sao NOVOS para o resumo
+/// rolante. Puro (testavel). `entries` = intercambios COM resposta,
+/// ordem cronologica; `recent_k` = a janela verbatim (o MESMO teto
+/// do bloco SESSAO ATUAL: o prompt nao cresce sem limite). Devolve
+/// os indices (em `entries`) dos old que o `covered` ainda nao
+/// resumiu — a compaction so corre quando ha algum (lazy)
+fn compact_select(
+    entries: &[&crate::raw::RawEntry],
+    covered: &[CompactCovered],
+    recent_k: usize,
+) -> Vec<usize> {
+    if entries.len() <= recent_k {
+        return Vec::new();
+    }
+    let old_end = entries.len() - recent_k;
+    (0..old_end)
+        .filter(|&i| {
+            let k = compact_key(&entries[i]);
+            !covered.iter().any(|c| c.ts == k.ts && c.h == k.h)
+        })
+        .collect()
+}
+
+/// build 5.7: o template do resumo — adaptacao fiel do
+/// SUMMARY_TEMPLATE do opencode ao nosso dominio (assistente
+/// pessoal de memoria; pt-PT; texto simples, como as respostas do
+/// kernel). A seccao PERGUNTAS DO NOUS e o que a continuidade
+/// precisa: o follow-up curto ("sim quero") responde a uma pergunta
+/// que NOS fizemos — se ela nao estiver no resumo, o fio parte
+const COMPACT_TEMPLATE: &str = "\
+Escreve em pt-PT, texto simples (sem Markdown), bullets curtos.
+Mantem a estrutura EXATA, com todas as seccoes (mesmo vazias — usa '(nada)'):
+OBJETIVO: [1-2 frases: o que o user esta a tentar fazer]
+FACTOS E DECISOES: [preferencias, decisoes (e porque), factos e valores exactos: nomes, datas, URLs, numeros; '(nada)']
+PENDENTE: [trabalho em curso ou investigacao; '(nada)']
+PERGUNTAS DO NOUS AGUARDANDO RESPOSTA: [as perguntas que tu, o assistente, fizeste ao user e que ainda nao tem resposta; '(nada)']
+PROXIMO PASSO: [a acao imediata concreta, se houver; '(nada)']
+Regras:
+- bullets curtos, nao paragrafos
+- preservar valores exactos (nomes, datas, URLs, numeros)
+- nunca inventar o que nao esta na conversa ou no resumo anterior
+- nunca mencionar o processo de resumo";
+
+/// build 5.7: as regras de FUSAO do resumo rolante — adaptacao fiel
+/// do SUMMARY_UPDATE_INSTRUCTIONS do opencode: o anterior e
+/// descartado depois de fundido; em conflito a conversa nova ganha
+/// (e mais recente); o que terminou muda de seccao
+const COMPACT_UPDATE: &str = "\
+O <resumo-anterior> resume tudo o que houve ANTES da <conversa> nova.
+Constroi o NOVO resumo combinando os dois. O resumo anterior e
+descartado depois desta fusao: o que nao levares para o novo resumo
+e perdido.
+- leva em diante objectivos, decisoes e factos do resumo anterior mesmo que a conversa nova nao os mencione (deita so o que terminou e ja nao e preciso)
+- a conversa nova e mais recente: onde houver conflito, A CONVERSA GANHA (enuncia o facto corrigido, deita a versao antiga)
+- adiciona o progresso, as decisoes e o contexto novos da conversa
+- move o que terminou de PENDENTE para FACTOS E DECISOES (feito/verificado)
+- actualiza OBJECTIVO e PROXIMO PASSO para o estado actual";
+
+/// build 5.7: o orcamento da compaction — bounded para QUALQUER
+/// cerebro (nao ancorado ao 8B: o 5.8 pode encaminhar a resumo para
+/// o melhor LLM). Cada parte do intercambio e truncada (a mesma
+/// tecnica da janela verbatim) e o total de trocas novas por chamada
+/// e limitado. O que nao couber envelhece no PROXIMO ask (o resumo e
+/// ROLANTE: avanca em batches; o marcador so cobre o que foi
+/// efetivamente resumido)
+const COMPACT_PART_MAX: usize = 600;
+const COMPACT_INPUT_BUDGET: usize = 5000;
+
+/// build 5.7: o pedido de compaction (system, user) — a mesma
+/// anatomia do buildPrompt do opencode: a conversa em <conversa>,
+/// o resumo anterior em <resumo-anterior>, as instrucoes de fusao,
+/// o template. `pairs` = (pergunta, resposta) JA REDACTED (o gate
+/// nivel 1 aplica-se antes de qualquer coisa tocar o prompt). Puro
+/// (testavel)
+fn compact_prompt(previous: Option<&str>, pairs: &[(String, String)]) -> (String, String) {
+    let mut conv = String::new();
+    for (q, a) in pairs {
+        conv.push_str(&format!("USER: {q}\nNOUS: {a}\n"));
+    }
+    let user = match previous {
+        Some(p) => format!(
+            "Aqui esta a conversa nova (o que houve APOS o resumo anterior):\n\n\
+             <conversa>\n{conv}\n</conversa>\n\n\
+             Aqui esta o resumo da conversa ANTES:\n\n\
+             <resumo-anterior>\n{p}\n</resumo-anterior>\n\n\
+             {COMPACT_UPDATE}\n\n{COMPACT_TEMPLATE}"
+        ),
+        None => format!(
+            "Aqui esta a parte mais antiga da conversa (saiu da janela \
+             verbatim):\n\n<conversa>\n{conv}\n</conversa>\n\n\
+             Cria o resumo para o assistente pessoal continuar o fio \
+             da conversa.\n\n{COMPACT_TEMPLATE}"
+        ),
+    };
+    (
+        "Es o resumo de uma conversa entre o user e o Nous, um \
+         assistente pessoal de memoria. O resumo e a memoria de \
+         trabalho do assistente para continuar a conversa."
+            .to_string(),
+        user,
+    )
+}
+
+/// build 5.7: o estado persistido (data/session-compact.json).
+/// Falha de leitura = estado vazio (o arquivo e opcional; a
+/// conversa segue sem resumo)
+fn compact_load(path: &Path) -> CompactState {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn compact_save(path: &Path, s: &CompactState, log: &dyn Fn(&str)) {
+    match serde_json::to_string(s) {
+        Ok(t) => {
+            if let Err(e) = std::fs::write(path, t) {
+                log(&format!("compaction: falha ao gravar o estado: {e}"));
+            }
+        }
+        Err(e) => log(&format!("compaction: serializacao do estado falhou: {e}")),
+    }
 }
 
 /// build 2: executar o comando no shell do user. MEDIDO: no
@@ -4176,7 +4635,7 @@ const WEB_CHUNK_CHARS: usize = 1_500;
 /// sobrevive a extracao), remove as tags, decodifica as entidades
 /// comuns e colapsa espacos. Nao e um parser HTML completo — e o
 /// suficiente para o conteudo de uma pagina entrar na memoria.
-fn extrair_texto_html(html: &str) -> String {
+pub(crate) fn extrair_texto_html(html: &str) -> String {
     let low: Vec<char> = html.to_lowercase().chars().collect();
     let chars: Vec<char> = html.chars().collect();
     let mut t = String::with_capacity(html.len());
@@ -4369,18 +4828,33 @@ fn conversation_answer(
     // pergunta factual e absten-se ("a conversa nao tocou nisso")
     // mesmo com o transcrito na mao. A leitura certa tem de vir em
     // frase (a licao do few-shot pt-PT: exemplos em frase inteira
-    // transferem a estrutura da resposta):
+    // transferem a estrutura da resposta).
+    // build 5.7: o pipeline tambem e o da CONTINUIDADE — a pergunta
+    // pode ser um follow-up curto ("sim", "quero", "faz isso") que
+    // responde a uma pergunta PERGUNTADA no ultimo intercambio do
+    // transcrito: nesse caso o user esta a responder a nos, e a
+    // resposta certa e continuar a conversa (cumprir o pedido), nao
+    // abster-se por "cobertura baixa". A abstincao e agora
+    // EXPLICITA e detectavel: o marker [NAO ESTA NO TRANSCRITO]
+    // (o caller volta a abstincao original do pipeline normal).
     let system = "Tu es o Nous, a memoria do user. A pergunta e \
-sobre a conversa em curso. Responde em portugues de Portugal \
-(pt-PT), em texto simples (sem negrito, sem emoji, sem gerundio), \
-em maximo 2 frases, a partir APENAS do transcrito. Uma pergunta \
-sobre o que se falou ou para resumir a conversa responde-se \
-resumindo os intercambios do transcrito: o transcrito E a \
-resposta, nao e falta de memoria. So diz que a conversa nao \
-toucou nisso se o transcrito nao contiver a informacao pedida. \
-Exemplo: Pergunta: 'Sobre o que falamos ate agora?' Resposta: \
-'Falamos do invariavel golden e do cache de respostas do \
-oraculo.'";
+sobre a conversa em curso, ou uma resposta curta a uma pergunta \
+que TU fizeste no ultimo intercambio do transcrito. Responde em \
+portugues de Portugal (pt-PT), em texto simples (sem negrito, sem \
+emoji, sem gerundio), a partir APENAS do transcrito que te dao. \
+NUNCA inventes conteudo: usa so o que o transcrito contem. Tres \
+leituras: (1) pergunta sobre o que se falou ou resumo — resume os \
+intercambios do transcrito (maximo 2 frases): o transcrito E a \
+resposta, nao e falta de memoria. (2) follow-up curto ('sim', \
+'quero', 'faz isso', 'continua') — o user RESPONDE a uma pergunta \
+que TU fizeste no ultimo intercambio do transcrito: localiza ESSA \
+pergunta no transcrito e cumpre o que ela ofereceu, com o conteudo \
+do transcrito. (3) se no ultimo intercambio do transcrito TU NAO \
+fizeste nenhuma pergunta ao user, ou o pedido nao esta no \
+transcrito — responde EXACTAMENTE: [NAO ESTA NO TRANSCRITO] \
+(nada mais, sem inventar). Exemplo da leitura (1): Pergunta: \
+'Sobre o que falamos ate agora?' Resposta: 'Falamos do invariavel \
+golden e do cache do oraculo.'";
     let user = format!("Transcrito da sessao:\n{transcript}\nPergunta: {user_text}");
     let user_r = match secrets.redact(&user) {
         Ok(r) => r,
@@ -4396,6 +4870,16 @@ oraculo.'";
             if t.is_empty() {
                 return None;
             }
+            // build 5.7: a abstincao do pipeline da conversa e
+            // EXPLICITA (o marker): o pedido nao esta no transcrito
+            // -> None -> o caller mantem a abstincao original do
+            // pipeline normal (a da memoria, com as claims proximas)
+            if transcript_marker(&t) {
+                log(&format!(
+                    "{rid}: conversa (h): o transcrito nao cobre o pedido (marker)"
+                ));
+                return None;
+            }
             log(&format!(
                 "{rid}: conversa (h): meta-pergunta respondida pelo transcrito"
             ));
@@ -4406,6 +4890,14 @@ oraculo.'";
             None
         }
     }
+}
+
+/// build 5.7 (funcao pura, testavel): o marker de abstincao do
+/// pipeline da conversa — o modelo responde EXACTAMENTE com ele
+/// quando o pedido nao esta no transcrito (o caller volta a
+/// abstincao original do pipeline normal).
+fn transcript_marker(t: &str) -> bool {
+    t.trim_start().starts_with("[NAO ESTA NO TRANSCRITO]")
 }
 
 /// build 2: o contrato do loop de agente. O kernel decide em cada
@@ -4889,6 +5381,20 @@ fn ask_once(
     // Some so nos asks reais; eval/debug passam None (bypass: medem o
     // sistema de verdade, sem a conversa a influir)
     session: Option<&[crate::raw::RawEntry]>,
+    // build 5.7: as ferramentas do kernel (formato Ollama). Vazio =
+    // sem tools: o caminho de resposta e byte a byte o de antes
+    // (o eval/debug/proxy fallback passam vazio — a invariavel
+    // golden do set nao muda)
+    tools_defs: &[J],
+    // build 5.7: o registry MCP (executar as ferramentas dos
+    // servidores); None = so as builtin
+    mcp: Option<&mcp::McpRegistry>,
+    // build 5.7: o RESUMO ROLANTE da conversa (compaction, o
+    // conceito do opencode) — a parte que envelheceu para alem da
+    // janela verbatim. None = sem resumo (sem sessao longa). Entra
+    // no system so no path de tools com sessao; os outros paths
+    // passam None (byte a byte o de antes)
+    conv_summary: Option<&str>,
     log: &dyn Fn(&str),
 ) -> (String, String, bool, Vec<String>, u64, String, Option<String>) {
     // 6.5: intencao → camadas de prompt. Greeting = camada minimal:
@@ -4942,11 +5448,13 @@ fn ask_once(
     if let Some(cache) = cache {
         // 7: o modelo de embed faz parte da geracao (troca de modelo
         // invalida as respostas em cache); o template do prompt
-        // tambem (medido: mudanca de prompt = respostas diferentes)
+        // tambem (medido: mudanca de prompt = respostas diferentes);
+        // 5.7: o conjunto de ferramentas tambem (muda sem as claims)
         let gen = crate::anscache::fingerprint(
             &claims,
             embed.map(|e| e.model.as_str()).unwrap_or("sem-embed"),
             &prompt_template(),
+            &tools::tool_list_hash(tools_defs),
         );
         if let Some(hit) = cache.get(user_text, &gen) {
             let resolved = secrets::resolve_tokens(secrets, &hit.answer, ctx_label);
@@ -4997,6 +5505,20 @@ fn ask_once(
     claim_ids.extend(sel.primary.iter().map(|s| s.claim.id.clone()));
     claim_ids.extend(sel.expanded.iter().map(|s| s.claim.id.clone()));
 
+    // build 5.7 (continuidade estrutural, conceito do opencode): a
+    // sessao vira MENSAGENS REAIS (user/assistant) para o loop de
+    // tools — a conversa e o contexto, nao um bloco de texto no
+    // system. O follow-up curto e a proxima mensagem dessa
+    // conversa. No path sem tools (eval/debug/proxy — sessao None
+    // ou so o bloco de texto) a lista fica vazia: byte a byte o
+    // caminho de antes (a invariavel golden).
+    let session_msgs = if tools_defs.is_empty() {
+        Vec::new()
+    } else {
+        session_messages(secrets, session)
+    };
+    let sessao_ativa = !session_msgs.is_empty();
+
     // 6.1: intencao panorama → resposta panoramica por map-reduce
     // (<=4 dominios + 1 reduce; bounded). Tem a sua propria logica de
     // abstincao (dominio sem relacao = sentinela), por isso fica
@@ -5041,7 +5563,16 @@ fn ask_once(
     // pergunta (coverage) OU um match semantico proximo (max_sim —
     // a parafrase). Sem nenhum = o grafo nao tem o tema -> "Nao sei"
     // deterministico, sem gastar o LLM.
-    if !retrieval::coverage_ok(sel.coverage, sel.max_sim) {
+    // build 5.7: o gate mede "a memoria cobre esta PERGUNGA" — a
+    // medida certa num Q&A one-shot (o golden set). Com sessao
+    // ativa, a pergunta e parte de uma CONVERSA: um follow-up
+    // curto ("sim quero") tem cobertura zero nas claims e material
+    // pleno no que se disse — o gate bloquear o follow-up e a
+    // falha medida. Os gates cedem so ao path de tools com sessao;
+    // a rede de seguranca continua (grounding 2.8 com a conversa
+    // como base + "Nao sei" do modelo). O golden set (sessao
+    // None) nao e tocado.
+    if !sessao_ativa && !retrieval::coverage_ok(sel.coverage, sel.max_sim) {
         let msg = retrieval::abstention_message(user_text, sel.max_sim, &sel.ranked);
         log(&format!(
             "{rid}: gate 10: sem cobertura do tema (cov {:.2} < {:.2}, \
@@ -5060,8 +5591,11 @@ sim {:.3} < {:.2}) - abstincao sem LLM",
     }
 
     // 2.6 gate de confianca: evidencia zero ou fraca -> nao gastar
-    // o LLM; "Nao sei" com o protocolo de abstincao (2.7)
-    if sel.top_rel < retrieval::GATE_LOW {
+    // o LLM; "Nao sei" com o protocolo de abstincao (2.7).
+    // build 5.7: a mesma excecao do gate 10 — com sessao ativa no
+    // path de tools, a confianca mede-se na conversa, nao so nas
+    // claims (o grounding continua a proteger a resposta)
+    if !sessao_ativa && sel.top_rel < retrieval::GATE_LOW {
         let msg = retrieval::abstention_message(user_text, sel.top_rel, &sel.ranked);
         log(&format!(
             "{rid}: gate 2.6: cobertura {:.2} abaixo de {:.2} - \
@@ -5193,7 +5727,28 @@ sono; NUNCA usar como base — regra 4):\n");
     // pista B (h) + passo 2: as seccoes partilhadas com o proxy
     // (shared_tail_sections) — sessao + linguagem, os MESMO bytes
     // do prompt de antes (o golden set protege a invariavel).
-    system.push_str(&shared_tail_sections(session));
+    // build 5.7: no path de tools com sessao ativa, o verbatim
+    // segue como MENSAGENS REAIS no loop (sem o duplicar no
+    // system); o que fica no system e o resumo rolante (o que
+    // envelheceu para alem da janela) + a linguagem (a licao
+    // mantem-se: a linguagem no fim do prompt — e o fim que o 8B
+    // segue). Os outros paths mantem os bytes exatos de antes.
+    if tools_defs.is_empty() {
+        system.push_str(&shared_tail_sections(session));
+    } else {
+        if sessao_ativa {
+            if let Some(s) = conv_summary {
+                system.push_str(
+                    "\nRESUMO DA CONVERSA (a parte mais antiga, ja \
+resumida; os intercambios recentes seguem depois, como mensagens \
+da conversa):\n",
+                );
+                system.push_str(s);
+                system.push('\n');
+            }
+        }
+        system.push_str(LINGUAGEM_FEW_SHOT);
+    }
     // pista B: os factos do "agora" tambem no fim (identidade +
     // contexto do chamador) — medido: no meio do prompt o 8B perde-
     // os nas respostas longas
@@ -5280,21 +5835,43 @@ valores {} no prompt (bug de codigo)",
     // O golden set e a guarda da qualidade (o x2 protege o recall):
     // se cair, o thinking volta. 10d: vazio -> retry 1x; vazio de
     // novo -> abstincao deterministica (o vazio nao suporta nada —
-    // regra 2)
-    let mut out = llm.chat("answer", rid, &system_r, &user_r, true);
-    if let Ok(o) = &out {
-        if empty_policy(0, &o.text) == "retry" {
-            log(&format!("{rid}: resposta vazia do kernel - retry 1x"));
-            let rid2 = format!("{rid}-r1");
-            out = llm.chat("answer", &rid2, &system_r, &user_r, true);
+    // regra 2).
+    // build 5.7: com ferramentas, a resposta corre no LOOP de
+    // tools (o modelo pode agir: web_fetch, memoria_procurar,
+    // MCP); sem ferramentas (eval/debug/proxy) e o caminho de
+    // antes, byte a byte (a invariavel do golden set)
+    let answer_res: Result<(String, bool), String> = if tools_defs.is_empty() {
+        let mut out = llm.chat("answer", rid, &system_r, &user_r, true);
+        if let Ok(o) = &out {
+            if empty_policy(0, &o.text) == "retry" {
+                log(&format!("{rid}: resposta vazia do kernel - retry 1x"));
+                let rid2 = format!("{rid}-r1");
+                out = llm.chat("answer", &rid2, &system_r, &user_r, true);
+            }
         }
-    }
-    match out {
-        Ok(out) => {
+        out.map(|o| (o.text, false))
+            .map_err(|e| e.to_string())
+    } else {
+        // build 5.7: a conversa completa — system + a sessao como
+        // mensagens reais (user/assistant) + a pergunta atual. O
+        // follow-up curto e a proxima mensagem dessa conversa
+        // (o conceito do opencode: a sessao E o contexto).
+        let mut msgs: Vec<J> = vec![json!({"role": "system", "content": system_r})];
+        msgs.extend(session_msgs.iter().cloned());
+        msgs.push(json!({"role": "user", "content": user_r}));
+        tool_loop(
+            llm, secrets, graph, entities, embed, embed_cache, mcp,
+            rid, &msgs, tools_defs, log,
+        )
+    };
+    match answer_res {
+        // tools_ok: o loop obteve material de uma ferramenta (a
+        // resposta pode ser baseada nele, nao so nas claims)
+        Ok((out, tools_ok)) => {
             // 44 (guarda dura): texto simples garantido em codigo —
             // o modelo pode escapar ao few-shot nas longas; o
             // contrato (regra 7) nao
-            let mut answer = plainify(&out.text);
+            let mut answer = plainify(&out);
             // build 5.5: o loop de repeticao medido no kernel
             // (verso repetido 56x) — corta o que se repete e
             // guarda o primeiro bloco; sem loop, byte a byte igual
@@ -5325,9 +5902,23 @@ VIOLADO: valores {} na resposta do modelo (fuga de contexto?)",
             }
             // 2.8 grounding zero-LLM: resposta sem raiz nas claims
             // injetadas (nem na pergunta) -> o modelo inventou;
-            // forcar o protocolo de abstincao (2.7)
-            let no_base = !answer.trim_start().starts_with("Nao sei")
-                && !retrieval::grounded(&answer, user_text, &sel.primary);
+            // forcar o protocolo de abstincao (2.7). build 5.7: se
+            // o loop de tools obteve MATERIAL (tools_ok), a base da
+            // resposta e o material obtido (web/memoria/MCP), nao so
+            // as claims — o gate nao pode forcar abstincao num facto
+            // buscado na hora. Sem tools (eval/debug/proxy) o
+            // caminho e byte a byte o de antes.
+            // a conversa (as mensagens reais da sessao) tambem e
+            // base valida — o follow-up responde ao que se disse;
+            // sem sessao, hay vazio = o comportamento exato de antes
+            let conv_hay: String = session_msgs
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let no_base = !tools_ok
+                && !answer.trim_start().starts_with("Nao sei")
+                && !retrieval::grounded(&answer, user_text, &sel.primary, &conv_hay);
             if no_base {
                 log(&format!(
                     "{rid}: grounding 2.8: resposta sem raiz nas \
@@ -5361,10 +5952,14 @@ claims - forcar abstincao"
             // resposta: sem cache era caro repetir).
             if status == "ok" || status == "panorama" {
                 if let Some(cache) = cache {
+                    // 5.7: o mesmo gen da consulta (ferramentas
+                    // incluidas) — so se guarda quando a geracao
+                    // bate, como na leitura
                     let gen = crate::anscache::fingerprint(
                         &claims,
                         embed.map(|e| e.model.as_str()).unwrap_or("sem-embed"),
                         &prompt_template(),
+                        &tools::tool_list_hash(tools_defs),
                     );
                     cache
                         .put(user_text, &raw, &claim_ids, &gen, now_ts())
@@ -5414,6 +6009,300 @@ breaker aberto; as memorias mais proximas seguem).\n{base}"
                 )
             }
         }
+    }
+}
+
+/// build 5.7: o loop de ferramentas da resposta — o modelo pode
+/// AGIR (conceito do opencode: o agente itera chamadas de tools ate
+/// ter material para responder). Bounded: MAX_TOOL_ROUNDS rondas
+/// (depois, a resposta final e a do modelo — nunca um loop infinito);
+/// cada resultado e capped (tools::truncate_result) e REDACTED
+/// (gate nivel 1: o valor de um segredo nunca entra no prompt, nem
+/// por via de saida de ferramenta). O erro e String: o caller
+/// degrada ao mesmo caminho de uma falha do LLM (breaker aberto /
+/// erro visivel).
+/// build 5.7 (continuidade estrutural): `messages` e a conversa
+/// COMPLETA que o caller construiu — system + a sessao como
+/// mensagens reais user/assistant (o conceito do opencode: a
+/// conversa e o contexto, nao um bloco de texto no system) + a
+/// pergunta atual. O follow-up curto e a proxima mensagem dessa
+/// conversa, sem pipeline especial.
+fn tool_loop(
+    llm: &Llm,
+    secrets: &SecretStore,
+    graph: &Graph,
+    entities: &crate::entities::EntityTable,
+    embed: Option<&crate::embed::EmbedClient>,
+    embed_cache: &crate::embed::EmbedCacheStore,
+    mcp: Option<&mcp::McpRegistry>,
+    rid: &str,
+    messages: &[J],
+    tools_defs: &[J],
+    log: &dyn Fn(&str),
+) -> Result<(String, bool), String> {
+    let mut messages: Vec<J> = messages.to_vec();
+    let mut used = 0usize;
+    // build 5.7 (MEDIDO): a chamada da ronda anterior (nome +
+    // argumentos) — a repeticao exata e o loop do modelo
+    let mut ultimas: Option<Vec<(String, String)>> = None;
+    // ha pelo menos uma ferramenta que DEVOLVEU MATERIAL (nao erro):
+    // a resposta pode ser baseada nisso — o caller usa o sinal para
+    // o gate de grounding (a base deixa de ser so as claims)
+    let mut tools_ok = false;
+    loop {
+        let out = llm
+            .chat_tools("answer", rid, &messages, tools_defs)
+            .map_err(|e| e.to_string())?;
+        if out.tool_calls.is_empty() {
+            if out.text.trim().is_empty() && used == 0 {
+                // 10d: a mesma politica do caminho sem tools —
+                // vazio -> retry 1x; vazio de novo -> o caller faz a
+                // abstincao deterministica
+                log(&format!("{rid}: tools: resposta vazia do kernel - retry 1x"));
+                let rid2 = format!("{rid}-r1");
+                let o2 = llm
+                    .chat_tools("answer", &rid2, &messages, tools_defs)
+                    .map_err(|e| e.to_string())?;
+                return Ok((o2.text, tools_ok));
+            }
+            return Ok((out.text, tools_ok));
+        }
+        // MEDIDO: a repeticao EXATA da mesma chamada (mesmo nome +
+        // mesmo argumento) e o loop do 8B (web_fetch 3x a mesma URL
+        // sem responder). Nao executar a repeticao: forcar a
+        // resposta final com o material que ja esta nas mensagens.
+        let assinatura: Vec<(String, String)> = out
+            .tool_calls
+            .iter()
+            .map(|tc| (tc.name.clone(), tc.arguments.to_string()))
+            .collect();
+        if ultimas.as_ref() == Some(&assinatura) {
+            log(&format!(
+                "{rid}: tools: o modelo repete a mesma chamada - \
+forcar resposta final com o material ja obtido"
+            ));
+            return Ok((resposta_final_forcada(llm, rid, &mut messages, log), tools_ok));
+        }
+        ultimas = Some(assinatura);
+        used += 1;
+        if used > tools::MAX_TOOL_ROUNDS {
+            log(&format!(
+                "{rid}: tools: teto de {} rondas atingido - \
+forcar resposta final com o material ja obtido",
+                tools::MAX_TOOL_ROUNDS
+            ));
+            return Ok((resposta_final_forcada(llm, rid, &mut messages, log), tools_ok));
+        }
+        // a mensagem do assistant volta COM as chamadas (o formato
+        // que a continuacao espera no Ollama)
+        let calls: Vec<J> = out
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                    }
+                })
+            })
+            .collect();
+        messages.push(json!({
+            "role": "assistant",
+            "content": out.text,
+            "tool_calls": calls,
+        }));
+        for tc in &out.tool_calls {
+            let t0 = Instant::now();
+            let res =
+                exec_tool(mcp, graph, entities, embed, embed_cache, &tc.name, &tc.arguments);
+            let ms = t0.elapsed().as_millis();
+            log(&format!(
+                "{rid}: tool {}: {}ms, {} chars",
+                tc.name,
+                ms,
+                res.text().chars().count()
+            ));
+            // material novo (nem erro nem vazio): a resposta pode
+            // ser baseada nisso — o gate de grounding do caller
+            // passa a confiar. MEDIDO (5.7): a memoria vazia
+            // desligar o gate era a furacao (zero conteudo, gate
+            // desligado) — so o Material conta
+            if res.is_material() {
+                tools_ok = true;
+            }
+            // gate nivel 1 (a mesma guarda do prompt): o resultado
+            // da ferramenta e material de prompt — se levar o valor
+            // de um segredo, bloqueia (o token ja foi redactado)
+            let res_r = match secrets.redact(res.text()) {
+                Ok(r) => r,
+                Err(e) => {
+                    log(&format!(
+                        "{rid}: tools: resultado de {} bloqueado (cofre: {e})",
+                        tc.name
+                    ));
+                    "erro: o resultado da ferramenta foi bloqueado (segredos)"
+                        .to_string()
+                }
+            };
+            messages.push(json!({
+                "role": "tool",
+                "content": tools::truncate_result(&res_r),
+            }));
+        }
+    }
+}
+
+/// build 5.7 (MEDIDO): o 8B fica a repetir a mesma ferramenta ate
+/// ao teto sem responder (web_fetch 3x a mesma URL). Quando o loop
+/// para (repeticao ou teto), o material ja esta nas mensagens: forco
+/// a resposta final EM TEXTO — um nudge curto + a chamada SEM a
+/// lista de tools (sem lista o modelo ja nao pode chamar; tem de
+/// responder com o que tem). Vazio de novo -> o caller faz a
+/// abstincao deterministica (o caminho ja existe).
+fn resposta_final_forcada(
+    llm: &Llm,
+    rid: &str,
+    messages: &mut Vec<J>,
+    log: &dyn Fn(&str),
+) -> String {
+    messages.push(json!({
+        "role": "user",
+        "content": "Ja tens o material nas mensagens. Responde agora \
+em texto simples, sem chamar mais ferramentas.",
+    }));
+    let rid2 = format!("{rid}-final");
+    match llm.chat_tools("answer", &rid2, messages, &[]) {
+        Ok(o) => o.text,
+        Err(e) => {
+            log(&format!("{rid}: tools: forcar resposta final falhou: {e}"));
+            String::new()
+        }
+    }
+}
+
+/// build 5.7 (fechando a furacao do gate 2.8): a classificacao do
+/// resultado de uma ferramenta. Antes o gate de grounding confiava
+/// em "qualquer coisa que nao comece por 'erro:'" — uma memoria
+/// VAZIA (execucao valida, zero conteudo) desligava o gate sem
+/// material nenhum. Agora so o MATERIAL desliga o gate; Vazio e
+/// Erro mantem-no (as claims + a conversa continuam a ser a unica
+/// base valida).
+enum ToolResult {
+    Material(String),
+    Vazio(String),
+    Erro(String),
+}
+
+impl ToolResult {
+    fn text(&self) -> &str {
+        match self {
+            ToolResult::Material(t) | ToolResult::Vazio(t) | ToolResult::Erro(t) => t,
+        }
+    }
+    fn is_material(&self) -> bool {
+        matches!(self, ToolResult::Material(_))
+    }
+}
+
+/// build 5.7: executa uma ferramenta pelo nome. O erro e TEXTO para
+/// o modelo (o loop continua; o modelo pode corrigir a chamada,
+/// tentar outra URL ou responder mesmo assim — o mesmo contrato do
+/// opencode: a falha da tool volta ao modelo, nunca mata o ask).
+fn exec_tool(
+    mcp: Option<&mcp::McpRegistry>,
+    graph: &Graph,
+    entities: &crate::entities::EntityTable,
+    embed: Option<&crate::embed::EmbedClient>,
+    embed_cache: &crate::embed::EmbedCacheStore,
+    name: &str,
+    args: &J,
+) -> ToolResult {
+    match name {
+        "web_fetch" => match args
+            .get("url")
+            .and_then(|u| u.as_str())
+            .map(|s| s.to_string())
+        {
+            Some(u) => match tools::web_fetch(&u) {
+                // MEDIDO: pagina buscada sem texto extravel nao e
+                // material — o gate nao pode confiar em nada
+                Ok(t) if t.trim().is_empty() => {
+                    ToolResult::Vazio("(a pagina nao devolveu texto)".to_string())
+                }
+                Ok(t) => ToolResult::Material(t),
+                Err(e) => ToolResult::Erro(format!("erro: {e}")),
+            },
+            None => ToolResult::Erro("erro: falta o argumento 'url'".to_string()),
+        },
+        "memoria_procurar" => match args
+            .get("consulta")
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string())
+        {
+            Some(c) => tool_memoria(graph, entities, embed, embed_cache, &c),
+            None => ToolResult::Erro("erro: falta o argumento 'consulta'".to_string()),
+        },
+        other => match mcp.and_then(|r| r.call(other, args)) {
+            Some(Ok(t)) if t.trim().is_empty() => {
+                ToolResult::Vazio("(a ferramenta nao devolveu nada)".to_string())
+            }
+            Some(Ok(t)) => ToolResult::Material(t),
+            Some(Err(e)) => ToolResult::Erro(format!("erro: {e}")),
+            None => ToolResult::Erro(format!("ferramenta desconhecida: {other}")),
+        },
+    }
+}
+
+/// build 5.7: a ferramenta memoria_procurar — o MESMO pipeline do
+/// oraculo (vivias + hibrido + orcamentos; a memoria entra pela
+/// mesma porta que o golden set valida), top 5 em linhas de claim
+/// (o modelo ja conhece o formato pelas claims do prompt).
+fn tool_memoria(
+    graph: &Graph,
+    entities: &crate::entities::EntityTable,
+    embed: Option<&crate::embed::EmbedClient>,
+    embed_cache: &crate::embed::EmbedCacheStore,
+    consulta: &str,
+) -> ToolResult {
+    let claims = match graph.list_claims(100_000) {
+        Ok(c) => c,
+        Err(e) => return ToolResult::Erro(format!("erro no grafo: {e}")),
+    };
+    let ents = match entities.load() {
+        Ok(e) => e,
+        Err(e) => return ToolResult::Erro(format!("erro nas entidades: {e}")),
+    };
+    let alive = retrieval::alive(&claims);
+    let hybrid: Option<crate::embed::HybridData> = match embed {
+        Some(ec) => {
+            let texts: Vec<(String, String)> = alive
+                .iter()
+                .map(|c| (c.id.clone(), retrieval::claim_hay_embed(c, &ents)))
+                .collect();
+            crate::embed::build_hybrid(ec, embed_cache, consulta, &texts).ok()
+        }
+        None => None,
+    };
+    let sel = retrieval::select(
+        consulta,
+        &claims,
+        &|id| graph.relations(id).unwrap_or_default(),
+        &ents,
+        hybrid.as_ref(),
+        graph,
+    );
+    let mut out = String::new();
+    for s in sel.primary.iter().take(5) {
+        out.push_str(&format!("{}\n", claim_line(&s.claim)));
+    }
+    if out.trim().is_empty() {
+        ToolResult::Vazio(
+            "(a memoria nao tem nada para essa consulta)".to_string(),
+        )
+    } else {
+        ToolResult::Material(tools::truncate_result(&out))
     }
 }
 
@@ -6011,10 +6900,22 @@ fn carregar_imagem(p: &str) -> Result<(String, String)> {
 }
 
 /// o corpo OpenAI multimodal (funcao pura): texto + uma parte
-/// image_url por imagem, em data-URL (o base64 ja veio codificado)
+/// image_url por imagem, em data-URL (o base64 ja veio codificado).
+/// build 5.7 (design do user): imagem SEM pedido = o modelo NAO
+/// descreve a imagem — pergunta em 1 frase o que quer que facas
+/// com ela (a descricao so vai quando o user a pede explicitamente)
 fn corpo_visao(q: &str, imgs: &[(String, String)]) -> serde_json::Value {
+    let texto = if q.trim().is_empty() {
+        "O user enviou a imagem sem pedir nada. Nao a descrevas (a \
+descricao so vai quando o user a pede): responde em UMA frase, em \
+portugues de Portugal (pt-PT), texto simples, a perguntar o que \
+queres que facas com a imagem."
+            .to_string()
+    } else {
+        q.to_string()
+    };
     let mut parts: Vec<serde_json::Value> =
-        vec![serde_json::json!({"type": "text", "text": q})];
+        vec![serde_json::json!({"type": "text", "text": texto})];
     for (mime, b64) in imgs {
         parts.push(serde_json::json!({
             "type": "image_url",
@@ -7462,5 +8363,194 @@ considera que e mais confiavel.";
         assert!(!s[2].aprovado, "recusa: aprovado=false");
         // sem campo passos = transcript vazio
         assert!(parse_agent_steps(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn transcript_marker_detecta_a_abstincao_da_conversa() {
+        assert!(transcript_marker("[NAO ESTA NO TRANSCRITO]"));
+        assert!(transcript_marker("  [NAO ESTA NO TRANSCRITO] e tudo"));
+        assert!(!transcript_marker("Falamos do golden set."));
+        assert!(!transcript_marker(""));
+    }
+
+    #[test]
+    fn corpo_visao_sem_pergunta_pergunta_o_que_fazer() {
+        // build 5.7 (design do user): imagem sem pedido = o modelo
+        // nao descreve, pergunta (1 frase) o que fazer com ela
+        let v = corpo_visao("", &[("image/png".into(), "abcd".into())]);
+        let parts = &v["messages"][0]["content"];
+        let texto = parts[0]["text"].as_str().unwrap().to_string();
+        assert!(texto.contains("Nao a descrevas"));
+        assert!(texto.contains("perguntar o que"));
+        // com pedido: o texto do user passa inteiro (sem a ponte)
+        let v2 = corpo_visao("que erro e este?", &[("image/png".into(), "abcd".into())]);
+        let t2 = v2["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(t2, "que erro e este?");
+    }
+
+    // ===== build 5.7: compaction (funcoes puras) =====
+
+    fn compact_par(i: i64, text: &str, answer: &str) -> crate::raw::RawEntry {
+        crate::raw::RawEntry {
+            ts: 100 + i,
+            source: "cli".into(),
+            text: text.into(),
+            context: None,
+            answer: Some(answer.into()),
+            status: Some("ok".into()),
+        }
+    }
+
+    fn refs(es: &[crate::raw::RawEntry]) -> Vec<&crate::raw::RawEntry> {
+        es.iter().collect()
+    }
+
+    #[test]
+    fn compaction_select_dentro_da_janela_e_vazio() {
+        let es: Vec<crate::raw::RawEntry> =
+            (0..8).map(|i| compact_par(i, &format!("p{i}"), "r")).collect();
+        assert!(compact_select(&refs(&es), &[], SESSION_RECENT_LIMIT).is_empty());
+    }
+
+    #[test]
+    fn compaction_select_fora_da_janela_e_novo() {
+        let es: Vec<crate::raw::RawEntry> =
+            (0..11).map(|i| compact_par(i, &format!("p{i}"), "r")).collect();
+        // 11 intercambios, janela 8: old = 0..3 (3 novos)
+        let novo = compact_select(&refs(&es), &[], SESSION_RECENT_LIMIT);
+        assert_eq!(novo, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn compaction_select_coberto_nao_voltar_a_sumarizar() {
+        let es: Vec<crate::raw::RawEntry> =
+            (0..11).map(|i| compact_par(i, &format!("p{i}"), "r")).collect();
+        let all = compact_select(&refs(&es), &[], SESSION_RECENT_LIMIT);
+        let covered: Vec<CompactCovered> =
+            all.iter().map(|&i| compact_key(&es[i])).collect();
+        // segunda vez: nada novo (rolante: o que foi resumido
+        // continua resumido)
+        assert!(compact_select(&refs(&es), &covered, SESSION_RECENT_LIMIT).is_empty());
+        // chega um intercambio novo: o old cresce, mas so o novo e
+        // novo
+        let mut es2 = es.clone();
+        es2.push(compact_par(11, "p11", "r"));
+        assert_eq!(compact_select(&refs(&es2), &covered, SESSION_RECENT_LIMIT), vec![3]);
+    }
+
+    #[test]
+    fn compaction_select_colisao_de_ts_com_textos_diferentes() {
+        // 2 TUIs no mesmo segundo: o (ts, hash) distingue
+        let a = compact_par(0, "pergunta A", "r");
+        let b = compact_par(0, "pergunta B", "r");
+        let c = compact_par(1, "pergunta C", "r");
+        let d = compact_par(2, "pergunta D", "r");
+        let es = vec![a, b, c, d];
+        // janela 2: old = a, b (mesmo ts)
+        let novo = compact_select(&refs(&es), &[], 2);
+        assert_eq!(novo, vec![0, 1]);
+        // cobrir so a A: a B continua nova (mesmo ts, hash diverso)
+        let covered = vec![compact_key(&es[0])];
+        assert_eq!(compact_select(&refs(&es), &covered, 2), vec![1]);
+    }
+
+    #[test]
+    fn compaction_prompt_estrutura_sem_anterior() {
+        let pairs = vec![("p1".to_string(), "r1".to_string())];
+        let (_sys, user) = compact_prompt(None, &pairs);
+        assert!(user.contains("<conversa>\nUSER: p1\nNOUS: r1\n\n</conversa>"));
+        assert!(!user.contains("<resumo-anterior>"));
+        assert!(user.contains("OBJETIVO:"));
+        assert!(user.contains("PERGUNTAS DO NOUS AGUARDANDO RESPOSTA:"));
+        assert!(user.contains("nunca inventar"));
+    }
+
+    #[test]
+    fn compaction_prompt_fusao_com_anterior() {
+        let pairs = vec![("p9".to_string(), "r9".to_string())];
+        let (_sys, user) = compact_prompt(Some("resumo antigo"), &pairs);
+        assert!(user.contains("<resumo-anterior>\nresumo antigo\n</resumo-anterior>"));
+        assert!(user.contains("A CONVERSA GANHA"));
+        assert!(user.contains("descartado depois desta fusao"));
+        assert!(user.contains("<conversa>\nUSER: p9\nNOUS: r9\n\n</conversa>"));
+    }
+
+    #[test]
+    fn compaction_hash_estavel_e_distinto() {
+        assert_eq!(compact_hash("abc"), compact_hash("abc"));
+        assert_ne!(compact_hash("abc"), compact_hash("abd"));
+        assert_eq!(compact_hash("abc").len(), 8);
+    }
+
+    #[test]
+    fn compaction_state_roundtrip() {
+        let s = CompactState {
+            summary: "resumo rolante".into(),
+            covered: vec![CompactCovered { ts: 5, h: "abcd1234".into() }],
+        };
+        let t = serde_json::to_string(&s).unwrap();
+        let u: CompactState = serde_json::from_str(&t).unwrap();
+        assert_eq!(u.summary, "resumo rolante");
+        assert_eq!(u.covered.len(), 1);
+        assert_eq!(u.covered[0].ts, 5);
+    }
+
+    #[test]
+    fn compaction_load_arquivo_ausente_e_vazio() {
+        let st = compact_load(std::path::Path::new("nao-existe-session-compact.json"));
+        assert!(st.summary.is_empty());
+        assert!(st.covered.is_empty());
+    }
+
+    // ===== build 5.7: sessao como mensagens reais =====
+
+    #[test]
+    fn sessao_mensagens_monta_a_conversa_e_respeita_o_limite() {
+        use crate::raw::RawEntry;
+        fn par(i: i64, text: &str, answer: Option<&str>) -> RawEntry {
+            RawEntry {
+                ts: 100 + i,
+                source: "cli".into(),
+                text: text.into(),
+                context: None,
+                answer: answer.map(str::to_string),
+                status: Some("ok".into()),
+            }
+        }
+        let d = std::env::temp_dir()
+            .join(format!("nous-sm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let store = crate::secrets::SecretStore::open(&d).unwrap();
+        let sessao = |v: Vec<RawEntry>| session_messages(&store, Some(&v));
+        // None ou sem respostas = sem mensagens (one-shot puro)
+        assert!(session_messages(&store, None).is_empty());
+        assert!(sessao(vec![par(0, "oi", None)]).is_empty());
+        // 10 intercambios, janela 8: os 2 mais antigos caem; pares
+        // user/assistant em ordem cronologica (16 mensagens)
+        let es: Vec<RawEntry> = (0..10)
+            .map(|i| par(i, &format!("pergunta {i}"), Some(&format!("resposta {i}"))))
+            .collect();
+        let ms = sessao(es.clone());
+        assert_eq!(ms.len(), 16);
+        assert_eq!(ms[0]["role"], "user");
+        assert_eq!(ms[0]["content"], "pergunta 2");
+        assert_eq!(ms[1]["role"], "assistant");
+        assert_eq!(ms[1]["content"], "resposta 2");
+        assert_eq!(ms[15]["content"], "resposta 9");
+        // truncacao 400 chars por parte (a janela nao cresce sem
+        // limite)
+        let longa = "a".repeat(1000);
+        let es2 = vec![par(0, &longa, Some("r"))];
+        let ms2 = sessao(es2);
+        assert_eq!(ms2[0]["content"].as_str().unwrap().len(), 403);
+        // o valor de um segredo nunca entra (redact -> token)
+        store.store_scoped("c1", "", "topsecreto").unwrap();
+        let es3 = vec![par(0, "a chave e topsecreto", Some("r"))];
+        let ms3 = sessao(es3);
+        assert_eq!(
+            ms3[0]["content"].as_str().unwrap(),
+            "a chave e [[SEGREDO:c1]]"
+        );
     }
 }

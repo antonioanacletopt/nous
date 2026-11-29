@@ -26,6 +26,11 @@ pub struct Config {
     /// proxy; o daemon fica so com o oraculo local
     #[serde(default)]
     pub upstream: Option<UpstreamConfig>,
+    /// build 5.7: servidores MCP (transporte stdio: o daemon arranca
+    /// os processos e expoe as ferramentas ao kernel). Vazio = sem
+    /// MCP (o daemon segue so com as ferramentas builtin)
+    #[serde(default)]
+    pub mcp: crate::mcp::McpConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }

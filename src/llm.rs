@@ -34,6 +34,60 @@ pub struct ChatOut {
     pub completion_tokens: u64,
 }
 
+/// 5.7: uma chamada de ferramenta pedida pelo modelo (o formato
+/// `message.tool_calls` do Ollama e do OpenAI e o mesmo).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// os argumentos ja parseados (tolerante: objeto direto;
+    /// string via parse_json; lixo = {})
+    pub arguments: serde_json::Value,
+}
+
+/// 5.7: o resultado de chat_tools: o texto e/ou as chamadas de
+/// ferramenta (vazio + vazio nao chega: vira erro, como o chat).
+#[derive(Debug, Clone)]
+pub struct ChatOutTools {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// 5.7 (funcao pura, testavel): `message.tool_calls` (o formato
+/// nativo do Ollama e o OpenAI-compativel) -> Vec<ToolCall>.
+/// Tolerante com os argumentos (objeto ou string JSON; o 8B por
+/// vezes devolve a string).
+pub fn parse_tool_calls(msg: &serde_json::Value) -> Vec<ToolCall> {
+    msg.get("tool_calls")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|tc| {
+                    let fn_ = tc.get("function").cloned().unwrap_or(serde_json::Value::Null);
+                    let arguments = match fn_.get("arguments").cloned() {
+                        Some(serde_json::Value::Object(_)) => fn_
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::json!({})),
+                        Some(serde_json::Value::String(s)) => {
+                            parse_json(&s).unwrap_or_else(|_| serde_json::json!({}))
+                        }
+                        _ => serde_json::json!({}),
+                    };
+                    ToolCall {
+                        id: tc.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
+                        name: fn_.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                        arguments,
+                    }
+                })
+                .filter(|c| !c.name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Clone)]
 pub struct Llm {
     client: Client,
@@ -400,6 +454,200 @@ em cooldown (5.1); a resposta degrada para o grafo"
         }
     }
 
+    /// 5.7: a chamada COM FERRAMENTAS (o loop de tools do ask).
+    /// MEDIDO (chamada direta, nous-qwen3-8b): o endpoint nativo do
+    /// Ollama devolve `tool_calls` com `think: false`. As options
+    /// so valem no nativo (a mesma lição do num_ctx), por isso o
+    /// caminho principal e o nativo; erro HTTP (provider
+    /// nao-Ollama) degrada para a rota OpenAI (o Ollama aceita
+    /// tools tambem la). `tools` vazio degrada ao chat normal
+    /// (guarda de robustez; o caller nao deve).
+    pub fn chat_tools(
+        &self,
+        stage: &str,
+        request_id: &str,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+    ) -> Result<ChatOutTools> {
+        if !self.breaker.allow(stage) {
+            return Err(anyhow!(
+                "circuit breaker aberto ({stage}): a dependencia esta \
+em cooldown (5.1); a resposta degrada para o grafo"
+            ));
+        }
+        let res = self.chat_tools_attempt(stage, request_id, messages, tools);
+        let res = match res {
+            Ok(o) => Ok(o),
+            Err(e) => {
+                let cls = error_class(&e);
+                if cls.starts_with("timeout") || cls.starts_with("connect") {
+                    // o mesmo retry com jitter do chat (nunca 4xx)
+                    let jitter_ms = 500u64 + rand::thread_rng().gen_range(0..1000);
+                    std::thread::sleep(Duration::from_millis(jitter_ms));
+                    self.chat_tools_attempt(stage, request_id, messages, tools)
+                } else {
+                    Err(e)
+                }
+            }
+        };
+        if res.is_ok() {
+            self.breaker.on_success(stage);
+        } else {
+            self.breaker.on_failure(stage);
+        }
+        res
+    }
+
+    /// uma tentativa com tools: nativo (Ollama) -> erro HTTP
+    /// degrada para a rota OpenAI (timeouts/ligacao NAO degradam:
+    /// o wrapper ja faz o retry com jitter)
+    fn chat_tools_attempt(
+        &self,
+        stage: &str,
+        request_id: &str,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+    ) -> Result<ChatOutTools> {
+        match self.chat_tools_native(stage, request_id, messages, tools) {
+            Ok(o) => Ok(o),
+            Err(e) => {
+                let cls = error_class(&e);
+                if cls.starts_with("timeout") || cls.starts_with("connect") {
+                    Err(e)
+                } else {
+                    self.chat_tools_openai(stage, request_id, messages, tools)
+                }
+            }
+        }
+    }
+
+    /// endpoint nativo do Ollama (/api/chat) com tools + think:false
+    fn chat_tools_native(
+        &self,
+        stage: &str,
+        request_id: &str,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+    ) -> Result<ChatOutTools> {
+        let base = self.base_url.trim_end_matches('/');
+        let base = base.strip_suffix("/v1").unwrap_or(base);
+        let body = json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": false,
+            "think": false,
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": self.context_length,
+                "num_predict": self.max_tokens
+            }
+        });
+        let t0 = Instant::now();
+        let hash = hash8(&body.to_string());
+        let chars = messages_chars(messages);
+        let res: Result<J> = self
+            .client
+            .post(format!("{base}/api/chat"))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .map_err(|e| anyhow!("{e}"))
+            .and_then(|r| r.error_for_status().map_err(|e| anyhow!("{e}")))
+            .and_then(|r| r.json::<J>().map_err(|e| anyhow!("{e}")));
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok(v) => {
+                let msg = &v["message"];
+                let text = msg["content"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let tool_calls = parse_tool_calls(msg);
+                if tool_calls.is_empty() && text.trim().is_empty() {
+                    self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some("nativo tools: vazio".to_string()));
+                    Err(anyhow!("LLM tools: resposta vazia (nativo)"))
+                } else {
+                    let out = ChatOutTools {
+                        prompt_tokens: v["prompt_eval_count"].as_u64().unwrap_or(0),
+                        completion_tokens: v["eval_count"].as_u64().unwrap_or(0),
+                        text,
+                        tool_calls,
+                    };
+                    self.record(stage, request_id, &hash, chars, latency_ms, true, out.prompt_tokens, out.completion_tokens, None);
+                    Ok(out)
+                }
+            }
+            Err(e) => {
+                let cls = error_class(&e);
+                self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some(format!("nativo tools: {cls}")));
+                Err(e)
+            }
+        }
+    }
+
+    /// rota OpenAI-compativel com tools (o formato tool_calls e o
+    /// mesmo: id + function.name + function.arguments)
+    fn chat_tools_openai(
+        &self,
+        stage: &str,
+        request_id: &str,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+    ) -> Result<ChatOutTools> {
+        let body = json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "temperature": 0.0,
+            "options": {
+                "num_ctx": self.context_length,
+                "num_predict": self.max_tokens
+            }
+        });
+        let t0 = Instant::now();
+        let hash = hash8(&body.to_string());
+        let chars = messages_chars(messages);
+        let res: Result<J> = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .map_err(|e| anyhow!("{e}"))
+            .and_then(|r| r.error_for_status().map_err(|e| anyhow!("{e}")))
+            .and_then(|r| r.json::<J>().map_err(|e| anyhow!("{e}")));
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok(v) => {
+                let msg = &v["choices"][0]["message"];
+                let text = msg["content"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let tool_calls = parse_tool_calls(msg);
+                if tool_calls.is_empty() && text.trim().is_empty() {
+                    self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some("openai tools: vazio".to_string()));
+                    Err(anyhow!("LLM tools: resposta vazia (openai)"))
+                } else {
+                    let out = ChatOutTools {
+                        prompt_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                        completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                        text,
+                        tool_calls,
+                    };
+                    self.record(stage, request_id, &hash, chars, latency_ms, true, out.prompt_tokens, out.completion_tokens, None);
+                    Ok(out)
+                }
+            }
+            Err(e) => {
+                let cls = error_class(&e);
+                self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some(format!("openai tools: {cls}")));
+                Err(e)
+            }
+        }
+    }
+
     /// Conversa que espera JSON na resposta; parse tolerante (o kernel
     /// pode responder com cercas de codigo). A falha de parse tambem e
     /// registada (classe "parse"): e ali que o 8B mostra a sua
@@ -542,6 +790,16 @@ disponiveis: {}",
     }
 }
 
+/// 5.7: os chars de conteudo das mensagens (o campo `user_chars`
+/// da telemetria nas chamadas com tools; a mesma medida do chat:
+/// so o texto, nunca o tool schema).
+fn messages_chars(messages: &[serde_json::Value]) -> u64 {
+    messages
+        .iter()
+        .filter_map(|m| m.get("content").and_then(|c| c.as_str()).map(|s| s.len() as u64))
+        .sum()
+}
+
 /// sha256 do prompt system, primeiro 8 hex — agrupa chamadas por
 /// template sem registar conteudo sensivel.
 fn hash8(s: &str) -> String {
@@ -607,5 +865,49 @@ mod tests {
         let v = parse_json("```json\n{\"a\": 2}\n```").unwrap();
         assert_eq!(v["a"], 2);
         assert!(parse_json("nada de json").is_err());
+    }
+
+    #[test]
+    fn parse_tool_calls_objeto_e_string() {
+        // formato nativo do Ollama (arguments = objeto)
+        let v = serde_json::json!({
+            "tool_calls": [
+                {"id": "c1", "function": {"name": "web_fetch", "arguments": {"url": "https://x"}}}
+            ]
+        });
+        let ts = parse_tool_calls(&v);
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].name, "web_fetch");
+        assert_eq!(ts[0].arguments["url"], "https://x");
+
+        // arguments como string JSON (o 8B por vezes)
+        let v2 = serde_json::json!({
+            "tool_calls": [
+                {"id": "c2", "function": {"name": "memoria_procurar", "arguments": "{\"consulta\": \"oi\"}"}}
+            ]
+        });
+        let ts2 = parse_tool_calls(&v2);
+        assert_eq!(ts2[0].arguments["consulta"], "oi");
+    }
+
+    #[test]
+    fn parse_tool_calls_tolerante_com_lixo() {
+        // sem tool_calls
+        assert!(parse_tool_calls(&serde_json::json!({"content": "oi"})).is_empty());
+        // arguments lixo -> {}
+        let v = serde_json::json!({
+            "tool_calls": [
+                {"function": {"name": "x", "arguments": "nao-e-json"}},
+                {"function": {}},
+                {"function": {"name": "y"}}
+            ]
+        });
+        let ts = parse_tool_calls(&v);
+        // "x" e "y" ficam (nome valido); o meio (sem nome) cai
+        assert_eq!(ts.len(), 2);
+        assert_eq!(ts[0].name, "x");
+        assert_eq!(ts[0].arguments, serde_json::json!({}));
+        assert_eq!(ts[1].name, "y");
+        assert_eq!(ts[1].arguments, serde_json::json!({}));
     }
 }
