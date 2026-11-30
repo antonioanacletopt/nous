@@ -252,6 +252,17 @@ pub struct Daemon {
     compact: Arc<Mutex<CompactState>>,
     /// build 5.7 (compaction): o arquivo do estado
     compact_path: PathBuf,
+    /// build 5.8: orquestracao do chat — o trabalho complexo vai
+    /// pela MESMA rota de proxy dos agentes (um proxy, N
+    /// consumidores). OFF (config [chat]) = tudo local,
+    /// comportamento do 5.7
+    chat_routing: bool,
+    /// build 5.8: quem respondeu (transparencia no TUI + stats) —
+    /// atomicos: os pedidos correm em threads (5.6.2)
+    roteios_local: Arc<AtomicU64>,
+    roteios_upstream: Arc<AtomicU64>,
+    roteios_upstream_fallback: Arc<AtomicU64>,
+    roteios_visao: Arc<AtomicU64>,
 }
 
 impl Daemon {
@@ -320,6 +331,12 @@ impl Daemon {
                 &data_dir.join("session-compact.json"),
             ))),
             compact_path: data_dir.join("session-compact.json"),
+            // build 5.8: roteio do chat (defeito ON; OFF = 5.7)
+            chat_routing: cfg.chat.routing,
+            roteios_local: Arc::new(AtomicU64::new(0)),
+            roteios_upstream: Arc::new(AtomicU64::new(0)),
+            roteios_upstream_fallback: Arc::new(AtomicU64::new(0)),
+            roteios_visao: Arc::new(AtomicU64::new(0)),
             mpath,
             log_path: data_dir.join("daemon.log"),
             metrics: Arc::new(Mutex::new(m)),
@@ -920,7 +937,7 @@ raw-archive.jsonl (buffer fica so com o pendente)"
         }
     }
 
-    fn handle(&self, mut request: tiny_http::Request) {
+    fn handle(self: &Arc<Daemon>, mut request: tiny_http::Request) {
         let url = request.url().to_string();
         if url.starts_with("/v1/lint") {
             self.handle_lint(request);
@@ -1224,6 +1241,16 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 "cache": {
                     "entries": self.cache.load().map(|c| c.entries.len()).unwrap_or(0),
                     "geracao": self.cache.load().map(|c| c.gen).unwrap_or_default()
+                },
+                // build 5.8: quem respondeu no chat (transparencia:
+                // a medicao do roteio fica aqui, como tudo o resto)
+                "roteios": {
+                    "local": self.roteios_local.load(Ordering::SeqCst),
+                    "upstream": self.roteios_upstream.load(Ordering::SeqCst),
+                    "upstream_fallback": self
+                        .roteios_upstream_fallback
+                        .load(Ordering::SeqCst),
+                    "visao": self.roteios_visao.load(Ordering::SeqCst)
                 },
                 // 6.6: a via semantica (embeds locais via Ollama)
                 "embed": {
@@ -1784,7 +1811,9 @@ raw-archive.jsonl (buffer fica so com o pendente)"
     /// o STATUS (o formato OpenAI nao tem): o REPL precisa dele para
     /// detetar a saudação e abrir o canvas. A conversa fica no RAW
     /// (o sono consolida depois).
-    fn handle_ask(&self, body: &str) -> (J, u16) {
+    /// build 5.8: self: &Arc<Daemon> — a compaction assina a
+    /// actualizacao em thread de fundo (o ask nao bloqueia no 8B)
+    fn handle_ask(self: &Arc<Daemon>, body: &str) -> (J, u16) {
         let v: J = match serde_json::from_str(body) {
             Ok(v) => v,
             Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
@@ -1825,8 +1854,10 @@ raw-archive.jsonl (buffer fica so com o pendente)"
         } else {
             format!("{q} (com imagens: {})", imagens.join(", "))
         };
-        // (resposta, versao bruta para o RAW, ok, ids, status, erro)
-        let (ans, raw, ok, ids, status, error): (String, String, bool, Vec<String>, String, Option<String>) =
+        // (resposta, versao bruta para o RAW, ok, ids, status, erro,
+        // cerebro que respondeu — o TUI mostra)
+        let (ans, raw, ok, ids, status, error, cerebro):
+            (String, String, bool, Vec<String>, String, Option<String>, String) =
             if imagens.is_empty() {
                 // pista B (h): memoria de sessao — a cauda nao
                 // processada do RAW e a conversa em curso (entra no
@@ -1838,40 +1869,181 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 // verbatim (o timing do opencode: lazy, antes do
                 // pedido). Fail-soft: qualquer falha = None
                 let conv_summary = self.compact_session(&session_entries);
-                // 6.4: cache ATIVA no ask da CLI (e um ask real,
-                // como os do proxy): reenvio da mesma pergunta =
-                // mesma resposta, sem segundo LLM (idempotencia; o
-                // eval que faz bypass)
-                let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
-                    &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
-                    &self.core, &self.entities, Some(&self.cache),
-                    self.embed.as_deref(), &self.embed_cache, &rid,
-                    None, &q, &ctx, &[],
-                    Some(&session_entries),
-                    // build 5.7: a porta do user tem as ferramentas
-                    // (web_fetch, memoria_procurar, MCP)
-                    &self.tool_defs(),
-                    Some(&self.mcp),
-                    // build 5.7 (compaction): o resumo rolante da
-                    // conversa que envelheceu para alem da janela
-                    // verbatim (None = sem conversa longa)
-                    conv_summary.as_deref(),
-                    &|msg| append_log(&self.log_path, msg),
-                );
-                // build 5.7: a continuidade e ESTRUTURAL (o conceito
-                // do opencode): a sessao entra no ask como mensagens
-                // reais (user/assistant) dentro do loop de tools —
-                // o follow-up curto e a proxima mensagem de uma
-                // conversa de verdade, nao um caso especial. A acao
-                // esta no ask_once (mensagens reais + gates de
-                // cobertura respeitam a conversa + grounding aceita
-                // a conversa como base + as tools recuperam o que o
-                // retrieval one-shot nao apanhou).
-                (ans0, raw0, ok0, ids0, status0, error0)
+                // build 5.8 (pivot, MEDIDO no TUI pelo user): a
+                // qualidade do 8B no chat ficou abaixo da barra
+                // (resposta irrelevante ao poema; narracao em
+                // terceira pessoa no follow-up). Decisao do user:
+                // "usa so o LLM". O chat e SEMPRE a rota do proxy
+                // (a mesma dos agentes — um proxy, N
+                // consumidores): o auto_model rota por atividade
+                // (saudacao -> modelo rapido, trabalho ->
+                // preferido com variante deep), a memoria + as
+                // regras do grafo entram injetadas e a sessao e
+                // visivel. O oraculo local 8B fica como: o golden
+                // set (eval), o fallback quando o upstream falha
+                // (aviso visivel), o sono e o kernel da memoria.
+                // routing OFF no config ([chat]) = 5.7 (tudo local)
+                let route_upstream =
+                    self.chat_routing && self.upstream.is_some();
+                if route_upstream {
+                    // o contexto do chat vai no campo "context" do
+                    // corpo (o mesmo mecanismo do proxy:
+                    // caller_context) — o upstream ve o projeto do
+                    // user como o agente
+                    let b = json!({
+                        "model": "nous",
+                        "stream": false,
+                        "context": &ctx,
+                        "messages": [{"role": "user", "content": &q}]
+                    });
+                    let (payload, okp, _ct) = self.agent_proxy(None, &b, true);
+                    if okp {
+                        let v: J =
+                            serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+                        let model = v
+                            .get("nous_model")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("upstream")
+                            .to_string();
+                        let degraded = v
+                            .get("nous_degraded")
+                            .and_then(|m| m.as_bool())
+                            .unwrap_or(false);
+                        // o RAW guarda a versao COM O TOKEN (o valor
+                        // nunca toca o ficheiro simples); o user ve
+                        // a resposta resolvida (+ aviso degradado)
+                        let raw0 = v
+                            .get("nous_content_raw")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let content = v
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("message"))
+                            .and_then(|m| m.get("content"))
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if degraded {
+                            self.roteios_upstream_fallback
+                                .fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            self.roteios_upstream
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                        self.log(&format!(
+                            "{rid}: roteio: upstream ({model}, \
+degraded={degraded})"
+                        ));
+                        if content.trim().is_empty() {
+                            let msg = "upstream: resposta vazia".to_string();
+                            (
+                                msg.clone(),
+                                msg.clone(),
+                                false,
+                                Vec::new(),
+                                "error".to_string(),
+                                Some(msg),
+                                model,
+                            )
+                        } else {
+                            // o badge mostra QUEM respondeu (nao quem
+                            // estava destinado): em degradado, o 8B
+                            // local respondeu (o aviso visivel ja vai
+                            // no conteudo)
+                            (
+                                content,
+                                raw0,
+                                true,
+                                Vec::new(),
+                                "upstream".to_string(),
+                                None,
+                                if degraded {
+                                    format!("local (o {model} falhou)")
+                                } else {
+                                    format!("upstream: {model}")
+                                },
+                            )
+                        }
+                    } else {
+                        let msg = serde_json::from_str::<J>(&payload)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("error")
+                                    .and_then(|e| e.as_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "falha no upstream".to_string());
+                        (
+                            msg.clone(),
+                            msg.clone(),
+                            false,
+                            Vec::new(),
+                            "error".to_string(),
+                            Some(msg),
+                            "upstream".to_string(),
+                        )
+                    }
+                } else {
+                    self.roteios_local.fetch_add(1, Ordering::SeqCst);
+                    // 6.4: cache ATIVA no ask da CLI (e um ask real,
+                    // como os do proxy): reenvio da mesma pergunta =
+                    // mesma resposta, sem segundo LLM (idempotencia;
+                    // o eval que faz bypass)
+                    let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
+                        &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
+                        &self.core, &self.entities, Some(&self.cache),
+                        self.embed.as_deref(), &self.embed_cache, &rid,
+                        None, &q, &ctx, &[],
+                        Some(&session_entries),
+                        // build 5.7: a porta do user tem as
+                        // ferramentas (web_fetch, memoria_procurar,
+                        // MCP)
+                        &self.tool_defs(),
+                        Some(&self.mcp),
+                        // build 5.7 (compaction): o resumo rolante
+                        // da conversa que envelheceu para alem da
+                        // janela verbatim (None = sem conversa longa)
+                        conv_summary.as_deref(),
+                        &|msg| append_log(&self.log_path, msg),
+                    );
+                    // build 5.7: a continuidade e ESTRUTURAL (o
+                    // conceito do opencode): a sessao entra no ask
+                    // como mensagens reais (user/assistant) dentro
+                    // do loop de tools — o follow-up curto e a
+                    // proxima mensagem de uma conversa de verdade,
+                    // nao um caso especial. A acao esta no ask_once
+                    // (mensagens reais + gates de cobertura
+                    // respeitam a conversa + grounding aceita a
+                    // conversa como base + as tools recuperam o que
+                    // o retrieval one-shot nao apanhou).
+                    (
+                        ans0,
+                        raw0,
+                        ok0,
+                        ids0,
+                        status0,
+                        error0,
+                        "local".to_string(),
+                    )
+                }
             } else {
                 // build 5.4: visao (design do user, aprovado)
-                let (ans, ok, ids, status, error) = self.ask_visao(&q, &imagens, &rid);
-                (ans.clone(), ans, ok, ids, status, error)
+                let (ans, ok, ids, status, error, model) =
+                    self.ask_visao(&q, &imagens, &rid);
+                if ok {
+                    self.roteios_visao.fetch_add(1, Ordering::SeqCst);
+                }
+                (
+                    ans.clone(),
+                    ans,
+                    ok,
+                    ids,
+                    status,
+                    error,
+                    format!("visao: {model}"),
+                )
             };
         // pista B (h): guardar o intercambio COM a resposta (a
         // sessao no RAW); ask falhado fica so com a pergunta.
@@ -1887,7 +2059,14 @@ raw-archive.jsonl (buffer fica so com o pendente)"
         }
         if ok {
             (
-                json!({"resposta": ans, "status": status, "claim_ids": ids}),
+                // build 5.8: o TUI mostra qual cerebro respondeu
+                // (transparencia, como no proxy dos agentes)
+                json!({
+                    "resposta": ans,
+                    "status": status,
+                    "claim_ids": ids,
+                    "cerebro": cerebro
+                }),
                 200,
             )
         } else {
@@ -1903,78 +2082,155 @@ raw-archive.jsonl (buffer fica so com o pendente)"
     /// Os intercambios que envelheceram para alem da janela verbatim
     /// (K=8) entram no resumo (fusao com o anterior; em conflito a
     /// conversa nova ganha). Devolve o resumo actual (para o system
-    /// do ask) ou None. FAIL-SOFT: qualquer falha (LLM, redact,
-    /// disco) mantem o estado anterior — a conversa segue so com a
-    /// janela verbatim, como antes da compaction existir.
-    fn compact_session(&self, session: &[crate::raw::RawEntry]) -> Option<String> {
-        let exchanges: Vec<&crate::raw::RawEntry> =
-            session.iter().filter(|e| e.answer.is_some()).collect();
-        let mut st = self.compact.lock().unwrap();
-        // fim/inicio de conversa: a cauda cabe na janela verbatim
-        // (o sono consolidou ou a conversa recomecou) — o resumo e
-        // obsoleto: limpar (o estado fica bounded)
-        if exchanges.len() <= SESSION_RECENT_LIMIT {
-            if !st.summary.is_empty() || !st.covered.is_empty() {
-                st.summary.clear();
-                st.covered.clear();
-                compact_save(&self.compact_path, &st, &|m| self.log(m));
-                self.log("compaction: conversa dentro da janela — estado limpo");
-            }
-            return None;
-        }
-        let new_old = compact_select(&exchanges, &st.covered, SESSION_RECENT_LIMIT);
-        if new_old.is_empty() {
-            return if st.summary.is_empty() {
-                None
-            } else {
-                Some(st.summary.clone())
-            };
-        }
-        // gate nivel 1 no INPUT + orcamento de contexto (bounded para
-        // qualquer cerebro): cada parte truncada e o total limitado;
-        // o que nao couber envelhece no proximo ask (o resumo e
-        // ROLANTE — avanca em batches). So o que foi EFETIVAMENTE
-        // incluido e marcado como coberto (o marcador so cobre o que
-        // foi resumido). Qualquer vazamento de segredo = pular a
-        // compaction (o estado anterior continua a valer)
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        let mut included: Vec<usize> = Vec::new();
-        let mut used = 0usize;
-        for &i in &new_old {
-            let e = exchanges[i];
-            let q = plain_truncate(&e.text, COMPACT_PART_MAX);
-            let a = plain_truncate(e.answer.as_deref().unwrap_or(""), COMPACT_PART_MAX);
-            // o primeiro entra mesmo que passe do orcamento (garantia
-            // de progresso); os seguintes so cabendo
-            let cost = q.chars().count() + a.chars().count();
-            if !pairs.is_empty() && used + cost > COMPACT_INPUT_BUDGET {
-                break;
-            }
-            match (self.secrets.redact(&q), self.secrets.redact(&a)) {
-                (Ok(qr), Ok(ar)) => {
-                    pairs.push((qr, ar));
-                    included.push(i);
-                    used += cost;
+    /// do ask) ou None.
+    /// build 5.8 (MEDIDO no TUI: "a resposta ao ola demorou muito
+    /// tempo"): a actualizacao do resumo NAO BLOQUEIA o ask — o
+    /// ask segue com o resumo actual (pode estar atrasado 1 batch;
+    /// a janela recente e verbatim) e a chamada ao 8B corre em
+    /// thread de fundo. FAIL-SOFT: qualquer falha (spawn, LLM,
+    /// redact, disco) mantem o estado anterior — a conversa segue
+    /// so com a janela verbatim, como antes da compaction existir.
+    fn compact_session(
+        self: &Arc<Daemon>,
+        session: &[crate::raw::RawEntry],
+    ) -> Option<String> {
+        let exchanges: Vec<crate::raw::RawEntry> =
+            session.iter().filter(|e| e.answer.is_some()).cloned().collect();
+        let refs: Vec<&crate::raw::RawEntry> = exchanges.iter().collect();
+        // (resumo anterior, pares, incluidos) — montado sob a
+        // lock; a chamada LLM ja NAO (correria ate 10s e bloqueava
+        // os outros TUIs, 5.6.2)
+        let work: Option<(Option<String>, Vec<(String, String)>, Vec<usize>)> = {
+            let mut st = self.compact.lock().unwrap();
+            // fim/inicio de conversa: a cauda cabe na janela
+            // verbatim (o sono consolidou ou a conversa recomecou)
+            // — o resumo e obsoleto: limpar (o estado fica bounded)
+            if exchanges.len() <= SESSION_RECENT_LIMIT {
+                if !st.summary.is_empty() || !st.covered.is_empty() {
+                    st.summary.clear();
+                    st.covered.clear();
+                    compact_save(&self.compact_path, &st, &|m| self.log(m));
+                    self.log("compaction: conversa dentro da janela — estado limpo");
                 }
-                _ => {
-                    self.log("compaction: entrada com segredo — compaction \
+                return None;
+            }
+            let new_old = compact_select(&refs, &st.covered, SESSION_RECENT_LIMIT);
+            if new_old.is_empty() {
+                return if st.summary.is_empty() {
+                    None
+                } else {
+                    Some(st.summary.clone())
+                };
+            }
+            // gate nivel 1 no INPUT + orcamento de contexto (bounded
+            // para qualquer cerebro): cada parte truncada e o total
+            // limitado; o que nao couber envelhece no proximo ask
+            // (o resumo e ROLANTE — avanca em batches). So o que foi
+            // EFETIVAMENTE incluido e marcado como coberto. Qualquer
+            // vazamento de segredo = pular a compaction (o estado
+            // anterior continua a valer)
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            let mut included: Vec<usize> = Vec::new();
+            let mut used = 0usize;
+            for &i in &new_old {
+                let e = &exchanges[i];
+                let q = plain_truncate(&e.text, COMPACT_PART_MAX);
+                let a = plain_truncate(e.answer.as_deref().unwrap_or(""), COMPACT_PART_MAX);
+                // o primeiro entra mesmo que passe do orcamento
+                // (garantia de progresso); os seguintes so cabendo
+                let cost = q.chars().count() + a.chars().count();
+                if !pairs.is_empty() && used + cost > COMPACT_INPUT_BUDGET {
+                    break;
+                }
+                match (self.secrets.redact(&q), self.secrets.redact(&a)) {
+                    (Ok(qr), Ok(ar)) => {
+                        pairs.push((qr, ar));
+                        included.push(i);
+                        used += cost;
+                    }
+                    _ => {
+                        self.log("compaction: entrada com segredo — compaction \
 pulada (estado anterior mantem)");
-                    return if st.summary.is_empty() {
-                        None
-                    } else {
-                        Some(st.summary.clone())
-                    };
+                        return if st.summary.is_empty() {
+                            None
+                        } else {
+                            Some(st.summary.clone())
+                        };
+                    }
                 }
             }
+            Some((
+                if st.summary.is_empty() {
+                    None
+                } else {
+                    Some(st.summary.clone())
+                },
+                pairs,
+                included,
+            ))
+        };
+        let Some((anterior, pairs, included)) = work else {
+            return None;
+        };
+        // build 5.8: a actualizacao corre em fundo — o ask segue
+        // AGORA com o resumo actual (o que foi atrasado 1 batch: a
+        // janela recente e verbatim; recuperavel por
+        // memoria_procurar). O catch_unwind isola qualquer panico
+        // da thread de fundo: o estado anterior mantem, o daemon e
+        // o console do user nao veem nada
+        let atual = anterior.clone();
+        let d = Arc::clone(self);
+        let entries = exchanges;
+        if std::thread::Builder::new()
+            .name("nous-compact".into())
+            .spawn(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    d.compact_update(anterior, &pairs, &included, &entries)
+                }));
+                if r.is_err() {
+                    d.log("compaction: panico na thread de fundo — estado \
+anterior mantem");
+                }
+            })
+            .is_err()
+        {
+            self.log("compaction: nao consegui dar thread ao batch — \
+pulada (estado anterior mantem)");
         }
-        let (system, user) = compact_prompt(
-            if st.summary.is_empty() {
-                None
-            } else {
-                Some(st.summary.as_str())
-            },
-            &pairs,
-        );
+        atual
+    }
+
+    /// build 5.8: a actualizacao da compaction em thread de fundo
+    /// (a chamada ao 8B corre FORA da lock — nenhum ask bloqueia).
+    /// Re-verifica o estado antes de actualizar (outro batch pode
+    /// ter corrido primeiro e ja cobre as trocas): so o que continua
+    /// novo entra. FAIL-SOFT, como a parte sincrona: qualquer
+    /// falha (LLM, redact, disco) mantem o estado anterior.
+    fn compact_update(
+        &self,
+        anterior: Option<String>,
+        pairs: &[(String, String)],
+        included: &[usize],
+        entries: &[crate::raw::RawEntry],
+    ) {
+        // (i, par) so para o que continua novo. AVISO DE INVARIANTE:
+        // `included` e `pairs` andam na MESMA ordem posicional
+        // (included[k] e a troca resumida em pairs[k]); os valores de
+        // included sao indices em `entries`, NAO em `pairs`
+        // (MEDIDO: o acesso pairs[i] panicoava com i=36 e len 2)
+        let (still, pairs_still): (Vec<usize>, Vec<(String, String)>) = {
+            let st = self.compact.lock().unwrap();
+            included
+                .iter()
+                .enumerate()
+                .filter(|(_, &i)| !st.covered.contains(&compact_key(&entries[i])))
+                .map(|(k, &i)| (i, (pairs[k].0.clone(), pairs[k].1.clone())))
+                .unzip()
+        };
+        if still.is_empty() {
+            return; // outro batch ja cobre estas trocas
+        }
+        let (system, user) = compact_prompt(anterior.as_deref(), &pairs_still);
         let rid = format!("compact{}", now_ts());
         let out = match self.llm.chat("compact", &rid, &system, &user, true) {
             Ok(o) => o.text,
@@ -1982,11 +2238,7 @@ pulada (estado anterior mantem)");
                 self.log(&format!(
                     "compaction: o LLM falhou ({e}) — estado anterior mantem"
                 ));
-                return if st.summary.is_empty() {
-                    None
-                } else {
-                    Some(st.summary.clone())
-                };
+                return;
             }
         };
         // gate nivel 1 na SAIDA: o resumo vai para o system de todos
@@ -1998,26 +2250,22 @@ pulada (estado anterior mantem)");
             _ => {
                 self.log("compaction: saida vazia ou com segredo — estado \
 anterior mantem");
-                return if st.summary.is_empty() {
-                    None
-                } else {
-                    Some(st.summary.clone())
-                };
+                return;
             }
         };
-        for &i in &included {
-            st.covered.push(compact_key(exchanges[i]));
+        let mut st = self.compact.lock().unwrap();
+        for &i in &still {
+            st.covered.push(compact_key(&entries[i]));
         }
         st.summary = summary.clone();
         compact_save(&self.compact_path, &st, &|m| self.log(m));
         self.log(&format!(
-            "compaction: resumo rolante actualizado ({} trocas novas, {} \
-cobertas, {} chars)",
-            new_old.len(),
+            "compaction: resumo rolante actualizado em fundo ({} \
+trocas novas, {} cobertas, {} chars)",
+            still.len(),
             st.covered.len(),
             summary.chars().count()
         ));
-        Some(summary)
     }
 
     /// build 5.4: ask com imagem (design do user, aprovado). O
@@ -2031,21 +2279,25 @@ cobertas, {} chars)",
     ///   3. os MEDIDOS pela descoberta empirica (model_vision.json)
     /// Todos rejeitarem = sonda bounded do catalogo (a descoberta),
     /// persistida, com claim no grafo (telemetria como sempre)
+    // build 5.8: o 6o campo e o modelo que respondeu (o badge do
+    // TUI: "visao: <modelo>"); nas falhas, "desconhecido"
     fn ask_visao(
         &self,
         q: &str,
         imgs: &[String],
         rid: &str,
-    ) -> (String, bool, Vec<String>, String, Option<String>) {
-        let fail = |msg: String| -> (String, bool, Vec<String>, String, Option<String>) {
-            (
-                msg.clone(),
-                false,
-                vec![],
-                "error".to_string(),
-                Some(msg),
-            )
-        };
+    ) -> (String, bool, Vec<String>, String, Option<String>, String) {
+        let fail =
+            |msg: String| -> (String, bool, Vec<String>, String, Option<String>, String) {
+                (
+                    msg.clone(),
+                    false,
+                    vec![],
+                    "error".to_string(),
+                    Some(msg),
+                    "desconhecido".to_string(),
+                )
+            };
         let up = match &self.upstream {
             Some(u) => u.clone(),
             None => {
@@ -2108,7 +2360,14 @@ valores {} na pergunta",
                     t0.elapsed().as_millis(),
                     txt.lines().next().unwrap_or("").chars().take(120).collect::<String>()
                 ));
-                return (txt, true, vec![], "visao".to_string(), None);
+                return (
+                    txt,
+                    true,
+                    vec![],
+                    "visao".to_string(),
+                    None,
+                    m.to_string(),
+                );
             }
         }
         // todos os conhecidos rejeitaram: a descoberta empirica
@@ -2141,7 +2400,14 @@ sonda bounded do catalogo (max {})",
                             t0.elapsed().as_millis(),
                             txt.lines().next().unwrap_or("").chars().take(120).collect::<String>()
                         ));
-                        return (txt, true, vec![], "visao".to_string(), None);
+                        return (
+                            txt,
+                            true,
+                            vec![],
+                            "visao".to_string(),
+                            None,
+                            m.to_string(),
+                        );
                     }
                 }
             }
@@ -2971,7 +3237,7 @@ Resposta do autor:\n{ans}",
         let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("nous");
         if model == "nous" {
             if self.upstream.is_some() {
-                return self.agent_proxy(hdr_context, body);
+                return self.agent_proxy(hdr_context, body, false);
             }
             self.log("proxy (fase 8): upstream nao configurado — a usar o oraculo local");
         }
@@ -3131,10 +3397,20 @@ Resposta do autor:\n{ans}",
     /// encaminha para o upstream configurado e devolve a resposta
     /// TAL QUAL (conteudo e/ou tool_calls). Falha do upstream:
     /// kernel local 8B com aviso visivel (o acordado com o user).
+    /// build 5.8: o CHAT e mais um consumidor da mesma rota (um
+    /// proxy, N consumidores): from_chat=true evita a captura RAW
+    /// dupla (o handle_ask guarda o intercambio com o ctx e o
+    /// status do chat) e o payload leva a versao COM O TOKEN
+    /// (nous_content_raw) para o RAW do chat.
     /// ponytail: bufferizado (sem stream chunk-a-chunk) — o
     /// stripping de segredo precisa do texto completo de qualquer
     /// forma; rever se a espera se tornar insuportavel.
-    fn agent_proxy(&self, hdr_context: Option<&str>, body: &J) -> (String, bool, &str) {
+    fn agent_proxy(
+        &self,
+        hdr_context: Option<&str>,
+        body: &J,
+        from_chat: bool,
+    ) -> (String, bool, &str) {
         let up = self
             .upstream
             .clone()
@@ -3196,7 +3472,7 @@ Resposta do autor:\n{ans}",
         let has_image = crate::modelrouter::has_image_content(&b2);
         let complex = last_user.as_deref().is_some_and(is_complex_question);
         let auto = up.config.auto_model;
-        let (model, fb) = self
+        let (mut model, fb) = self
             .models
             .as_ref()
             .map(|r| r.select(auto, has_image, complex))
@@ -3207,6 +3483,28 @@ Resposta do autor:\n{ans}",
 complexo={complex} fallback={})",
                 fb.as_deref().unwrap_or("nenhum")
             ));
+        }
+        // build 5.8: a pergunta referencia uma URL e so o loop de
+        // ferramentas a trata (web_fetch) — o modelo so a tem se
+        // tem a capacidade "tools". Frase curta com URL NAO e
+        // "complexa" e o auto escolhia o rapido (sem tools): o swap
+        // e deterministico (o sinal e inequivoco, zero LLM).
+        // Fail-soft: nenhum modelo sadio com tools = a rota segue
+        // (o modelo responde sem a ferramenta)
+        if from_chat
+            && last_user
+                .as_deref()
+                .is_some_and(|q| q.contains("http"))
+        {
+            if let Some(r) = self.models.as_ref() {
+                if let Some(m) = r.first_tools_healthy().filter(|m| m != &model) {
+                    self.log(&format!(
+                        "{rid}: proxy: auto: URL na pergunta — {model} \
+nao tem tools; a rota passa a {m}"
+                    ));
+                    model = m;
+                }
+            }
         }
         b2["model"] = json!(&model);
         // bufferizado: o upstream responde sem stream. O
@@ -3241,7 +3539,24 @@ complexo={complex} fallback={})",
                 }
             }
         }
-        let (resp, degraded, upstream_err, used_model) = match up.call(&b2) {
+        // build 5.8: as ferramentas do kernel (e MCP) sao expostas
+        // ao upstream no CHAT — o loop de agente corre no daemon
+        // (exec_tool). Os agentes externos executam as SUAS tools:
+        // so o from_chat recebe as ferramentas do daemon. So para
+        // modelos com a capacidade "tools" (config; vazio = o
+        // preferred — o criterio do visao): MEDIDO no deploy, o
+        // Mistral-Small-24B (vLLM) devolve 400 a "auto" tool choice
+        // e o fallback abria a cada saudacao
+        if from_chat {
+            let supported = match &self.models {
+                Some(r) => r.tools_capable(&model),
+                None => model == up.model,
+            };
+            if supported {
+                b2["tools"] = json!(self.tool_defs());
+            }
+        }
+        let (mut resp, degraded, upstream_err, used_model) = match up.call(&b2) {
             Ok(r) => {
                 if let Some(m) = &self.models {
                     m.on_success(&model, t0.elapsed().as_millis() as u64);
@@ -3260,6 +3575,15 @@ complexo={complex} fallback={})",
                         if fb != model {
                             let mut b3 = b2.clone();
                             b3["model"] = json!(fb);
+                            // o fallback pode ser um modelo sem a
+                            // capacidade "tools" (ex.: o rapido) —
+                            // so o suporte manda (senao o 400
+                            // repete no fallback, MEDIDO)
+                            if !m.tools_capable(fb) {
+                                if let Some(o) = b3.as_object_mut() {
+                                    o.remove("tools");
+                                }
+                            }
                             up.call(&b3)
                                 .ok()
                                 .map(|r| {
@@ -3345,6 +3669,13 @@ complexo={complex} fallback={})",
                 }
             }
         };
+        // build 5.8: se o upstream pediu ferramentas, o DAEMON as
+        // executa e o loop fecha na resposta final (o TUI nao
+        // executa tools; o agente externo executa as suas — o proxy
+        // devolve os tool_calls tal qual, protocolo OpenAI)
+        if from_chat {
+            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid);
+        }
         // usage real do upstream (o 8B do fallback tambem o
         // devolve); sem ele, zeros
         let usage = resp
@@ -3422,7 +3753,11 @@ modelo {} (fallback automatico).\n\n",
         // arquivo e o rastro completo para "de onde continuar".
         // "upstream" = resposta de OUTRO modelo (fonte externa: o
         // sono extrai tambem dela); "degraded" = resposta do proprio
-        // bebe (circular: o sono extrai so a pergunta)
+        // bebe (circular: o sono extrai so a pergunta).
+        // build 5.8: from_chat NAO captura aqui — o handle_ask
+        // guarda o mesmo intercambio com o ctx e o status do chat
+        // (duas capturas = a conversa duplicada no RAW)
+        if !from_chat {
         if let Some(q) = &last_user {
             if q.chars().count() >= 120 {
                 let status = if degraded { "degraded" } else { "upstream" };
@@ -3433,6 +3768,7 @@ modelo {} (fallback automatico).\n\n",
                     self.log(&format!("{rid}: proxy: captura no RAW falhou: {e}"));
                 }
             }
+        }
         }
         self.log(&format!(
             "{rid}: proxy {}ms ctx='{}' sections={}chars degraded={} finish={}",
@@ -3453,6 +3789,12 @@ modelo {} (fallback automatico).\n\n",
             // pelo primario)
             "nous_model": used_model,
             "nous_degraded": degraded,
+            // build 5.8: a versao COM O TOKEN (antes da resolucao
+            // local de segredos e do aviso degradado) — o chat
+            // guarda ESTE texto no RAW (o valor nunca toca o
+            // ficheiro simples). Campo extra no payload: os clientes
+            // OpenAI ignoram campos que nao conhecem
+            "nous_content_raw": content_raw.clone().unwrap_or_default(),
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": usage,
         });
@@ -3464,6 +3806,143 @@ modelo {} (fallback automatico).\n\n",
             )
         } else {
             (payload.to_string(), true, "application/json")
+        }
+    }
+
+    /// build 5.8: o loop de agente do chat (o conceito do opencode,
+    /// executado no daemon): o upstream pede uma ferramenta
+    /// (web_fetch, memoria_procurar, MCP); o daemon executa-a
+    /// (exec_tool — o MESMO mecanismo do loop local do 5.7), devolve
+    /// o resultado e o loop fecha na resposta final. As mesmas
+    /// guardas do loop local (bounded, deterministico): max 3
+    /// rodadas, dedupe da chamada identica, repeticao ou teto ->
+    /// resposta final forcada (chamada sem tools). So from_chat: o
+    /// cliente do chat e o TUI, que nao executa tools
+    fn chat_tool_loop(&self, up: &Upstream, b2: &mut J, resp: &mut J, rid: &str) {
+        let mut seen: Vec<String> = Vec::new();
+        let mut round = 0;
+        loop {
+            round += 1;
+            let calls: Vec<J> = resp
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(|t| t.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if calls.is_empty() {
+                break; // resposta final
+            }
+            // parse (id, nome, args) + dedupe da chamada identica
+            let mut parsed: Vec<(String, String, J)> = Vec::new();
+            let mut repetir = false;
+            for c in &calls {
+                let id = c
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let f = c.get("function").cloned().unwrap_or_else(|| json!({}));
+                let name = f
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args_raw = f
+                    .get("arguments")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("{}");
+                let args: J = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+                let key = format!(
+                    "{name}|{}",
+                    serde_json::to_string(&args).unwrap_or_default()
+                );
+                if seen.iter().any(|s| s == &key) {
+                    repetir = true;
+                    break;
+                }
+                seen.push(key);
+                parsed.push((id, name, args));
+            }
+            if repetir || round >= 3 {
+                // o mesmo mecanismo do 5.7 (MEDIDO: o 8B repetia a
+                // mesma chamada ate ao teto): forcar a resposta
+                // final com o material ja obtido
+                self.log(&format!(
+                    "{rid}: chat tools: repeticao/teto (rodada {round}) — \
+resposta final forcada"
+                ));
+                if let Some(o) = b2.as_object_mut() {
+                    o.remove("tools");
+                }
+                match up.call(b2) {
+                    Ok(r) => *resp = r,
+                    Err(e) => {
+                        self.log(&format!("{rid}: chat tools: a chamada final falhou ({e})"))
+                    }
+                }
+                break;
+            }
+            // executar cada ferramenta no daemon
+            let mut results: Vec<(String, String)> = Vec::new();
+            for (id, name, args) in &parsed {
+                let t0 = Instant::now();
+                let res = exec_tool(
+                    Some(&self.mcp),
+                    &self.graph,
+                    &self.entities,
+                    self.embed.as_deref(),
+                    &self.embed_cache,
+                    name,
+                    args,
+                );
+                let txt = match res {
+                    ToolResult::Material(t) => t,
+                    ToolResult::Vazio(t) => t,
+                    ToolResult::Erro(t) => t,
+                };
+                let txt = truncate_chars(&txt, tools::TOOL_RESULT_CAP);
+                self.log(&format!(
+                    "{rid}: tool {name}: {}ms, {} chars",
+                    t0.elapsed().as_millis(),
+                    txt.chars().count()
+                ));
+                results.push((id.clone(), txt));
+            }
+            // anexar as mensagens (protocolo OpenAI): o assistant
+            // com os tool_calls + um resultado por chamada
+            let content = resp
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .map(str::to_string);
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "tool_calls": calls,
+            });
+            if let Some(c) = &content {
+                assistant_msg["content"] = json!(c);
+            }
+            if let Some(arr) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                arr.push(assistant_msg);
+                for (id, txt) in &results {
+                    arr.push(json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": txt
+                    }));
+                }
+            }
+            match up.call(b2) {
+                Ok(r) => *resp = r,
+                Err(e) => {
+                    self.log(&format!("{rid}: chat tools: re-chamada falhou ({e}) — loop fechado"));
+                    break;
+                }
+            }
         }
     }
 
@@ -3910,8 +4389,14 @@ fn identity_user_name(graph: &Graph) -> Option<String> {
 fn agora_tail_block(graph: &Graph, ctx_label: &str, user_text: &str) -> String {
     let mut out = String::new();
     if let Some(n) = identity_user_name(graph) {
-        out.push_str(&format!("\nO user e o {n} (trata o user por \
-este nome).\n"));
+        // build 5.8 (MEDIDO no TUI): a formulacao anterior
+        // ("o user e o {n}") fazia o modelo tratar o user por
+        // "O {n}" (o artigo da frase vazava para a resposta) —
+        // sem artigo e com a forma do nome explicita
+        out.push_str(&format!(
+            "\nO user chama-se {n}. Trata o user por {n} (o nome \
+tal como esta: sem artigo, sem o username da maquina).\n"
+        ));
     }
     if ctx_label != "desconhecido" {
         out.push_str(&format!("\nContexto atual do user: {ctx_label}\n"));
@@ -3921,8 +4406,8 @@ este nome).\n"));
         if let Some(n) = identity_user_name(graph) {
             out.push_str(&format!(
                 "\nA pergunta toca o nome do user (facto do \
-\"agora\", nao e memoria): o user e o {n} — trata o user por \
-{n}, nunca pelo username da maquina.\n"
+\"agora\", nao e memoria): o user chama-se {n} — trata o user \
+por {n} (sem artigo, sem o username da maquina).\n"
             ));
         }
     }
@@ -4139,7 +4624,7 @@ struct CompactState {
     covered: Vec<CompactCovered>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct CompactCovered {
     ts: i64,
     h: String,
@@ -6766,6 +7251,7 @@ fn is_complex_question(q: &str) -> bool {
     COMPLEX_KEYWORDS.iter().any(|k| lower.contains(k))
 }
 
+
 /// os passos do transcript do agente (partilhado por
 /// /v1/agent/step e /v1/agent/review)
 fn parse_agent_steps(v: &J) -> Vec<AgentStep> {
@@ -7447,9 +7933,9 @@ mod tests {
             &id,
             &crate::graph::ClaimDraft {
                 text: format!(
-                    "Identidade do user: o user e o Anacleto \
+                    "Identidade do user: o user chama-se Anacleto \
 (username na maquina: {username}). O agente trata o user por \
-'Anacleto'."
+'Anacleto' (sem artigo)."
                 ),
                 status: "verified".into(),
                 score: 1.0,
@@ -7507,7 +7993,11 @@ mod tests {
         let g = crate::graph::Graph::open(":memory:").unwrap();
         make_identity_record(&g, &machine_username());
         let b = agora_tail_block(&g, "CLI interativa. Projeto: nous", "qual e a arquitetura?");
-        assert!(b.contains("O user e o Anacleto"), "falta a identidade: {b}");
+        assert!(b.contains("O user chama-se Anacleto"), "falta a identidade: {b}");
+        // o user mediu no TUI: o artigo da frase anterior
+        // ("o user e o Anacleto") fazia o modelo tratar o user
+        // por "O Anacleto" — a forma com artigo nao pode aparecer
+        assert!(!b.contains("O Anacleto"), "artigo no nome: {b}");
         assert!(
             b.contains("Contexto atual do user: CLI interativa. Projeto: nous"),
             "falta o contexto: {b}"
@@ -7535,22 +8025,26 @@ mod tests {
         let g = crate::graph::Graph::open(":memory:").unwrap();
         make_identity_record(&g, &machine_username());
         let ctx = "CLI interativa (REPL). CWD: x. Projeto atual: nous";
+        // a ponte e o facto repetido na linguagem da pergunta — a
+        // frase propria (a linha base de identidade aparece sempre)
+        let ponte = "A pergunta toca o nome do user";
         let b = agora_tail_block(&g, ctx, "Como me chamo e em que projeto estamos?");
         assert!(
-            b.contains("o user e o Anacleto — trata o user por Anacleto, nunca pelo username"),
+            b.contains("o user chama-se Anacleto — trata o user por Anacleto (sem artigo"),
             "falta a ponte: {b}"
         );
+        assert!(b.contains(ponte), "falta a ponte: {b}");
         let b2 = agora_tail_block(&g, ctx, "qual e o meu nome?");
-        assert!(b2.contains("nunca pelo username"), "falta a ponte: {b2}");
+        assert!(b2.contains(ponte), "falta a ponte: {b2}");
         // pergunta que nao toca o nome: sem ponte (prompt identico ao
         // anterior — o que protege o golden set)
         let b3 = agora_tail_block(&g, ctx, "qual e o padrao de qualidade de codigo?");
-        assert!(!b3.contains("nunca pelo username"), "ponte indevida: {b3}");
+        assert!(!b3.contains(ponte), "ponte indevida: {b3}");
         // sem registo de identidade: pergunta que toca o nome nao
         // gera ponte (fail-soft)
         let g2 = crate::graph::Graph::open(":memory:").unwrap();
         let b4 = agora_tail_block(&g2, ctx, "Como me chamo?");
-        assert!(!b4.contains("nunca pelo username"), "ponte sem registo: {b4}");
+        assert!(!b4.contains(ponte), "ponte sem registo: {b4}");
     }
 
     #[test]
@@ -8178,6 +8672,7 @@ considera que e mais confiavel.";
         let caps = crate::config::Capabilities {
             visao: vec![],
             rapido: vec!["rapido-a".into()],
+            tools: vec![],
         };
         let r = crate::modelrouter::ModelRouter::new(
             "http://127.0.0.1:1/v1",

@@ -31,8 +31,33 @@ pub struct Config {
     /// MCP (o daemon segue so com as ferramentas builtin)
     #[serde(default)]
     pub mcp: crate::mcp::McpConfig,
+    /// build 5.8: orquestracao do chat (ruteio local/upstream).
+    /// Ausente = defeitos (routing ON)
+    #[serde(default)]
+    pub chat: ChatConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+}
+
+/// build 5.8: a orquestracao do chat (o kernel local decide a rota).
+/// O trabalho complexo vai pela MESMA rota de proxy dos agentes
+/// (um proxy, N consumidores); o resto fica no oraculo local
+/// (disciplina epistemica em codigo). routing OFF = tudo local
+/// (comportamento do 5.7, byte a byte)
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatConfig {
+    #[serde(default = "default_chat_routing")]
+    pub routing: bool,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self { routing: true }
+    }
+}
+
+fn default_chat_routing() -> bool {
+    true
 }
 
 /// fase 8: o modelo upstream do proxy (compativel OpenAI). A chave
@@ -91,6 +116,14 @@ pub struct Capabilities {
     /// perguntinhas)
     #[serde(default)]
     pub rapido: Vec<String>,
+    /// build 5.8: modelos com suporte a tool calling (o loop de
+    /// ferramentas do chat so lhes e exposto). Vazio = o preferred
+    /// decide (o mesmo criterio do visao: sem declaracao, o modelo
+    /// diario). MEDIDO: o Mistral-Small-24B (vLLM) devolve 400 a
+    /// "auto" tool choice (sem --enable-auto-tool-choice) — enviar
+    /// tools a quem nao suporta gasta a chamada e abre o fallback
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 fn default_upstream_timeout() -> u64 {

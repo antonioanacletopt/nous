@@ -1148,6 +1148,12 @@ fn repl_ask(
                     face.linha(face::Tomo::Aviso, &format!("[status: {st}]"));
                 }
             }
+            // build 5.8: qual cerebro respondeu (o daemon decide:
+            // local / upstream:modelo / visao:modelo) — a
+            // transparencia do proxy dos agentes, agora no chat
+            if let Some(cb) = v["cerebro"].as_str() {
+                face.linha(face::Tomo::Meta, &format!("[cerebro: {cb}]"));
+            }
             face.linha(face::Tomo::Corpo, ans);
         }
         None => face.linha(

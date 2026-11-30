@@ -356,6 +356,36 @@ impl ModelRouter {
         out
     }
 
+    /// build 5.8: quem sabe tool calling — os declarados no config
+    /// primeiro (a escolha do user manda); vazio = so o preferred
+    /// (o mesmo criterio do visao: sem declaracao, o modelo diario
+    /// decide). MEDIDO no 5.8: o Mistral-Small-24B (vLLM) devolve
+    /// 400 a "auto" tool choice (sem --enable-auto-tool-choice) —
+    /// enviar tools a quem nao suporta gasta a chamada e abre o
+    /// fallback a cada saudacao
+    pub fn tools_capable(&self, model: &str) -> bool {
+        if self.caps.tools.is_empty() {
+            return model == &self.preferred;
+        }
+        self.caps.tools.iter().any(|t| t == model)
+    }
+
+    /// build 5.8: o primeiro modelo SAUDIO com a capacidade
+    /// "tools" (declarados primeiro, depois o preferred). None se
+    /// nenhum sadio a tem (fail-soft: a rota segue sem tools e o
+    /// modelo responde sem o loop de agem)
+    pub fn first_tools_healthy(&self) -> Option<String> {
+        let decl = self.caps.tools.iter().find(|m| self.healthy(m));
+        if let Some(m) = decl {
+            return Some(m.to_string());
+        }
+        if self.healthy(&self.preferred) {
+            Some(self.preferred.clone())
+        } else {
+            None
+        }
+    }
+
     /// a escolha do pedido: (modelo primario, fallback opcional).
     /// auto=false ou sem router = (preferred, None) — o comportamento
     /// atual, byte a byte.
@@ -553,6 +583,7 @@ mod tests {
         let caps = Capabilities {
             visao: vec!["visao-a".into()],
             rapido: vec!["rapido-a".into(), "rapido-b".into()],
+            tools: vec![],
         };
         let r = ModelRouter::new(
             "http://127.0.0.1:1/v1",
@@ -775,6 +806,71 @@ mod tests {
         let (r, _d) = router();
         // config declarado: manda (nem o preferred entra)
         assert_eq!(r.visao_candidados("preferred"), vec!["visao-a".to_string()]);
+    }
+
+    // ===== build 5.8: capacidade "tools" (loop de agem do chat) =====
+
+    #[test]
+    fn tools_capable_sem_config_so_o_preferred() {
+        // vazio = o criterio do visao: sem declaracao, o modelo
+        // diario decide (os rapidos nao recebem tools)
+        let (r, _d) = router_auto();
+        assert!(r.tools_capable("preferred"));
+        assert!(!r.tools_capable("rapido-a"));
+    }
+
+    #[test]
+    fn tools_capable_config_manda() {
+        // declarado: so os declarados (o preferred pode ficar de
+        // fora se o user assim o quiser)
+        let d = tempfile_dir();
+        let mut caps = Capabilities::default();
+        caps.tools = vec!["modelo-tools".to_string()];
+        let r = ModelRouter::new(
+            "http://127.0.0.1:1/v1",
+            "preferred",
+            "k",
+            &caps,
+            &d,
+            &GuardrailsConfig::default(),
+        );
+        assert!(r.tools_capable("modelo-tools"));
+        assert!(!r.tools_capable("preferred"));
+        assert!(!r.tools_capable("outro"));
+    }
+
+    #[test]
+    fn first_tools_healthy_sobrepoe_o_catalogo() {
+        // vazio (criterio do visao): so o preferred, se sadio
+        let (r, _d) = router_auto();
+        assert!(r.first_tools_healthy().is_none(), "sem catalogo, nenhum sadio");
+        fill(&r, &["preferred"]);
+        assert_eq!(r.first_tools_healthy().as_deref(), Some("preferred"));
+        // declarado: o primeiro sadio da lista (nem o preferred)
+        let d = tempfile_dir();
+        let mut caps = Capabilities::default();
+        caps.tools = vec!["t-a".to_string(), "t-b".to_string()];
+        let r2 = ModelRouter::new(
+            "http://127.0.0.1:1/v1",
+            "preferred",
+            "k",
+            &caps,
+            &d,
+            &GuardrailsConfig::default(),
+        );
+        fill(&r2, &["t-b", "preferred"]);
+        assert_eq!(r2.first_tools_healthy().as_deref(), Some("t-b"));
+        // nenhum sadio: None (fail-soft; a rota segue sem tools)
+        let d3 = tempfile_dir();
+        let r3 = ModelRouter::new(
+            "http://127.0.0.1:1/v1",
+            "preferred",
+            "k",
+            &caps,
+            &d3,
+            &GuardrailsConfig::default(),
+        );
+        assert!(r3.first_tools_healthy().is_none(), "sem catalogo, nenhum sadio");
     }
 
     #[test]
