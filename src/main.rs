@@ -7,6 +7,7 @@
 ///   stats   -> as medicoes do prototipo
 mod actionpol;
 mod anscache;
+mod clip;
 mod config;
 mod converse;
 mod coremem;

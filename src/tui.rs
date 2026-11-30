@@ -126,6 +126,16 @@ struct Tui {
     // placeholder na caixa — o caminho NUNCA aparece na entrada; vai
     // com a mensagem no Enter, como linha propria; Esc remove)
     img_anexada: Option<String>,
+    // build 5.9: a selecao ativa na area de mensagens —
+    // (row_a, col_a, row_b, col_b) em coordenadas ABSOLUTAS das
+    // linhas desenhadas (o indice no disp, estavel com o scroll —
+    // a selecao acompanha o texto quando o user scrolla). None =
+    // sem selecao
+    sel: Option<[usize; 4]>,
+    // build 5.9: o inicio da janela de mensagens do ultimo frame
+    // (o mapa absoluto -> ecrã no rato: row_ecran + ini = row
+    // absoluta)
+    ini: usize,
     fim: bool,
 }
 
@@ -147,6 +157,8 @@ impl Tui {
             vis: 20,
             msg_estado: None,
             img_anexada: None,
+            sel: None,
+            ini: 0,
             fim: false,
         }
     }
@@ -276,6 +288,29 @@ reparado; estado: {input:?}",
         self.cur_line = linha;
         self.cur_col = texto[..alvo].len();
         self.hist = None;
+    }
+
+    /// build 5.9: fim do arrastar — extrair o texto selecionado
+    /// (as LINHAS DESenhadas, o mesmo pipeline do desenho: o user
+    /// copia o que VIU, quebras de linha incluídas) e copiar para
+    /// o clipboard (a FFI nativa do clip.rs). A selecao fica
+    /// destacada (o user ve o que copiou); o rodape confirma.
+    /// Fail-soft: em erro, a mensagem de estado diz
+    fn copiar_selecao(&mut self, s: [usize; 4], w: usize) {
+        let linhas = linhas_disp(&self.msgs, w);
+        let txt = texto_sel(&linhas, s[0], s[1], s[2], s[3]);
+        self.sel = Some(s); // manter o destaque
+        if txt.trim().is_empty() {
+            self.sel = None;
+            return;
+        }
+        match crate::clip::set_texto(&txt) {
+            Ok(()) => self.msg_estado = Some((
+                format!("copiado ({} chars)", txt.chars().count()),
+                Instant::now(),
+            )),
+            Err(e) => self.msg_estado = Some((format!("copiar falhou: {e}"), Instant::now())),
+        }
     }
 
     /// build 5.5/5.6.1: ler o clipboard por ficheiro PowerShell.
@@ -880,23 +915,123 @@ fn chars_de(l: &Line<'static>) -> Vec<(char, Style)> {
         .collect()
 }
 
-/// junta chars consecutivos do mesmo estilo num unico span
-/// (desenhar char-a-char seria centenas de spans por linha)
-fn spans_de(chars: &[(char, Style)]) -> Vec<Span<'static>> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    for (c, st) in chars {
-        if let Some(s) = spans.last_mut() {
-            if s.style == *st {
-                if let std::borrow::Cow::Owned(mut t) = s.content.clone() {
-                    t.push(*c);
-                    s.content = std::borrow::Cow::Owned(t);
-                    continue;
-                }
+/// build 5.9: o ponto (row, col) esta dentro da area (funcao
+/// pura, testavel)
+fn ponto_na_area(row: u16, col: u16, x: u16, y: u16, w: u16, h: u16) -> bool {
+    row >= y && row < y + h && col >= x && col < x + w
+}
+
+/// build 5.9: as linhas desenhadas das mensagens SO EM CHARS
+/// (sem estilo) — o MESMO pipeline do desenho (linhas_mensagens +
+/// envolver na largura da area). A selecao copia o texto que o
+/// user VIU: as quebras de linha sao as do ecrã
+fn linhas_disp(msgs: &[Msg], w: usize) -> Vec<Vec<char>> {
+    let logicas = linhas_mensagens(msgs);
+    let mut disp: Vec<Vec<char>> = Vec::new();
+    for l in &logicas {
+        let ch = chars_de(l);
+        if ch.is_empty() {
+            disp.push(Vec::new());
+            continue;
+        }
+        for (linha, _, _) in envolver(&ch, w) {
+            disp.push(linha.iter().map(|(c, _)| *c).collect());
+        }
+    }
+    disp
+}
+
+/// build 5.9: a selecao em (row, col) das linhas desenhadas ->
+/// texto (funcao pura, testavel). INCLUSIVE nas duas pontas (a
+/// celula onde o user larga pertence a selecao, como nas selecoes
+/// de terminal). Normaliza as pontas (o arrastar pode ser em
+/// qualquer direcao), clamp aos comprimentos das linhas e inclui
+/// os '\n' entre as linhas
+fn texto_sel(linhas: &[Vec<char>], ra: usize, ca: usize, rb: usize, cb: usize) -> String {
+    if linhas.is_empty() {
+        return String::new();
+    }
+    let (lo, hi) = if (ra, ca) <= (rb, cb) {
+        ((ra, ca), (rb, cb))
+    } else {
+        ((rb, cb), (ra, ca))
+    };
+    let ultimo = linhas.len() - 1;
+    let hi_row = hi.0.min(ultimo);
+    let mut out = String::new();
+    for i in lo.0..=hi_row {
+        let linha = &linhas[i];
+        let start = if i == lo.0 { lo.1 } else { 0 };
+        let end = if i == hi_row {
+            if hi.0 > ultimo {
+                linha.len() // a ponta passa do fim: a linha toda
+            } else {
+                hi.1.saturating_add(1) // inclusive na ponta final
+            }
+        } else {
+            linha.len()
+        };
+        let start = start.min(linha.len());
+        let end = end.min(linha.len());
+        if end > start {
+            out.push_str(&linha[start..end].iter().collect::<String>());
+        }
+        if i < hi_row {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// build 5.9: a linha desenhada com a selecao destacada (REVERSE
+/// no intervalo desta linha) — a MESMA semantica de texto_sel
+/// (inclusive nas pontas: o user ve exatamente o que copia). A
+/// juntura de spans quebra quando o estilo muda OU quando se
+/// entra/sai da selecao
+fn linha_sel(chars: &[(char, Style)], sel: Option<[usize; 4]>, abs: usize) -> Line<'static> {
+    let mut range: Option<(usize, usize)> = None;
+    if let Some([ra, ca, rb, cb]) = sel {
+        let (lo, hi) = if (ra, ca) <= (rb, cb) {
+            ((ra, ca), (rb, cb))
+        } else {
+            ((rb, cb), (ra, ca))
+        };
+        if abs >= lo.0 && abs <= hi.0 {
+            let c0 = if abs == lo.0 { lo.1 } else { 0 };
+            // fim aberto no +1: a selcao e inclusive na ponta
+            let c1 = if abs == hi.0 {
+                hi.1.saturating_add(1)
+            } else {
+                usize::MAX
+            };
+            if c1 > c0 {
+                range = Some((c0, c1));
             }
         }
-        spans.push(Span::styled(c.to_string(), *st));
     }
-    spans
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let dentro = range.is_some_and(|(a, b)| i >= a && i < b);
+        let mut j = i + 1;
+        while j < chars.len() {
+            let dj = range.is_some_and(|(a, b)| j >= a && j < b);
+            if dj != dentro || chars[j].1 != chars[i].1 {
+                break;
+            }
+            j += 1;
+        }
+        let txt: String = chars[i..j].iter().map(|(c, _)| c).collect();
+        let st = chars[i].1;
+        let st = if dentro {
+            st.add_modifier(Modifier::REVERSED)
+        } else {
+            st
+        };
+        spans.push(Span::styled(txt, st));
+        i = j;
+    }
+    Line::from(spans)
 }
 
 /// build 5.3.2: as linhas logicas das mensagens (funcao pura,
@@ -1026,9 +1161,13 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     let tras = tui.tras.min(total.saturating_sub(vis));
     let inicio = total.saturating_sub(vis).saturating_sub(tras);
     let fim = (inicio + vis).min(total);
+    // build 5.9: a janela em coordenadas absolutas (o mapeo do
+    // rato na selecao) + o destaque da selecao ativa
+    tui.ini = inicio;
     let janela: Vec<Line<'static>> = disp[inicio..fim]
         .iter()
-        .map(|chars| Line::from(spans_de(chars)))
+        .enumerate()
+        .map(|(i, chars)| linha_sel(chars, tui.sel, inicio + i))
         .collect();
     // a barra de scroll (nao ha overflow = nao ha barra)
     let barra = scrollbar(total, vis, inicio);
@@ -1100,12 +1239,16 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         .collect();
     // o rodape: a decisao pendente, o indicador, ou a dica
     // (com a entrada multi-linha as teclas mudam — a dica diz)
-    let dica = if tui.foco {
+    // build 5.9: a selecao ativa tem a sua dica (o que o arrastar
+    // fez e como o user o confirma/limpa)
+    let dica = if tui.sel.is_some() {
+        "seleção: largar o botao copia; click noutra zona limpa"
+    } else if tui.foco {
         "tab: voltar ao prompt; pgup/pgdn: pagina; setas: linha; home/end: pontas"
     } else if tui.input.len() > 1 {
         "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia"
     } else {
-        "tab: ler a resposta; roda do rato: scroll; ajuda p/ comandos"
+        "tab: ler a resposta; roda: scroll; arrastar no texto: copiar; ajuda"
     };
     let rodape = if let Some((rotulo, _)) = &tui.pergunta {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
@@ -1257,11 +1400,16 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                 Ok(CEvent::Mouse(m)) => match m.kind {
                     MouseEventKind::ScrollUp => tui.tras = tui.tras.saturating_add(3),
                     MouseEventKind::ScrollDown => tui.tras = tui.tras.saturating_sub(3),
-                    // build 5.5: o clique esquerdo NA caixa de
-                    // entrada posiciona o cursor (feedback medido:
-                    // so as setas era lento). Fora da caixa nao
-                    // faz nada (a roda continua global)
-                    MouseEventKind::Down(MouseButton::Left) => {
+                    // build 5.5/5.9: o botao esquerdo — NA caixa de
+                    // entrada posiciona o cursor (o "> " de 2 chars
+                    // antecede o texto); NA area de mensagens
+                    // COMEÇA/ATUALIZA a selecao (o arrastar copia —
+                    // a alternate screen + a captura tiraram a
+                    // selecao nativa do terminal); NOUTRA ZONA
+                    // limpa a selecao. A roda continua global
+                    MouseEventKind::Down(MouseButton::Left)
+                    | MouseEventKind::Drag(MouseButton::Left)
+                    | MouseEventKind::Up(MouseButton::Left) => {
                         if let Ok(area) = terminal.size() {
                             let (in_linhas, _, _, mapeo) =
                                 caixa_input(&tui, area.width as usize, MAX_IN);
@@ -1270,18 +1418,71 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                                 in_linhas.len(),
                             );
                             let caixa = partes[2];
-                            if m.row >= caixa.y
-                                && m.row < caixa.y + caixa.height
-                                && m.column >= caixa.x
-                                && m.column < caixa.x + caixa.width
-                            {
-                                // o prompt "> " (2 chars) antecede
-                                // o texto na linha desenhada
-                                tui.clique(
-                                    (m.row - caixa.y) as usize,
-                                    (m.column - caixa.x).saturating_sub(2) as usize,
-                                    &mapeo,
-                                );
+                            let msg_area = partes[1];
+                            let na_caixa = ponto_na_area(
+                                m.row,
+                                m.column,
+                                caixa.x,
+                                caixa.y,
+                                caixa.width,
+                                caixa.height,
+                            );
+                            let na_mensagens = ponto_na_area(
+                                m.row,
+                                m.column,
+                                msg_area.x,
+                                msg_area.y,
+                                msg_area.width,
+                                msg_area.height,
+                            );
+                            match m.kind {
+                                MouseEventKind::Down(MouseButton::Left) => {
+                                    if na_caixa {
+                                        tui.clique(
+                                            (m.row - caixa.y) as usize,
+                                            (m.column - caixa.x).saturating_sub(2) as usize,
+                                            &mapeo,
+                                        );
+                                        tui.sel = None;
+                                    } else if na_mensagens {
+                                        let r = tui.ini.saturating_add(
+                                            (m.row - msg_area.y) as usize,
+                                        );
+                                        let c = m.column.saturating_sub(msg_area.x) as usize;
+                                        tui.sel = Some([r, c, r, c]);
+                                    } else {
+                                        tui.sel = None;
+                                    }
+                                }
+                                MouseEventKind::Drag(MouseButton::Left) => {
+                                    // so arrasta se ha selecao em
+                                    // curso (o Down a comecou);
+                                    // fora da area, a ponta fica
+                                    // onde estava
+                                    if let (Some(s), true) = (tui.sel, na_mensagens) {
+                                        let r = tui.ini
+                                            .saturating_add((m.row - msg_area.y) as usize);
+                                        let c = m.column.saturating_sub(msg_area.x) as usize;
+                                        tui.sel = Some([s[0], s[1], r, c]);
+                                    }
+                                }
+                                MouseEventKind::Up(MouseButton::Left) => {
+                                    if let Some(s) = tui.sel.take() {
+                                        if s[0] == s[2] && s[1] == s[3] {
+                                            // clique curto: limpa
+                                        } else {
+                                            // a mesma largura do
+                                            // desenho (text =
+                                            // width-1, a barra de
+                                            // scroll ocupa a ultima
+                                            // coluna)
+                                            let w = (msg_area.width.saturating_sub(1)).max(1)
+                                                as usize;
+                                            tui.copiar_selecao(s, w);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1396,6 +1597,112 @@ mod tests {
     fn envolver_curto_e_vazio() {
         assert_eq!(txt(&envolver(&chs("oi"), 8)), vec!["oi"]);
         assert!(envolver(&[], 8).is_empty());
+    }
+
+    #[test]
+    fn ponto_na_area_testa_as_bordas() {
+        // area em (x=2, y=3), 10x5
+        assert!(ponto_na_area(3, 2, 2, 3, 10, 5));
+        assert!(ponto_na_area(7, 11, 2, 3, 10, 5));
+        assert!(!ponto_na_area(2, 2, 2, 3, 10, 5)); // por cima
+        assert!(!ponto_na_area(8, 2, 2, 3, 10, 5)); // por baixo
+        assert!(!ponto_na_area(3, 1, 2, 3, 10, 5)); // a esquerda
+        assert!(!ponto_na_area(3, 12, 2, 3, 10, 5)); // a direita
+    }
+
+    #[test]
+    fn texto_sel_copia_uma_linha_e_varias() {
+        let linha_de = |s: &str| s.chars().collect::<Vec<char>>();
+        let linhas = vec![
+            linha_de("ola mundo"),
+            linha_de(""),
+            linha_de("a memoria"),
+            linha_de("e o fio"),
+        ];
+        // meio de uma linha
+        assert_eq!(texto_sel(&linhas, 0, 4, 0, 9), "mundo");
+        // varias linhas: inclusive nas pontas (a coluna 3 e o
+        // espaco de "ola mundo"; a coluna 7 passa do fim da ultima
+        // linha = a linha toda) e o '\n' entre as linhas
+        assert_eq!(
+            texto_sel(&linhas, 0, 3, 3, 7),
+            " mundo\n\na memoria\ne o fio"
+        );
+        // as pontas invertidas (o arrastar para tras) dao o mesmo
+        assert_eq!(
+            texto_sel(&linhas, 0, 3, 3, 7),
+            texto_sel(&linhas, 3, 7, 0, 3)
+        );
+    }
+
+    #[test]
+    fn texto_sel_clampa_o_que_passa_do_fim() {
+        let linhas = vec!["curta".chars().collect::<Vec<char>>()];
+        // colunas alem do fim da linha nao contam
+        assert_eq!(texto_sel(&linhas, 0, 2, 0, 99), "rta");
+        // linhas alem do fim tambem nao
+        assert_eq!(texto_sel(&linhas, 0, 0, 5, 1), "curta");
+        assert_eq!(texto_sel(&[], 0, 0, 0, 1), "");
+    }
+
+    #[test]
+    fn linhas_disp_e_o_que_o_user_ve() {
+        let msgs = vec![Msg {
+            tomo: Tomo::Tu,
+            texto: "ola".to_string(),
+        }];
+        // w=80: nao quebra; a linha do "tu" tem o prefixo proprio
+        // do tomo — o importante: o texto chega inteiro
+        let disp = linhas_disp(&msgs, 80);
+        assert!(disp.iter().any(|l| l.iter().collect::<String>().contains("ola")));
+        // quebra de linha larga = o texto quebra na largura
+        let disp = linhas_disp(&msgs, 6);
+        let todo: String = disp
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(todo.contains("ola"));
+        assert!(disp.iter().all(|l| l.len() <= 6));
+    }
+
+    #[test]
+    fn linha_sel_destaca_so_o_intervalo() {
+        let chars = chs("abcdefghij");
+        // sem selecao: um unico span, sem REVERSE
+        let l = linha_sel(&chars, None, 0);
+        assert_eq!(l.spans.len(), 1);
+        assert!(!l.spans[0].style.add_modifier.contains(Modifier::REVERSED));
+        // selecao nas colunas 2..=6 da linha 0: o texto inteiro
+        // chega, so o intervalo fica em REVERSE
+        let l = linha_sel(&chars, Some([0, 2, 0, 6]), 0);
+        let mut acc = String::new();
+        let mut rev = String::new();
+        for s in &l.spans {
+            let t = s.content.as_ref();
+            acc.push_str(t);
+            if s.style.add_modifier.contains(Modifier::REVERSED) {
+                rev.push_str(t);
+            }
+        }
+        assert_eq!(acc, "abcdefghij");
+        // inclusive nas duas pontas: as colunas 2,3,4,5,6
+        assert_eq!(rev, "cdefg");
+        // outra linha: nada destacado
+        let l = linha_sel(&chars, Some([0, 2, 0, 6]), 1);
+        for s in &l.spans {
+            assert!(!s.style.add_modifier.contains(Modifier::REVERSED));
+        }
+        // selecao em varias linhas: a linha do meio fica toda
+        // (a selecao vai da linha 0 a 2; a linha 1 e interior)
+        let l = linha_sel(&chars, Some([0, 2, 2, 5]), 1);
+        let rev: String = l
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|s| s.content.as_ref().to_string())
+            .collect();
+        assert_eq!(rev, "abcdefghij");
     }
 
     #[test]

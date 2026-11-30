@@ -33,6 +33,9 @@ pub const TOOL_RESULT_CAP: usize = 4000;
 pub const WEB_FETCH_CAP: usize = 12_000;
 /// 5.7: teto em bytes da pagina descarregada (igual ao /v1/web).
 pub const WEB_FETCH_MAX_BYTES: usize = 5 * 1024 * 1024;
+/// 5.9: teto em chars do SVG da tool do canvas (a pagina e leve;
+/// o output do modelo e bounded como tudo o resto).
+pub const CANVAS_SVG_MAX: usize = 20_000;
 
 /// Uma ferramenta (nome + descricao + JSON Schema dos parametros) —
 /// a forma que a API do Ollama e o prompt usam.
@@ -98,7 +101,106 @@ as claims do prompt nao chegam e a pergunta toca a memoria."
                 "required": ["consulta"]
             }),
         },
+        ToolDef {
+            name: "canvas_desenhar".to_string(),
+            description: "Abre o canvas do Nous no browser do user com um \
+desenho SVG (a superficie visual do agente). Usa quando o user \
+pede para VER algo: um desenho, uma imagem, uma figura, uma flor, \
+um diagrama. Escreve o elemento <svg> completo no parametro 'svg' \
+(somente formas: circle, rect, line, path, polygon, polyline, \
+text; sem scripts, sem fontes, sem links externos). NUNCA coloques \
+HTML ou SVG na resposta em texto: o browser abre por esta \
+ferramenta, e a tua resposta so e 1 frase a confirmar.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "svg": {
+                        "type": "string",
+                        "description": "o elemento <svg> completo com o desenho"
+                    },
+                    "msg": {
+                        "type": "string",
+                        "description": "legenda curta por baixo do desenho (opcional)"
+                    }
+                },
+                "required": ["svg"]
+            }),
+        },
     ]
+}
+
+/// 5.9: sanear o SVG que o modelo envia para o canvas (puro,
+/// testavel). REJEITA (nao tenta "reparar") tudo o que pode fazer
+/// mais do que desenhar: scripts, handlers de eventos (on*=), URLs
+/// javascript:, e referencias externas (http/https num desenho
+/// nao e arte legítima). Rejeitado = erro em texto para o modelo
+/// (o loop continua; o modelo pode enviar um SVG limpo).
+pub fn sanear_svg(svg: &str) -> Result<String, String> {
+    let s = svg.trim();
+    if s.is_empty() {
+        return Err("svg vazio: escreve o elemento <svg> completo".to_string());
+    }
+    if s.chars().count() > CANVAS_SVG_MAX {
+        return Err(format!(
+            "svg acima do teto ({CANVAS_SVG_MAX} chars) — simplifica o desenho"
+        ));
+    }
+    let low = s.to_lowercase();
+    const BANIDOS: &[&str] = &[
+        "<script",
+        "javascript:",
+        "vbscript:",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<form",
+        "<link",
+        "<meta",
+        "<import",
+        "http://",
+        "https://",
+    ];
+    for b in BANIDOS {
+        if low.contains(b) {
+            return Err(format!("conteudo nao permitido no svg: {b}"));
+        }
+    }
+    if tem_handler_on(&low) {
+        return Err("event handler (on*=) nao permitido no svg".to_string());
+    }
+    Ok(s.to_string())
+}
+
+/// varre a procura de handlers de eventos (onerror=, onclick =,
+/// ...): "on" precedido de separador (espaco ou <) e seguido de
+/// letras minusculas e '='. Falso positivo (texto com "on =")
+/// rejeita no lado seguro: o canvas so desenha
+fn tem_handler_on(s: &str) -> bool {
+    let ch: Vec<char> = s.chars().collect();
+    let n = ch.len();
+    let mut i = 0;
+    while i + 2 < n {
+        if ch[i] == 'o'
+            && ch[i + 1] == 'n'
+            && (i == 0 || ch[i - 1] == ' ' || ch[i - 1] == '<')
+        {
+            let mut j = i + 2;
+            while j < n && ch[j].is_ascii_lowercase() {
+                j += 1;
+            }
+            if j > i + 2 {
+                let mut k = j;
+                while k < n && ch[k] == ' ' {
+                    k += 1;
+                }
+                if k < n && ch[k] == '=' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// 5.7: o fingerprint da lista de ferramentas ATIVAS (entra no
@@ -194,13 +296,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_defs_tem_as_dois_e_forma_valida() {
+    fn builtin_defs_tem_as_tres_e_forma_valida() {
         let defs = builtin_defs();
-        assert_eq!(defs.len(), 2);
+        assert_eq!(defs.len(), 3);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
         assert!(v["function"]["parameters"].is_object());
+        let nomes: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(nomes.contains(&"memoria_procurar"));
+        assert!(nomes.contains(&"canvas_desenhar"));
+    }
+
+    #[test]
+    fn sanear_svg_aceita_desenho_limpo() {
+        let svg = "<svg width=\"100\" height=\"100\"><circle cx=\"50\" \
+cy=\"50\" r=\"40\" fill=\"red\"/><path d=\"M10 80 Q50 95 90 80\" \
+stroke=\"blue\" fill=\"none\"/></svg>";
+        assert_eq!(sanear_svg(svg).unwrap(), svg);
+        // o trim aplica-se (whitespace de fora nao conta)
+        assert_eq!(sanear_svg(&format!("  {svg}  ")).unwrap(), svg);
+    }
+
+    #[test]
+    fn sanear_svg_rejeita_conteudo_perigoso() {
+        assert!(sanear_svg("").is_err());
+        assert!(sanear_svg("<svg onload='x'></svg>").is_err());
+        assert!(sanear_svg("<svg><script>x</script></svg>").is_err());
+        assert!(sanear_svg("<svg><a href=\"javascript:alert(1)\">a</a></svg>").is_err());
+        assert!(sanear_svg("<svg><image href=\"http://x/y.png\"/></svg>").is_err());
+        assert!(sanear_svg("<svg><iframe src=\"z\"></iframe></svg>").is_err());
+        // o handler so conta com o separador (font-family passa)
+        let ok = "<svg font-family=\"sans\"><text>on de verde</text></svg>";
+        assert!(sanear_svg(ok).is_ok());
+    }
+
+    #[test]
+    fn sanear_svg_capita_o_tamanho() {
+        let longo = format!("<svg><circle r=\"1\"/>{}</svg>", "x".repeat(CANVAS_SVG_MAX));
+        assert!(sanear_svg(&longo).is_err());
     }
 
     #[test]

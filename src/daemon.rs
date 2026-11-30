@@ -1999,7 +1999,7 @@ degraded={degraded})"
                         Some(&session_entries),
                         // build 5.7: a porta do user tem as
                         // ferramentas (web_fetch, memoria_procurar,
-                        // MCP)
+                        // canvas_desenhar, MCP)
                         &self.tool_defs(),
                         Some(&self.mcp),
                         // build 5.7 (compaction): o resumo rolante
@@ -2086,8 +2086,9 @@ degraded={degraded})"
     /// build 5.8 (MEDIDO no TUI: "a resposta ao ola demorou muito
     /// tempo"): a actualizacao do resumo NAO BLOQUEIA o ask — o
     /// ask segue com o resumo actual (pode estar atrasado 1 batch;
-    /// a janela recente e verbatim) e a chamada ao 8B corre em
-    /// thread de fundo. FAIL-SOFT: qualquer falha (spawn, LLM,
+    /// a janela recente e verbatim) e a chamada ao cerebro (o
+    /// upstream, com rede local 8B — 5.8.1) corre em thread de
+    /// fundo. FAIL-SOFT: qualquer falha (spawn, LLM,
     /// redact, disco) mantem o estado anterior — a conversa segue
     /// so com a janela verbatim, como antes da compaction existir.
     fn compact_session(
@@ -2200,12 +2201,83 @@ pulada (estado anterior mantem)");
         atual
     }
 
+    /// build 5.8.1: o cerebro da compaction — primeiro o UPSTREAM
+    /// (regra base do user: sempre o melhor resultado possivel no
+    /// resumo rolante), o local 8B como rede de seguranca. O
+    /// upstream usa o MESMO canal do proxy (breaker "proxy" ja
+    /// embutido no Upstream::call; metricas no router; o body fixo
+    /// do config — chat_template_kwargs, thinking off — vem junto:
+    /// o resumo tem de ser rapido e direto). Devolve (texto,
+    /// cerebro): cerebro vazio = os dois falharam (o estado
+    /// anterior mantem, fail-soft como sempre; o log ja diz por
+    /// quem)
+    fn compact_chat(&self, rid: &str, system: &str, user: &str) -> (String, String) {
+        if let Some(up) = &self.upstream {
+            let t0 = Instant::now();
+            let mut b = json!({
+                "model": up.model,
+                "stream": false,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ]
+            });
+            if let Some(obj) = up.config.body.as_ref().and_then(|v| v.as_object()) {
+                if let Some(o) = b.as_object_mut() {
+                    for (k, v) in obj {
+                        o.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            match up.call(&b) {
+                Ok(r) => {
+                    if let Some(m) = &self.models {
+                        m.on_success(&up.model, t0.elapsed().as_millis() as u64);
+                    }
+                    let txt = r
+                        .get("choices")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("message"))
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !txt.trim().is_empty() {
+                        return (txt, up.model.clone());
+                    }
+                    self.log("compaction: upstream devolveu vazio — \
+rede local 8B");
+                }
+                Err(e) => {
+                    if let Some(m) = &self.models {
+                        m.on_failure(&up.model, &e.to_string());
+                    }
+                    self.log(&format!(
+                        "compaction: upstream falhou ({e}) — rede \
+local 8B"
+                    ));
+                }
+            }
+        }
+        match self.llm.chat("compact", rid, system, user, true) {
+            Ok(o) => (o.text, "local 8B".to_string()),
+            Err(e) => {
+                self.log(&format!(
+                    "compaction: o local tambem falhou ({e}) — estado \
+anterior mantem"
+                ));
+                (String::new(), String::new())
+            }
+        }
+    }
+
     /// build 5.8: a actualizacao da compaction em thread de fundo
-    /// (a chamada ao 8B corre FORA da lock — nenhum ask bloqueia).
-    /// Re-verifica o estado antes de actualizar (outro batch pode
-    /// ter corrido primeiro e ja cobre as trocas): so o que continua
-    /// novo entra. FAIL-SOFT, como a parte sincrona: qualquer
-    /// falha (LLM, redact, disco) mantem o estado anterior.
+    /// (a chamada ao cerebro — upstream com rede local 8B, 5.8.1 —
+    /// corre FORA da lock — nenhum ask bloqueia). Re-verifica o
+    /// estado antes de actualizar (outro batch pode ter corrido
+    /// primeiro e ja cobre as trocas): so o que continua novo
+    /// entra. FAIL-SOFT, como a parte sincrona: qualquer falha
+    /// (LLM, redact, disco) mantem o estado anterior.
     fn compact_update(
         &self,
         anterior: Option<String>,
@@ -2232,15 +2304,12 @@ pulada (estado anterior mantem)");
         }
         let (system, user) = compact_prompt(anterior.as_deref(), &pairs_still);
         let rid = format!("compact{}", now_ts());
-        let out = match self.llm.chat("compact", &rid, &system, &user, true) {
-            Ok(o) => o.text,
-            Err(e) => {
-                self.log(&format!(
-                    "compaction: o LLM falhou ({e}) — estado anterior mantem"
-                ));
-                return;
-            }
-        };
+        // 5.8.1: o melhor cerebro resume (upstream), o local e a
+        // rede de seguranca; o log do fim diz quem fez
+        let (out, cerebro) = self.compact_chat(&rid, &system, &user);
+        if cerebro.is_empty() {
+            return; // os dois falharam (ja logado) — estado anterior
+        }
         // gate nivel 1 na SAIDA: o resumo vai para o system de todos
         // os asks seguintes — cap 1200 chars (bounded); se levar o
         // valor de um segredo (ou sair vazio), a compaction falha e
@@ -2261,10 +2330,11 @@ anterior mantem");
         compact_save(&self.compact_path, &st, &|m| self.log(m));
         self.log(&format!(
             "compaction: resumo rolante actualizado em fundo ({} \
-trocas novas, {} cobertas, {} chars)",
+trocas novas, {} cobertas, {} chars) via {}",
             still.len(),
             st.covered.len(),
-            summary.chars().count()
+            summary.chars().count(),
+            cerebro
         ));
     }
 
@@ -3506,6 +3576,28 @@ nao tem tools; a rota passa a {m}"
                 }
             }
         }
+        // build 5.9: a pergunta pede algo para VER (canvas/desenho)
+        // e so o loop de ferramentas o trata (canvas_desenhar).
+        // MEDIDO: sem o swap, o auto escolhia o rapido (sem tools)
+        // para "mostra-me uma flor desenhada" e o modelo colava o
+        // HTML no chat — o MESMO mecanismo da URL: deterministico
+        // (o sinal e inequivoco, zero LLM), fail-soft (nenhum
+        // modelo sadio com tools = a rota segue sem a ferramenta)
+        if from_chat
+            && last_user
+                .as_deref()
+                .is_some_and(pede_desenho)
+        {
+            if let Some(r) = self.models.as_ref() {
+                if let Some(m) = r.first_tools_healthy().filter(|m| m != &model) {
+                    self.log(&format!(
+                        "{rid}: proxy: auto: desenho na pergunta — {model} \
+nao tem tools; a rota passa a {m}"
+                    ));
+                    model = m;
+                }
+            }
+        }
         b2["model"] = json!(&model);
         // bufferizado: o upstream responde sem stream. O
         // stream_options do cliente (usage no stream) so e valido
@@ -3875,6 +3967,15 @@ resposta final forcada"
                 ));
                 if let Some(o) = b2.as_object_mut() {
                     o.remove("tools");
+                }
+                // 5.9 (opencode): o nudge diz explicitamente que o
+                // limite chegou — o modelo responde com o que tem
+                // (feito + pendente) em vez de cortar sem palavra
+                if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                    ms.push(json!({
+                        "role": "user",
+                        "content": "MAXIMO DE RODAS DE FERRAMENTAS ALCANCADO. Responde agora ao user em texto simples, sem chamar mais ferramentas: o que ja fizeste e o que falta, se houver."
+                    }));
                 }
                 match up.call(b2) {
                     Ok(r) => *resp = r,
@@ -5668,7 +5769,22 @@ fn html_escape(s: &str) -> String {
 /// pista B: HTML do canvas — a superficie visual sob demanda do
 /// agente (sorriso + saudação com o nome do user). Puro (testavel):
 /// o daemon so escreve o ficheiro e abre o browser.
-pub fn canvas_html(name: &str, msg: &str) -> String {
+/// 5.9: o sorriso da superficie por omissao (a saudação; o /v1/
+/// canvas e a saudação do arranque mantem-no byte a byte)
+const SMILEY_SVG: &str = "<svg width=\"160\" height=\"160\" viewBox=\"0 0 100 100\" role=\"img\" \
+aria-label=\"sorriso\">\
+<circle cx=\"50\" cy=\"50\" r=\"46\" fill=\"#ffd166\"/>\
+<circle cx=\"35\" cy=\"42\" r=\"5\" fill=\"#101418\"/>\
+<circle cx=\"65\" cy=\"42\" r=\"5\" fill=\"#101418\"/>\
+<path d=\"M30 62 Q50 78 70 62\" stroke=\"#101418\" stroke-width=\"5\" \
+fill=\"none\" stroke-linecap=\"round\"/>\
+</svg>";
+
+/// 5.9: a pagina comum do canvas (fundo escuro, saudação com o
+/// nome do user, o conteúdo = o svg). O sorriso e o conteúdo por
+/// omissao; a tool canvas_desenhar usa a MESMA pagina com o
+/// desenho do modelo (sanear_svg antes)
+pub fn canvas_page(name: &str, msg: &str, svg: &str) -> String {
     format!(
         "<!doctype html><html lang=\"pt\"><head><meta charset=\"utf-8\">\
 <title>Nous</title><style>\
@@ -5677,20 +5793,20 @@ column;align-items:center;justify-content:center;height:100vh;\
 margin:0;background:#101418;color:#e8eef4;}}\
 h1{{font-weight:500;}} p{{max-width:42ch;text-align:center;}}\
 </style></head><body>\
-<svg width=\"160\" height=\"160\" viewBox=\"0 0 100 100\" role=\"img\" \
-aria-label=\"sorriso\">\
-<circle cx=\"50\" cy=\"50\" r=\"46\" fill=\"#ffd166\"/>\
-<circle cx=\"35\" cy=\"42\" r=\"5\" fill=\"#101418\"/>\
-<circle cx=\"65\" cy=\"42\" r=\"5\" fill=\"#101418\"/>\
-<path d=\"M30 62 Q50 78 70 62\" stroke=\"#101418\" stroke-width=\"5\" \
-fill=\"none\" stroke-linecap=\"round\"/>\
-</svg>\
+{}\
 <h1>Ola, {}!</h1>\
 <p>{}</p>\
 </body></html>",
+        svg,
         html_escape(name),
         html_escape(msg),
     )
+}
+
+/// pista B: o canvas por omissao (sorriso + saudação) — /v1/
+/// canvas e a saudação
+pub fn canvas_html(name: &str, msg: &str) -> String {
+    canvas_page(name, msg, SMILEY_SVG)
 }
 
 /// pista B: abrir um ficheiro ou URL no browser do user. Detachado
@@ -6652,10 +6768,13 @@ fn resposta_final_forcada(
     messages: &mut Vec<J>,
     log: &dyn Fn(&str),
 ) -> String {
+    // 5.9 (opencode): o nudge e explicito sobre o limite — o modelo
+    // resume o feito + o pendente em vez de cortar sem palavra
     messages.push(json!({
         "role": "user",
         "content": "Ja tens o material nas mensagens. Responde agora \
-em texto simples, sem chamar mais ferramentas.",
+em texto simples, sem chamar mais ferramentas: o que ja fizeste e \
+o que falta, se houver.",
     }));
     let rid2 = format!("{rid}-final");
     match llm.chat_tools("answer", &rid2, messages, &[]) {
@@ -6729,6 +6848,7 @@ fn exec_tool(
             Some(c) => tool_memoria(graph, entities, embed, embed_cache, &c),
             None => ToolResult::Erro("erro: falta o argumento 'consulta'".to_string()),
         },
+        "canvas_desenhar" => tool_canvas(graph, args),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some(Ok(t)) if t.trim().is_empty() => {
                 ToolResult::Vazio("(a ferramenta nao devolveu nada)".to_string())
@@ -6789,6 +6909,45 @@ fn tool_memoria(
     } else {
         ToolResult::Material(tools::truncate_result(&out))
     }
+}
+
+/// 5.9: a tool do canvas — o modelo tem ACAO para a superficie
+/// visual (MEDIDO: sem a tool, o 27b colou o HTML no chat quando o
+/// user pediu "mostra-me uma flor desenhada"). O daemon saneia o
+/// SVG, abre a pagina no browser (a MESMA superficie do
+/// /v1/canvas, com o nome do user do registo de identidade) e
+/// devolve um resultado curto: o modelo confirma em 1 frase e nao
+/// repete o HTML no chat
+fn tool_canvas(graph: &Graph, args: &J) -> ToolResult {
+    let svg = match args.get("svg").and_then(|s| s.as_str()) {
+        Some(s) => s,
+        None => return ToolResult::Erro("erro: falta o argumento 'svg'".to_string()),
+    };
+    let msg = args
+        .get("msg")
+        .and_then(|m| m.as_str())
+        .unwrap_or("Aqui esta o que pediste.")
+        .to_string();
+    let svg = match tools::sanear_svg(svg) {
+        Ok(s) => s,
+        Err(e) => return ToolResult::Erro(format!("erro: {e}")),
+    };
+    let nome = identity_display_name(graph);
+    let path = std::env::temp_dir().join("nous-canvas.html");
+    if let Err(e) = std::fs::write(&path, canvas_page(&nome, &msg, &svg)) {
+        return ToolResult::Erro(format!(
+            "erro: nao consegui escrever o canvas: {e}"
+        ));
+    }
+    if let Err(e) = open_in_browser(&path.to_string_lossy()) {
+        return ToolResult::Erro(format!("erro: {e}"));
+    }
+    ToolResult::Material(
+        "Canvas aberto no browser do user com o desenho. Responde em \
+1 frase confirmando o que mostraste; nao repitas o HTML/SVG no \
+chat."
+            .to_string(),
+    )
 }
 
 /// vigia do sono: mede CPU/RAM, dorme quando ha inatividade sustentada
@@ -7251,6 +7410,16 @@ fn is_complex_question(q: &str) -> bool {
     COMPLEX_KEYWORDS.iter().any(|k| lower.contains(k))
 }
 
+/// 5.9: a pergunta pede a superficie visual (o canvas) — o mesmo
+/// criterio do swap de URL do 5.8: o sinal e inequivoco (zero
+/// LLM). "canvas" ou "desenh*" (desenha, desenho, desenhada,
+/// desenhar): so o loop de ferramentas trata (canvas_desenhar) e
+/// o modelo so tem a tool se tem a capacidade "tools". Puro
+/// (testavel)
+fn pede_desenho(q: &str) -> bool {
+    let low = q.to_lowercase();
+    low.contains("canvas") || low.contains("desenh")
+}
 
 /// os passos do transcript do agente (partilhado por
 /// /v1/agent/step e /v1/agent/review)
@@ -8594,6 +8763,21 @@ considera que e mais confiavel.";
         assert!(!h2.contains("<script>"), "nome nao escapado: {h2}");
         assert!(h2.contains("&lt;script&gt;"), "nome nao escapado: {h2}");
         assert!(h2.contains("x &lt; y"), "mensagem nao escapada: {h2}");
+    }
+
+    #[test]
+    fn pede_desenho_e_o_sinal_do_swap_do_canvas() {
+        // o cenario MEDIDO no TUI (a frase do user, quase tal-qual)
+        assert!(pede_desenho(
+            "podes me mostrar o canvas com uma flor desenhada?"
+        ));
+        assert!(pede_desenho("Desenha-me um gato, por favor"));
+        assert!(pede_desenho("abre o CANVAS"));
+        // e so o sinal do canvas — o resto segue a heuristica comum
+        assert!(!pede_desenho("que horas sao?"));
+        assert!(!pede_desenho(
+            "resolva o bug da funcao is_complex_question"
+        ));
     }
 
     #[test]
