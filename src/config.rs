@@ -35,6 +35,11 @@ pub struct Config {
     /// Ausente = defeitos (routing ON)
     #[serde(default)]
     pub chat: ChatConfig,
+    /// build 5.10: a politica da tool de shell (executar). `allow`
+    /// = os prefixos de programa que correm SEM pedir; o resto
+    /// pergunta ao user (s/n/sempre). Defeito conservador: git/cargo
+    #[serde(default)]
+    pub shell: ShellConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }
@@ -58,6 +63,32 @@ impl Default for ChatConfig {
 
 fn default_chat_routing() -> bool {
     true
+}
+
+/// build 5.10 (A3): a tool de shell executa no CWD do user. O
+/// `allow` lista os PREFIXOS de programa (o 1o token: git, cargo,
+/// npm, ...) que correm sem pedir; qualquer outro programa PERGUNTA
+/// ao user antes (s=uma vez, sempre, N). O "sempre" persiste em
+/// data/shell-always.json (fora do config: e um estado de uso, nao
+/// configuracao)
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShellConfig {
+    #[serde(default = "default_shell_allow")]
+    pub allow: Vec<String>,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            allow: default_shell_allow(),
+        }
+    }
+}
+
+fn default_shell_allow() -> Vec<String> {
+    // conservador: as ferramentas do coding agent diario (leitura e
+    // build, sem rede nem escrita arbitraria)
+    vec!["git".into(), "cargo".into()]
 }
 
 /// fase 8: o modelo upstream do proxy (compativel OpenAI). A chave

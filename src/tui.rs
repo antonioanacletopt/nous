@@ -33,6 +33,13 @@ pub enum Pedido {
     Linha(Tomo, String),
     Pensar(String),
     PararPensar,
+    /// 5.10 (B): um delta do stream (appenda a mensagem em stream)
+    Delta(String),
+    /// 5.10 (B): o texto final do stream (substitui a em stream)
+    DeltaFim(String),
+    /// 5.10 (B): o rid do ask em stream (Esc = /v1/cancel); None
+    /// = o ask terminou
+    Rid(Option<String>),
     Entrada { dev: mpsc::Sender<Option<String>> },
     Pergunta { rotulo: String, dev: mpsc::Sender<String> },
     Fim,
@@ -71,6 +78,17 @@ impl Face for Remota {
     }
     fn parar_pensar(&mut self) {
         self.tx.send(Pedido::PararPensar).ok();
+    }
+    fn delta(&mut self, s: &str) {
+        self.tx.send(Pedido::Delta(s.to_string())).ok();
+    }
+    fn delta_fim(&mut self, s: &str) {
+        self.tx.send(Pedido::DeltaFim(s.to_string())).ok();
+    }
+    fn stream_rid(&mut self, rid: Option<&str>) {
+        self.tx
+            .send(Pedido::Rid(rid.map(str::to_string)))
+            .ok();
     }
 }
 
@@ -137,6 +155,13 @@ struct Tui {
     // absoluta)
     ini: usize,
     fim: bool,
+    // 5.10 (B): stream em curso — a ultima mensagem e a que recebe
+    // os deltas (ate ao DeltaFim)
+    in_stream: bool,
+    // 5.10 (B): o rid do ask em stream (Esc = /v1/cancel no daemon)
+    rid_pendente: Option<String>,
+    // 5.10 (B): a base do daemon (o /v1/cancel vai para aqui)
+    base: String,
 }
 
 impl Tui {
@@ -160,6 +185,9 @@ impl Tui {
             sel: None,
             ini: 0,
             fim: false,
+            in_stream: false,
+            rid_pendente: None,
+            base: String::new(),
         }
     }
 
@@ -539,6 +567,29 @@ exit 1\r\n";
             KeyCode::Home => self.cur_col = 0,
             KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
             KeyCode::Esc => {
+                // 5.10 (B): ha um ask em stream? o Esc o CANCELA no
+                // daemon (/v1/cancel; o cerebro recebe o fim e
+                // mostra). Fire-and-forget num fio: a tecla NUNCA
+                // bloqueia na rede
+                if let Some(rid) = self.rid_pendente.take() {
+                    let base = self.base.clone();
+                    std::thread::spawn(move || {
+                        let _ = reqwest::blocking::Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .and_then(|c| {
+                                c.post(format!("{base}/v1/cancel"))
+                                    .body(format!("{{\"rid\":\"{rid}\"}}"))
+                                    .send()
+                            })
+                            .ok();
+                    });
+                    self.msg_estado = Some((
+                        "a cancelar...".to_string(),
+                        Instant::now(),
+                    ));
+                    return;
+                }
                 // build 5.7: o Esc remove primeiro o anexo pendente
                 // (o conceito do opencode: Esc cancela o
                 // paste/anexo); sem anexo, limpa a entrada como
@@ -651,6 +702,8 @@ fn estilo(tomo: Tomo) -> Style {
         Tomo::Aviso => Style::default().fg(Color::Yellow),
         Tomo::Erro => Style::default().fg(Color::Red),
         Tomo::Saida => Style::default().add_modifier(Modifier::DIM),
+        // o diff tem a sua propria arm no desenho (cor por linha)
+        Tomo::Diff => Style::default().add_modifier(Modifier::DIM),
         Tomo::Tu | Tomo::Corpo => Style::default(),
     }
 }
@@ -1085,6 +1138,19 @@ fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
                     }
                 }
             }
+            // 5.10 (A4): o diff — cor por linha pelo sinal (o
+            // git do terminal: + verde, - vermelho, contexto dim)
+            Tomo::Diff => {
+                let st = match m.texto.chars().next() {
+                    Some('+') => Style::default().fg(Color::Green),
+                    Some('-') => Style::default().fg(Color::Red),
+                    _ => Style::default().add_modifier(Modifier::DIM),
+                };
+                logicas.push(Line::from(Span::styled(
+                    m.texto.clone(),
+                    st,
+                )));
+            }
             other => {
                 let parts: Vec<&str> = m.texto.lines().collect();
                 if parts.is_empty() {
@@ -1358,6 +1424,7 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
         face.tx.send(Pedido::Fim).ok();
     });
     let mut tui = Tui::novo();
+    tui.base = base.to_string();
     tui.msg(
         Tomo::Meta,
         "ajuda para os comandos; a conversa fica no grafo.".to_string(),
@@ -1368,6 +1435,36 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                 Pedido::Linha(tomo, s) => tui.msg(tomo, s),
                 Pedido::Pensar(s) => tui.pensando = Some((s, Instant::now())),
                 Pedido::PararPensar => tui.pensando = None,
+                // 5.10 (B): delta do stream — appenda a mensagem em
+                // stream (cria-a na primeira)
+                Pedido::Delta(s) => {
+                    if !tui.in_stream {
+                        tui.msgs.push(Msg {
+                            tomo: Tomo::Corpo,
+                            texto: String::new(),
+                        });
+                        tui.tras = 0;
+                        tui.in_stream = true;
+                    }
+                    if let Some(m) = tui.msgs.last_mut() {
+                        m.texto.push_str(&s);
+                    }
+                }
+                // 5.10 (B): o texto final do stream — substitui o
+                // que foi em stream (autoritativo: segredos
+                // resolvidos); sem stream em curso, cria a mensagem
+                Pedido::DeltaFim(s) => {
+                    if tui.in_stream {
+                        if let Some(m) = tui.msgs.last_mut() {
+                            m.texto = s;
+                        }
+                    } else {
+                        tui.msg(Tomo::Corpo, s);
+                    }
+                    tui.in_stream = false;
+                }
+                // 5.10 (B): o rid do ask em stream (Esc = cancel)
+                Pedido::Rid(r) => tui.rid_pendente = r,
                 // o cerebro pede a palavra ao user: o foco volta
                 // ao prompt (design 5.3.3)
                 Pedido::Entrada { dev } => {

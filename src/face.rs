@@ -31,6 +31,8 @@ pub enum Tomo {
     Erro,
     /// a saida bruta de um comando
     Saida,
+    /// 5.10 (A4): uma linha de diff (a TUI colore por sinal: + / -)
+    Diff,
 }
 
 /// a cara: a logica manda linhas e perguntas; a cara desenha-as
@@ -46,6 +48,19 @@ pub trait Face {
     /// o indicador de trabalho (o daemon a responder)
     fn pensar(&mut self, rotulo: &str);
     fn parar_pensar(&mut self);
+    /// 5.10 (B): um delta de texto EM STREAM (o modelo a falar, a
+    /// medida que chega). Default: ignorar (a cara de texto nao
+    /// faz stream — so a resposta final via delta_fim)
+    fn delta(&mut self, _s: &str) {}
+    /// 5.10 (B): o texto FINAL do stream (autoritativo: segredos
+    /// resolvidos). Substitui o que foi em stream. Default: uma
+    /// linha normal (a cara de texto mostra a resposta aqui)
+    fn delta_fim(&mut self, s: &str) {
+        self.linha(Tomo::Corpo, s);
+    }
+    /// 5.10 (B): o rid do ask em stream (para o Esc poder cancelar
+    /// no daemon). None = o ask terminou. Default: ignorar
+    fn stream_rid(&mut self, _rid: Option<&str>) {}
 }
 
 /// a cara de texto: o REPL de sempre (pipe, ssh, log, fallback

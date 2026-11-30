@@ -9,9 +9,9 @@ mod actionpol;
 mod anscache;
 mod clip;
 mod config;
-mod converse;
 mod coremem;
 mod daemon;
+mod diff;
 mod arbitration;
 mod dedupe;
 mod embed;
@@ -20,6 +20,7 @@ mod face;
 mod evals;
 mod feedback;
 mod filter;
+mod fstools;
 mod gates;
 mod graph;
 mod graph_edges;
@@ -89,12 +90,6 @@ enum Cmd {
     },
     /// Processar o RAW pendente (extrair, classificar, marcar falsos)
     Sleep,
-    /// Perguntar ao sistema (responde com o grafo + prompt epistemico)
-    Ask {
-        question: String,
-        #[arg(long)]
-        no_record: bool,
-    },
     /// Listar claims do grafo
     Claims {
         #[arg(long)]
@@ -324,6 +319,19 @@ fn get_json(base: &str, path: &str) -> Result<serde_json::Value> {
         .error_for_status()?
         .json()?;
     Ok(v)
+}
+
+/// 5.10 (A4/B): o rid de um ask, gerado pelo CLIENTE. O TUI precisa
+/// dele para o Esc (/v1/cancel) e para o diff/revert depois. O
+/// formato e o que o daemon aceita (so alfanumerico + _ -)
+fn novo_rid() -> String {
+    format!(
+        "t{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    )
 }
 
 /// pista B: CWD -> projeto — sobe a arvore ate um marcador
@@ -1128,19 +1136,167 @@ fn imagens_de(cwd: &Path, input: &str) -> (String, Vec<String>) {
     (pergunta, ok)
 }
 
+/// 5.10 (B): o ask EM STREAM (JSON lines do /v1/ask-stream). Os
+/// deltas do texto vao para a face A MEDIDA que chegam; os eventos
+/// de tool aparecem como linhas meta; um pedido de auth (shell)
+/// bloqueia no face.pergunta e a resposta volta por /v1/auth.
+/// Devolve o payload final (o evento "f"). Qualquer falha (rede,
+/// HTTP, stream cortado sem "f") = Err — o caller cai no caminho
+/// bufferizado (o stream e um acrescimo, nao uma dependencia).
+/// O `rid` e do caller (o corpo ja o tem; o Esc do TUI usa-o)
+fn ask_stream(
+    base: &str,
+    face: &mut dyn face::Face,
+    body: &serde_json::Value,
+    rid: &str,
+) -> Result<serde_json::Value> {
+    face.stream_rid(Some(rid));
+    let b = body.clone(); // ja tem o rid (o caller colocou)
+    // (payload final, texto parcial) — payload None = o stream
+    // falhou antes do "f" (o caller cai no bufferizado)
+    let (payload, acum) = (|| -> (Option<serde_json::Value>, String) {
+        let mut acum = String::new();
+        let client = match reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            // SEM timeout total: o stream vive ate a resposta
+            // terminar (o Esc corta no daemon, nao aqui)
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return (None, acum),
+        };
+        let resp = match client.post(format!("{base}/v1/ask-stream")).json(&b).send() {
+            Ok(r) => r,
+            Err(_) => return (None, acum),
+        };
+        if !resp.status().is_success() {
+            return (None, acum);
+        }
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(resp);
+        let mut linha = String::new();
+        loop {
+            linha.clear();
+            let n = match reader.read_line(&mut linha) {
+                Ok(n) => n,
+                Err(_) => return (None, acum),
+            };
+            if n == 0 {
+                return (None, acum);
+            }
+            let linha = linha.trim();
+            if linha.is_empty() {
+                continue;
+            }
+            let ev: serde_json::Value =
+                serde_json::from_str(linha).unwrap_or_else(|_| serde_json::json!({}));
+            match ev.get("t").and_then(|t| t.as_str()) {
+                Some("d") => {
+                    if let Some(s) = ev.get("s").and_then(|s| s.as_str()) {
+                        acum.push_str(s);
+                        face.delta(s);
+                    }
+                }
+                Some("tool") => {
+                    if let Some(nm) = ev.get("name").and_then(|n| n.as_str()) {
+                        face.linha(face::Tomo::Meta, &format!("[ferramenta: {nm}]"));
+                    }
+                }
+                Some("auth") => {
+                    let id = ev
+                        .get("id")
+                        .and_then(|i| i.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let cmd = ev
+                        .get("cmd")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let r = face
+                        .pergunta(&format!("[shell] executar `{cmd}`? (s / sempre / n) "))
+                        .unwrap_or_default();
+                    let norm = match r.trim().to_lowercase().as_str() {
+                        "s" | "sim" | "y" => "s",
+                        "sempre" => "sempre",
+                        _ => "n",
+                    };
+                    let _ = post_json(
+                        base,
+                        "/v1/auth",
+                        &serde_json::json!({ "id": id, "resposta": norm }),
+                    );
+                }
+                Some("f") => {
+                    let payload = ev
+                        .get("payload")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    // o texto final e autoritativo (segredos
+                    // resolvidos): substitui o em stream. Sem
+                    // resposta (erro/cancelado): finalize o
+                    // parcial (o user ve ate onde chegou)
+                    match payload.get("resposta").and_then(|r| r.as_str()) {
+                        Some(ans) => face.delta_fim(ans),
+                        None => {
+                            if !acum.is_empty() {
+                                face.delta_fim(&acum);
+                            }
+                        }
+                    }
+                    return (Some(payload), acum);
+                }
+                _ => {}
+            }
+        }
+    })();
+    face.stream_rid(None);
+    match payload {
+        Some(p) => Ok(p),
+        None => {
+            // o stream caiu antes do fim: finalize o parcial (se
+            // houve) para nao contaminar a proxima mensagem e devolve
+            // o erro (o caller cai no bufferizado)
+            if !acum.is_empty() {
+                face.delta_fim(&acum);
+            }
+            anyhow::bail!("o stream caiu (sem evento final)")
+        }
+    }
+}
+
 fn repl_ask(
     base: &str,
     face: &mut dyn face::Face,
     ctx: &str,
     line: &str,
     imagens: &[String],
+    cwd: &std::path::Path,
+    rid: &str,
 ) -> Result<()> {
     face.pensar("a pensar");
     let mut body = serde_json::json!({ "pergunta": line, "ctx": ctx });
     if !imagens.is_empty() {
         body["imagens"] = serde_json::json!(imagens);
     }
-    let v = post_json(base, "/v1/ask", &body)?;
+    // 5.10: o CWD do user (as tools de ficheiro/shell operam aqui e
+    // o bloco <env> do prompt tambem o usa); o rid e nosso (Esc =
+    // cancel; diff/revert depois); o snap pede o snapshot CoW (A4)
+    body["cwd"] = serde_json::json!(cwd.display().to_string());
+    body["rid"] = serde_json::json!(rid);
+    body["snap"] = serde_json::json!(true);
+    // 5.10 (B): o chat vai em stream (o modelo fala a chegar; o Esc
+    // cancela). Qualquer falha = o caminho bufferizado (byte a byte
+    // o de antes). Visao segue bufferizada (o upstream de imagem
+    // nao e o do stream)
+    let (v, streamed) = if imagens.is_empty() {
+        match ask_stream(base, face, &body, rid) {
+            Ok(p) => (p, true),
+            Err(_) => (post_json(base, "/v1/ask", &body)?, false),
+        }
+    } else {
+        (post_json(base, "/v1/ask", &body)?, false)
+    };
     face.parar_pensar();
     match v["resposta"].as_str() {
         Some(ans) => {
@@ -1155,12 +1311,113 @@ fn repl_ask(
             if let Some(cb) = v["cerebro"].as_str() {
                 face.linha(face::Tomo::Meta, &format!("[cerebro: {cb}]"));
             }
-            face.linha(face::Tomo::Corpo, ans);
+            // no stream a resposta ja saiu (o DeltaFim final
+            // substituiu o parcial) — so o bufferizado a mostra
+            if !streamed {
+                face.linha(face::Tomo::Corpo, ans);
+            }
         }
         None => face.linha(
             face::Tomo::Erro,
             &format!("erro: {}", v["error"].as_str().unwrap_or("falha no ask")),
         ),
+    }
+    Ok(())
+}
+
+/// 5.10 (A4): `diff` — mostrar o que o ultimo ask mudou (snapshot
+/// vs disco). A TUI colore por linha (Tomo::Diff); a cara de texto
+/// mostra o texto tal qual (o prefixo +/- ja carrega o sentido)
+fn diff_action(
+    base: &str,
+    face: &mut dyn face::Face,
+    cwd: &std::path::Path,
+    last_rid: Option<&str>,
+) -> Result<()> {
+    let Some(rid) = last_rid else {
+        face.linha(
+            face::Tomo::Meta,
+            "sem ask anterior: primeiro pede ao Nous para mudar algo",
+        );
+        return Ok(());
+    };
+    let body = serde_json::json!({ "rid": rid, "cwd": cwd.display().to_string() });
+    let v = post_json(base, "/v1/diff", &body)?;
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        face.linha(face::Tomo::Erro, &format!("diff: {err}"));
+        return Ok(());
+    }
+    if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
+        face.linha(
+            face::Tomo::Meta,
+            v["nota"].as_str().unwrap_or("sem snapshots"),
+        );
+        return Ok(());
+    }
+    let mut total = 0usize;
+    if let Some(fs) = v.get("ficheiros").and_then(|f| f.as_array()) {
+        for f in fs {
+            let path = f["path"].as_str().unwrap_or("?");
+            let mais = f["mais"].as_u64().unwrap_or(0);
+            let menos = f["menos"].as_u64().unwrap_or(0);
+            total += 1;
+            face.linha(
+                face::Tomo::Titulo,
+                &format!("{path}  (+{mais} -{menos})"),
+            );
+            if let Some(txt) = f["texto"].as_str() {
+                for l in txt.lines() {
+                    face.linha(face::Tomo::Diff, l);
+                }
+            }
+        }
+    }
+    if total == 0 {
+        face.linha(face::Tomo::Meta, "sem ficheiros para diff");
+    } else {
+        face.linha(
+            face::Tomo::Meta,
+            "revert desfaz estas mudancas; diff volta a mostrar",
+        );
+    }
+    Ok(())
+}
+
+/// 5.10 (A4): `revert` — desfazer as mudancas do ultimo ask (restauro
+/// os snapshots para o disco e apago o diretorio do rid)
+fn revert_action(
+    base: &str,
+    face: &mut dyn face::Face,
+    cwd: &std::path::Path,
+    last_rid: Option<&str>,
+) -> Result<()> {
+    let Some(rid) = last_rid else {
+        face.linha(
+            face::Tomo::Meta,
+            "sem ask anterior para reverter",
+        );
+        return Ok(());
+    };
+    let body = serde_json::json!({ "rid": rid, "cwd": cwd.display().to_string() });
+    let v = post_json(base, "/v1/revert", &body)?;
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        face.linha(face::Tomo::Erro, &format!("revert: {err}"));
+        return Ok(());
+    }
+    if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
+        face.linha(
+            face::Tomo::Meta,
+            v["nota"].as_str().unwrap_or("nada para reverter"),
+        );
+        return Ok(());
+    }
+    if let Some(rest) = v.get("restaurados").and_then(|r| r.as_array()) {
+        let nomes: Vec<&str> =
+            rest.iter().filter_map(|x| x.as_str()).collect();
+        face.linha(
+            face::Tomo::Ok,
+            &format!("restaurado(s): {}", nomes.join(", ")),
+        );
     }
     Ok(())
 }
@@ -1192,7 +1449,7 @@ fn repl(base: &str) -> Result<()> {
     conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
@@ -1201,6 +1458,9 @@ const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\
 /// relativos (o user esta aqui; o daemon pode estar em qualquer
 /// CWD)
 fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Result<()> {
+    // 5.10 (A4): o rid do ultimo ask (os comandos diff/revert
+    // apontam para ele; o user ve o que o Nous mudou e desfaz)
+    let mut last_rid: Option<String> = None;
     loop {
         let line = match face.entrada()? {
             Some(l) => l,
@@ -1213,6 +1473,15 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             "sair" | "exit" | "quit" | "q" => break,
             "ajuda" | "help" | "?" => {
                 face.linha(face::Tomo::Meta, AJUDA);
+                continue;
+            }
+            // 5.10 (A4): ver o que o ultimo ask mudou / desfazer
+            "diff" => {
+                diff_action(base, face, cwd, last_rid.as_deref())?;
+                continue;
+            }
+            "revert" => {
+                revert_action(base, face, cwd, last_rid.as_deref())?;
                 continue;
             }
             _ => {}
@@ -1288,7 +1557,9 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                 face::Tomo::Meta,
                 &format!("a enviar {} imagem(ns) ao modelo de visao", imgs.len()),
             );
-            repl_ask(base, face, ctx, &pergunta, &imgs)?;
+            let rid = novo_rid();
+            last_rid = Some(rid.clone());
+            repl_ask(base, face, ctx, &pergunta, &imgs, cwd, &rid)?;
             continue;
         }
         // saudação: o cenario de aceitacao ("ola" -> canvas com um
@@ -1296,7 +1567,9 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         // conversa no RAW; o canvas so em saudação (nao em tchau
         // nem em obrigado).
         if intent::classify(&line) == intent::Intent::Greeting {
-            repl_ask(base, face, ctx, &line, &[])?;
+            let rid = novo_rid();
+            last_rid = Some(rid.clone());
+            repl_ask(base, face, ctx, &line, &[], cwd, &rid)?;
             let n = crate::text::norm_pt(&line);
             let despedida = n.contains("tchau") || n.contains("adeus");
             let agradecimento =
@@ -1306,7 +1579,9 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             }
             continue;
         }
-        repl_ask(base, face, ctx, &line, &[])?;
+        let rid = novo_rid();
+        last_rid = Some(rid.clone());
+        repl_ask(base, face, ctx, &line, &[], cwd, &rid)?;
     }
     face.linha(face::Tomo::Meta, "ate a proxima.");
     Ok(())
@@ -1535,67 +1810,6 @@ habitada; a sair.",
                 rep.related, rep.superseded, rep.filtered, rep.deduped,
                 rep.llm_calls, rep.lint_issues, rep.doom_loops
             );
-        }
-        Cmd::Ask { question, no_record } => {
-            if let Some(base) = daemon_base(&cfg) {
-                // 8: "nous" agora e o proxy de agente (upstream); a
-                // CLI pergunta ao ORACULO local, que e o que esta
-                // documentado (caminho epistemico)
-                let body = serde_json::json!({
-                    "model": "nous-oracle",
-                    "messages": [{"role": "user", "content": question}]
-                });
-                let v: serde_json::Value = reqwest::blocking::Client::new()
-                    .post(format!("{base}/v1/chat/completions"))
-                    .header("X-Nous-Context", "CLI (linha de comandos)")
-                    .json(&body)
-                    .send()?
-                    .error_for_status()?
-                    .json()?;
-                let answer = v["choices"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap_or("Nao sei.")
-                    .to_string();
-                println!("{answer}");
-                println!("(via a casa, porta {})", cfg.api.port);
-                // a conversa ja ficou no RAW pelo daemon (v6)
-                return Ok(());
-            }
-            let g = graph
-                .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
-            let llm = llm::Llm::new(
-                &cfg.llm.base_url,
-                &cfg.llm.model,
-                &cfg.api_key()?,
-                cfg.llm.context_length,
-                cfg.llm.max_tokens,
-                &cfg.guardrails,
-            )?;
-            let gates = gates::Gates::from_config(&cfg.gates);
-            gates.check_startup(&cfg.llm.base_url)?;
-            let mut m = metrics::Metrics::load(&mpath);
-            let out = converse::ask(&cfg, g, &llm, &mut m, &vault, &gates, &question)?;
-            m.save(&mpath)?;
-            // v8: o valor do segredo descifra AQUI, localmente - o modelo
-            // ja devolveu a resposta com o token [[SEGREDO:cID]].
-            // 6.7: sem contexto (CLI local = o dono da casa)
-            let answer = secrets::resolve_tokens(&vault, &out.answer, "desconhecido");
-            if out.known {
-                println!("{answer}");
-            } else {
-                println!("Nao sei. (o grafo nao suporta uma resposta)");
-            }
-            if !out.grounded.is_empty() {
-                println!("(base: {})", out.grounded.join(", "));
-            }
-            if !no_record {
-                // passo 2: intercambio estruturado — o RAW guarda a
-                // resposta COM O TOKEN (nunca o valor): o segredo nao
-                // se propaga pelo sistema
-                let status = if out.known { "ok" } else { "dont_know" };
-                raw.append_answer("conversa", None, &question, Some(&out.answer), Some(status))?;
-            }
         }
         Cmd::Claims { status } => {
             if let Some(base) = daemon_base(&cfg) {

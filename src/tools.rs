@@ -126,6 +126,150 @@ ferramenta, e a tua resposta so e 1 frase a confirmar.".to_string(),
                 "required": ["svg"]
             }),
         },
+        // 5.10 (A2): o coding agent — o user trabalha em codigo e o
+        // agente tem de ver e mudar os ficheiros dele. Os caminhos
+        // relativos resolvem contra o CWD do user (o daemon sabe-o)
+        ToolDef {
+            name: "ficheiro_ler".to_string(),
+            description: "Le um ficheiro de texto e devolve as linhas \
+com numero ('N: '). Usa ANTES de editar ou quando nao sabes o conteudo \
+exato. 'offset' e a linha inicial (1-based), 'limit' quantas linhas \
+(0 = ate o teto). Ficheiros grandes: le em janelas."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "o caminho do ficheiro (relativo ao CWD do user ou absoluto)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "a linha inicial (1-based; defeito 1)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "quantas linhas (0 = ate o teto; defeito 0)"
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "ficheiro_escrever".to_string(),
+            description: "Cria ou REESCREVE um ficheiro de texto por \
+inteiro (cria os diretores que faltarem). Usa para ficheiros novos ou \
+para reescrever tudo. Para mudar um pedaço, prefere ficheiro_editar."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "o caminho do ficheiro"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "o conteudo completo do ficheiro"
+                    }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolDef {
+            name: "ficheiro_editar".to_string(),
+            description: "Troca um trecho EXATO de um ficheiro (old_string \
+-> new_string). old_string tem de bater 1 vez no ficheiro (com a \
+indentacao certa); se aparecer varias vezes, da mais contexto nas linhas \
+de volta ou usa replace_all=true. Le o ficheiro antes (ficheiro_ler) \
+para ter o texto exato."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "o caminho do ficheiro"
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": "o texto exato a substituir"
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "o texto que entra no lugar"
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "true = trocar TODAS as ocorrencias (defeito false)"
+                    }
+                },
+                "required": ["path", "old_string", "new_string"]
+            }),
+        },
+        ToolDef {
+            name: "ficheiro_procurar".to_string(),
+            description: "Procura um texto (substring, sem distincao de \
+caixa) num ficheiro ou em todos os de um diretorio e devolve \
+'caminho:linha: texto'. 'path' vazio = o CWD do user. Usa para achar \
+onde algo esta definido/usado."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "o texto a procurar"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "o ficheiro ou diretorio (vazio = CWD do user)"
+                    }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDef {
+            name: "ficheiro_glob".to_string(),
+            description: "Lista os caminhos que batem com um padrao \
+glob (* = qualquer sequecia, ** = qualquer diretorio, ? = um char) \
+relativo ao CWD do user. Ex.: 'src/**/*.rs'. Usa para descobrir quais \
+ficheiros existem antes de ler."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "o padrao glob (ex.: 'src/**/*.rs')"
+                    }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        // 5.10 (A3): o shell como ferramenta — o agente executa
+        // comandos (git, cargo, ...) no CWD do user. A autorizacao
+        // e a politica: comandos na allowlist correm; o resto PERGUNTA
+        // ao user (s/n/sempre) antes de correr
+        ToolDef {
+            name: "executar".to_string(),
+            description: "Executa um comando no shell do user (no CWD \
+dele) e devolve a saida (head+tail). Usa para git, cargo, builds, \
+testes, e qualquer comando de terminal. Comandos fora da allowlist \
+pedem autorizacao ao user antes de correr; se o user recusar, adapta a \
+estrategia (nao insistes no mesmo comando)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "cmd": {
+                        "type": "string",
+                        "description": "a linha de comando completa"
+                    }
+                },
+                "required": ["cmd"]
+            }),
+        },
     ]
 }
 
@@ -225,16 +369,24 @@ pub fn tool_list_hash(defs: &[J]) -> String {
     format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
 }
 
-/// um resultado de ferramenta capped: os primeiros N chars + um
-/// marker explicito (o modelo sabe que o conteudo foi truncado e
-/// pode pedir o resto com web <url> na TUI, que guarda na memoria)
+/// um resultado de ferramenta capped. 5.10 (learning do codex):
+/// truncar o MEIO, nao a cauda — a cabeca (70%) guarda o comeco
+/// (contexto: cabecalhos, a primeira parte do ficheiro) e a cauda
+/// (30%) guarda o fim (a conclusao, o erro, o ultimo resultado).
+/// O marcador e explicito: o modelo sabe que ha material omitido
+/// e pode pedir o resto (read com offset/limit, web <url>)
 pub fn truncate_result(s: &str) -> String {
     let total = s.chars().count();
     if total <= TOOL_RESULT_CAP {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(TOOL_RESULT_CAP).collect();
-    out.push_str(" [resultado truncado]");
+    let ch: Vec<char> = s.chars().collect();
+    let head = (TOOL_RESULT_CAP * 7) / 10;
+    let tail = TOOL_RESULT_CAP - head;
+    let omitted = total - head - tail;
+    let mut out: String = ch[..head].iter().collect();
+    out.push_str(&format!("\n[{} chars omitidos no meio]\n", omitted));
+    out.extend(ch[total - tail..].iter());
     out
 }
 
@@ -296,16 +448,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_defs_tem_as_tres_e_forma_valida() {
+    fn builtin_defs_tem_todas_e_forma_valida() {
         let defs = builtin_defs();
-        assert_eq!(defs.len(), 3);
+        // web_fetch + memoria_procurar + canvas_desenhar + as 5 de
+        // ficheiro (ler/escrever/editar/procurar/glob) + executar
+        assert_eq!(defs.len(), 9);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
         assert!(v["function"]["parameters"].is_object());
         let nomes: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        assert!(nomes.contains(&"memoria_procurar"));
-        assert!(nomes.contains(&"canvas_desenhar"));
+        for n in [
+            "memoria_procurar",
+            "canvas_desenhar",
+            "ficheiro_ler",
+            "ficheiro_escrever",
+            "ficheiro_editar",
+            "ficheiro_procurar",
+            "ficheiro_glob",
+            "executar",
+        ] {
+            assert!(nomes.contains(&n), "falta a tool {n}");
+        }
     }
 
     #[test]
@@ -349,13 +513,23 @@ stroke=\"blue\" fill=\"none\"/></svg>";
     }
 
     #[test]
-    fn truncate_result_capita_com_marker() {
+    fn truncate_result_corta_o_meio_com_cabeca_e_cauda() {
         assert_eq!(truncate_result("curto"), "curto");
-        let longo: String = std::iter::repeat('x').take(TOOL_RESULT_CAP + 100).collect();
-        let t = truncate_result(&longo);
-        assert!(t.ends_with("[resultado truncado]"));
-        // cap + o marker (" [resultado truncado]" = 21 chars)
-        assert_eq!(t.chars().count(), TOOL_RESULT_CAP + 21);
+        // linhas distintas: a cabeca tem as primeiras, a cauda as
+        // ultimas, o meio fica no marcador
+        let mut s = String::new();
+        let n = TOOL_RESULT_CAP / 3 + 50;
+        for i in 0..n {
+            s.push_str(&format!("linha{:04}\n", i));
+        }
+        let t = truncate_result(&s);
+        assert!(t.starts_with("linha0000"));
+        assert!(t.contains("chars omitidos no meio"));
+        assert!(t.ends_with(&format!("linha{:04}\n", n - 1)));
+        assert!(t.chars().count() < s.chars().count());
+        // o teto cobre cabeca+cauda (o marcador e a sobra)
+        let marker = t.chars().count() - TOOL_RESULT_CAP;
+        assert!(marker < 60);
     }
 
     #[test]

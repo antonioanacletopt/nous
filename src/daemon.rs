@@ -9,6 +9,7 @@
 /// - Sono autonomo: so quando ha inatividade sustentada (CPU/RAM),
 ///   com limite de entradas por sono; avisa se o buffer anda por
 ///   dormir ha demasiado tempo (para o user ajustar o config)
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -102,6 +103,31 @@ cobre o pedido e so diz 'Nao sei' depois de a usar. NUNCA digas \
 que nao tens acesso a internet (web_fetch existe) e NUNCA digas \
 que tens uma ferramenta que nao esta na lista.";
 
+/// 5.10 (C3): uma falha de chamada ao upstream + a triagem — se
+/// vale 1 retry (transitoria) e a espera antes dele (Retry-After,
+/// capped em 10s)
+struct FalhaUp {
+    msg: String,
+    retry: bool,
+    espera: Option<Duration>,
+}
+
+/// o Retry-After em segundos (so o formato numerico; capped 10s)
+fn espera_retry_after(
+    headers: &reqwest::header::HeaderMap,
+    status: reqwest::StatusCode,
+) -> Option<Duration> {
+    (status.as_u16() == 429)
+        .then(|| {
+            headers
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| Duration::from_secs(s.min(10)))
+        })
+        .flatten()
+}
+
 /// 8: o modelo upstream do proxy de agente (configuravel). Tem o seu
 /// proprio breaker: um Acme caido nao abre o circuito do kernel
 /// local (o fallback precisa dele vivo).
@@ -144,13 +170,51 @@ impl Upstream {
     }
 
     /// chamada pass-through: o corpo ja foi montado (mensagens
-    /// enriquecidas + tools do cliente) e volta a resposta bruta
+    /// enriquecidas + tools do cliente) e volta a resposta bruta.
+    /// 5.10 (C3): falha transitoria = 1 retry (ver com_retry)
     fn call(&self, body: &J) -> Result<J> {
         if !self.breaker.allow("proxy") {
             return Err(anyhow!(
                 "circuit breaker aberto (proxy): o upstream esta em cooldown"
             ));
         }
+        self.com_retry(|| self.call_1(body))
+    }
+
+    /// 5.10 (C3): o retry partilhado do bufferizado e do stream.
+    /// Falha TRANSITORIA (conect/timeout, HTTP 429/5xx) = 1 retry,
+    /// com espera do Retry-After quando ha (capped em 10s). O
+    /// breaker conta so o resultado FINAL (o retry escondido nao
+    /// penaliza; o fracasso final e que o abre)
+    fn com_retry<F>(&self, mut tenta: F) -> Result<J>
+    where
+        F: FnMut() -> Result<J, FalhaUp>,
+    {
+        let mut n = 0;
+        loop {
+            n += 1;
+            match tenta() {
+                Ok(j) => {
+                    self.breaker.on_success("proxy");
+                    return Ok(j);
+                }
+                Err(f) => {
+                    if f.retry && n == 1 {
+                        if let Some(d) = f.espera {
+                            std::thread::sleep(d);
+                        }
+                        continue;
+                    }
+                    self.breaker.on_failure("proxy");
+                    return Err(anyhow!("{}", f.msg));
+                }
+            }
+        }
+    }
+
+    /// uma tentativa (bufferizada): o corpo sai, a resposta volta.
+    /// A triagem da falha decide se vale 1 retry (C3)
+    fn call_1(&self, body: &J) -> Result<J, FalhaUp> {
         let resp = match self
             .client
             .post(format!("{}/chat/completions", self.base_url))
@@ -159,24 +223,341 @@ impl Upstream {
             .send()
         {
             Ok(r) => r,
+            // falha de conect/timeout = transitaria (1 retry)
             Err(e) => {
-                self.breaker.on_failure("proxy");
-                return Err(anyhow!("connect: {e}"));
+                let t = e.to_string().to_lowercase();
+                return Err(FalhaUp {
+                    msg: format!("connect: {e}"),
+                    retry: t.contains("timed out") || t.contains("timeout"),
+                    espera: None,
+                });
             }
         };
         let status = resp.status();
-        let text = resp.text()?;
+        let espera = espera_retry_after(resp.headers(), status);
+        let text = match resp.text() {
+            Ok(t) => t,
+            // leitura do corpo cortada = transitaria
+            Err(e) => {
+                return Err(FalhaUp {
+                    msg: format!("leitura do corpo: {e}"),
+                    retry: true,
+                    espera: None,
+                })
+            }
+        };
         if !status.is_success() {
-            self.breaker.on_failure("proxy");
-            anyhow::bail!(
-                "HTTP {status}: {}",
-                text.chars().take(200).collect::<String>()
-            );
+            // 429/5xx = transitario (saturacao/plataforma); 4xx =
+            // pedido invalido (retry nao muda nada)
+            return Err(FalhaUp {
+                msg: format!(
+                    "HTTP {status}: {}",
+                    text.chars().take(200).collect::<String>()
+                ),
+                retry: status.as_u16() == 429 || (500..600).contains(&status.as_u16()),
+                espera,
+            });
         }
-        self.breaker.on_success("proxy");
-        serde_json::from_str(&text)
-            .map_err(|e| anyhow!("JSON do upstream invalido: {e}"))
+        serde_json::from_str(&text).map_err(|e| FalhaUp {
+            msg: format!("JSON do upstream invalido: {e}"),
+            retry: false,
+            espera: None,
+        })
     }
+
+    /// 5.10 (B): a chamada EM STREAM — o mesmo corpo, mas
+    /// stream=true. O upstream responde SSE (linhas "data: {json}",
+    /// terminadas por "data: [DONE]"): cada delta de texto vai para
+    /// `on_delta` A MEDIDA que chega (false = o client foi-se: a
+    /// chamada aborta com Err) e, no fim, devolve o JSON montado na
+    /// MESMA forma da `call` (content acumulado + tool_calls por
+    /// indice) — o resto do proxy nao muda. 5.10 (C3): o retry
+    /// transitorio aplica (so antes de emitir o primeiro delta —
+    /// depois, retry duplicaria o texto na TUI)
+    fn call_stream(
+        &self,
+        body: &J,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<J> {
+        if !self.breaker.allow("proxy") {
+            return Err(anyhow!(
+                "circuit breaker aberto (proxy): o upstream esta em cooldown"
+            ));
+        }
+        self.com_retry(|| self.call_stream_1(body, on_delta))
+    }
+
+    /// uma tentativa (stream): SSE lido ate ao fim; a triagem da
+    /// falha (C3) so retry ANTES do primeiro delta emitido
+    fn call_stream_1(
+        &self,
+        body: &J,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<J, FalhaUp> {
+        let mut b = body.clone();
+        b["stream"] = json!(true);
+        if let Some(o) = b.as_object_mut() {
+            o.remove("stream_options");
+        }
+        let mut resp = match self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&b)
+            .send()
+        {
+            Ok(r) => r,
+            // nada emitido ainda: retry e seguro
+            Err(e) => {
+                return Err(FalhaUp {
+                    msg: format!("connect: {e}"),
+                    retry: true,
+                    espera: None,
+                });
+            }
+        };
+        let status = resp.status();
+        let espera = espera_retry_after(resp.headers(), status);
+        if !status.is_success() {
+            let text = resp.text().unwrap_or_default();
+            return Err(FalhaUp {
+                msg: format!(
+                    "HTTP {status}: {}",
+                    text.chars().take(200).collect::<String>()
+                ),
+                retry: status.as_u16() == 429 || (500..600).contains(&status.as_u16()),
+                espera,
+            });
+        }
+        use std::io::Read;
+        let mut acc_content = String::new();
+        let mut acc_tools: Vec<J> = Vec::new();
+        let mut meta: J = json!({});
+        let mut buf: Vec<u8> = Vec::new();
+        let mut pending = String::new();
+        let mut emitiu = false;
+        loop {
+            match resp.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                // no meio do stream: retry so antes do 1o delta
+                // (depois, o texto ja na TUI duplicaria)
+                Err(e) => {
+                    return Err(FalhaUp {
+                        msg: format!("stream: {e}"),
+                        retry: !emitiu,
+                        espera: None,
+                    });
+                }
+            }
+            pending.push_str(&String::from_utf8_lossy(&buf));
+            while let Some(nl) = pending.find('\n') {
+                let line: String = pending.drain(..=nl).collect();
+                let line = line.trim();
+                let data = match line.strip_prefix("data:") {
+                    Some(d) => d.trim(),
+                    // comentarios SSE (": keepalive") e outros campos
+                    None => continue,
+                };
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(chunk) = serde_json::from_str::<J>(data) else {
+                    continue;
+                };
+                if let Some(c) = chunk.get("choices").and_then(|x| x.get(0)) {
+                    if let Some(d) = c.get("delta") {
+                        if let Some(t) = d.get("content").and_then(|t| t.as_str()) {
+                            if !t.is_empty() {
+                                // o client saiu (Esc/cancel): NUNCA
+                                // retry (o ask esta morto)
+                                if !on_delta(t) {
+                                    return Err(FalhaUp {
+                                        msg: "stream: o client saiu \
+(cancelado)"
+                                            .to_string(),
+                                        retry: false,
+                                        espera: None,
+                                    });
+                                }
+                                emitiu = true;
+                                acc_content.push_str(t);
+                            }
+                        }
+                        // tool_calls por indice (id/name no 1o
+                        // fragmento; os arguments acumulam)
+                        if let Some(tcs) = d.get("tool_calls").and_then(|t| t.as_array()) {
+                            for tc in tcs {
+                                let idx =
+                                    tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
+                                        as usize;
+                                while acc_tools.len() <= idx {
+                                    acc_tools.push(json!({}));
+                                }
+                                let slot = &mut acc_tools[idx];
+                                if let Some(v) = tc.get("id").and_then(|i| i.as_str()) {
+                                    if !v.is_empty() {
+                                        slot["id"] = json!(v);
+                                    }
+                                }
+                                if let Some(v) = tc.get("type").and_then(|t| t.as_str()) {
+                                    if !v.is_empty() {
+                                        slot["type"] = json!(v);
+                                    }
+                                }
+                                if slot.get("function").is_none() {
+                                    slot["function"] = json!({});
+                                }
+                                let fn_slot = slot.get_mut("function").unwrap();
+                                if let Some(n) = tc
+                                    .pointer("/function/name")
+                                    .and_then(|x| x.as_str())
+                                {
+                                    if !n.is_empty() {
+                                        fn_slot["name"] = json!(n);
+                                    }
+                                }
+                                if let Some(a) = tc
+                                    .pointer("/function/arguments")
+                                    .and_then(|x| x.as_str())
+                                {
+                                    if !a.is_empty() {
+                                        let prev = fn_slot
+                                            .get("arguments")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        fn_slot["arguments"] = json!(prev + a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(fr) = c.get("finish_reason").and_then(|f| f.as_str()) {
+                        meta["finish_reason"] = json!(fr);
+                    }
+                }
+                for k in ["id", "model"] {
+                    if let Some(v) = chunk.get(k) {
+                        meta[k] = v.clone();
+                    }
+                }
+                if let Some(u) = chunk.get("usage") {
+                    meta["usage"] = u.clone();
+                }
+            }
+        }
+        let mut choice = json!({
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": acc_content
+            },
+            "finish_reason": meta
+                .get("finish_reason")
+                .cloned()
+                .unwrap_or_else(|| json!("stop"))
+        });
+        if !acc_tools.is_empty() {
+            choice["message"]["tool_calls"] = json!(acc_tools);
+            choice["finish_reason"] = json!("tool_calls");
+        }
+        meta["choices"] = json!([choice]);
+        Ok(meta)
+    }
+}
+
+/// 5.10 (B): uma chamada ao upstream com ou sem stream. Sem sink:
+/// `call` (byte a byte o de antes). Com sink: `call_stream` (os
+/// deltas do texto vao para o TUI a medida que chegam; um client
+/// morto aborta a chamada)
+fn upstream_call(up: &Upstream, b: &J, sink: Option<&dyn StreamSink>) -> Result<J> {
+    match sink {
+        Some(s) => up.call_stream(b, &mut |d| s.delta(d)),
+        None => up.call(b),
+    }
+}
+
+/// 5.10 (B): o client foi-se? (Esc/cancel ou conexao perdida)
+fn stream_cancelado(stream: Option<&StreamCtx>) -> bool {
+    stream
+        .is_some_and(|s| s.cancel.load(Ordering::SeqCst))
+}
+
+/// 5.10 (A1): o ambiente onde o agente trabalha — onde o user esta
+/// (CWD + raiz git), o sistema, a data e as regras do projeto
+/// (AGENTS.md). So quando ha CWD (a rota do chat): os agentes
+/// externos trazem o SEU contexto e nao recebem isto (o system
+/// deles fica byte a byte o de antes)
+fn bloco_env(cwd: Option<&str>) -> String {
+    let Some(c) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return String::new();
+    };
+    let mut partes: Vec<String> = Vec::new();
+    partes.push(format!(
+        "CWD do user: {} (os caminhos relativos das ferramentas de \
+ficheiro e do shell resolvem aqui)",
+        c
+    ));
+    if let Some(root) = git_root(Path::new(c)) {
+        partes.push(format!("repositorio git: {}", root.display()));
+    }
+    partes.push(format!(
+        "sistema operacional: {} ({})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    partes.push(format!(
+        "data de hoje: {}",
+        chrono::Local::now().format("%Y-%m-%d")
+    ));
+    if let Some(ag) = agentes_md(c) {
+        partes.push(format!("REGRAS DO PROJETO (AGENTS.md — segues-as):\n{ag}"));
+    }
+    format!("\n\n<env>\n{}\n</env>", partes.join("\n"))
+}
+
+/// sobe a partir do CWD a procurar o .git (limitado: 12 niveis)
+fn git_root(cwd: &Path) -> Option<PathBuf> {
+    let mut p = Some(cwd);
+    for _ in 0..12 {
+        let cur = p?;
+        if cur.join(".git").exists() {
+            return Some(cur.to_path_buf());
+        }
+        p = cur.parent();
+    }
+    None
+}
+
+/// AGENTS.md: o da casa (%LOCALAPPDATA%\Nous\AGENTS.md) + o do
+/// projeto (<cwd>\AGENTS.md). Cap de 8000 chars (o prompt nao e
+/// infinito)
+fn agentes_md(cwd: &str) -> Option<String> {
+    let mut txt = String::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = Path::new(&local).join("Nous").join("AGENTS.md");
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            txt.push_str(&t);
+        }
+    }
+    if let Ok(t) = std::fs::read_to_string(Path::new(cwd).join("AGENTS.md")) {
+        if !txt.is_empty() {
+            txt.push_str("\n\n");
+        }
+        txt.push_str(&t);
+    }
+    let t = txt.trim().to_string();
+    if t.is_empty() {
+        return None;
+    }
+    const CAP: usize = 8000;
+    if t.chars().count() <= CAP {
+        return Some(t);
+    }
+    let mut s: String = t.chars().take(CAP).collect();
+    s.push_str("\n[AGENTS.md truncado]");
+    Some(s)
 }
 
 pub struct Daemon {
@@ -263,6 +644,34 @@ pub struct Daemon {
     roteios_upstream: Arc<AtomicU64>,
     roteios_upstream_fallback: Arc<AtomicU64>,
     roteios_visao: Arc<AtomicU64>,
+    /// 5.10 (A3): a allowlist da tool de shell (config [shell].allow)
+    shell_allow: Vec<String>,
+    /// 5.10 (A3): as excecoes "sempre" (data/shell-always.json) —
+    /// estado de uso, nao configuracao
+    shell_always_path: PathBuf,
+    /// 5.10 (A3): as autorizacoes em curso — o daemon PERGUNTA ao
+    /// user (via stream) e bloqueia ate a resposta (POST /v1/auth).
+    /// Chave = id da autorizacao
+    auth_pending: Arc<Mutex<HashMap<String, Arc<AuthSlot>>>>,
+    /// 5.10 (B): os cancels em curso (Esc no TUI -> POST /v1/cancel).
+    /// Chave = rid do ask; o sink e o loop leem a bandeira para
+    /// parar cedo
+    cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+/// 5.10 (A3): uma autorizacao em curso (o user ainda nao respondeu).
+/// A resposta chega por /v1/auth (outro pedido, outra thread — o
+/// server e thread por conexao) e quem espera faz poll (evento raro)
+struct AuthSlot {
+    ans: Mutex<Option<String>>,
+}
+
+impl AuthSlot {
+    fn new() -> Self {
+        Self {
+            ans: Mutex::new(None),
+        }
+    }
 }
 
 impl Daemon {
@@ -337,6 +746,11 @@ impl Daemon {
             roteios_upstream: Arc::new(AtomicU64::new(0)),
             roteios_upstream_fallback: Arc::new(AtomicU64::new(0)),
             roteios_visao: Arc::new(AtomicU64::new(0)),
+            // 5.10 (A3): a tool de shell (allowlist + as excecoes)
+            shell_allow: cfg.shell.allow.clone(),
+            shell_always_path: data_dir.join("shell-always.json"),
+            auth_pending: Arc::new(Mutex::new(HashMap::new())),
+            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             mpath,
             log_path: data_dir.join("daemon.log"),
             metrics: Arc::new(Mutex::new(m)),
@@ -678,6 +1092,8 @@ impl Daemon {
             None,
             // build 5.7: debug = medicao pura (sem tools, como o eval)
             &[],
+            None,
+            // 5.10: debug sem contexto de tools novas
             None,
             // build 5.7: sem conversa longa (debug e one-shot)
             None,
@@ -1034,6 +1450,52 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             // pista B: ask nativo da CLI (status + resposta + ids)
             let (payload, status) = match Self::read_body(&mut request) {
                 Some(b) => self.handle_ask(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/ask-stream" {
+            // 5.10 (B): o ask EM STREAM (a porta do TUI) — JSON
+            // lines: {"t":"d","s"} (delta), {"t":"tool","name"},
+            // {"t":"auth","id","cmd"}, {"t":"f","payload"} (fim)
+            let body = match Self::read_body(&mut request) {
+                Some(b) => b,
+                None => {
+                    Self::respond_json(
+                        request,
+                        json!({"error": "corpo ilegivel"}),
+                        400,
+                    );
+                    return;
+                }
+            };
+            self.handle_ask_stream(request, &body);
+        } else if is_post && url == "/v1/auth" {
+            // 5.10 (A3): a resposta do user a um pedido de
+            // autorizacao de shell ({"id", "resposta": "s"|"sempre"|"n"})
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_auth(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/cancel" {
+            // 5.10 (B): o Esc do TUI — parar o ask em stream
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_cancel(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/diff" {
+            // 5.10 (A4): o que o ask mudou (snapshot vs disco)
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_diff(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/revert" {
+            // 5.10 (A4): desfazer as mudancas do ask (restaurar os
+            // snapshots; apaga o diretorio do rid)
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_revert(&b),
                 None => (json!({"error": "corpo ilegivel"}), 400),
             };
             Self::respond_json(request, payload, status);
@@ -1818,6 +2280,27 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             Ok(v) => v,
             Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
         };
+        // 5.10 (A4): o client pode trazer o rid (o TUI precisa dele
+        // para diff/revert depois); inseguro = o daemon gera
+        let rid = v
+            .get("rid")
+            .and_then(|x| x.as_str())
+            .and_then(rid_seguro)
+            .unwrap_or_else(|| format!("cli{}", now_ts()));
+        self.handle_ask_core(&v, &rid, None)
+    }
+
+    /// 5.10 (B): o corpo partilhado do ask — bufferizado (o /v1/ask)
+    /// e em stream (o /v1/ask-stream). `stream` so Some na rota em
+    /// stream: os deltas de texto + os eventos (tool, auth) vao para
+    /// a TUI a medida que chegam e o Esc cancela (bandeira no
+    /// StreamCtx). None = a rota bufferizada, byte a byte a de antes
+    fn handle_ask_core(
+        self: &Arc<Daemon>,
+        v: &J,
+        rid: &str,
+        stream: Option<&StreamCtx>,
+    ) -> (J, u16) {
         let q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
         // build 5.4: imagens anexas (caminhos locais; o cliente ja
         // verificou a existencia). O kernel local nao tem visao, por
@@ -1845,7 +2328,17 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             .and_then(|x| x.as_str())
             .unwrap_or("desconhecido")
             .to_string();
-        let rid = format!("cli{}", now_ts());
+        // 5.10: o CWD do chamador (o TUI/CLI envia onde o user esta)
+        // — as tools de ficheiro resolvem caminhos relativos aqui e
+        // a tool de shell corre aqui. Vazio = CWD do daemon
+        let cwd = v
+            .get("cwd")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        // 5.10 (A4): snapshot opt-in do client (o chat envia true;
+        // o eval/smoke nao — sem snapshots espalhados nos testes)
+        let snap = v.get("snap").and_then(|x| x.as_bool()).unwrap_or(false);
         // o RAW guarda os caminhos das imagens junto da pergunta
         // (a memoria da sessao sabe que houve uma imagem; o modelo
         // recebe so o texto limpo)
@@ -1890,13 +2383,28 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                     // corpo (o mesmo mecanismo do proxy:
                     // caller_context) — o upstream ve o projeto do
                     // user como o agente
-                    let b = json!({
+                    let mut b = json!({
                         "model": "nous",
                         "stream": false,
                         "context": &ctx,
                         "messages": [{"role": "user", "content": &q}]
                     });
-                    let (payload, okp, _ct) = self.agent_proxy(None, &b, true);
+                    // 5.10: o CWD do user vai ao proxy (as tools de
+                    // ficheiro + shell operam aqui; o bloco <env> do
+                    // prompt tambem o usa)
+                    if let Some(c) = &cwd {
+                        b["cwd"] = json!(c);
+                    }
+                    // 5.10 (A4): o snapshot (diff/revert depois) + o
+                    // RID DO ASK (o snapshot e chaveado por ele; o rid
+                    // do proxy a{seq} e so de log) — o TUI faz o
+                    // diff/revert com o rid do ask
+                    if snap {
+                        b["snap"] = json!(true);
+                        b["rid"] = json!(rid);
+                    }
+                    let (payload, okp, _ct) =
+                        self.agent_proxy(None, &b, true, stream);
                     if okp {
                         let v: J =
                             serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
@@ -1991,6 +2499,21 @@ degraded={degraded})"
                     // como os do proxy): reenvio da mesma pergunta =
                     // mesma resposta, sem segundo LLM (idempotencia;
                     // o eval que faz bypass)
+                    // 5.10: contexto das tools novas (ficheiros +
+                    // shell) — sem stream aqui, so a allowlist corre
+                    let cwd_p = cwd
+                        .clone()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let mut env = ToolEnv {
+                        cwd: cwd_p,
+                        allow: self.shell_allow.clone(),
+                        always: shell_always_load(&self.shell_always_path),
+                        always_path: Some(self.shell_always_path.clone()),
+                        auth: None,
+                        sink: None,
+                        snap_rid: snap.then(|| rid.to_string()),
+                    };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
                         &self.core, &self.entities, Some(&self.cache),
@@ -2002,6 +2525,8 @@ degraded={degraded})"
                         // canvas_desenhar, MCP)
                         &self.tool_defs(),
                         Some(&self.mcp),
+                        // 5.10: contexto das tools novas
+                        Some(&mut env),
                         // build 5.7 (compaction): o resumo rolante
                         // da conversa que envelheceu para alem da
                         // janela verbatim (None = sem conversa longa)
@@ -2050,7 +2575,14 @@ degraded={degraded})"
         // passo 2: a resposta e a versao COM O TOKEN (o valor
         // nunca toca o ficheiro simples, nem entra no prompt das
         // sessoes seguintes via o bloco de sessao)
-        if ok {
+        // 5.10 (B): ask CANCELADO (Esc) nao se guarda — o user nao
+        // recebeu a conversa, nao deve entrar na sessao
+        let cancelado = stream
+            .map(|s| s.cancel.load(Ordering::SeqCst))
+            .unwrap_or(false);
+        if cancelado {
+            // nada
+        } else if ok {
             self.raw
                 .append_answer("cli", Some(&ctx), &raw_q, Some(&raw), Some(&status))
                 .ok();
@@ -2075,6 +2607,240 @@ degraded={degraded})"
                 500,
             )
         }
+    }
+
+    /// 5.10 (A3): a resposta do user a um pedido de autorizacao de
+    /// shell ({"id", "resposta"}). Desbloqueia quem esta a perguntar
+    /// (o loop faz poll; evento raro). Respostas validas: s |
+    /// sempre | n (o resto e tratado como n)
+    fn handle_auth(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
+        };
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let r = v.get("resposta").and_then(|x| x.as_str()).unwrap_or("n");
+        let r = if matches!(r, "s" | "sim" | "sempre") { r } else { "n" };
+        let m = self.auth_pending.lock().unwrap();
+        match m.get(id) {
+            Some(slot) => {
+                *slot.ans.lock().unwrap() = Some(r.to_string());
+                (json!({"ok": true}), 200)
+            }
+            None => (
+                json!({"error": "autorizacao desconhecida (ja respondeu ou expirou)"}),
+                404,
+            ),
+        }
+    }
+
+    /// 5.10 (B): o Esc do TUI — setar a bandeira de cancel do ask
+    /// em stream com o rid (o sink e o loop veem e param)
+    fn handle_cancel(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
+        };
+        let rid = v.get("rid").and_then(|x| x.as_str()).unwrap_or("");
+        let m = self.cancel_flags.lock().unwrap();
+        match m.get(rid) {
+            Some(f) => {
+                f.store(true, Ordering::SeqCst);
+                (json!({"ok": true}), 200)
+            }
+            None => (json!({"ok": false}), 404),
+        }
+    }
+
+    /// 5.10 (A4): o que o ask mudou — o diff por ficheiro entre o
+    /// snapshot (o original) e o disco (o que o agente deixou).
+    /// Corpo: {"rid", "cwd"} (cwd vazio = CWD do daemon)
+    fn handle_diff(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
+        };
+        let rid = match v
+            .get("rid")
+            .and_then(|x| x.as_str())
+            .and_then(rid_seguro)
+        {
+            Some(r) => r,
+            None => {
+                return (
+                    json!({"error": "falta o 'rid' (ou esta no formato errado)"}),
+                    400,
+                )
+            }
+        };
+        let cwd = v
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let root = match std::fs::canonicalize(&cwd) {
+            Ok(r) => r,
+            Err(_) => {
+                return (json!({"vazio": true, "nota": "CWD invalido"}), 200)
+            }
+        };
+        let sdir = snap_dir(&root, &rid);
+        let mut ficheiros: Vec<J> = Vec::new();
+        let mut n = 50; // bounded: 50 ficheiros por diff
+        walk_snap(&sdir, &mut n, &mut |snap, rel| {
+            let antes = std::fs::read_to_string(snap).unwrap_or_default();
+            let depois = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
+            let d = crate::diff::diff_linhas(&antes, &depois);
+            let (plus, minus) = crate::diff::contagem(&d);
+            ficheiros.push(json!({
+                "path": rel.to_string_lossy().to_string(),
+                "texto": crate::diff::diff_texto(&d),
+                "mais": plus,
+                "menos": minus,
+            }));
+        });
+        if ficheiros.is_empty() {
+            (
+                json!({
+                    "vazio": true,
+                    "nota": "nada para mostrar: o ask nao deixou snapshots \
+                             (sem mudancas, ou sem o campo snap)"
+                }),
+                200,
+            )
+        } else {
+            (json!({"ficheiros": ficheiros}), 200)
+        }
+    }
+
+    /// 5.10 (A4): desfazer o ask — restaura cada ficheiro do
+    /// snapshot para o disco e apaga o diretorio do rid. So toca nos
+    /// ficheiros que estao no snapshot (as criacoes novas do agente
+    /// NAO sao apagadas — so o que tinha original)
+    fn handle_revert(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
+        };
+        let rid = match v
+            .get("rid")
+            .and_then(|x| x.as_str())
+            .and_then(rid_seguro)
+        {
+            Some(r) => r,
+            None => {
+                return (
+                    json!({"error": "falta o 'rid' (ou esta no formato errado)"}),
+                    400,
+                )
+            }
+        };
+        let cwd = v
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let root = match std::fs::canonicalize(&cwd) {
+            Ok(r) => r,
+            Err(_) => {
+                return (json!({"vazio": true, "nota": "CWD invalido"}), 200)
+            }
+        };
+        let sdir = snap_dir(&root, &rid);
+        let mut restaurados: Vec<String> = Vec::new();
+        let mut n = 50; // bounded
+        walk_snap(&sdir, &mut n, &mut |snap, rel| {
+            let alvo = root.join(rel);
+            if let Some(parent) = alvo.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(snap, &alvo).is_ok() {
+                restaurados.push(rel.to_string_lossy().to_string());
+            }
+        });
+        let _ = std::fs::remove_dir_all(&sdir);
+        if restaurados.is_empty() {
+            (
+                json!({"vazio": true, "nota": "nada para reverter neste ask"}),
+                200,
+            )
+        } else {
+            (json!({"restaurados": restaurados}), 200)
+        }
+    }
+
+    /// 5.10 (B): o ask EM STREAM (a porta do TUI). O ask corre no
+    /// seu proprio thread (o handler ja e um thread por pedido; o
+    /// respond() a seguir bloqueia a escrever o stream, por isso o
+    /// ask NAO pode correr aqui). A resposta e JSON lines: um
+    /// evento por linha. O Esc do TUI vem por /v1/cancel (bandeira);
+    /// a saida do client morre o canal mpsc e o sink devolve false.
+    /// Ao fim, o evento {"t":"f","payload"} leva a resposta
+    /// completa (a fonte da verdade; substitui o em stream)
+    fn handle_ask_stream(self: &Arc<Daemon>, request: tiny_http::Request, body: &str) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => {
+                Self::respond_json(
+                    request,
+                    json!({"error": format!("JSON invalido: {e}")}),
+                    400,
+                );
+                return;
+            }
+        };
+        // o TUI gera o rid (para poder /v1/cancel) — sem ele, o
+        // daemon gera (mesmo formato do ask bufferizado). O rid e
+        // tambem nome de diretorio (A4): so o formato seguro
+        let rid = v
+            .get("rid")
+            .and_then(|x| x.as_str())
+            .and_then(rid_seguro)
+            .unwrap_or_else(|| format!("cli{}", now_ts()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flags
+            .lock()
+            .unwrap()
+            .insert(rid.clone(), cancel.clone());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let self2 = self.clone();
+        let cancel2 = cancel.clone();
+        let rid2 = rid.clone();
+        let ask_h = std::thread::spawn(move || {
+            let sink: Arc<dyn StreamSink> = Arc::new(HttpSink {
+                tx,
+                cancel: cancel2.clone(),
+            });
+            let ctx = StreamCtx {
+                sink: sink.clone(),
+                cancel: cancel2,
+            };
+            let (payload, _status) = self2.handle_ask_core(&v, &rid2, Some(&ctx));
+            let _ = sink.evento(json!({"t": "f", "payload": payload}));
+        });
+        let resp = tiny_http::Response::new(
+            tiny_http::StatusCode(200),
+            vec![
+                "Content-Type: text/event-stream; charset=utf-8"
+                    .parse()
+                    .unwrap(),
+                "Cache-Control: no-cache".parse().unwrap(),
+            ],
+            StreamLineReader {
+                rx,
+                buf: Vec::new(),
+                fim: false,
+            },
+            None,
+            None,
+        );
+        // bloqueia ate o EOF (o ask dropar o tx); se o client sair,
+        // devolve erro e o ask para pelo canal morto
+        let _ = request.respond(resp);
+        ask_h.join().ok();
+        self.cancel_flags.lock().unwrap().remove(&rid);
     }
 
     /// build 5.7 (compaction, o conceito do opencode — lazy, no ask,
@@ -2243,6 +3009,37 @@ pulada (estado anterior mantem)");
                         .unwrap_or("")
                         .to_string();
                     if !txt.trim().is_empty() {
+                        // 5.10 (C4): o upstream ignorou o template
+                        // (sem a seccao "OBJETIVO:") = resumo sem a
+                        // estrutura que a compaction espera. 1 nudge
+                        // (a tentativa volta como assistant e um
+                        // user a pedir a estrutura exata); se o
+                        // nudge falhar, fica a 1a versao (melhor que
+                        // nada)
+                        if !txt.contains("OBJETIVO:") {
+                            self.log("compaction: upstream sem a \
+seccao OBJETIVO — nudge 1x");
+                            if let Some(ms) = b["messages"].as_array_mut() {
+                                ms.push(json!({"role": "assistant", "content": txt}));
+                                ms.push(json!({
+                                    "role": "user",
+                                    "content": "O resumo acima nao tem a estrutura exigida. Escreve-o de novo com a estrutura EXATA do template (seccoes, nesta ordem: OBJETIVO, FACTOS E DECISOES, PENDENTE, PERGUNTAS DO NOUS AGUARDANDO RESPOSTA, PROXIMO PASSO). So o resumo, sem comentarios."
+                                }));
+                            }
+                            if let Ok(r2) = up.call(&b) {
+                                let txt2 = r2
+                                    .get("choices")
+                                    .and_then(|c| c.get(0))
+                                    .and_then(|c| c.get("message"))
+                                    .and_then(|m| m.get("content"))
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !txt2.trim().is_empty() {
+                                    return (txt2, up.model.clone());
+                                }
+                            }
+                        }
                         return (txt, up.model.clone());
                     }
                     self.log("compaction: upstream devolveu vazio — \
@@ -3307,7 +4104,7 @@ Resposta do autor:\n{ans}",
         let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("nous");
         if model == "nous" {
             if self.upstream.is_some() {
-                return self.agent_proxy(hdr_context, body, false);
+                return self.agent_proxy(hdr_context, body, false, None);
             }
             self.log("proxy (fase 8): upstream nao configurado — a usar o oraculo local");
         }
@@ -3480,6 +4277,7 @@ Resposta do autor:\n{ans}",
         hdr_context: Option<&str>,
         body: &J,
         from_chat: bool,
+        stream: Option<&StreamCtx>,
     ) -> (String, bool, &str) {
         let up = self
             .upstream
@@ -3521,6 +4319,12 @@ Resposta do autor:\n{ans}",
             Some(cs) => format!("{cs}\n\n{sections}{tail}"),
             None => format!("{sections}{tail}"),
         };
+        // 5.10 (A1): o ambiente do user no system (so no chat — o
+        // agente externo traz o seu proprio contexto)
+        let sys_text = format!(
+            "{sys_text}{}",
+            bloco_env(body.get("cwd").and_then(|c| c.as_str()))
+        );
         if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
             if ms.iter().any(|m| {
                 m.get("role").and_then(|r| r.as_str()) == Some("system")
@@ -3598,6 +4402,29 @@ nao tem tools; a rota passa a {m}"
                 }
             }
         }
+        // 5.10: o Nounz e um coding agent (80% do tempo do user e
+        // codigo) e o user quer "sempre o melhor resultado". As
+        // ferramentas (ficheiro/shell/canvas/web) so existem no
+        // modelo com a capacidade "tools" — e o auto-routing manda
+        // a tarefa de coding "simples" (sem keyword de complexidade)
+        // para o rapido (sem tools): as tools ficam INALCANCAVEIS.
+        // Fix deterministica (zero LLM): o ask do chat vai para o
+        // modelo com tools quando ha um sadio. Subsume os swaps de
+        // URL/canvas (esses so disparam antes para o log especifico).
+        // Fail-soft: nenhum modelo sadio com tools = a rota segue.
+        if from_chat {
+            if let Some(r) = self.models.as_ref() {
+                if !r.tools_capable(&model) {
+                    if let Some(m) = r.first_tools_healthy().filter(|m| m != &model) {
+                        self.log(&format!(
+                            "{rid}: proxy: auto: chat sem tools — {model} \
+nao tem tools; a rota passa a {m} (coding agent)"
+                        ));
+                        model = m;
+                    }
+                }
+            }
+        }
         b2["model"] = json!(&model);
         // bufferizado: o upstream responde sem stream. O
         // stream_options do cliente (usage no stream) so e valido
@@ -3648,7 +4475,11 @@ nao tem tools; a rota passa a {m}"
                 b2["tools"] = json!(self.tool_defs());
             }
         }
-        let (mut resp, degraded, upstream_err, used_model) = match up.call(&b2) {
+        // 5.10 (B): com stream, a chamada vai em stream (os deltas
+        // do texto final vao para a TUI a medida que chegam); sem,
+        // a `call` bufferizada (byte a byte a de antes)
+        let (mut resp, degraded, upstream_err, used_model) =
+            match upstream_call(&up, &b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
             Ok(r) => {
                 if let Some(m) = &self.models {
                     m.on_success(&model, t0.elapsed().as_millis() as u64);
@@ -3658,6 +4489,18 @@ nao tem tools; a rota passa a {m}"
             Err(e) => {
                 if let Some(m) = &self.models {
                     m.on_failure(&model, &e.to_string());
+                }
+                // 5.10 (B): o client ja saiu (Esc/cancel) — ninguem
+                // ouve: sem fallback, sem oraculo, parar ja
+                if stream
+                    .as_ref()
+                    .is_some_and(|s| s.cancel.load(Ordering::SeqCst))
+                {
+                    return (
+                        json!({"error": "pedido cancelado"}).to_string(),
+                        false,
+                        "application/json",
+                    );
                 }
                 // build 3: 1 segundo intento no modelo de fallback
                 // (diferente e sadio) ANTES do oraculo local — o user
@@ -3676,7 +4519,7 @@ nao tem tools; a rota passa a {m}"
                                     o.remove("tools");
                                 }
                             }
-                            up.call(&b3)
+                            upstream_call(&up, &b3, stream.as_deref().map(|sc| sc.sink.as_ref()))
                                 .ok()
                                 .map(|r| {
                                     m.on_success(fb, t0.elapsed().as_millis() as u64);
@@ -3732,6 +4575,8 @@ nao tem tools; a rota passa a {m}"
                     // sem tools (o user interactivo tem na handle_ask)
                     &[],
                     None,
+                    // 5.10: fallback sem contexto de tools novas
+                    None,
                     // build 5.7: sem tools nao ha resumo rolante
                     // (o bloco so existe no path de tools)
                     None,
@@ -3766,7 +4611,7 @@ nao tem tools; a rota passa a {m}"
         // executa tools; o agente externo executa as suas — o proxy
         // devolve os tool_calls tal qual, protocolo OpenAI)
         if from_chat {
-            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid);
+            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream);
         }
         // usage real do upstream (o 8B do fallback tambem o
         // devolve); sem ele, zeros
@@ -3910,10 +4755,57 @@ modelo {} (fallback automatico).\n\n",
     /// rodadas, dedupe da chamada identica, repeticao ou teto ->
     /// resposta final forcada (chamada sem tools). So from_chat: o
     /// cliente do chat e o TUI, que nao executa tools
-    fn chat_tool_loop(&self, up: &Upstream, b2: &mut J, resp: &mut J, rid: &str) {
+    fn chat_tool_loop(
+        &self,
+        up: &Upstream,
+        b2: &mut J,
+        resp: &mut J,
+        rid: &str,
+        stream: Option<&StreamCtx>,
+    ) {
         let mut seen: Vec<String> = Vec::new();
         let mut round = 0;
+        // 5.10: o contexto das tools novas (ficheiros + shell). O
+        // CWD vem do corpo (o TUI envia o CWD do user). auth/sink
+        // so ha quando ha stream (B): sem stream, a tool de shell
+        // so corre a allowlist (fail-soft)
+        let cwd = b2
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let always = shell_always_load(&self.shell_always_path);
+        // 5.10 (B): o sink (Arc) e partilhado entre o loop (deltas +
+        // eventos) e a tool de shell (pedidos de auth). Quando ha
+        // stream, a tool de shell PODE perguntar ao user
+        let has_sink = stream.is_some();
+        let snap = b2.get("snap").and_then(|s| s.as_bool()).unwrap_or(false);
+        // 5.10 (A4): o snapshot e chaveado pelo RID DO ASK (o do
+        // client, no corpo) — o TUI faz o diff/revert com esse rid.
+        // O rid do proxy (a{seq}) e so de log. Sem rid no corpo
+        // (agente externo) = sem snapshot (snap so vem do chat)
+        let snap_rid = snap.then(|| {
+            b2.get("rid")
+                .and_then(|r| r.as_str())
+                .and_then(rid_seguro)
+                .unwrap_or_else(|| rid.to_string())
+        });
+        let mut env = ToolEnv {
+            cwd,
+            allow: self.shell_allow.clone(),
+            always,
+            always_path: Some(self.shell_always_path.clone()),
+            auth: has_sink.then(|| self as &dyn AskAuth),
+            sink: stream.map(|sc| sc.sink.clone()),
+            snap_rid,
+        };
         loop {
+            // 5.10 (B): Esc no TUI = parar ja (sem nova chamada)
+            if stream_cancelado(stream.as_deref()) {
+                self.log(&format!("{rid}: chat tools: cancelado pelo user"));
+                break;
+            }
             round += 1;
             let calls: Vec<J> = resp
                 .get("choices")
@@ -3977,7 +4869,7 @@ resposta final forcada"
                         "content": "MAXIMO DE RODAS DE FERRAMENTAS ALCANCADO. Responde agora ao user em texto simples, sem chamar mais ferramentas: o que ja fizeste e o que falta, se houver."
                     }));
                 }
-                match up.call(b2) {
+                match upstream_call(up, b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
                     Ok(r) => *resp = r,
                     Err(e) => {
                         self.log(&format!("{rid}: chat tools: a chamada final falhou ({e})"))
@@ -3988,6 +4880,13 @@ resposta final forcada"
             // executar cada ferramenta no daemon
             let mut results: Vec<(String, String)> = Vec::new();
             for (id, name, args) in &parsed {
+                // 5.10 (B): a TUI ve a tool a comecar (sem esperar
+                // o fim da ronda)
+                if let Some(sc) = stream {
+                    if !sc.sink.evento(json!({"t": "tool", "name": name})) {
+                        break;
+                    }
+                }
                 let t0 = Instant::now();
                 let res = exec_tool(
                     Some(&self.mcp),
@@ -3995,15 +4894,18 @@ resposta final forcada"
                     &self.entities,
                     self.embed.as_deref(),
                     &self.embed_cache,
+                    Some(&mut env),
                     name,
                     args,
+                    &|m| self.log(m),
                 );
                 let txt = match res {
                     ToolResult::Material(t) => t,
                     ToolResult::Vazio(t) => t,
                     ToolResult::Erro(t) => t,
                 };
-                let txt = truncate_chars(&txt, tools::TOOL_RESULT_CAP);
+                // 5.10 (C1): truncar o MEIO (head+tail), como o resto
+                let txt = tools::truncate_result(&txt);
                 self.log(&format!(
                     "{rid}: tool {name}: {}ms, {} chars",
                     t0.elapsed().as_millis(),
@@ -4037,7 +4939,7 @@ resposta final forcada"
                     }));
                 }
             }
-            match up.call(b2) {
+            match upstream_call(up, b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
                 Ok(r) => *resp = r,
                 Err(e) => {
                     self.log(&format!("{rid}: chat tools: re-chamada falhou ({e}) — loop fechado"));
@@ -4105,6 +5007,8 @@ resposta final forcada"
             // agente upstream (que tem as SUAS ferramentas) — sem
             // tools no kernel local (invariavel do golden set)
             &[],
+            None,
+            // 5.10: sem contexto de tools novas
             None,
             // build 5.7: sem tools nao ha resumo rolante
             None,
@@ -4317,6 +5221,8 @@ fn eval_thread(
             // build 5.7: o eval mede o sistema sem tools (o mesmo
             // prompt dos asks sem tools — a invariavel golden)
             &[],
+            None,
+            // 5.10: o eval sem contexto de tools novas
             None,
             // build 5.7: o eval e one-shot (sem conversa longa)
             None,
@@ -4953,7 +5859,25 @@ fn copy_tree_bounded(
     Ok(())
 }
 
-fn run_shell(cmd: &str, cwd: &str) -> std::io::Result<std::process::Output> {
+/// build 2: executar o comando no shell do user (o .bat do Windows
+/// acima). `timeout` Some = limitar a duracao (o processo e morto e
+/// a saida parcial e devolvida); None = esperar ate ao fim. Os
+/// pipes sao lidos em threads separadas (um pipe cheio trava o
+/// processo — o wait so e seguro com a saida a drenar)
+fn run_shell_t(
+    cmd: &str,
+    cwd: &str,
+    timeout: Option<u64>,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    fn drenar(p: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let mut p = p;
+            let _ = p.read_to_end(&mut v);
+            v
+        })
+    }
     #[cfg(windows)]
     {
         use std::io::Write;
@@ -4972,25 +5896,29 @@ fn run_shell(cmd: &str, cwd: &str) -> std::io::Result<std::process::Output> {
                 Ok(())
             })
             .is_ok();
-        let out = if written {
-            let mut c = std::process::Command::new("cmd");
+        let mut c = std::process::Command::new("cmd");
+        if written {
             c.arg("/C").arg(bat.to_string_lossy().to_string());
-            if !cwd.is_empty() {
-                c.current_dir(cwd);
-            }
-            c.output()
         } else {
             // fallback (raro: falha ao escrever o temp) — o caminho
             // antigo; aspas podem quebrar, mas o comando corre
-            let mut c = std::process::Command::new("cmd");
             c.arg("/C").arg(cmd);
-            if !cwd.is_empty() {
-                c.current_dir(cwd);
-            }
-            c.output()
-        };
+        }
+        if !cwd.is_empty() {
+            c.current_dir(cwd);
+        }
+        c.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn()?;
+        let out_h = drenar(child.stdout.take().unwrap());
+        let err_h = drenar(child.stderr.take().unwrap());
+        let status = esperar_child(&mut child, timeout)?;
         let _ = std::fs::remove_file(&bat);
-        out
+        Ok(std::process::Output {
+            status,
+            stdout: out_h.join().unwrap_or_default(),
+            stderr: err_h.join().unwrap_or_default(),
+        })
     }
     #[cfg(not(windows))]
     {
@@ -4999,8 +5927,48 @@ fn run_shell(cmd: &str, cwd: &str) -> std::io::Result<std::process::Output> {
         if !cwd.is_empty() {
             c.current_dir(cwd);
         }
-        c.output()
+        c.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn()?;
+        let out_h = drenar(child.stdout.take().unwrap());
+        let err_h = drenar(child.stderr.take().unwrap());
+        let status = esperar_child(&mut child, timeout)?;
+        Ok(std::process::Output {
+            status,
+            stdout: out_h.join().unwrap_or_default(),
+            stderr: err_h.join().unwrap_or_default(),
+        })
     }
+}
+
+/// 5.10: esperar o child (poll com try_wait + deadline); sem
+/// timeout, um wait simples
+fn esperar_child(
+    child: &mut std::process::Child,
+    timeout: Option<u64>,
+) -> std::io::Result<std::process::ExitStatus> {
+    match timeout {
+        None => child.wait(),
+        Some(secs) => {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            loop {
+                match child.try_wait()? {
+                    Some(s) => return Ok(s),
+                    None => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            return child.wait();
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_shell(cmd: &str, cwd: &str) -> std::io::Result<std::process::Output> {
+    run_shell_t(cmd, cwd, None)
 }
 
 /// transcrito da sessao em texto simples (sem markdown: o estilo das
@@ -5990,6 +6958,11 @@ fn ask_once(
     // build 5.7: o registry MCP (executar as ferramentas dos
     // servidores); None = so as builtin
     mcp: Option<&mcp::McpRegistry>,
+    // 5.10: o contexto das tools novas (ficheiros + shell) — o CWD
+    // do chamador + a politica de shell. None = sem contexto (o
+    // path local do chat passa Some; eval/debug/fallback passam
+    // None — esses passam tools=[] e nunca chegam as tools novas)
+    tool_env: Option<&mut ToolEnv>,
     // build 5.7: o RESUMO ROLANTE da conversa (compaction, o
     // conceito do opencode) — a parte que envelheceu para alem da
     // janela verbatim. None = sem resumo (sem sessao longa). Entra
@@ -6462,7 +7435,7 @@ valores {} no prompt (bug de codigo)",
         msgs.push(json!({"role": "user", "content": user_r}));
         tool_loop(
             llm, secrets, graph, entities, embed, embed_cache, mcp,
-            rid, &msgs, tools_defs, log,
+            tool_env, rid, &msgs, tools_defs, log,
         )
     };
     match answer_res {
@@ -6636,6 +7609,10 @@ fn tool_loop(
     embed: Option<&crate::embed::EmbedClient>,
     embed_cache: &crate::embed::EmbedCacheStore,
     mcp: Option<&mcp::McpRegistry>,
+    // 5.10: o contexto das tools novas (ficheiros + shell). None =
+    // sem contexto (eval/debug/fallback — paths com tools=[] que
+    // nunca chegam as tools novas; a guarda e fail-soft)
+    mut tool_env: Option<&mut ToolEnv>,
     rid: &str,
     messages: &[J],
     tools_defs: &[J],
@@ -6716,8 +7693,17 @@ forcar resposta final com o material ja obtido",
         }));
         for tc in &out.tool_calls {
             let t0 = Instant::now();
-            let res =
-                exec_tool(mcp, graph, entities, embed, embed_cache, &tc.name, &tc.arguments);
+            let res = exec_tool(
+                mcp,
+                graph,
+                entities,
+                embed,
+                embed_cache,
+                tool_env.as_deref_mut(),
+                &tc.name,
+                &tc.arguments,
+                log,
+            );
             let ms = t0.elapsed().as_millis();
             log(&format!(
                 "{rid}: tool {}: {}ms, {} chars",
@@ -6810,6 +7796,553 @@ impl ToolResult {
     }
 }
 
+// =====================================================================
+// 5.10 (A2 + A3): as ferramentas do coding agent — ficheiros e shell.
+// O user e developer (80% codigo) e o agente tem de ver, mudar e
+// executar no projeto dele. O contexto (CWD + politica de shell) e o
+// ToolEnv; sem ele (eval, debug, fallback do proxy — paths que passam
+// tools=[]) as ferramentas devolvem erro em texto para o modelo.
+// =====================================================================
+
+/// 5.10: a duracao maxima de um comando da tool de shell (o user nao
+/// fica a ver uma build interminavel no chat; o output parcial volta)
+const SHELL_TIMEOUT_SECS: u64 = 120;
+/// 5.10: o tempo que o daemon espera pela autorizacao do user (a
+/// palavra final e dele; o timeout e tratado como recusa — fail-soft)
+const SHELL_AUTH_TIMEOUT_SECS: u64 = 120;
+
+/// 5.10 (A3): o programa de um comando (o 1o token, sem aspas) — e
+/// contra ELE que a allowlist e as excecoes "sempre" valem
+fn shell_program(cmd: &str) -> String {
+    cmd.trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['"', '\''])
+        .to_string()
+}
+
+/// 5.10 (A3): a decisao de execucao (pura, testavel) — na allowlist
+/// ou nas excecoes "sempre" = correr; o resto = pedir ao user
+#[derive(Debug, PartialEq, Eq)]
+enum ShellDecision {
+    /// autorizado sem pedir (allowlist / "sempre")
+    Correr,
+    /// precisa de autorizacao do user
+    Pedir,
+}
+
+fn shell_decision(allow: &[String], always: &[String], cmd: &str) -> ShellDecision {
+    let prog = shell_program(cmd);
+    if prog.is_empty() {
+        return ShellDecision::Pedir;
+    }
+    let ok = |l: &[String]| l.iter().any(|a| a.eq_ignore_ascii_case(&prog));
+    if ok(allow) || ok(always) {
+        ShellDecision::Correr
+    } else {
+        ShellDecision::Pedir
+    }
+}
+
+/// 5.10 (A3): o canal de autorizacao — o Daemon implementa:
+/// regista a autorizacao pendente, emite o evento no stream e
+/// bloqueia ate o /v1/auth (ou o timeout). A execucao e thread por
+/// pedido, por isso bloquear aqui NAO impede o /v1/auth de chegar
+trait AskAuth {
+    /// pergunta ao user (via stream); devolve a resposta normalizada:
+    /// "s" | "sempre" | "n" (timeout / sem stream = "n")
+    fn pedir(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String;
+}
+
+impl AskAuth for Daemon {
+    fn pedir(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String {
+        let id = format!("auth{}", now_ts());
+        let slot = Arc::new(AuthSlot::new());
+        self.auth_pending
+            .lock()
+            .unwrap()
+            .insert(id.clone(), slot.clone());
+        // se nao ha stream (ou o client ja foi), nao ha como perguntar
+        let vivo = match sink {
+            Some(s) => s.evento(json!({"t": "auth", "id": id, "cmd": cmd})),
+            None => false,
+        };
+        if !vivo {
+            self.auth_pending.lock().unwrap().remove(&id);
+            return "n".to_string();
+        }
+        let limite = Duration::from_secs(SHELL_AUTH_TIMEOUT_SECS);
+        let start = Instant::now();
+        // poll (a autorizacao e um evento raro; 200ms de grão chega e
+        // evita as armadilhas de borrow do wait_timeout)
+        let mut resp = String::new();
+        loop {
+            let g = slot.ans.lock().unwrap();
+            if let Some(v) = g.as_deref() {
+                resp = v.to_string();
+                break;
+            }
+            drop(g);
+            if start.elapsed() >= limite {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.auth_pending.lock().unwrap().remove(&id);
+        if resp.is_empty() {
+            self.log(&format!(
+                "shell: autorizacao sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s) — \
+tratada como recusa"
+            ));
+            "n".to_string()
+        } else {
+            resp
+        }
+    }
+}
+
+/// 5.10: o contexto de execucao das ferramentas novas — o CWD do
+/// chamador (os caminhos relativos resolvem aqui; o shell corre
+/// aqui) + a politica de shell. `auth`/`emit` so Some no caminho que
+/// tem canal para perguntar (o stream do TUI); nos outros, a tool de
+/// shell so corre o que a allowlist autoriza
+struct ToolEnv<'a> {
+    cwd: PathBuf,
+    allow: Vec<String>,
+    always: Vec<String>,
+    always_path: Option<PathBuf>,
+    /// quem pergunta ao user (o Daemon). Some so quando ha stream
+    /// (sem stream nao ha como perguntar — a tool de shell so corre
+    /// a allowlist, fail-soft)
+    auth: Option<&'a dyn AskAuth>,
+    /// o canal do stream (o mesmo pelo qual os deltas e os eventos
+    /// de tool/auth saem). Some so quando ha stream
+    sink: Option<Arc<dyn StreamSink>>,
+    /// 5.10 (A4): o rid do ask quando o user pediu snapshot
+    /// (campo "snap" no /v1/ask) — a primeira mudanca de um
+    /// ficheiro copia o original para .nous/snapshot/<rid>/
+    /// (diff/revert depois)
+    snap_rid: Option<String>,
+}
+
+/// 5.10 (B): o stream da resposta para a TUI — o daemon encaminha os
+/// deltas de texto e os eventos (tool, auth) A MEDIDA que chegam.
+/// `false` = o client saiu (Esc/cancel): o daemon para de chamar o
+/// upstream e NAO guarda no RAW (o ask foi cancelado). Metodos
+/// `&self` + partilhado por `Arc`: o sink vive em varios pontos do
+/// loop (os deltas, a auth da tool de shell) sem jogos de borrow
+trait StreamSink: Send + Sync {
+    /// um delta de texto (a voz do modelo); false = client foi-se
+    fn delta(&self, s: &str) -> bool;
+    /// um evento ({"t":"tool",...}, {"t":"auth",...}); false = foi-se
+    fn evento(&self, ev: J) -> bool;
+}
+
+/// 5.10 (B): o estado de um ask em stream — o sink (o canal para a
+/// TUI) + a bandeira de cancelamento (o /v1/cancel do TUI a seta; o
+/// sink a seta quando o client morre). Quem corre o ask usa a
+/// bandeira para parar cedo e para NAO guardar no RAW (o user nao
+/// recebeu a conversa)
+struct StreamCtx {
+    sink: Arc<dyn StreamSink>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// o sink HTTP: cada evento vira uma linha JSON no stream
+/// (JSON lines). O canal mpsc desacopla o thread do ask do thread da
+/// resposta HTTP: tx.send falha quando o reader do outro lado morre
+/// (client desconectado) e e isso que mata o ask
+struct HttpSink {
+    tx: std::sync::mpsc::Sender<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl StreamSink for HttpSink {
+    fn delta(&self, s: &str) -> bool {
+        self.enviar(json!({"t": "d", "s": s}))
+    }
+    fn evento(&self, ev: J) -> bool {
+        self.enviar(ev)
+    }
+}
+
+impl HttpSink {
+    fn enviar(&self, ev: J) -> bool {
+        if self.cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        let ok = self.tx.send(ev.to_string()).is_ok();
+        if !ok {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        ok
+    }
+}
+
+/// o outro lado do canal: um `Read` sobre o mpsc — cada string
+/// recetada vira uma linha (\n incluido). EOF quando o tx e dropado
+struct StreamLineReader {
+    rx: std::sync::mpsc::Receiver<String>,
+    buf: Vec<u8>,
+    fim: bool,
+}
+
+impl std::io::Read for StreamLineReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buf.is_empty() {
+            if self.fim {
+                return Ok(0);
+            }
+            match self.rx.recv() {
+                Ok(s) => {
+                    self.buf = s.into_bytes();
+                    self.buf.push(b'\n');
+                }
+                Err(_) => {
+                    self.fim = true;
+                    return Ok(0);
+                }
+            }
+        }
+        let n = std::cmp::min(out.len(), self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.buf.drain(..n);
+        Ok(n)
+    }
+}
+
+/// 5.10 (A4): o diretorio de snapshots de um ask:
+/// <cwd>/.nous/snapshot/<rid>/ (dentro do projeto: o diff/revert
+/// nao precisam de mais contexto; o skip list do grep/glob nao o
+/// varre)
+fn snap_dir(cwd: &Path, rid: &str) -> PathBuf {
+    cwd.join(".nous").join("snapshot").join(rid)
+}
+
+/// 5.10 (A4): snapshot CoW — ANTES da primeira mudanca de um
+/// ficheiro neste ask, copia o original para o snapshot (so se
+/// existir e ainda nao ter sido copiado). Ficheiro novo = sem
+/// snapshot (o revert nao apaga criacoes — fica documentado).
+/// So ficheiros DENTRO do CWD: um caminho com `../` ou absoluto
+/// (o agente a tentar escapar) nao gera snapshot — e os dois lados
+/// (snapshot e diff/revert) usam a MESMA raiz normalizada
+fn snap_coow(rid: &str, cwd: &Path, p: &str) {
+    let Some(root) = std::fs::canonicalize(cwd).ok() else {
+        return;
+    };
+    let abs = crate::fstools::resolver(cwd, p);
+    let Ok(file) = std::fs::canonicalize(&abs) else {
+        return; // inexistente (ficheiro novo) ou inatingivel
+    };
+    if !file.is_file() {
+        return;
+    }
+    let Ok(rel) = file.strip_prefix(&root) else {
+        return; // fora do CWD (../ ou absoluto): sem snapshot
+    };
+    if rel.as_os_str().is_empty() {
+        return;
+    }
+    let dest = snap_dir(&root, rid).join(rel);
+    if dest.exists() {
+        return; // ja copiado neste rid
+    }
+    if let Some(parent) = dest.parent() {
+        if std::fs::create_dir_all(parent).is_ok() {
+            let _ = std::fs::copy(&file, &dest);
+        }
+    }
+    snap_cleanup(&root);
+}
+
+/// 5.10 (A4): limpeza — so os 20 snapshots mais recentes (por
+/// mtime do diretorio) ficam; os mais velhos saem (nao acumular
+/// no projeto)
+fn snap_cleanup(cwd: &Path) {
+    let root = cwd.join(".nous").join("snapshot");
+    let rd = match std::fs::read_dir(&root) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let mut dirs: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            let mt = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            dirs.push((p, mt));
+        }
+    }
+    if dirs.len() <= 20 {
+        return;
+    }
+    dirs.sort_by(|a, b| b.1.cmp(&a.1));
+    for (p, _) in dirs.iter().skip(20) {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// 5.10 (A4): varre o diretorio de snapshots de um rid (bounded);
+/// o callback recebe (caminho do snapshot, caminho relativo ao CWD)
+fn walk_snap(d: &Path, limite: &mut usize, f: &mut impl FnMut(&Path, &Path)) {
+    if *limite <= 0 {
+        return;
+    }
+    let rd = match std::fs::read_dir(d) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for e in rd.flatten() {
+        if *limite <= 0 {
+            return;
+        }
+        let p = e.path();
+        if p.is_dir() {
+            walk_snap(&p, limite, f);
+        } else if p.is_file() {
+            *limite -= 1;
+            if let Ok(rel) = p.strip_prefix(d) {
+                f(&p, rel);
+            }
+        }
+    }
+}
+
+/// 5.10 (A4): sanitizar o rid vindo do client (e usado como nome
+/// de diretorio: nada de "/" ou ".."). So [A-Za-z0-9_-], max 64
+fn rid_seguro(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || t.chars().count() > 64 {
+        return None;
+    }
+    if t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+/// 5.10 (A2): ler — o ficheiro com prefixo de linha + rodape
+fn tool_ficheiro_ler(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+    };
+    let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    if path.trim().is_empty() {
+        return ToolResult::Erro("erro: falta o argumento 'path'".to_string());
+    }
+    let offset = args.get("offset").and_then(|o| o.as_u64()).unwrap_or(1).max(1) as usize;
+    let limit = args.get("limit").and_then(|o| o.as_u64()).unwrap_or(0) as usize;
+    match crate::fstools::ler(&env.cwd, &path, offset, limit) {
+        Ok(t) => ToolResult::Material(t),
+        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+    }
+}
+
+/// 5.10 (A2): escrever — cria/reescreve o ficheiro
+fn tool_ficheiro_escrever(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+    };
+    let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    let content = args.get("content").and_then(|c| c.as_str()).unwrap_or("");
+    if path.trim().is_empty() {
+        return ToolResult::Erro("erro: falta o argumento 'path'".to_string());
+    }
+    if let Some(rid) = &env.snap_rid {
+        snap_coow(rid, &env.cwd, &path);
+    }
+    match crate::fstools::escrever(&env.cwd, &path, content) {
+        Ok(t) => ToolResult::Material(t),
+        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+    }
+}
+
+/// 5.10 (A2): editar — old_string/new_string (match exato + unico)
+fn tool_ficheiro_editar(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+    };
+    let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    let old = args.get("old_string").and_then(|o| o.as_str()).unwrap_or("");
+    let new = args.get("new_string").and_then(|n| n.as_str()).unwrap_or("");
+    let replace_all = args.get("replace_all").and_then(|r| r.as_bool()).unwrap_or(false);
+    if path.trim().is_empty() {
+        return ToolResult::Erro("erro: falta o argumento 'path'".to_string());
+    }
+    if let Some(rid) = &env.snap_rid {
+        snap_coow(rid, &env.cwd, &path);
+    }
+    match crate::fstools::editar(&env.cwd, &path, old, new, replace_all) {
+        Ok(t) => ToolResult::Material(t),
+        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+    }
+}
+
+/// 5.10 (A2): procurar (grep) — substring case-insensitive
+fn tool_ficheiro_procurar(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+    };
+    let pattern = args.get("pattern").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    if pattern.trim().is_empty() {
+        return ToolResult::Erro("erro: falta o argumento 'pattern'".to_string());
+    }
+    let caminho = args.get("path").and_then(|p| p.as_str()).map(str::to_string);
+    match crate::fstools::procurar(&env.cwd, &pattern, caminho.as_deref()) {
+        Ok(t) if t.starts_with("nenhum resultado") => ToolResult::Vazio(t),
+        Ok(t) => ToolResult::Material(t),
+        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+    }
+}
+
+/// 5.10 (A2): glob — os caminhos que batem com o padrao
+fn tool_ficheiro_glob(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+    };
+    let pattern = args.get("pattern").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    if pattern.trim().is_empty() {
+        return ToolResult::Erro("erro: falta o argumento 'pattern'".to_string());
+    }
+    match crate::fstools::glob_procurar(&env.cwd, &pattern) {
+        Ok(t) if t.starts_with("nenhum caminho") => ToolResult::Vazio(t),
+        Ok(t) => ToolResult::Material(t),
+        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+    }
+}
+
+/// 5.10 (A3): executar — o shell como ferramenta. A politica vale:
+/// allowlist/"sempre" correm; o resto PERGUNTA ao user (via stream)
+/// antes. O output volta truncado no meio (head+tail, como o codex)
+fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Erro("erro: a tool de shell precisa do CWD do user".to_string());
+    };
+    let cmd = args.get("cmd").and_then(|c| c.as_str()).unwrap_or("").to_string();
+    if cmd.trim().is_empty() {
+        return ToolResult::Erro("erro: falta o argumento 'cmd'".to_string());
+    }
+    let decision = shell_decision(&env.allow, &env.always, &cmd);
+    let mut autorizado = matches!(decision, ShellDecision::Correr);
+    if !autorizado {
+        // precisa de autorizacao: so e possivel com canal (stream).
+        // Sem canal (path nao interativo) = fail-soft: nao executa
+        match (env.auth, env.sink.as_deref()) {
+            (Some(auth), Some(sink)) => {
+                log(&format!("shell: {cmd} fora da allowlist — a perguntar ao user"));
+                let resp = auth.pedir(&cmd, Some(sink));
+                autorizado = resp == "s" || resp == "sim" || resp == "sempre";
+                if resp == "sempre" {
+                    if let (Some(p), Some(prog)) = (
+                        env.always_path.as_ref(),
+                        non_empty_prog(&cmd),
+                    ) {
+                        shell_always_add(p, &prog, log);
+                    }
+                }
+                if !autorizado {
+                    return ToolResult::Erro(
+                        "o user nao autorizou o comando. Adapta a estrategia: \
+usa um comando da allowlist (git, cargo, ...) ou pede ao user para o \
+executar com ! <cmd>".to_string(),
+                    );
+                }
+            }
+            _ => {
+                log(&format!(
+                    "shell: {cmd} fora da allowlist e sem canal para \
+perguntar — nao executado"
+                ));
+                return ToolResult::Erro(
+                    "comando nao autorizado (fora da allowlist e sem como \
+perguntar ao user). Adapta: usa git/cargo ou pede ao user para executar \
+com ! <cmd>".to_string(),
+                );
+            }
+        }
+    }
+    // executar (timeout bounded; o output vai truncado no meio)
+    match run_shell_t(&cmd, &env.cwd.to_string_lossy(), Some(SHELL_TIMEOUT_SECS)) {
+        Ok(o) => {
+            let saida = formato_saida(&o);
+            let exit = o.status.code().unwrap_or(-1);
+            log(&format!(
+                "shell: executado {cmd} (exit {exit}, {} chars)",
+                saida.chars().count()
+            ));
+            if o.status.success() {
+                ToolResult::Material(tools::truncate_result(&saida))
+            } else {
+                ToolResult::Erro(format!(
+                    "exit {exit}\n{}",
+                    tools::truncate_result(&saida)
+                ))
+            }
+        }
+        Err(e) => ToolResult::Erro(format!("erro ao executar: {e}")),
+    }
+}
+
+/// 5.10: o programa do comando, se nao vazio (para persistir no
+/// "sempre")
+fn non_empty_prog(cmd: &str) -> Option<String> {
+    let p = shell_program(cmd);
+    if p.is_empty() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+/// 5.10: o output de um comando (stdout + stderr) num texto com o
+/// exit marcado; o corte head+tail e feito pelo caller (truncate)
+fn formato_saida(o: &std::process::Output) -> String {
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    let mut s = String::new();
+    if !out.trim().is_empty() {
+        s.push_str(out.trim_end());
+    }
+    if !err.trim().is_empty() {
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str("[stderr] ");
+        s.push_str(err.trim());
+    }
+    if s.trim().is_empty() {
+        "(sem saida)".to_string()
+    } else {
+        s
+    }
+}
+
+/// 5.10 (A3): ler as excecoes "sempre" (data/shell-always.json) —
+/// falha = lista vazia (o arranque nunca falha por falta do ficheiro)
+fn shell_always_load(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// 5.10 (A3): persistir uma excecao "sempre" (o prefixo de programa)
+fn shell_always_add(path: &Path, prog: &str, log: &dyn Fn(&str)) {
+    let mut v = shell_always_load(path);
+    if !v.iter().any(|p| p.eq_ignore_ascii_case(prog)) {
+        v.push(prog.to_string());
+        if let Err(e) = std::fs::write(path, &serde_json::to_string(&v).unwrap_or_default()) {
+            log(&format!("shell: falha ao gravar as excecoes (sempre): {e}"));
+        } else {
+            log(&format!("shell: {prog} adicionado as excecoes (sempre)"));
+        }
+    }
+}
+
 /// build 5.7: executa uma ferramenta pelo nome. O erro e TEXTO para
 /// o modelo (o loop continua; o modelo pode corrigir a chamada,
 /// tentar outra URL ou responder mesmo assim — o mesmo contrato do
@@ -6820,8 +8353,10 @@ fn exec_tool(
     entities: &crate::entities::EntityTable,
     embed: Option<&crate::embed::EmbedClient>,
     embed_cache: &crate::embed::EmbedCacheStore,
+    env: Option<&mut ToolEnv>,
     name: &str,
     args: &J,
+    log: &dyn Fn(&str),
 ) -> ToolResult {
     match name {
         "web_fetch" => match args
@@ -6849,6 +8384,13 @@ fn exec_tool(
             None => ToolResult::Erro("erro: falta o argumento 'consulta'".to_string()),
         },
         "canvas_desenhar" => tool_canvas(graph, args),
+        // 5.10 (A2/A3): o coding agent — ficheiros e shell
+        "ficheiro_ler" => tool_ficheiro_ler(env, args),
+        "ficheiro_escrever" => tool_ficheiro_escrever(env, args),
+        "ficheiro_editar" => tool_ficheiro_editar(env, args),
+        "ficheiro_procurar" => tool_ficheiro_procurar(env, args),
+        "ficheiro_glob" => tool_ficheiro_glob(env, args),
+        "executar" => tool_executar(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some(Ok(t)) if t.trim().is_empty() => {
                 ToolResult::Vazio("(a ferramenta nao devolveu nada)".to_string())
@@ -9231,5 +10773,67 @@ considera que e mais confiavel.";
             ms3[0]["content"].as_str().unwrap(),
             "a chave e [[SEGREDO:c1]]"
         );
+    }
+
+    // 5.10 (A4): o rid e nome de diretorio — so o formato seguro
+    #[test]
+    fn rid_seguro_so_alfanumerico_e_tracos() {
+        assert_eq!(rid_seguro("t123456"), Some("t123456".to_string()));
+        assert_eq!(
+            rid_seguro("cli1700000000"),
+            Some("cli1700000000".to_string())
+        );
+        assert_eq!(rid_seguro("a_b-c"), Some("a_b-c".to_string()));
+        // traversal / formato invalido
+        assert_eq!(rid_seguro("../x"), None);
+        assert_eq!(rid_seguro("a/b"), None);
+        assert_eq!(rid_seguro("a\\b"), None);
+        assert_eq!(rid_seguro(""), None);
+        assert_eq!(rid_seguro("a b"), None);
+        // teto de 64 chars
+        assert_eq!(rid_seguro(&"a".repeat(65)), None);
+        assert_eq!(rid_seguro(&"a".repeat(64)), Some("a".repeat(64)));
+    }
+
+    // 5.10 (A4): o snapshot so copia o original de ficheiros DENTRO
+    // do CWD (novo = nada; escape ../ = nada)
+    #[test]
+    fn snap_coow_somente_dentro_do_cwd() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let cwd = std::env::temp_dir().join(format!(
+            "nous-snap-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::create_dir_all(&cwd);
+        let rid = "t1";
+        let root = std::fs::canonicalize(&cwd).unwrap();
+        // ficheiro existente: e copiado
+        std::fs::write(cwd.join("a.txt"), "original\n").unwrap();
+        snap_coow(rid, &cwd, "a.txt");
+        assert!(snap_dir(&root, rid).join("a.txt").exists());
+        // segunda chamada no mesmo rid: idempotente (nao reescreve)
+        std::fs::write(cwd.join("a.txt"), "mudou\n").unwrap();
+        snap_coow(rid, &cwd, "a.txt");
+        assert_eq!(
+            std::fs::read_to_string(snap_dir(&root, rid).join("a.txt")).unwrap(),
+            "original\n"
+        );
+        // ficheiro novo: sem snapshot
+        snap_coow(rid, &cwd, "novo.txt");
+        // escape (../): ficheiro que existe FORA do CWD, referenciado
+        // por ../ — nao pode entrar no snapshot
+        let fora = cwd.parent().unwrap().join(format!("nous-fora-{n}.txt"));
+        std::fs::write(&fora, "fora\n").unwrap();
+        snap_coow(rid, &cwd, &format!("..\\nous-fora-{n}.txt"));
+        // so o a.txt deve ter ficado no snapshot
+        let achou = std::fs::read_dir(snap_dir(&root, rid))
+            .map(|d| d.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(achou, 1, "so o a.txt entra no snapshot");
+        let _ = std::fs::remove_file(&fora);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }
