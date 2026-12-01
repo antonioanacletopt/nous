@@ -191,6 +191,67 @@ impl Tui {
         }
     }
 
+    /// 5.11 (S4/S10): um Pedido do fio da conversa (extraido do
+    /// loop do run para ser testavel). Dois comportamentos novos:
+    /// - Linha durante o stream ENCERRA a mensagem em stream (o
+    ///   texto parcial fica visivel — a narracao do agente no
+    ///   trabalho); o proximo delta cria a mensagem seguinte. Sem
+    ///   isto os deltas caiaM na linha meta ([ferramenta: X])
+    /// - Fim fecha a TUI (5.10: o Fim do fio so saia do while
+    ///   interno e a TUI ficava CONGELADA depois do "sair" — so o
+    ///   Ctrl+C fechava)
+    fn pedido(&mut self, p: Pedido) {
+        match p {
+            Pedido::Linha(tomo, s) => {
+                self.in_stream = false;
+                self.msg(tomo, s);
+            }
+            Pedido::Pensar(s) => self.pensando = Some((s, Instant::now())),
+            Pedido::PararPensar => self.pensando = None,
+            // 5.10 (B): delta do stream — appenda a mensagem em
+            // stream (cria-a na primeira)
+            Pedido::Delta(s) => {
+                if !self.in_stream {
+                    self.msgs.push(Msg {
+                        tomo: Tomo::Corpo,
+                        texto: String::new(),
+                    });
+                    self.tras = 0;
+                    self.in_stream = true;
+                }
+                if let Some(m) = self.msgs.last_mut() {
+                    m.texto.push_str(&s);
+                }
+            }
+            // 5.10 (B): o texto final do stream — substitui o que
+            // foi em stream (autoritativo: segredos resolvidos);
+            // sem stream em curso, cria a mensagem
+            Pedido::DeltaFim(s) => {
+                if self.in_stream {
+                    if let Some(m) = self.msgs.last_mut() {
+                        m.texto = s;
+                    }
+                } else {
+                    self.msg(Tomo::Corpo, s);
+                }
+                self.in_stream = false;
+            }
+            // 5.10 (B): o rid do ask em stream (Esc = cancel)
+            Pedido::Rid(r) => self.rid_pendente = r,
+            // o cerebro pede a palavra ao user: o foco volta ao
+            // prompt (design 5.3.3)
+            Pedido::Entrada { dev } => {
+                self.entrada = Some(dev);
+                self.foco = false;
+            }
+            Pedido::Pergunta { rotulo, dev } => {
+                self.pergunta = Some((rotulo, dev));
+                self.foco = false;
+            }
+            Pedido::Fim => self.fim = true,
+        }
+    }
+
     fn msg(&mut self, tomo: Tomo, texto: String) {
         self.msgs.push(Msg { tomo, texto });
         self.tras = 0; // uma mensagem nova volta ao fim
@@ -1431,52 +1492,7 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
     );
     loop {
         while let Ok(p) = rx.try_recv() {
-            match p {
-                Pedido::Linha(tomo, s) => tui.msg(tomo, s),
-                Pedido::Pensar(s) => tui.pensando = Some((s, Instant::now())),
-                Pedido::PararPensar => tui.pensando = None,
-                // 5.10 (B): delta do stream — appenda a mensagem em
-                // stream (cria-a na primeira)
-                Pedido::Delta(s) => {
-                    if !tui.in_stream {
-                        tui.msgs.push(Msg {
-                            tomo: Tomo::Corpo,
-                            texto: String::new(),
-                        });
-                        tui.tras = 0;
-                        tui.in_stream = true;
-                    }
-                    if let Some(m) = tui.msgs.last_mut() {
-                        m.texto.push_str(&s);
-                    }
-                }
-                // 5.10 (B): o texto final do stream — substitui o
-                // que foi em stream (autoritativo: segredos
-                // resolvidos); sem stream em curso, cria a mensagem
-                Pedido::DeltaFim(s) => {
-                    if tui.in_stream {
-                        if let Some(m) = tui.msgs.last_mut() {
-                            m.texto = s;
-                        }
-                    } else {
-                        tui.msg(Tomo::Corpo, s);
-                    }
-                    tui.in_stream = false;
-                }
-                // 5.10 (B): o rid do ask em stream (Esc = cancel)
-                Pedido::Rid(r) => tui.rid_pendente = r,
-                // o cerebro pede a palavra ao user: o foco volta
-                // ao prompt (design 5.3.3)
-                Pedido::Entrada { dev } => {
-                    tui.entrada = Some(dev);
-                    tui.foco = false;
-                }
-                Pedido::Pergunta { rotulo, dev } => {
-                    tui.pergunta = Some((rotulo, dev));
-                    tui.foco = false;
-                }
-                Pedido::Fim => break,
-            }
+            tui.pedido(p);
         }
         if tui.fim {
             break;
@@ -2152,5 +2168,48 @@ mod tests {
         t.clique(0, 3, &mapeo);
         assert!(!t.foco);
         assert_eq!(t.cur_col, "ola".len());
+    }
+
+    // 5.11 (S4/S10): o Pedido do cerebro — stream + linhas meta +
+    // Fim (o "sair" fecha a TUI)
+
+    #[test]
+    fn a_linha_meta_no_stream_encerra_a_mensagem_em_stream() {
+        let mut t = Tui::novo();
+        // 1a ronda em stream
+        t.pedido(Pedido::Delta("vou ler o".into()));
+        t.pedido(Pedido::Delta(" ficheiro".into()));
+        assert!(t.in_stream);
+        assert_eq!(t.msgs.last().unwrap().texto, "vou ler o ficheiro");
+        // a tool corre: linha meta (antes do fix, os deltas da 2a
+        // ronda appendavam AQUI)
+        t.pedido(Pedido::Linha(Tomo::Meta, "[ferramenta: ficheiro_ler a.txt]".into()));
+        assert!(!t.in_stream, "a linha meta encerra o stream");
+        // 2a ronda: nova mensagem, sem tocar na meta
+        t.pedido(Pedido::Delta("mudei a linha".into()));
+        assert!(t.in_stream);
+        // o texto final substitui so a ultima
+        t.pedido(Pedido::DeltaFim("Feito: a linha mudou".into()));
+        assert!(!t.in_stream);
+        assert_eq!(t.msgs.len(), 3);
+        assert_eq!(t.msgs[0].texto, "vou ler o ficheiro");
+        assert!(matches!(t.msgs[1].tomo, Tomo::Meta));
+        assert_eq!(t.msgs[2].texto, "Feito: a linha mudou");
+    }
+
+    #[test]
+    fn o_delta_fim_sem_stream_em_curso_cria_mensagem() {
+        let mut t = Tui::novo();
+        t.pedido(Pedido::DeltaFim("resposta direta".into()));
+        assert_eq!(t.msgs.len(), 1);
+        assert_eq!(t.msgs[0].texto, "resposta direta");
+        assert!(!t.in_stream);
+    }
+
+    #[test]
+    fn o_fim_da_conversa_fecha_a_tui() {
+        let mut t = Tui::novo();
+        t.pedido(Pedido::Fim);
+        assert!(t.fim, "o Fim do fio da conversa fecha a TUI (S10)");
     }
 }

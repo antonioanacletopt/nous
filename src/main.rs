@@ -1199,7 +1199,19 @@ fn ask_stream(
                 }
                 Some("tool") => {
                     if let Some(nm) = ev.get("name").and_then(|n| n.as_str()) {
-                        face.linha(face::Tomo::Meta, &format!("[ferramenta: {nm}]"));
+                        // 5.11 (S7): o alvo (o ficheiro/comando)
+                        // quando o daemon o envia — o user ve o que
+                        // o agente esta a fazer
+                        let alvo = ev
+                            .get("alvo")
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("");
+                        let s = if alvo.is_empty() {
+                            format!("[ferramenta: {nm}]")
+                        } else {
+                            format!("[ferramenta: {nm} {alvo}]")
+                        };
+                        face.linha(face::Tomo::Meta, &s);
                     }
                 }
                 Some("auth") => {
@@ -1360,10 +1372,15 @@ fn diff_action(
             let path = f["path"].as_str().unwrap_or("?");
             let mais = f["mais"].as_u64().unwrap_or(0);
             let menos = f["menos"].as_u64().unwrap_or(0);
+            // 5.11 (S6): ficheiro CRIADO pelo ask (o revert apaga-o)
+            let novo = f["novo"].as_bool().unwrap_or(false);
             total += 1;
             face.linha(
                 face::Tomo::Titulo,
-                &format!("{path}  (+{mais} -{menos})"),
+                &format!(
+                    "{path}  (+{mais} -{menos}){}",
+                    if novo { "  [novo: revert apaga]" } else { "" }
+                ),
             );
             if let Some(txt) = f["texto"].as_str() {
                 for l in txt.lines() {
@@ -1414,10 +1431,22 @@ fn revert_action(
     if let Some(rest) = v.get("restaurados").and_then(|r| r.as_array()) {
         let nomes: Vec<&str> =
             rest.iter().filter_map(|x| x.as_str()).collect();
-        face.linha(
-            face::Tomo::Ok,
-            &format!("restaurado(s): {}", nomes.join(", ")),
-        );
+        if !nomes.is_empty() {
+            face.linha(
+                face::Tomo::Ok,
+                &format!("restaurado(s): {}", nomes.join(", ")),
+            );
+        }
+    }
+    // 5.11 (S6): as criacoes do ask foram apagadas pelo revert
+    if let Some(ap) = v.get("apagados").and_then(|a| a.as_array()) {
+        let nomes: Vec<&str> = ap.iter().filter_map(|x| x.as_str()).collect();
+        if !nomes.is_empty() {
+            face.linha(
+                face::Tomo::Ok,
+                &format!("apagado(s) (criacoes do ask): {}", nomes.join(", ")),
+            );
+        }
     }
     Ok(())
 }

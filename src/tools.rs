@@ -134,7 +134,10 @@ ferramenta, e a tua resposta so e 1 frase a confirmar.".to_string(),
             description: "Le um ficheiro de texto e devolve as linhas \
 com numero ('N: '). Usa ANTES de editar ou quando nao sabes o conteudo \
 exato. 'offset' e a linha inicial (1-based), 'limit' quantas linhas \
-(0 = ate o teto). Ficheiros grandes: le em janelas."
+(0 = ate o teto). Ficheiros grandes: usa ficheiro_procurar para \
+localizar o conteudo e le janelas amplas (evita fatias pequenas). O \
+prefixo 'N: ' nao faz parte do conteudo: nunca o incluas em \
+ficheiro_editar."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -158,8 +161,10 @@ exato. 'offset' e a linha inicial (1-based), 'limit' quantas linhas \
         ToolDef {
             name: "ficheiro_escrever".to_string(),
             description: "Cria ou REESCREVE um ficheiro de texto por \
-inteiro (cria os diretores que faltarem). Usa para ficheiros novos ou \
-para reescrever tudo. Para mudar um pedaço, prefere ficheiro_editar."
+inteiro (cria os diretores que faltarem). So para ficheiros novos que \
+o user pediu (NUNCA documentos/README por iniciativa propria) ou \
+reescrever um ficheiro existente (le-o antes com ficheiro_ler). Para \
+mudar um pedaco, prefere ficheiro_editar."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -182,7 +187,8 @@ para reescrever tudo. Para mudar um pedaço, prefere ficheiro_editar."
 -> new_string). old_string tem de bater 1 vez no ficheiro (com a \
 indentacao certa); se aparecer varias vezes, da mais contexto nas linhas \
 de volta ou usa replace_all=true. Le o ficheiro antes (ficheiro_ler) \
-para ter o texto exato."
+para ter o texto exato. Nunca incluas o prefixo de linha 'N: ' do \
+ficheiro_ler no old_string/new_string."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -257,7 +263,12 @@ ficheiros existem antes de ler."
 dele) e devolve a saida (head+tail). Usa para git, cargo, builds, \
 testes, e qualquer comando de terminal. Comandos fora da allowlist \
 pedem autorizacao ao user antes de correr; se o user recusar, adapta a \
-estrategia (nao insistes no mesmo comando)."
+estrategia (nao insistes no mesmo comando). Usa comandos NAO \
+interactivos (flags explicitas como -m ou -y): um comando que pede \
+confirmacao fica bloqueado e e cortado aos 120s. git: evita comandos \
+que rebaseiam/abrem editor; o user pode ter mudancas nao commitadas \
+— nunca faças git reset --hard / git checkout -- sem pedido \
+explicito."
                 .to_string(),
             parameters: json!({
                 "type": "object",

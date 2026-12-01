@@ -333,13 +333,22 @@ impl Upstream {
         let mut acc_content = String::new();
         let mut acc_tools: Vec<J> = Vec::new();
         let mut meta: J = json!({});
-        let mut buf: Vec<u8> = Vec::new();
-        let mut pending = String::new();
+        // 5.11 (C6): MEDIDO no smoke 5.11 — todos os asks em stream
+        // voltavam "resposta vazia" (o bufferizado funcionava). A
+        // causa: `buf` era um Vec vazio — `read` recebe a slice de
+        // tamanho ZERO e, pelo contrato do io::Read, devolve Ok(0)
+        // (= EOF): o loop nunca leu um unico byte do SSE. `bytes()`
+        // funcionava porque aloca internamente. Fix: buffer fixo.
+        // Acumular os bytes crus e so decodificar LINHAS COMPLETAS
+        // (um caractere UTF-8 multibyte cortado entre segmentos TCP
+        // nao vira U+FFFD no meio do texto do user)
+        let mut buf = [0u8; 8192];
+        let mut acc: Vec<u8> = Vec::new();
         let mut emitiu = false;
         loop {
-            match resp.read(&mut buf) {
+            let k = match resp.read(&mut buf) {
                 Ok(0) => break,
-                Ok(_) => {}
+                Ok(k) => k,
                 // no meio do stream: retry so antes do 1o delta
                 // (depois, o texto ja na TUI duplicaria)
                 Err(e) => {
@@ -349,10 +358,13 @@ impl Upstream {
                         espera: None,
                     });
                 }
-            }
-            pending.push_str(&String::from_utf8_lossy(&buf));
-            while let Some(nl) = pending.find('\n') {
-                let line: String = pending.drain(..=nl).collect();
+            };
+            acc.extend_from_slice(&buf[..k]);
+            while let Some(nl) = acc.iter().position(|b| *b == b'\n') {
+                let raw: Vec<u8> = acc.drain(..=nl).collect();
+                let Ok(line) = String::from_utf8(raw) else {
+                    continue; // nao e texto valido: saltar a linha
+                };
                 let line = line.trim();
                 let data = match line.strip_prefix("data:") {
                     Some(d) => d.trim(),
@@ -516,6 +528,28 @@ ficheiro e do shell resolvem aqui)",
     }
     format!("\n\n<env>\n{}\n</env>", partes.join("\n"))
 }
+
+/// 5.11 (S3+S9): a disciplina de coding agent no system do chat
+/// (so from_chat — o oraculo e os agentes externos ficam byte a
+/// byte). Fontes: MEDICAO do smoke 5.10 (o modelo dizia "Feito"
+/// sem ter chamado a ferramenta) + analise do fonte do opencode v2
+/// (system-prompt gpt.txt, descricoes das tools) e do codex
+/// (gpt-5.2-codex_prompt.md): ler antes de mudar, verificar com o
+/// tool, nunca dizer o que o tool nao fez, regras de worktree
+/// sujo (NUNCA desfazer o que nao se fez), nao criar ficheiros
+/// por conta propria, comandos nao interactivos, resposta final
+/// curta que comeca pelo resultado. A memoria GraphRAG ja esta
+/// embutida (claims no system + a tool memoria_procurar)
+const CODING_AGENT: &str = "\
+\n\nCODING AGENT (tens ferramentas de ficheiro e de shell):\
+\n- Antes de mudar um ficheiro, le-o (ficheiro_ler); muda so o que foi pedido, sem mais.\
+\n- Verifica com as ferramentas (reler o ficheiro, git status, git diff, build/testes) — nunca adivinhas. Se a ferramenta nao correu, dizes que nao fizeste; nunca o contrario.\
+\n- Prefere editar ficheiros existentes: nao crias ficheiros novos a nao ser que o user peça (e NUNCA documentos/README por tua iniciativa).\
+\n- O repo pode ter mudancas do user: NUNCA as desfazes (git reset --hard, git checkout -- e proibidos a nao ser que o user peça explicitamente). Antes de sobrescrever/apagar algo que nao e teu, le-o (pode ser trabalho do user). Se vires mudancas que nao fizeste nos ficheiros em que trabalhias, para e pergunta.\
+\n- Comando fora da allowlist (git, cargo) pede autorizacao ao user: nao prometes o que ele ainda nao autorizou. Prefere comandos nao interactivos (flags explicitas -m/-y: um comando que faz prompt fica bloqueado e e cortado no tempo).\
+\n- O user pedir um 'review' = achar primeiro os problemas (bugs, riscos, regressees), por severidade, com ficheiro/linha; a resumo vem depois, breve.\
+\n- A memoria do user esta nas claims do system; para detalhe, usa memoria_procurar.\
+\n- Resposta final: curta, em texto simples, comeca pelo RESULTADO (o que mudou e onde), nao pelos passos. Nao colas conteudo de ficheiros no chat — referencias o caminho. Se nao podes correr o build/teste, dizes-o e sugeres o passo de verificacao.";
 
 /// sobe a partir do CWD a procurar o .git (limitado: 12 niveis)
 fn git_root(cwd: &Path) -> Option<PathBuf> {
@@ -2513,6 +2547,7 @@ degraded={degraded})"
                         auth: None,
                         sink: None,
                         snap_rid: snap.then(|| rid.to_string()),
+                        cancel: None, // sem stream: sem Esc, sem cancel
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -2689,6 +2724,10 @@ degraded={degraded})"
         let mut ficheiros: Vec<J> = Vec::new();
         let mut n = 50; // bounded: 50 ficheiros por diff
         walk_snap(&sdir, &mut n, &mut |snap, rel| {
+            // 5.11 (S6): o manifest das criacoes nao e um snapshot
+            if rel == Path::new(".criados") {
+                return;
+            }
             let antes = std::fs::read_to_string(snap).unwrap_or_default();
             let depois = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
             let d = crate::diff::diff_linhas(&antes, &depois);
@@ -2700,6 +2739,29 @@ degraded={degraded})"
                 "menos": minus,
             }));
         });
+        // 5.11 (S6): as criacoes deste ask (sem original) aparecem
+        // como ficheiro novo (todas as linhas "+"): o user ve o que
+        // o revert vai APAGAR
+        for rel in snap_criados(&root, &rid) {
+            if n <= 0 {
+                break;
+            }
+            let p = root.join(&rel);
+            if !p.is_file() {
+                continue; // ja foi removido
+            }
+            n -= 1;
+            let depois = std::fs::read_to_string(&p).unwrap_or_default();
+            let d = crate::diff::diff_linhas("", &depois);
+            let (plus, minus) = crate::diff::contagem(&d);
+            ficheiros.push(json!({
+                "path": rel,
+                "novo": true,
+                "texto": crate::diff::diff_texto(&d),
+                "mais": plus,
+                "menos": minus,
+            }));
+        }
         if ficheiros.is_empty() {
             (
                 json!({
@@ -2714,10 +2776,10 @@ degraded={degraded})"
         }
     }
 
-    /// 5.10 (A4): desfazer o ask — restaura cada ficheiro do
-    /// snapshot para o disco e apaga o diretorio do rid. So toca nos
-    /// ficheiros que estao no snapshot (as criacoes novas do agente
-    /// NAO sao apagadas — so o que tinha original)
+    /// 5.10 (A4) / 5.11 (S6): desfazer o ask POR COMPLETO — restaura
+    /// cada ficheiro do snapshot para o disco, apaga as criacoes
+    /// deste ask (o manifest .criados) e remove o diretorio do rid.
+    /// So toca em caminhos dentro do CWD (os guards de snapshot)
     fn handle_revert(&self, body: &str) -> (J, u16) {
         let v: J = match serde_json::from_str(body) {
             Ok(v) => v,
@@ -2752,6 +2814,10 @@ degraded={degraded})"
         let mut restaurados: Vec<String> = Vec::new();
         let mut n = 50; // bounded
         walk_snap(&sdir, &mut n, &mut |snap, rel| {
+            // 5.11 (S6): o manifest das criacoes nao e um snapshot
+            if rel == Path::new(".criados") {
+                return;
+            }
             let alvo = root.join(rel);
             if let Some(parent) = alvo.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -2760,14 +2826,35 @@ degraded={degraded})"
                 restaurados.push(rel.to_string_lossy().to_string());
             }
         });
+        // 5.11 (S6): as criacoes deste ask sao APAGADAS (o revert
+        // desfaz o ask por completo); so caminhos dentro do CWD
+        // (o manifest ja passou pelos guards do snap_criado)
+        let mut apagados: Vec<String> = Vec::new();
+        let mut m = 50; // bounded
+        for rel in snap_criados(&root, &rid) {
+            if m <= 0 {
+                break;
+            }
+            let p = root.join(&rel);
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                m -= 1;
+                apagados.push(rel);
+            }
+        }
         let _ = std::fs::remove_dir_all(&sdir);
-        if restaurados.is_empty() {
+        if restaurados.is_empty() && apagados.is_empty() {
             (
                 json!({"vazio": true, "nota": "nada para reverter neste ask"}),
                 200,
             )
         } else {
-            (json!({"restaurados": restaurados}), 200)
+            (
+                json!({
+                    "restaurados": restaurados,
+                    "apagados": apagados,
+                }),
+                200,
+            )
         }
     }
 
@@ -4309,7 +4396,26 @@ Resposta do autor:\n{ans}",
         // em curso (o RAW e partilhado pelas superficies: REPL, api,
         // proxy; o sono consolida)
         let session_entries = self.session_pending();
-        let tail = shared_tail_sections(Some(&session_entries));
+        // 5.11 (S1): no chat (from_chat) a sessao e MENSAGENS REAIS
+        // (o padrao do kernel, conceito do opencode): o follow-up
+        // curto ("agora muda a outra linha") e a proxima mensagem da
+        // conversa, nao texto no system. A redacao e fail-soft
+        // (session_messages): se ALGUMA parte vazar um segredo, o
+        // historico e descartado (one-shot, o caminho conservador).
+        // O bloco de texto da sessao sai do system so no from_chat
+        // (a mesma janela, duplicada, nao vale); os agentes
+        // externos ficam byte a byte (o bloco fica no system)
+        let (tail, sess_msgs) = if from_chat {
+            (
+                shared_tail_sections(None),
+                session_messages(&self.secrets, Some(&session_entries)),
+            )
+        } else {
+            (
+                shared_tail_sections(Some(&session_entries)),
+                Vec::new(),
+            )
+        };
         // injecao na mensagem system (criada se o cliente nao a tem);
         // o resto do corpo (tools, chat_template_kwargs, ...) passa
         // intato para o upstream
@@ -4325,6 +4431,13 @@ Resposta do autor:\n{ans}",
             "{sys_text}{}",
             bloco_env(body.get("cwd").and_then(|c| c.as_str()))
         );
+        // 5.11 (S3): a disciplina de coding agent (so no chat — o
+        // oraculo e os agentes externos nao mudam, byte a byte)
+        let sys_text = if from_chat {
+            format!("{sys_text}{CODING_AGENT}")
+        } else {
+            sys_text
+        };
         if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
             if ms.iter().any(|m| {
                 m.get("role").and_then(|r| r.as_str()) == Some("system")
@@ -4337,6 +4450,14 @@ Resposta do autor:\n{ans}",
                 }
             } else {
                 ms.insert(0, json!({"role": "system", "content": sys_text}));
+            }
+            // 5.11 (S1): a sessao entra ANTES da pergunta atual —
+            // system no [0] (acima ja esta garantido), depois os
+            // K intercambios, por fim a pergunta em curso
+            if from_chat && !sess_msgs.is_empty() {
+                for (i, m) in sess_msgs.iter().enumerate() {
+                    ms.insert(1 + i, m.clone());
+                }
             }
         }
         // build 3: a escolha do modelo (auto mode). Com auto OFF a
@@ -4751,8 +4872,10 @@ modelo {} (fallback automatico).\n\n",
     /// (web_fetch, memoria_procurar, MCP); o daemon executa-a
     /// (exec_tool — o MESMO mecanismo do loop local do 5.7), devolve
     /// o resultado e o loop fecha na resposta final. As mesmas
-    /// guardas do loop local (bounded, deterministico): max 3
-    /// rodadas, dedupe da chamada identica, repeticao ou teto ->
+    /// guardas do loop local (bounded, deterministico): max 6
+    /// rodadas (5.11: uma tarefa de coding e ler -> editar ->
+    /// verificar -> reeditar; 3 era curto; o loop do kernel/oraculo
+    /// mantem 3), dedupe da chamada identica, repeticao ou teto ->
     /// resposta final forcada (chamada sem tools). So from_chat: o
     /// cliente do chat e o TUI, que nao executa tools
     fn chat_tool_loop(
@@ -4799,6 +4922,7 @@ modelo {} (fallback automatico).\n\n",
             auth: has_sink.then(|| self as &dyn AskAuth),
             sink: stream.map(|sc| sc.sink.clone()),
             snap_rid,
+            cancel: stream.map(|sc| sc.cancel.clone()),
         };
         loop {
             // 5.10 (B): Esc no TUI = parar ja (sem nova chamada)
@@ -4807,7 +4931,7 @@ modelo {} (fallback automatico).\n\n",
                 break;
             }
             round += 1;
-            let calls: Vec<J> = resp
+            let mut calls: Vec<J> = resp
                 .get("choices")
                 .and_then(|c| c.get(0))
                 .and_then(|c| c.get("message"))
@@ -4816,7 +4940,53 @@ modelo {} (fallback automatico).\n\n",
                 .cloned()
                 .unwrap_or_default();
             if calls.is_empty() {
-                break; // resposta final
+                // 5.11 (C5): primeira resposta totalmente vazia
+                // (nem texto nem ferramentas) = solucao do
+                // upstream. MEDIDO no smoke 5.11: o stream ask
+                // morreu em "resposta vazia" sem retry — o kernel
+                // ja tinha a politica 10d, o proxy nao. Nao chegou
+                // NADA ao client (vazio = zero deltas), por isso o
+                // retry e invisivel para o user: 1x, como o kernel
+                if round == 1 {
+                    let c = resp
+                        .get("choices")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("message"))
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("");
+                    if c.trim().is_empty() {
+                        self.log(&format!(
+                            "{rid}: chat tools: resposta vazia do \
+upstream - retry 1x"
+                        ));
+                        match upstream_call(
+                            up,
+                            b2,
+                            stream.as_deref().map(|sc| sc.sink.as_ref()),
+                        ) {
+                            Ok(r) => *resp = r,
+                            Err(e) => {
+                                self.log(&format!(
+                                    "{rid}: chat tools: o retry do \
+vazio falhou ({e})"
+                                ))
+                            }
+                        }
+                        // o retry pode ter pedido tools (reler)
+                        calls = resp
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("message"))
+                            .and_then(|m| m.get("tool_calls"))
+                            .and_then(|t| t.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                }
+                if calls.is_empty() {
+                    break; // resposta final
+                }
             }
             // parse (id, nome, args) + dedupe da chamada identica
             let mut parsed: Vec<(String, String, J)> = Vec::new();
@@ -4849,7 +5019,7 @@ modelo {} (fallback automatico).\n\n",
                 seen.push(key);
                 parsed.push((id, name, args));
             }
-            if repetir || round >= 3 {
+            if repetir || round >= 6 {
                 // o mesmo mecanismo do 5.7 (MEDIDO: o 8B repetia a
                 // mesma chamada ate ao teto): forcar a resposta
                 // final com o material ja obtido
@@ -4881,9 +5051,15 @@ resposta final forcada"
             let mut results: Vec<(String, String)> = Vec::new();
             for (id, name, args) in &parsed {
                 // 5.10 (B): a TUI ve a tool a comecar (sem esperar
-                // o fim da ronda)
+                // o fim da ronda); 5.11 (S7): com o ALVO (o
+                // ficheiro/comando) — o user ve o que o agente
+                // esta a fazer, nao so qual tool
                 if let Some(sc) = stream {
-                    if !sc.sink.evento(json!({"t": "tool", "name": name})) {
+                    if !sc.sink.evento(json!({
+                        "t": "tool",
+                        "name": name,
+                        "alvo": tool_alvo(name, args),
+                    })) {
                         break;
                     }
                 }
@@ -5861,13 +6037,16 @@ fn copy_tree_bounded(
 
 /// build 2: executar o comando no shell do user (o .bat do Windows
 /// acima). `timeout` Some = limitar a duracao (o processo e morto e
-/// a saida parcial e devolvida); None = esperar ate ao fim. Os
+/// a saida parcial e devolvida); None = esperar ate ao fim.
+/// `cancel` 5.11 (S5): a bandeira do Esc — quando seta, o child e
+/// morto na hora (a saida parcial e devolvida, como no timeout). Os
 /// pipes sao lidos em threads separadas (um pipe cheio trava o
 /// processo — o wait so e seguro com a saida a drenar)
 fn run_shell_t(
     cmd: &str,
     cwd: &str,
     timeout: Option<u64>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     fn drenar(p: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
@@ -5912,7 +6091,7 @@ fn run_shell_t(
         let mut child = c.spawn()?;
         let out_h = drenar(child.stdout.take().unwrap());
         let err_h = drenar(child.stderr.take().unwrap());
-        let status = esperar_child(&mut child, timeout)?;
+        let status = esperar_child(&mut child, timeout, cancel)?;
         let _ = std::fs::remove_file(&bat);
         Ok(std::process::Output {
             status,
@@ -5932,7 +6111,7 @@ fn run_shell_t(
         let mut child = c.spawn()?;
         let out_h = drenar(child.stdout.take().unwrap());
         let err_h = drenar(child.stderr.take().unwrap());
-        let status = esperar_child(&mut child, timeout)?;
+        let status = esperar_child(&mut child, timeout, cancel)?;
         Ok(std::process::Output {
             status,
             stdout: out_h.join().unwrap_or_default(),
@@ -5946,6 +6125,7 @@ fn run_shell_t(
 fn esperar_child(
     child: &mut std::process::Child,
     timeout: Option<u64>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::io::Result<std::process::ExitStatus> {
     match timeout {
         None => child.wait(),
@@ -5955,6 +6135,15 @@ fn esperar_child(
                 match child.try_wait()? {
                     Some(s) => return Ok(s),
                     None => {
+                        // 5.11 (S5): o user fez Esc = parar JA (o
+                        // poll ja corria por causa do timeout;
+                        // so se acrescentou a verificacao)
+                        if cancel
+                            .is_some_and(|c| c.load(Ordering::SeqCst))
+                        {
+                            let _ = child.kill();
+                            return child.wait();
+                        }
                         if Instant::now() >= deadline {
                             let _ = child.kill();
                             return child.wait();
@@ -5968,7 +6157,7 @@ fn esperar_child(
 }
 
 fn run_shell(cmd: &str, cwd: &str) -> std::io::Result<std::process::Output> {
-    run_shell_t(cmd, cwd, None)
+    run_shell_t(cmd, cwd, None, None)
 }
 
 /// transcrito da sessao em texto simples (sem markdown: o estilo das
@@ -7924,6 +8113,11 @@ struct ToolEnv<'a> {
     /// ficheiro copia o original para .nous/snapshot/<rid>/
     /// (diff/revert depois)
     snap_rid: Option<String>,
+    /// 5.11 (S5): a bandeira de cancel do ask (Esc no TUI). Some so
+    /// quando ha stream: a tool de shell a ve no poll do child e
+    /// mata o comando EM EXECUCAO (antes o Esc so parava entre
+    /// rodadas)
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// 5.10 (B): o stream da resposta para a TUI — o daemon encaminha os
@@ -8085,6 +8279,62 @@ fn snap_cleanup(cwd: &Path) {
     }
 }
 
+/// 5.11 (S6): registar um ficheiro CRIADO neste ask (sem original —
+/// o snapshot CoW so cobre o que ja existia). O manifest (.criados
+/// no diretorio do rid, uma linha por caminho relativo) permite ao
+/// revert APAGAR as criacoes: o "desfazer o ask" fica completo.
+/// Chamar DEPOIS do write ter tido sucesso (o canonicalize so
+/// bate quando o ficheiro ja existe). Os mesmos guards do snap_coow:
+/// dentro do CWD (strip_prefix na raiz normalizada) e o rid ja e
+/// sanitizado. O nome ".criados" no topo do diretorio: o
+/// walk_snap do diff/revert ignora-o (um ficheiro do repo com esse
+/// nome na raiz, editado no MESMO ask que cria ficheiros, ficaria
+/// fora do diff/revert — caso extremo, documentado)
+fn snap_criado(rid: &str, cwd: &Path, p: &str) {
+    let Some(root) = std::fs::canonicalize(cwd).ok() else {
+        return;
+    };
+    let abs = crate::fstools::resolver(cwd, p);
+    let Ok(file) = std::fs::canonicalize(&abs) else {
+        return;
+    };
+    if !file.is_file() {
+        return;
+    }
+    let Ok(rel) = file.strip_prefix(&root) else {
+        return; // fora do CWD (../ ou absoluto): nao registar
+    };
+    if rel.as_os_str().is_empty() {
+        return;
+    }
+    let d = snap_dir(&root, rid);
+    if std::fs::create_dir_all(&d).is_ok() {
+        let mf = d.join(".criados");
+        let atual = std::fs::read_to_string(&mf).unwrap_or_default();
+        let linha = rel.to_string_lossy().to_string();
+        if !atual.lines().any(|l| l == linha) {
+            let mut s = atual;
+            if !s.is_empty() && !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str(&linha);
+            s.push('\n');
+            let _ = std::fs::write(&mf, s);
+        }
+    }
+    snap_cleanup(&root);
+}
+
+/// 5.11 (S6): o manifest das criacoes de um ask (vazio se ausente)
+fn snap_criados(root: &Path, rid: &str) -> Vec<String> {
+    std::fs::read_to_string(snap_dir(root, rid).join(".criados"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .filter(|l| !l.trim().is_empty())
+        .collect()
+}
+
 /// 5.10 (A4): varre o diretorio de snapshots de um rid (bounded);
 /// o callback recebe (caminho do snapshot, caminho relativo ao CWD)
 fn walk_snap(d: &Path, limite: &mut usize, f: &mut impl FnMut(&Path, &Path)) {
@@ -8155,8 +8405,25 @@ fn tool_ficheiro_escrever(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     if let Some(rid) = &env.snap_rid {
         snap_coow(rid, &env.cwd, &path);
     }
+    // 5.11 (S6): o ficheiro e NOVO (sem original)? O manifest de
+    // criacoes fica registado DEPOIS do write (o canonicalize so
+    // bate quando o ficheiro existe) — o revert apaga-o e o diff
+    // mostra-o (todas as linhas "+")
+    let novo = std::fs::metadata(&crate::fstools::resolver(
+        &env.cwd,
+        &path,
+    ))
+    .map(|m| !m.is_file())
+    .unwrap_or(true);
     match crate::fstools::escrever(&env.cwd, &path, content) {
-        Ok(t) => ToolResult::Material(t),
+        Ok(t) => {
+            if novo {
+                if let Some(rid) = &env.snap_rid {
+                    snap_criado(rid, &env.cwd, &path);
+                }
+            }
+            ToolResult::Material(t)
+        }
         Err(e) => ToolResult::Erro(format!("erro: {e}")),
     }
 }
@@ -8265,8 +8532,14 @@ com ! <cmd>".to_string(),
             }
         }
     }
-    // executar (timeout bounded; o output vai truncado no meio)
-    match run_shell_t(&cmd, &env.cwd.to_string_lossy(), Some(SHELL_TIMEOUT_SECS)) {
+    // executar (timeout bounded; o output vai truncado no meio;
+    // o Esc do user mata o child a meio — 5.11 S5)
+    match run_shell_t(
+        &cmd,
+        &env.cwd.to_string_lossy(),
+        Some(SHELL_TIMEOUT_SECS),
+        env.cancel.as_ref(),
+    ) {
         Ok(o) => {
             let saida = formato_saida(&o);
             let exit = o.status.code().unwrap_or(-1);
@@ -8285,6 +8558,26 @@ com ! <cmd>".to_string(),
         }
         Err(e) => ToolResult::Erro(format!("erro ao executar: {e}")),
     }
+}
+
+/// 5.11 (S7): a pista curta do que a tool esta a fazer (o alvo: o
+/// ficheiro, o comando, a url). Vazia para tools sem alvo claro
+/// (memoria_procurar: a consulta ja e visivel no log do daemon;
+/// MCP: nomes arbitrarios). Puro (testavel); <=60 chars
+fn tool_alvo(name: &str, args: &J) -> String {
+    let key = match name {
+        "ficheiro_ler" | "ficheiro_escrever" | "ficheiro_editar"
+        | "ficheiro_procurar" | "ficheiro_glob" => "path",
+        "executar" => "cmd",
+        "web_fetch" => "url",
+        _ => return String::new(),
+    };
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(60)
+        .collect()
 }
 
 /// 5.10: o programa do comando, se nao vazio (para persistir no
@@ -10835,5 +11128,172 @@ considera que e mais confiavel.";
         assert_eq!(achou, 1, "so o a.txt entra no snapshot");
         let _ = std::fs::remove_file(&fora);
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    // 5.11 (S6): o manifest das criacoes — so dentro do CWD,
+    // idempotente, e o snap_coow continua sem o registar (o
+    // existente tem original; o novo e que vai para o .criados)
+    #[test]
+    fn snap_criado_regista_so_dentro_do_cwd() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let cwd = std::env::temp_dir().join(format!(
+            "nous-snapcriado-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::create_dir_all(&cwd);
+        let root = std::fs::canonicalize(&cwd).unwrap();
+        let rid = "t1";
+        // ficheiro novo DENTRO do CWD: vai para o manifest
+        std::fs::write(cwd.join("novo.txt"), "conteudo\n").unwrap();
+        snap_criado(rid, &cwd, "novo.txt");
+        assert_eq!(snap_criados(&root, rid), vec!["novo.txt".to_string()]);
+        // idempotente (o mesmo ask cria o ficheiro 2x)
+        snap_criado(rid, &cwd, "novo.txt");
+        assert_eq!(snap_criados(&root, rid).len(), 1);
+        // so o manifest: o snapshot CoW nao tem o ficheiro novo
+        // (nao havia original para copiar)
+        assert!(!snap_dir(&root, rid).join("novo.txt").exists());
+        // escape (../): ficheiro fora do CWD nao entra no manifest
+        let fora = cwd.parent().unwrap().join(format!("nous-fora-{n}.txt"));
+        std::fs::write(&fora, "fora\n").unwrap();
+        snap_criado(rid, &cwd, &format!("..\\nous-fora-{n}.txt"));
+        assert!(!snap_criados(&root, rid)
+            .iter()
+            .any(|l| l.contains("fora")));
+        let _ = std::fs::remove_file(&fora);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    // 5.11 (S7): a pista curta do alvo da tool
+    #[test]
+    fn tool_alvo_extrai_o_alvo_curto() {
+        assert_eq!(
+            tool_alvo("ficheiro_editar", &json!({"path": "a/b.rs", "old_string": "x"})),
+            "a/b.rs"
+        );
+        assert_eq!(
+            tool_alvo("executar", &json!({"cmd": "git status"})),
+            "git status"
+        );
+        // tool sem alvo conhecido = vazio (o TUI mostra so o nome)
+        assert_eq!(
+            tool_alvo("memoria_procurar", &json!({"consulta": "x"})),
+            ""
+        );
+        // teto de 60 chars
+        let longo: String = std::iter::repeat('a').take(80).collect();
+        assert_eq!(
+            tool_alvo("ficheiro_ler", &json!({"path": longo})).len(),
+            60
+        );
+    }
+
+    // 5.11 (C6): regresso do bug MEDIDO no smoke 5.11 — o buffer de
+    // leitura do SSE era um Vec vazio (slice de tamanho 0): `read`
+    // devolvia Ok(0) (= EOF) e o stream inteiro vinha "vazio"
+    // (bufferizado funcionava; em stream nao). O servidor local
+    // entrega o SSE em fragmentos pequenos com pausas (forca varias
+    // leituras) e o "á" testa a decodificacao por linhas completas
+    // (um multibyte cortado entre leituras nao pode virar U+FFFD)
+    #[test]
+    fn o_stream_monta_o_conteudo_em_fragmentos() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let f1 = "data: {\"choices\":[{\"delta\":{\"content\":\"ol\"}}]}\r\n\r\n";
+        let f2 = "data: {\"choices\":[{\"delta\":{\"content\":\"á m\"}}]}\r\n\r\n";
+        let f3 = "data: {\"choices\":[{\"delta\":{\"content\":\"undo\"},\
+\"finish_reason\":\"stop\"}]}\r\n\r\n";
+        let corpo = format!("{f1}{f2}{f3}");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // ler o pedido ate ao fim dos headers + o corpo
+            let mut buf = [0u8; 1024];
+            let mut req = String::new();
+            let mut clen = 0usize;
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if let Some(h) = req.find("\r\n\r\n") {
+                    let head = &req[..h];
+                    if let Some(l) = head
+                        .lines()
+                        .find(|l| l.to_lowercase().starts_with("content-length:"))
+                    {
+                        clen = l.split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                    }
+                    if req.len() - h - 4 >= clen {
+                        break;
+                    }
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+content-length: {}\r\nconnection: close\r\n\r\n",
+                corpo.as_bytes().len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            for c in [f1, f2, f3] {
+                std::thread::sleep(Duration::from_millis(15));
+                s.write_all(c.as_bytes()).unwrap();
+                s.flush().unwrap();
+            }
+            // ficar aberto ate o client fechar (evita a corrida do
+            // Windows: dropar o socket com dados por enviar pode
+            // virar RST e descartar a cauda do stream)
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        std::env::set_var("NOUS_TEST_UPSTREAM_KEY", "x");
+        let cfg = crate::config::UpstreamConfig {
+            base_url: format!("http://127.0.0.1:{port}"),
+            model: "t".to_string(),
+            api_key_env: "NOUS_TEST_UPSTREAM_KEY".to_string(),
+            timeout_secs: 10,
+            body: None,
+            variants: None,
+            auto_variant: false,
+            auto_model: false,
+            capabilities: Default::default(),
+        };
+        let up = Upstream::new(&cfg, &Default::default()).unwrap();
+        let mut deltas: Vec<String> = Vec::new();
+        let out = up
+            .call_stream(
+                &json!({"model": "t", "messages": [{}]}),
+                &mut |d| {
+                    deltas.push(d.to_string());
+                    true
+                },
+            )
+            .unwrap();
+        srv.join().unwrap();
+        std::env::remove_var("NOUS_TEST_UPSTREAM_KEY");
+        let content = out
+            .pointer("/choices/0/message/content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        assert_eq!(content, "olá mundo", "o conteudo monta inteiro");
+        assert!(
+            deltas.len() >= 2,
+            "os deltas vao a caminho (incrementais): {deltas:?}"
+        );
+        assert_eq!(
+            out.pointer("/choices/0/finish_reason")
+                .and_then(|f| f.as_str()),
+            Some("stop")
+        );
     }
 }
