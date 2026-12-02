@@ -1214,6 +1214,29 @@ fn ask_stream(
                         face.linha(face::Tomo::Meta, &s);
                     }
                 }
+                // 5.12 (P1.1): um processo em segundo plano mudou de
+                // estado (arrancado / terminou / morto) — a linha
+                // meta da TUI (o user ve o build a correr/terminar)
+                Some("proc") => {
+                    let id = ev.get("id").and_then(|i| i.as_str()).unwrap_or("");
+                    let est = ev.get("estado").and_then(|e| e.as_str()).unwrap_or("");
+                    if !id.is_empty() && !est.is_empty() {
+                        let cmd = ev
+                            .get("cmd")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("");
+                        let s = if est == "arrancado" && !cmd.is_empty() {
+                            format!("[processo: {id} a correr: {cmd}]")
+                        } else {
+                            let cod = ev.get("codigo").and_then(|c| c.as_i64());
+                            format!(
+                                "[processo: {id} {est} (exit {})]",
+                                cod.unwrap_or(-1)
+                            )
+                        };
+                        face.linha(face::Tomo::Meta, &s);
+                    }
+                }
                 Some("auth") => {
                     let id = ev
                         .get("id")
@@ -1451,6 +1474,36 @@ fn revert_action(
     Ok(())
 }
 
+/// 5.12 (P1.1): `processos` — a tabela dos processos em segundo
+/// plano (o daemon guarda-os; o comando "matar <id>" para-os)
+fn processos_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
+    let v = post_json(base, "/v1/proc", &serde_json::json!({}))?;
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        face.linha(face::Tomo::Erro, &format!("processos: {err}"));
+        return Ok(());
+    }
+    if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
+        face.linha(
+            face::Tomo::Meta,
+            "sem processos em segundo plano (executar background=true os lanca)",
+        );
+        return Ok(());
+    }
+    if let Some(ps) = v.get("processos").and_then(|p| p.as_array()) {
+        for p in ps {
+            face.linha(
+                face::Tomo::Meta,
+                p.as_str().unwrap_or("").trim(),
+            );
+        }
+    }
+    face.linha(
+        face::Tomo::Meta,
+        "matar <id> para parar um; o Nous consulta-os com consultar_processo",
+    );
+    Ok(())
+}
+
 /// build 5: a cara de texto — o REPL de sempre, para pipe, ssh,
 /// log e como fallback quando a TUI nao corre. A logica nao vive
 /// aqui: vive em conversa() (o cerebro), partilhada com a TUI.
@@ -1478,7 +1531,7 @@ fn repl(base: &str) -> Result<()> {
     conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
@@ -1513,7 +1566,27 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                 revert_action(base, face, cwd, last_rid.as_deref())?;
                 continue;
             }
+            // 5.12 (P1.1): os processos em segundo plano
+            "processos" | "proc" => {
+                processos_action(base, face)?;
+                continue;
+            }
             _ => {}
+        }
+        // 5.12 (P1.1): matar um processo em segundo plano
+        if let Some(id) = line.strip_prefix("matar ") {
+            let id = id.trim();
+            if id.is_empty() {
+                face.linha(face::Tomo::Meta, "uso: matar <id>  (processos para ver os ids)");
+            } else {
+                let v = post_json(base, "/v1/proc/kill", &serde_json::json!({ "id": id }))?;
+                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                    face.linha(face::Tomo::Erro, &format!("matar: {err}"));
+                } else {
+                    face.linha(face::Tomo::Ok, &format!("{id} morto"));
+                }
+            }
+            continue;
         }
         // acoes diretas do user (o user as pediu = estao autorizadas)
         if let Some(cmd) = line.strip_prefix('!') {

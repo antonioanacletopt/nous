@@ -11,7 +11,9 @@
 ///   dormir ha demasiado tempo (para o user ajustar o config)
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -726,6 +728,9 @@ pub struct Daemon {
     /// Chave = rid do ask; o sink e o loop leem a bandeira para
     /// parar cedo
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// 5.12 (P1.1): os processos em segundo plano (executar com
+    /// background=true) — sobrevivem ao ask que os lancou
+    procs: Arc<ProcReg>,
 }
 
 /// 5.10 (A3): uma autorizacao em curso (o user ainda nao respondeu).
@@ -820,6 +825,7 @@ impl Daemon {
             shell_always_path: data_dir.join("shell-always.json"),
             auth_pending: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            procs: Arc::new(ProcReg::novo()),
             mpath,
             log_path: data_dir.join("daemon.log"),
             metrics: Arc::new(Mutex::new(m)),
@@ -1563,6 +1569,21 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             // 5.10 (B): o Esc do TUI — parar o ask em stream
             let (payload, status) = match Self::read_body(&mut request) {
                 Some(b) => self.handle_cancel(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/proc" {
+            // 5.12 (P1.1): a tabela de processos em segundo plano
+            // ({"id"} — sem id = tabela; com id = estado + saida)
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_proc(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/proc/kill" {
+            // 5.12 (P1.1): matar um processo em segundo plano
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_proc_kill(&b),
                 None => (json!({"error": "corpo ilegivel"}), 400),
             };
             Self::respond_json(request, payload, status);
@@ -2596,6 +2617,7 @@ degraded={degraded})"
                         sink: None,
                         snap_rid: snap.then(|| rid.to_string()),
                         cancel: None, // sem stream: sem Esc, sem cancel
+                        procs: None, // sem stream: sem segundo plano
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -2732,6 +2754,55 @@ degraded={degraded})"
                 (json!({"ok": true}), 200)
             }
             None => (json!({"ok": false}), 404),
+        }
+    }
+
+    /// 5.12 (P1.1): a tabela de processos em segundo plano (o
+    /// comando "processos" da TUI). Corpo: {"id"} — sem id = a
+    /// tabela; com id = estado + saida retida do processo
+    fn handle_proc(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
+        };
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        if id.is_empty() {
+            let t = self.procs.tabela();
+            return (
+                json!({ "processos": t, "vazio": t.is_empty() }),
+                200,
+            );
+        }
+        match self.procs.consultar(id) {
+            Some((estado, codigo, saida)) => {
+                let est = match estado {
+                    0 => "a correr",
+                    2 => "morto",
+                    _ => "terminado",
+                };
+                (
+                    json!({ "id": id, "estado": est, "codigo": codigo, "saida": saida }),
+                    200,
+                )
+            }
+            None => (json!({"error": format!("processo nao encontrado: {id}")}), 404),
+        }
+    }
+
+    /// 5.12 (P1.1): matar um processo em segundo plano (o comando
+    /// "matar <id>" da TUI). Corpo: {"id"}
+    fn handle_proc_kill(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": format!("JSON invalido: {e}")}), 400),
+        };
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        if id.is_empty() {
+            return (json!({"error": "falta o 'id'"}), 400);
+        }
+        match self.procs.matar(id) {
+            Ok(()) => (json!({ "ok": true }), 200),
+            Err(e) => (json!({ "error": e }), 400),
         }
     }
 
@@ -4971,6 +5042,7 @@ modelo {} (fallback automatico).\n\n",
             sink: stream.map(|sc| sc.sink.clone()),
             snap_rid,
             cancel: stream.map(|sc| sc.cancel.clone()),
+            procs: has_sink.then(|| self.procs.as_ref()),
         };
         loop {
             // 5.10 (B): Esc no TUI = parar ja (sem nova chamada)
@@ -6083,6 +6155,20 @@ fn copy_tree_bounded(
     Ok(())
 }
 
+/// 5.12 (P1.1): o nome do .bat temporario — um contador GLOBAL
+/// partilhado pelo foreground (run_shell_t) e pelo background
+/// (spawn_shell). Contadores separados geravam o mesmo nome
+/// (mesmo pid, mesma sequencia) e, em execucoes paralelas, o .bat
+/// de um sobrescrevia o do outro: um comando executava o conteudo
+/// do outro. MEDIDO no teste paralelo do P1.1.
+static BAT_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+fn proximo_bat() -> PathBuf {
+    let n = BAT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::env::temp_dir()
+        .join(format!("nous-run-{}-{}.bat", std::process::id(), n))
+}
+
 /// build 2: executar o comando no shell do user (o .bat do Windows
 /// acima). `timeout` Some = limitar a duracao (o processo e morto e
 /// a saida parcial e devolvida); None = esperar ate ao fim.
@@ -6108,14 +6194,11 @@ fn run_shell_t(
     #[cfg(windows)]
     {
         use std::io::Write;
-        // nome unico por execucao (pid + contador): a execucao e
-        // sequencial no server, mas o contador evita colisao com um
-        // .bat de um processo anterior ainda no temp
-        static RUN: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let n = RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let bat = std::env::temp_dir()
-            .join(format!("nous-run-{}-{}.bat", std::process::id(), n));
+        // nome unico por execucao (pid + contador GLOBAL partilhado
+        // com o spawn_shell do background — dois contadores
+        // separados geram o mesmo nome e o .bat de um executa o
+        // comando do outro; MEDIDO no teste paralelo 5.12 P1.1)
+        let bat = proximo_bat();
         let written = std::fs::File::create(&bat)
             .and_then(|mut f| {
                 f.write_all(b"@echo off\r\n")?;
@@ -6206,6 +6289,293 @@ fn esperar_child(
 
 fn run_shell(cmd: &str, cwd: &str) -> std::io::Result<std::process::Output> {
     run_shell_t(cmd, cwd, None, None)
+}
+
+/// 5.12 (P1.1): o MESMO arranque do run_shell_t, mas SEM esperar —
+/// devolve o child (com os pipes tomados pelo caller) + o .bat para
+/// apagar no fim. O comando em segundo plano vive no registo do
+/// daemon (ProcReg): o ask termina, o processo continua
+fn spawn_shell(
+    cmd: &str,
+    cwd: &str,
+) -> std::io::Result<(std::process::Child, Option<PathBuf>)> {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        // o mesmo .bat temporario do run_shell_t (aspas/pipes):
+        // nome unico por lancamento (contador GLOBAL partilhado)
+        let bat = proximo_bat();
+        let written = std::fs::File::create(&bat)
+            .and_then(|mut f| {
+                f.write_all(b"@echo off\r\n")?;
+                f.write_all(cmd.as_bytes())?;
+                Ok(())
+            })
+            .is_ok();
+        let mut c = std::process::Command::new("cmd");
+        if written {
+            c.arg("/C").arg(bat.to_string_lossy().to_string());
+        } else {
+            // fallback (raro: falha ao escrever o temp) — o caminho
+            // antigo; aspas podem quebrar, mas o comando corre
+            c.arg("/C").arg(cmd);
+        }
+        if !cwd.is_empty() {
+            c.current_dir(cwd);
+        }
+        c.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = c.spawn()?;
+        Ok((child, written.then(|| bat)))
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(cmd);
+        if !cwd.is_empty() {
+            c.current_dir(cwd);
+        }
+        c.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = c.spawn()?;
+        Ok((child, None))
+    }
+}
+
+/// 5.12 (P1.1): um comando em segundo plano. O daemon guarda o que
+/// precisa para consultar e matar: estado, codigo de saida e a
+/// saida drenada (com teto — o fim e onde moram os erros e os
+/// resumos). O child fica no thread que reap (wait); o kill parte
+/// por um Arc partilhado
+struct Proc {
+    id: String,
+    cmd: String,
+    pid: u32,
+    criado: Instant,
+    /// 0 = a correr, 1 = terminado, 2 = morto (morto pelo user)
+    estado: Arc<AtomicU8>,
+    codigo: Arc<AtomicI32>,
+    out: Arc<Mutex<String>>,
+    /// o child, ate o thread que reap o tomar (None = ja foi)
+    child: Arc<Mutex<Option<std::process::Child>>>,
+}
+
+/// 5.12 (P1.1): a tabela de processos em segundo plano (campo do
+/// Daemon — os processos sobrevivem ao ask que os lancou)
+struct ProcReg {
+    map: Mutex<HashMap<String, Arc<Proc>>>,
+    seq: AtomicU32,
+}
+
+/// a saida retida de um processo em segundo plano (cap puro e
+/// testavel): acima do teto, corta a CABECA (o fim importa mais)
+const PROC_OUT_CAP: usize = 65_536;
+/// quantos processos ficam na tabela (os terminados mais antigos
+/// saem para dar lugar)
+const PROC_TETO: usize = 20;
+
+/// 5.12 (P1.1): drenar um pipe num thread para a saida retida de um
+/// processo em segundo plano (com teto: o fim importa mais que a
+/// cabeca)
+fn drenar_para_saida(
+    pipe: impl std::io::Read + Send + 'static,
+    o: Arc<Mutex<String>>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = pipe;
+        let _ = r.read_to_end(&mut buf);
+        let mut g = o.lock().unwrap();
+        g.push_str(&String::from_utf8_lossy(&buf));
+        proc_cap(&mut g);
+    });
+}
+
+fn proc_cap(s: &mut String) {
+    if s.len() <= PROC_OUT_CAP {
+        return;
+    }
+    let alvo = PROC_OUT_CAP / 2;
+    let mut b = s.len() - alvo;
+    while b < s.len() && !s.is_char_boundary(b) {
+        b += 1;
+    }
+    s.drain(..b);
+    s.insert_str(0, "(inicio cortado)\n");
+}
+
+impl ProcReg {
+    fn novo() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            seq: AtomicU32::new(0),
+        }
+    }
+
+    /// lancar o comando em segundo plano: spawn + threads de drenar
+    /// (stdout+stderr para a saida retida) e de reap (espera o
+    /// child, fixa estado/codigo, apaga o .bat, avisa o sink do ask
+    /// que lancou, se ainda estiver vivo). Devolve (id, pid)
+    fn lancar(
+        &self,
+        cmd: &str,
+        cwd: &str,
+        sink: Option<&Arc<dyn StreamSink>>,
+        log: &dyn Fn(&str),
+    ) -> Result<(String, u32), String> {
+        let (child, bat) =
+            spawn_shell(cmd, cwd).map_err(|e| format!("erro ao lancar: {e}"))?;
+        let id = format!("proc-{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1);
+        let pid = child.id();
+        let p = Arc::new(Proc {
+            id: id.clone(),
+            cmd: cmd.to_string(),
+            pid,
+            criado: Instant::now(),
+            estado: Arc::new(AtomicU8::new(0)),
+            codigo: Arc::new(AtomicI32::new(-1)),
+            out: Arc::new(Mutex::new(String::new())),
+            child: Arc::new(Mutex::new(Some(child))),
+        });
+        // drenar: cada pipe vai para a saida retida (com teto). O
+        // stdout e o stderr vao para a MESMA saida (o user/agentes
+        // nao precisam de saber de onde veio)
+        drenar_para_saida(
+            p.child.lock().unwrap().as_mut().unwrap().stdout.take().unwrap(),
+            p.out.clone(),
+        );
+        drenar_para_saida(
+            p.child.lock().unwrap().as_mut().unwrap().stderr.take().unwrap(),
+            p.out.clone(),
+        );
+        // reap: esperar o child e fechar o ciclo. O `estado == 2`
+        // significa que o user fez matar antes do child terminar —
+        // o resultado e "morto" (o codigo de saida de um kill e
+        // irrelevante)
+        {
+            let (id2, e, c, child_slot, bat) = (
+                id.clone(),
+                p.estado.clone(),
+                p.codigo.clone(),
+                p.child.clone(),
+                bat.clone(),
+            );
+            let sink2 = sink.cloned();
+            std::thread::spawn(move || {
+                let mut child = child_slot.lock().unwrap().take();
+                let code = match child.as_mut() {
+                    Some(ch) => ch.wait().ok().and_then(|s| s.code()).unwrap_or(-1),
+                    None => -1,
+                };
+                let morto = e.load(Ordering::SeqCst) == 2;
+                c.store(code, Ordering::SeqCst);
+                e.store(if morto { 2 } else { 1 }, Ordering::SeqCst);
+                if let Some(b) = bat {
+                    let _ = std::fs::remove_file(b);
+                }
+                // o fim ja e visivel para o user (o evento no sink)
+                // e para o agente (consultar_processo); o log do
+                // arranque ficou no thread do ask
+                let ev = json!({
+                    "t": "proc",
+                    "id": id2,
+                    "estado": if morto { "morto" } else { "terminado" },
+                    "codigo": code,
+                });
+                if let Some(s) = sink2 {
+                    let _ = s.evento(ev);
+                }
+            });
+        }
+        self.map.lock().unwrap().insert(id.clone(), p);
+        self.ajustar_teto(log);
+        log(&format!("processo {id} em segundo plano: {cmd} (pid {pid})"));
+        if let Some(s) = sink {
+            let _ = s.evento(json!({
+                "t": "proc",
+                "id": id,
+                "estado": "arrancado",
+                "cmd": cmd,
+            }));
+        }
+        Ok((id, pid))
+    }
+
+    /// os terminados/mortos mais antigos saem quando a tabela passa
+    /// do teto (os a correr nunca saem)
+    fn ajustar_teto(&self, log: &dyn Fn(&str)) {
+        let mut m = self.map.lock().unwrap();
+        while m.len() > PROC_TETO {
+            let vima = m
+                .iter()
+                .filter(|(_, p)| p.estado.load(Ordering::SeqCst) != 0)
+                .min_by_key(|(_, p)| p.criado)
+                .map(|(k, _)| k.clone());
+            let Some(k) = vima else { break };
+            if let Some(p) = m.remove(&k) {
+                log(&format!("processo {} fora da tabela (teto)", p.id));
+            }
+        }
+    }
+
+    /// a linha curta de um processo (a tabela do user)
+    fn linha(&self, p: &Proc) -> String {
+        let seg = p.criado.elapsed().as_secs();
+        let est = match p.estado.load(Ordering::SeqCst) {
+            0 => "a correr".to_string(),
+            2 => "morto".to_string(),
+            _ => format!("terminado exit {}", p.codigo.load(Ordering::SeqCst)),
+        };
+        format!(
+            "{id}  {est}  pid {pid}  ({seg}s)  {cmd}",
+            id = p.id,
+            est = est,
+            pid = p.pid,
+            seg = seg,
+            cmd = p.cmd
+        )
+    }
+
+    /// a tabela, uma linha por processo (na ordem de lancamento)
+    fn tabela(&self) -> Vec<String> {
+        let m = self.map.lock().unwrap();
+        let mut ps: Vec<&Arc<Proc>> = m.values().collect();
+        ps.sort_by(|a, b| a.criado.cmp(&b.criado));
+        ps.iter().map(|p| self.linha(p)).collect()
+    }
+
+    /// (estado, codigo, saida retida) — a saida ja pode ter
+    /// conteudo enquanto o processo corre (drenada ao vivo)
+    fn consultar(&self, id: &str) -> Option<(u8, i32, String)> {
+        let m = self.map.lock().unwrap();
+        let p = m.get(id)?;
+        let saida = p.out.lock().unwrap().clone();
+        Some((
+            p.estado.load(Ordering::SeqCst),
+            p.codigo.load(Ordering::SeqCst),
+            saida,
+        ))
+    }
+
+    /// matar o processo (so os a correr; o reap confirma o estado)
+    fn matar(&self, id: &str) -> Result<(), String> {
+        let m = self.map.lock().unwrap();
+        let p = m
+            .get(id)
+            .ok_or_else(|| format!("processo nao encontrado: {id}"))?;
+        if p.estado.load(Ordering::SeqCst) != 0 {
+            return Err(format!(
+                "{id} ja nao esta a correr ({})",
+                self.linha(p)
+            ));
+        }
+        p.estado.store(2, Ordering::SeqCst);
+        match p.child.lock().unwrap().as_mut() {
+            Some(ch) => ch.kill().map_err(|e| format!("erro ao matar: {e}"))?,
+            None => {}
+        }
+        Ok(())
+    }
 }
 
 /// transcrito da sessao em texto simples (sem markdown: o estilo das
@@ -8166,6 +8536,9 @@ struct ToolEnv<'a> {
     /// mata o comando EM EXECUCAO (antes o Esc so parava entre
     /// rodadas)
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 5.12 (P1.1): a tabela de processos em segundo plano. Some so
+    /// quando ha stream (sem screen nao ha quem consulte/mate)
+    procs: Option<&'a ProcReg>,
 }
 
 /// 5.10 (B): o stream da resposta para a TUI — o daemon encaminha os
@@ -8580,6 +8953,35 @@ com ! <cmd>".to_string(),
             }
         }
     }
+    // 5.12 (P1.1): background = lancar e largar (o processo fica na
+    // tabela do daemon; o ask termina e o processo continua). A
+    // autorizacao e a MESMA do foreground (background nao e
+    // atalho para a politica)
+    let background = args
+        .get("background")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    if background {
+        let Some(reg) = env.procs else {
+            return ToolResult::Erro(
+                "execucao em segundo plano so existe na sessao \
+interactiva (com TUI). Corre em foreground ou pede ao user".to_string(),
+            );
+        };
+        return match reg.lancar(
+            &cmd,
+            &env.cwd.to_string_lossy(),
+            env.sink.as_ref(),
+            log,
+        ) {
+            Ok((id, pid)) => ToolResult::Material(format!(
+                "{id} a correr em segundo plano (pid {pid}); o processo \
+continua ate terminar. Consulta com consultar_processo (id: \"{id}\"); \
+para o matares, matar_processo (id: \"{id}\").",
+            )),
+            Err(e) => ToolResult::Erro(e),
+        };
+    }
     // executar (timeout bounded; o output vai truncado no meio;
     // o Esc do user mata o child a meio — 5.11 S5)
     match run_shell_t(
@@ -8605,6 +9007,74 @@ com ! <cmd>".to_string(),
             }
         }
         Err(e) => ToolResult::Erro(format!("erro ao executar: {e}")),
+    }
+}
+
+/// 5.12 (P1.1): consultar os processos em segundo plano. Sem `id`
+/// = a tabela; com `id` = estado + saida retida (a saida vai
+/// chegando ao vivo: uma build a meio ja mostra o que ja disse)
+fn tool_consultar_processo(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+    let Some(reg) = env.and_then(|e| e.procs) else {
+        return ToolResult::Erro(
+            "a tabela de processos so existe na sessao interactiva"
+                .to_string(),
+        );
+    };
+    let id = args
+        .get("id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        let t = reg.tabela();
+        if t.is_empty() {
+            return ToolResult::Vazio("(sem processos em segundo plano)".to_string());
+        }
+        return ToolResult::Material(tools::truncate_result(&t.join("\n")));
+    }
+    match reg.consultar(&id) {
+        Some((estado, codigo, saida)) => {
+            let est = match estado {
+                0 => "a correr",
+                2 => "morto",
+                _ => "terminado",
+            };
+            let mut s = format!("{id} {est}");
+            if estado != 0 {
+                s.push_str(&format!(" (exit {codigo})"));
+            }
+            s.push('\n');
+            s.push_str(&saida);
+            ToolResult::Material(tools::truncate_result(&s))
+        }
+        None => ToolResult::Erro(format!(
+            "processo nao encontrado: {id} (chama \
+consultar_processo sem id para ver a tabela)"
+        )),
+    }
+}
+
+/// 5.12 (P1.1): matar um processo em segundo plano
+fn tool_matar_processo(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+    let Some(reg) = env.and_then(|e| e.procs) else {
+        return ToolResult::Erro(
+            "a tabela de processos so existe na sessao interactiva"
+                .to_string(),
+        );
+    };
+    let id = args
+        .get("id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return ToolResult::Erro("erro: falta o argumento 'id'".to_string());
+    }
+    match reg.matar(&id) {
+        Ok(()) => ToolResult::Material(format!("{id} morto")),
+        Err(e) => ToolResult::Erro(e),
     }
 }
 
@@ -8732,6 +9202,9 @@ fn exec_tool(
         "ficheiro_procurar" => tool_ficheiro_procurar(env, args),
         "ficheiro_glob" => tool_ficheiro_glob(env, args),
         "executar" => tool_executar(env, args, log),
+        // 5.12 (P1.1): os processos em segundo plano
+        "consultar_processo" => tool_consultar_processo(env, args),
+        "matar_processo" => tool_matar_processo(env, args),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some(Ok(t)) if t.trim().is_empty() => {
                 ToolResult::Vazio("(a ferramenta nao devolveu nada)".to_string())
@@ -10332,6 +10805,194 @@ considera que e mais confiavel.";
             let out = run_shell("echo hello | find /c /v \"\"", "").unwrap();
             let s = String::from_utf8_lossy(&out.stdout).to_string();
             assert!(s.trim() == "1", "{s}");
+        }
+    }
+
+    // --- 5.12 (P1.1): processos em segundo plano ---
+
+    /// espera o estado de um processo (poll: os testes nao podem
+    /// depender do tempo exato do reap)
+    fn proc_esperar_estado(reg: &ProcReg, id: &str, est: u8, secs: u64) -> bool {
+        let fim = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < fim {
+            if reg.consultar(id).is_some_and(|(e, _, _)| e == est) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        reg.consultar(id).is_some_and(|(e, _, _)| e == est)
+    }
+
+    fn toolenv_teste(reg: &ProcReg) -> ToolEnv<'_> {
+        ToolEnv {
+            cwd: PathBuf::from("."),
+            allow: vec!["echo".to_string(), "ping".to_string(), "sleep".to_string()],
+            always: vec![],
+            always_path: None,
+            auth: None,
+            sink: None,
+            snap_rid: None,
+            cancel: None,
+            procs: Some(reg),
+        }
+    }
+
+    #[test]
+    fn proc_cap_corta_a_cabeca_e_mantem_o_fim() {
+        let mut s: String = "A".repeat(PROC_OUT_CAP / 2);
+        proc_cap(&mut s);
+        assert_eq!(s, "A".repeat(PROC_OUT_CAP / 2)); // dentro do teto: nada
+        let mut s = format!("{}B", "A".repeat(PROC_OUT_CAP + 1000));
+        proc_cap(&mut s);
+        assert!(s.len() <= PROC_OUT_CAP + 30, "{}", s.len());
+        assert!(s.starts_with("(inicio cortado)\n"), "{s}");
+        assert!(s.ends_with('B'), "{s}"); // o fim sobrevive
+        // corte em fronteira de char (UTF-8: nao partir um acento)
+        let mut s = format!("{}ç{}", "A".repeat(PROC_OUT_CAP), "B".repeat(50));
+        proc_cap(&mut s);
+        assert!(s.starts_with("(inicio cortado)\n"));
+    }
+
+    #[test]
+    fn proc_lancar_termina_guarda_estado_e_saida() {
+        let reg = ProcReg::novo();
+        let (id, _pid) = reg
+            .lancar("echo saida-bg-teste", "", None, &|_| {})
+            .unwrap();
+        assert_eq!(id, "proc-1");
+        // o reap fecha o ciclo: estado 1 + codigo 0 + saida
+        assert!(proc_esperar_estado(&reg, &id, 1, 15), "nao terminou");
+        let (est, cod, saida) = reg.consultar(&id).unwrap();
+        assert_eq!((est, cod), (1, 0));
+        assert!(saida.contains("saida-bg-teste"), "{saida}");
+        // a tabela tem o processo com a linha curta
+        let t = reg.tabela();
+        assert!(t.len() == 1 && t[0].contains(&id) && t[0].contains("terminado"), "{t:?}");
+        // id desconhecido = None
+        assert!(reg.consultar("proc-99").is_none());
+    }
+
+    #[test]
+    fn proc_matar_um_processo_a_correr() {
+        let reg = ProcReg::novo();
+        // um comando que demora (60s): matado a meio
+        let cmd = if cfg!(windows) {
+            "ping -n 60 127.0.0.1"
+        } else {
+            "sleep 60"
+        };
+        let (id, _pid) = reg.lancar(cmd, "", None, &|_| {}).unwrap();
+        // a correr ate o matar (dar tempo ao spawn)
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(reg.consultar(&id).is_some_and(|(e, _, _)| e == 0), "nao esta a correr");
+        reg.matar(&id).unwrap();
+        // o matar fixa o estado JA (o reap so confirma)
+        assert!(reg.consultar(&id).is_some_and(|(e, _, _)| e == 2), "nao morreu");
+        // matar de novo = erro claro (ja nao esta a correr)
+        assert!(reg.matar(&id).is_err());
+        // e o que nunca arrancou = erro claro
+        assert!(reg.matar("proc-99").is_err());
+    }
+
+    #[test]
+    fn proc_eventos_no_sink_do_ask_que_lancou() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        struct SinkCap(Arc<Mutex<Vec<J>>>);
+        impl StreamSink for SinkCap {
+            fn delta(&self, _s: &str) -> bool {
+                true
+            }
+            fn evento(&self, ev: J) -> bool {
+                self.0.lock().unwrap().push(ev);
+                true
+            }
+        }
+        let evs = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
+        let reg = ProcReg::novo();
+        let (id, _) = reg.lancar("echo bg-eventos", "", Some(&sink), &|_| {}).unwrap();
+        assert!(proc_esperar_estado(&reg, &id, 1, 15), "nao terminou");
+        let evs = evs.lock().unwrap();
+        let ts: Vec<&str> = evs.iter().filter_map(|e| e["t"].as_str()).collect();
+        assert_eq!(ts, vec!["proc", "proc"], "{evs:?}");
+        assert_eq!(evs[0]["estado"], "arrancado");
+        assert_eq!(evs[1]["estado"], "terminado");
+        assert_eq!(evs[0]["id"], id);
+    }
+
+    #[test]
+    fn executar_background_sem_sessao_interactiva_e_erro() {
+        let mut env = ToolEnv {
+            cwd: PathBuf::from("."),
+            allow: vec!["echo".to_string()],
+            always: vec![],
+            always_path: None,
+            auth: None,
+            sink: None,
+            snap_rid: None,
+            cancel: None,
+            procs: None, // sem stream: sem segundo plano
+        };
+        let args = json!({"cmd": "echo x", "background": true});
+        let r = tool_executar(Some(&mut env), &args, &|_| {});
+        assert!(
+            matches!(&r, ToolResult::Erro(_)),
+            "{}",
+            toolres_str(&r)
+        );
+    }
+
+    /// o ToolResult nao implementa Debug: a descricao para as
+    /// asserts dos testes
+    fn toolres_str(r: &ToolResult) -> String {
+        match r {
+            ToolResult::Material(s) => format!("material: {s}"),
+            ToolResult::Vazio(s) => format!("vazio: {s}"),
+            ToolResult::Erro(s) => format!("erro: {s}"),
+        }
+    }
+
+    #[test]
+    fn executar_background_regista_e_consulta_processo() {
+        let reg = ProcReg::novo();
+        let mut env = toolenv_teste(&reg);
+        let args = json!({"cmd": "echo bg-da-tool", "background": true});
+        let r = tool_executar(Some(&mut env), &args, &|_| {});
+        match r {
+            ToolResult::Material(s) => {
+                assert!(s.contains("proc-1"), "{s}");
+                assert!(s.contains("consultar_processo"), "{s}");
+            }
+            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+        }
+        // o processo terminou e a tool de consulta devolve a saida
+        assert!(proc_esperar_estado(&reg, "proc-1", 1, 15), "nao terminou");
+        let mut env2 = toolenv_teste(&reg);
+        let r = tool_consultar_processo(Some(&mut env2), &json!({}));
+        match r {
+            ToolResult::Material(t) => assert!(t.contains("proc-1"), "{t}"),
+            other => panic!("esperava a tabela, veio: {}", toolres_str(&other)),
+        }
+        let mut env3 = toolenv_teste(&reg);
+        let r = tool_consultar_processo(Some(&mut env3), &json!({"id": "proc-1"}));
+        match r {
+            ToolResult::Material(s) => assert!(s.contains("bg-da-tool"), "{s}"),
+            other => panic!("esperava a saida, veio: {}", toolres_str(&other)),
+        }
+        // id desconhecido = erro que orienta (a tabela sem id)
+        let mut env4 = toolenv_teste(&reg);
+        let r = tool_consultar_processo(Some(&mut env4), &json!({"id": "proc-99"}));
+        match r {
+            ToolResult::Erro(e) => assert!(e.contains("proc-99"), "{e}"),
+            other => panic!("esperava erro, veio: {}", toolres_str(&other)),
+        }
+        // matar_processo sem id = erro claro
+        let mut env5 = toolenv_teste(&reg);
+        let r = tool_matar_processo(Some(&mut env5), &json!({}));
+        match r {
+            ToolResult::Erro(e) => assert!(e.contains("id"), "{e}"),
+            other => panic!("esperava erro, veio: {}", toolres_str(&other)),
         }
     }
 

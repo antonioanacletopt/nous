@@ -268,7 +268,10 @@ interactivos (flags explicitas como -m ou -y): um comando que pede \
 confirmacao fica bloqueado e e cortado aos 120s. git: evita comandos \
 que rebaseiam/abrem editor; o user pode ter mudancas nao commitadas \
 — nunca faças git reset --hard / git checkout -- sem pedido \
-explicito."
+explicito. background=true para comandos longos (builds, testes \
+completos): o comando fica a correr em segundo plano e tu podes \
+continuar; consulta com consultar_processo e para com \
+matar_processo."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -276,9 +279,55 @@ explicito."
                     "cmd": {
                         "type": "string",
                         "description": "a linha de comando completa"
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "true = lancar em segundo plano \
+(comandos longos: builds, testes) e continuar; sem id de retorno, \
+consulta depois com consultar_processo (defeito false)"
                     }
                 },
                 "required": ["cmd"]
+            }),
+        },
+        // 5.12 (P1.1): os processos em segundo plano (lancados pelo
+        // executar com background=true) — consultar o estado/saida
+        // e matar
+        ToolDef {
+            name: "consultar_processo".to_string(),
+            description: "Consulta os processos que lancastes em \
+segundo plano (executar com background=true). Sem 'id' devolve a \
+tabela (id, estado, pid, comando); com 'id' devolve o estado e a \
+saida retida (vai chegando ao vivo: um build a meio ja mostra o que \
+ja produziu). Usa para acompanhar builds/testes longos sem \
+bloqueares."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "o id do processo (ex.: 'proc-1'); \
+omitir = a tabela de todos"
+                    }
+                }
+            }),
+        },
+        ToolDef {
+            name: "matar_processo".to_string(),
+            description: "Mata um processo em segundo plano pelo id \
+(consultar_processo sem id para ver os ids). Usa quando o build/teste \
+travou ou o user pediu para parar."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "o id do processo (ex.: 'proc-1')"
+                    }
+                },
+                "required": ["id"]
             }),
         },
     ]
@@ -462,8 +511,9 @@ mod tests {
     fn builtin_defs_tem_todas_e_forma_valida() {
         let defs = builtin_defs();
         // web_fetch + memoria_procurar + canvas_desenhar + as 5 de
-        // ficheiro (ler/escrever/editar/procurar/glob) + executar
-        assert_eq!(defs.len(), 9);
+        // ficheiro (ler/escrever/editar/procurar/glob) + executar +
+        // consultar_processo + matar_processo
+        assert_eq!(defs.len(), 11);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -478,6 +528,8 @@ mod tests {
             "ficheiro_procurar",
             "ficheiro_glob",
             "executar",
+            "consultar_processo",
+            "matar_processo",
         ] {
             assert!(nomes.contains(&n), "falta a tool {n}");
         }
