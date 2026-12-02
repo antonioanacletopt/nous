@@ -5011,13 +5011,13 @@ modelo {} (fallback automatico).\n\n",
     /// executado no daemon): o upstream pede uma ferramenta
     /// (web_fetch, memoria_procurar, MCP); o daemon executa-a
     /// (exec_tool — o MESMO mecanismo do loop local do 5.7), devolve
-    /// o resultado e o loop fecha na resposta final. As mesmas
-    /// guardas do loop local (bounded, deterministico): max 6
-    /// rodadas (5.11: uma tarefa de coding e ler -> editar ->
-    /// verificar -> reeditar; 3 era curto; o loop do kernel/oraculo
-    /// mantem 3), dedupe da chamada identica, repeticao ou teto ->
-    /// resposta final forcada (chamada sem tools). So from_chat: o
-    /// cliente do chat e o TUI, que nao executa tools
+    /// o resultado e o loop fecha na resposta final. As guardas
+    /// (bounded, deterministico): teto de rodadas configuravel
+    /// ([chat].rodadas, defeito 8, clamp 2..=12); a 2a chamada
+    /// identica = nudge (nao executa — o padrao do opencode/codex);
+    /// a 3a ou o teto = resposta final forcada (chamada sem tools).
+    /// So from_chat: o cliente do chat e o TUI, que nao executa
+    /// tools
     fn chat_tool_loop(
         &self,
         up: &Upstream,
@@ -5026,7 +5026,11 @@ modelo {} (fallback automatico).\n\n",
         rid: &str,
         stream: Option<&StreamCtx>,
     ) {
-        let mut seen: Vec<String> = Vec::new();
+        // 5.12 (P1.3): quantas vezes ja foi pedida cada chamada exata
+        // (chave = tool + args); o teto de rodadas e configuravel
+        // ([chat].rodadas, clampado)
+        let mut contagens: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let max_rounds = rodadas_chat(self.cfg.chat.rodadas) as usize;
         let mut round = 0;
         // 5.10: o contexto das tools novas (ficheiros + shell). O
         // CWD vem do corpo (o TUI envia o CWD do user). auth/sink
@@ -5139,9 +5143,11 @@ vazio falhou ({e})"
                     break; // resposta final
                 }
             }
-            // parse (id, nome, args) + dedupe da chamada identica
-            let mut parsed: Vec<(String, String, J)> = Vec::new();
-            let mut repetir = false;
+            // parse (id, nome, args) + a deteção de stuck do P1.3:
+            // a 2a chamada identica = nudge (nao executa); a 3a =
+            // forcar a resposta final (o nudge foi ignorado)
+            let mut parsed: Vec<(String, String, J, u32)> = Vec::new();
+            let mut forcar = false;
             for c in &calls {
                 let id = c
                     .get("id")
@@ -5159,24 +5165,22 @@ vazio falhou ({e})"
                     .and_then(|a| a.as_str())
                     .unwrap_or("{}");
                 let args: J = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
-                let key = format!(
-                    "{name}|{}",
-                    serde_json::to_string(&args).unwrap_or_default()
-                );
-                if seen.iter().any(|s| s == &key) {
-                    repetir = true;
+                let key = chave_chamada(&name, &args);
+                let n = contagens.entry(key).or_insert(0);
+                *n += 1;
+                if loop_decisao(*n) == LoopCall::Forcar {
+                    forcar = true;
                     break;
                 }
-                seen.push(key);
-                parsed.push((id, name, args));
+                parsed.push((id, name, args, *n));
             }
-            if repetir || round >= 6 {
+            if forcar || round >= max_rounds {
                 // o mesmo mecanismo do 5.7 (MEDIDO: o 8B repetia a
                 // mesma chamada ate ao teto): forcar a resposta
                 // final com o material ja obtido
                 self.log(&format!(
-                    "{rid}: chat tools: repeticao/teto (rodada {round}) — \
-resposta final forcada"
+                    "{rid}: chat tools: repeticao 3x/teto (rodada {round}/\
+{max_rounds}) — resposta final forcada"
                 ));
                 if let Some(o) = b2.as_object_mut() {
                     o.remove("tools");
@@ -5200,7 +5204,32 @@ resposta final forcada"
             }
             // executar cada ferramenta no daemon
             let mut results: Vec<(String, String)> = Vec::new();
-            for (id, name, args) in &parsed {
+            for (id, name, args, n) in &parsed {
+                // 5.12 (P1.3): a 2a chamada identica NAO corre — o
+                // resultado E o nudge (o user ve a tool a "correr"
+                // como nas outras; o protocolo OpenAI so precisa de
+                // um resultado por tool_call_id)
+                if *n == 2 {
+                    self.log(&format!(
+                        "{rid}: tool {name}: chamada repetida — nudge \
+(nao executada)"
+                    ));
+                    if let Some(sc) = stream {
+                        let _ = sc.sink.evento(json!({
+                            "t": "tool",
+                            "name": name,
+                            "alvo": "repetida (nao executada)",
+                        }));
+                    }
+                    results.push((
+                        id.clone(),
+                        "Esta chamada e identica a uma anterior e NAO foi \
+executada. Muda de estrategia (outra ferramenta, outros \
+argumentos, outra forma de procurar) ou, se a repeticao for mesmo \
+necessaria, diz por que na resposta final.".to_string(),
+                    ));
+                    continue;
+                }
                 // 5.10 (B): a TUI ve a tool a comecar (sem esperar
                 // o fim da ronda); 5.11 (S7): com o ALVO (o
                 // ficheiro/comando) — o user ve o que o agente
@@ -8483,6 +8512,44 @@ fn shell_decision(allow: &[String], always: &[String], cmd: &str) -> ShellDecisi
     }
 }
 
+/// 5.12 (P1.3): a chave de uma chamada de tool (o nome + os
+/// argumentos canonicos) — o "stuck" e a MESMA chamada repetida
+/// (outros argumentos = trabalho diferente, nao repeticao)
+fn chave_chamada(name: &str, args: &J) -> String {
+    format!(
+        "{name}|{}",
+        serde_json::to_string(args).unwrap_or_default()
+    )
+}
+
+/// 5.12 (P1.3): a decisao do loop de coding para uma chamada, dado
+/// quantas vezes ja foi pedida esta chave exata (o padrao do
+/// opencode/codex: a 2a repeticao NAO corta — nudgeia o modelo; a
+/// 3a corta, porque o nudge foi ignorado)
+#[derive(Debug, PartialEq, Eq)]
+enum LoopCall {
+    /// 1a vez: executar
+    Correr,
+    /// 2a vez identica: nao executar — nudge ("muda de estrategia")
+    Nudge,
+    /// 3a ou mais: forcar a resposta final
+    Forcar,
+}
+
+fn loop_decisao(n_vezes: u32) -> LoopCall {
+    match n_vezes {
+        1 => LoopCall::Correr,
+        2 => LoopCall::Nudge,
+        _ => LoopCall::Forcar,
+    }
+}
+
+/// 5.12 (P1.3): o teto de rodadas do loop de coding (bounded como
+/// tudo: 2..=12; o config so sugere)
+fn rodadas_chat(n: u32) -> u32 {
+    n.clamp(2, 12)
+}
+
 /// 5.10 (A3): o canal de autorizacao — o Daemon implementa:
 /// regista a autorizacao pendente, emite o evento no stream e
 /// bloqueia ate o /v1/auth (ou o timeout). A execucao e thread por
@@ -11175,6 +11242,36 @@ considera que e mais confiavel.";
             ToolResult::Erro(e) => assert!(e.contains("id"), "{e}"),
             other => panic!("esperava erro, veio: {}", toolres_str(&other)),
         }
+    }
+
+    // --- 5.12 (P1.3): a auto-confianca do loop longo ---
+
+    #[test]
+    fn loop_decisao_nudge_na_repeticao_e_corte_na_3a() {
+        assert_eq!(loop_decisao(1), LoopCall::Correr);
+        assert_eq!(loop_decisao(2), LoopCall::Nudge);
+        assert_eq!(loop_decisao(3), LoopCall::Forcar);
+        assert_eq!(loop_decisao(99), LoopCall::Forcar);
+    }
+
+    #[test]
+    fn chave_chamada_diferencia_outras_ferramentas_e_outros_args() {
+        let a1 = chave_chamada("ficheiro_ler", &json!({"path": "src/main.rs"}));
+        let a2 = chave_chamada("ficheiro_ler", &json!({"path": "src/main.rs"}));
+        let b = chave_chamada("ficheiro_ler", &json!({"path": "src/daemon.rs"}));
+        let c = chave_chamada("ficheiro_glob", &json!({"path": "src/main.rs"}));
+        assert_eq!(a1, a2); // a MESMA chamada (o stuck)
+        assert_ne!(a1, b); // outros argumentos = trabalho diferente
+        assert_ne!(a1, c); // outra ferramenta = trabalho diferente
+    }
+
+    #[test]
+    fn rodadas_chat_e_bounded() {
+        assert_eq!(rodadas_chat(0), 2); // o minimo
+        assert_eq!(rodadas_chat(8), 8); // o defeito
+        assert_eq!(rodadas_chat(6), 6); // o antigo valor segue a funcionar
+        assert_eq!(rodadas_chat(12), 12); // o teto
+        assert_eq!(rodadas_chat(99), 12); // o config so sugere
     }
 
     // --- 5.12 (P1.2): o plano da conversa (tool todo) ---

@@ -53,16 +53,27 @@ pub struct Config {
 pub struct ChatConfig {
     #[serde(default = "default_chat_routing")]
     pub routing: bool,
+    /// 5.12 (P1.3): o teto de rodadas de ferramentas do loop de
+    /// coding (defeito 8; clampado 2..=12 no daemon — bounded)
+    #[serde(default = "default_chat_rodadas")]
+    pub rodadas: u32,
 }
 
 impl Default for ChatConfig {
     fn default() -> Self {
-        Self { routing: true }
+        Self {
+            routing: true,
+            rodadas: 8,
+        }
     }
 }
 
 fn default_chat_routing() -> bool {
     true
+}
+
+fn default_chat_rodadas() -> u32 {
+    8
 }
 
 /// build 5.10 (A3): a tool de shell executa no CWD do user. O

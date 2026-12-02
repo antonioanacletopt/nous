@@ -32,6 +32,13 @@ allow_remote_llm = false
 # porta da API local (compativel OpenAI) - qualquer uma serve
 port = 8642
 
+[chat]
+# o loop de coding agent (o chat do TUI): routing ON = o daemon
+# escolhe o cerebro; rodadas = o teto de chamadas de ferramentas
+# por tarefa (5.12: configuravel, clampado 2..=12 no daemon)
+routing = true
+rodadas = 8
+
 [idle]
 # limiares do sono autonomo (P6). O daemon avisa (daemon.log e stats)
 # se o buffer anda por dormir ha mais tempo que warn_stale_hours
