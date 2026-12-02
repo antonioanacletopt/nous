@@ -156,6 +156,37 @@ impl RawLog {
         Ok(self.lines()?.len() as u64)
     }
 
+    /// 5.12 (P2.2): o historico completo da conversa — o arquivo
+    /// (as entradas que o sono ja processou) + o buffer atual, em
+    /// ordem cronologica. E a fonte do RESTAURO da conversa na TUI
+    /// (o user nao perde a conversa se o TUI fechar/cair): a
+    /// conversa continua disponivel mesmo depois do sono
+    pub fn historico(&self) -> Result<Vec<RawEntry>> {
+        let mut all = self.arquivo_ler()?;
+        all.extend(self.lines()?);
+        Ok(all)
+    }
+
+    /// o arquivo (append so; nunca e reescrito) — as entradas mais
+    /// antigas, ja processadas pelo sono
+    fn arquivo_ler(&self) -> Result<Vec<RawEntry>> {
+        let arch = self.path.with_file_name("raw-archive.jsonl");
+        if !arch.exists() {
+            return Ok(Vec::new());
+        }
+        let text = std::fs::read_to_string(&arch)?;
+        let mut out = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let e: RawEntry = serde_json::from_str(line)
+                .map_err(|e| anyhow!("raw-archive.jsonl linha {}: {e}", i + 1))?;
+            out.push(e);
+        }
+        Ok(out)
+    }
+
     fn lines(&self) -> Result<Vec<RawEntry>> {
         if !self.path.exists() {
             return Ok(Vec::new());
@@ -313,5 +344,39 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[1].answer.as_deref(), Some("nous"));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn p22_historico_e_arquivo_mais_buffer_em_ordem() {
+        // 5.12 (P2.2): o historico completo (a fonte do restauro da
+        // conversa na TUI) = o arquivo (o que o sono ja processou) +
+        // o buffer atual, em ordem cronologica
+        let d = std::env::temp_dir().join(format!("raw-p22-{}", std::process::id()));
+        std::fs::create_dir_all(&d).ok();
+        let p = d.join("raw.jsonl");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(d.join("raw-archive.jsonl"));
+        let log = RawLog::open(p.clone());
+        log.append_answer("cli", Some("c1"), "p1", Some("r1"), None).unwrap();
+        log.append_answer("cli", Some("c2"), "p2", Some("r2"), None).unwrap();
+        // o sono processa a 1a: vai para o arquivo
+        log.archive_processed(1).unwrap();
+        // e a conversa continua no buffer
+        log.append_answer("cli", Some("c3"), "p3", Some("r3"), None)
+            .unwrap();
+        // o buffer so tem o pendente
+        assert_eq!(log.total().unwrap(), 2);
+        // o historico tem os tres, na ordem em que aconteceram
+        let h = log.historico().unwrap();
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[0].text, "p1");
+        assert_eq!(h[1].text, "p2");
+        assert_eq!(h[2].text, "p3");
+        // sem arquivo = so o buffer (mesma coisa)
+        let _ = std::fs::remove_file(d.join("raw-archive.jsonl"));
+        let h = log.historico().unwrap();
+        assert_eq!(h.len(), 2);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

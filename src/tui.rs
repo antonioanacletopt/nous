@@ -1558,6 +1558,25 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
     });
     let mut tui = Tui::novo();
     tui.base = base.to_string();
+    // 5.12 (P2.2): o RESTAURO da conversa — as ultimas trocas deste
+    // projeto no daemon (o user nao perde a conversa se o TUI
+    // fechar/cair; a conversa persiste no RAW). Fail-soft: daemon
+    // fora ou erro = arranque limpo (o de antes)
+    if let Ok(v) = crate::get_json(base, &format!("/v1/sessao?cwd={cwd}")) {
+        if let Some(trocas) = v.get("trocas").and_then(|t| t.as_array()) {
+            for t in trocas {
+                if let (Some(q), Some(a)) = (
+                    t.get("pergunta").and_then(|x| x.as_str()),
+                    t.get("resposta").and_then(|x| x.as_str()),
+                ) {
+                    if !q.trim().is_empty() && !a.trim().is_empty() {
+                        tui.msg(Tomo::Tu, q.to_string());
+                        tui.msg(Tomo::Corpo, a.to_string());
+                    }
+                }
+            }
+        }
+    }
     tui.msg(
         Tomo::Meta,
         "ajuda para os comandos; a conversa fica no grafo.".to_string(),

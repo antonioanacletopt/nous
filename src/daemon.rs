@@ -2167,6 +2167,24 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 None => (json!({"error": "corpo ilegivel"}), 400),
             };
             Self::respond_json(request, payload, status);
+        } else if !is_post && url.starts_with("/v1/sessao") {
+            // 5.12 (P2.2): as ultimas trocas do projeto — a TUI
+            // RESTAURO a conversa ao arrancar (o user nao perde a
+            // conversa se o TUI fechar/cair). ?cwd= filtra pelo
+            // projeto (o MESMO criterio da sessao); sem = as
+            // ultimas globais. So leitura; teto 20 trocas
+            let cwd = url
+                .split('?')
+                .nth(1)
+                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("cwd=")))
+                .map(|v| url_decode(v));
+            let trocas = self.sessao_historico(cwd.as_deref(), 20);
+            let payload = json!({
+                "trocas": trocas.iter().map(|(q, a)| json!({
+                    "pergunta": q, "resposta": a
+                })).collect::<Vec<_>>()
+            });
+            request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
         } else if url == "/v1/conflicts" {
             // 4.4: pares CONTRADICTS abertos (scan deterministico,
             // zero LLM) — "qual manda?" para o user
@@ -4408,6 +4426,28 @@ Resposta do autor:\n{ans}",
             .unwrap_or_default()
             .into_iter()
             .filter(|e| sessao_bate(cwd, e))
+            .collect()
+    }
+
+    /// 5.12 (P2.2): as trocas para RESTAURAR a conversa (a TUI ao
+    /// arrancar) — as N ultimas do projeto (o MESMO filtro da
+    /// sessao: o CWD no contexto), em ordem cronologica. Arquivo +
+    /// buffer: a conversa persiste mesmo depois do sono. So
+    /// intercambios completos (com resposta) — as perguntas
+    /// pendentes de asks falhados nao sao conversa
+    fn sessao_historico(&self, cwd: Option<&str>, n: usize) -> Vec<(String, String)> {
+        self.raw
+            .historico()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.answer.is_some())
+            .filter(|e| sessao_bate(cwd, e))
+            .rev()
+            .take(n)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|e| (e.text, e.answer.unwrap_or_default()))
             .collect()
     }
 
