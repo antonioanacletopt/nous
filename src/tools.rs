@@ -330,6 +330,43 @@ travou ou o user pediu para parar."
                 "required": ["id"]
             }),
         },
+        // 5.12 (P1.2): o plano da conversa (visivel ao user num
+        // bloco no ecran; o modelo cria/atualiza)
+        ToolDef {
+            name: "todo".to_string(),
+            description: "O plano de trabalho da conversa (o user ve \
+num bloco no ecran). Tarefas com mais de 3 passos: cria o plano \
+ANTES de comecar (todos 'pendente') e vais atualizando: 1 passo \
+'em_curso' por vez; 'concluido' so depois de verificado com \
+ferramenta (build/teste/reler). Envia sempre a lista COMPLETA (a \
+chamada substitui a anterior); lista vazia = limpar o plano."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tarefas": {
+                        "type": "array",
+                        "description": "a lista COMPLETA do plano (substitui a anterior); vazia = limpar",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "texto": {
+                                    "type": "string",
+                                    "description": "o passo (curto: o que fazer)"
+                                },
+                                "estado": {
+                                    "type": "string",
+                                    "enum": ["pendente", "em_curso", "concluido"],
+                                    "description": "o estado do passo"
+                                }
+                            },
+                            "required": ["texto", "estado"]
+                        }
+                    }
+                },
+                "required": ["tarefas"]
+            }),
+        },
     ]
 }
 
@@ -512,8 +549,8 @@ mod tests {
         let defs = builtin_defs();
         // web_fetch + memoria_procurar + canvas_desenhar + as 5 de
         // ficheiro (ler/escrever/editar/procurar/glob) + executar +
-        // consultar_processo + matar_processo
-        assert_eq!(defs.len(), 11);
+        // consultar_processo + matar_processo + todo
+        assert_eq!(defs.len(), 12);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -530,6 +567,7 @@ mod tests {
             "executar",
             "consultar_processo",
             "matar_processo",
+            "todo",
         ] {
             assert!(nomes.contains(&n), "falta a tool {n}");
         }

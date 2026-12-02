@@ -585,6 +585,7 @@ const CODING_AGENT: &str = "\
 \n- O repo pode ter mudancas do user: NUNCA as desfazes (git reset --hard, git checkout -- e proibidos a nao ser que o user peça explicitamente). Antes de sobrescrever/apagar algo que nao e teu, le-o (pode ser trabalho do user). Se vires mudancas que nao fizeste nos ficheiros em que trabalhias, para e pergunta.\
 \n- Comando fora da allowlist (git, cargo) pede autorizacao ao user: nao prometes o que ele ainda nao autorizou. Prefere comandos nao interactivos (flags explicitas -m/-y: um comando que faz prompt fica bloqueado e e cortado no tempo).\
 \n- O user pedir um 'review' = achar primeiro os problemas (bugs, riscos, regressees), por severidade, com ficheiro/linha; a resumo vem depois, breve.\
+\n- Tarefas com mais de 3 passos: primeiro cria o plano com a tool todo (passos curtos, todos pendente); a cada passo atualizas o plano (1 em_curso por vez; concluido SO depois de verificado com ferramenta — build/teste/reler). O user ve o plano no ecran.\
 \n- A memoria do user esta nas claims do system; para detalhe, usa memoria_procurar.\
 \n- Resposta final: curta, em texto simples, comeca pelo RESULTADO (o que mudou e onde), nao pelos passos. Nao colas conteudo de ficheiros no chat — referencias o caminho. Se nao podes correr o build/teste, dizes-o e sugeres o passo de verificacao.";
 
@@ -731,6 +732,9 @@ pub struct Daemon {
     /// 5.12 (P1.1): os processos em segundo plano (executar com
     /// background=true) — sobrevivem ao ask que os lancou
     procs: Arc<ProcReg>,
+    /// 5.12 (P1.2): os planos por CWD do user (a tool do agente; a
+    /// sessao e por projeto) — chave = o cwd que o ask traz no body
+    todos: Mutex<HashMap<String, Vec<Tarefa>>>,
 }
 
 /// 5.10 (A3): uma autorizacao em curso (o user ainda nao respondeu).
@@ -826,6 +830,7 @@ impl Daemon {
             auth_pending: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             procs: Arc::new(ProcReg::novo()),
+            todos: Mutex::new(HashMap::new()),
             mpath,
             log_path: data_dir.join("daemon.log"),
             metrics: Arc::new(Mutex::new(m)),
@@ -2618,6 +2623,8 @@ degraded={degraded})"
                         snap_rid: snap.then(|| rid.to_string()),
                         cancel: None, // sem stream: sem Esc, sem cancel
                         procs: None, // sem stream: sem segundo plano
+                        todos: None, // so no chat
+                        todo_key: None,
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -4553,7 +4560,21 @@ Resposta do autor:\n{ans}",
         // 5.11 (S3): a disciplina de coding agent (so no chat — o
         // oraculo e os agentes externos nao mudam, byte a byte)
         let sys_text = if from_chat {
-            format!("{sys_text}{CODING_AGENT}")
+            let mut s = format!("{sys_text}{CODING_AGENT}");
+            // 5.12 (P1.2): o plano ATUAL (quando existe para este
+            // CWD) — o modelo ve-o em cada ask e o atualiza com a
+            // tool (a disciplina e no CODING_AGENT); a chave e a
+            // MESMA string do body que a tool usa
+            if let Some(cwd) = body.get("cwd").and_then(|c| c.as_str()) {
+                if let Some(lista) = self.todos.lock().unwrap().get(cwd) {
+                    if !lista.is_empty() {
+                        s.push_str("\n\nPLANO ATUAL (atualiza-o com a tool todo; \
+envia sempre a lista completa):\n");
+                        s.push_str(&todo_render(lista));
+                    }
+                }
+            }
+            s
         } else {
             sys_text
         };
@@ -5022,6 +5043,14 @@ modelo {} (fallback automatico).\n\n",
         // eventos) e a tool de shell (pedidos de auth). Quando ha
         // stream, a tool de shell PODE perguntar ao user
         let has_sink = stream.is_some();
+        // 5.12 (P1.2): a chave do plano = o cwd do body (a MESMA
+        // string que a injecao do prompt usa — sem normalizar, para
+        // o tool guardar e o prompt ler no mesmo sitio)
+        let todo_key = b2
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
         let snap = b2.get("snap").and_then(|s| s.as_bool()).unwrap_or(false);
         // 5.10 (A4): o snapshot e chaveado pelo RID DO ASK (o do
         // client, no corpo) — o TUI faz o diff/revert com esse rid.
@@ -5043,6 +5072,8 @@ modelo {} (fallback automatico).\n\n",
             snap_rid,
             cancel: stream.map(|sc| sc.cancel.clone()),
             procs: has_sink.then(|| self.procs.as_ref()),
+            todos: Some(&self.todos),
+            todo_key,
         };
         loop {
             // 5.10 (B): Esc no TUI = parar ja (sem nova chamada)
@@ -8509,6 +8540,79 @@ tratada como recusa"
     }
 }
 
+/// 5.12 (P1.2): o plano da conversa (a tool `todo` do agente) —
+/// a lista de tarefas c/ estado, keyed pelo CWD do user (a sessao
+/// e por projeto). O modelo envia a lista COMPLETA em cada
+/// chamada (substituicao — sem delta, sem drift)
+#[derive(Clone)]
+struct Tarefa {
+    texto: String,
+    /// "pendente" | "em_curso" | "concluido"
+    estado: String,
+}
+
+const TODO_TAREFAS_MAX: usize = 20;
+const TODO_TEXTO_MAX: usize = 200;
+
+/// a validacao da tool (pura, testavel): os estados validos, o
+/// texto nao vazio e dentro do teto, a lista dentro do teto
+fn todo_validar(arr: &J) -> Result<Vec<Tarefa>, String> {
+    let Some(items) = arr.as_array() else {
+        return Err("erro: 'tarefas' tem de ser uma lista".to_string());
+    };
+    if items.len() > TODO_TAREFAS_MAX {
+        return Err(format!(
+            "erro: {TODO_TAREFAS_MAX} tarefas e o teto (separa em planos menores)"
+        ));
+    }
+    let mut out = Vec::new();
+    for (i, t) in items.iter().enumerate() {
+        let texto = t
+            .get("texto")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let estado = t
+            .get("estado")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if texto.is_empty() {
+            return Err(format!("erro: a tarefa {i} tem texto vazio"));
+        }
+        if texto.chars().count() > TODO_TEXTO_MAX {
+            return Err(format!(
+                "erro: a tarefa {i} tem mais de {TODO_TEXTO_MAX} chars (curta)"
+            ));
+        }
+        if !matches!(estado.as_str(), "pendente" | "em_curso" | "concluido") {
+            return Err(format!(
+                "erro: estado invalido na tarefa {i}: '{estado}' \
+(validos: pendente, em_curso, concluido)"
+            ));
+        }
+        out.push(Tarefa { texto, estado });
+    }
+    Ok(out)
+}
+
+/// o plano em texto (o resultado da tool + a seccao do prompt) —
+/// o mesmo formato do bloco da TUI
+fn todo_render(tarefas: &[Tarefa]) -> String {
+    let mut s = String::new();
+    for t in tarefas {
+        let m = match t.estado.as_str() {
+            "concluido" => "[x]",
+            "em_curso" => "[>]",
+            _ => "[ ]",
+        };
+        s.push_str(&format!("{m} {}\n", t.texto));
+    }
+    s
+}
+
 /// 5.10: o contexto de execucao das ferramentas novas — o CWD do
 /// chamador (os caminhos relativos resolvem aqui; o shell corre
 /// aqui) + a politica de shell. `auth`/`emit` so Some no caminho que
@@ -8539,6 +8643,10 @@ struct ToolEnv<'a> {
     /// 5.12 (P1.1): a tabela de processos em segundo plano. Some so
     /// quando ha stream (sem screen nao ha quem consulte/mate)
     procs: Option<&'a ProcReg>,
+    /// 5.12 (P1.2): a tabela de planos (tool `todo`) + a chave do
+    /// ask (o cwd do body). So no chat (o CODING_AGENT e do chat)
+    todos: Option<&'a Mutex<HashMap<String, Vec<Tarefa>>>>,
+    todo_key: Option<String>,
 }
 
 /// 5.10 (B): o stream da resposta para a TUI — o daemon encaminha os
@@ -9078,6 +9186,69 @@ fn tool_matar_processo(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     }
 }
 
+/// 5.12 (P1.2): o plano da conversa. O modelo envia a lista
+/// COMPLETA (substituicao); o daemon guarda por CWD (a sessao e por
+/// projeto), emite o evento para a TUI (o bloco fixo) e devolve o
+/// plano renderizado (o modelo confere o que ficou)
+fn tool_todo(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let (todos, key, sink) = match env {
+        Some(e) => match (e.todos, e.todo_key.clone(), e.sink.clone()) {
+            (Some(t), Some(k), s) => (t, k, s),
+            _ => {
+                return ToolResult::Erro(
+                    "a tool do plano so existe na conversa interactiva (com CWD do user)"
+                        .to_string(),
+                )
+            }
+        },
+        None => {
+            return ToolResult::Erro(
+                "a tool do plano so existe na conversa interactiva (com CWD do user)".to_string(),
+            )
+        }
+    };
+    let tarefas = match todo_validar(args.get("tarefas").unwrap_or(&J::Null)) {
+        Ok(t) => t,
+        Err(e) => return ToolResult::Erro(e),
+    };
+    let limpo = tarefas.is_empty();
+    todos
+        .lock()
+        .unwrap()
+        .insert(key.clone(), tarefas.clone());
+    let feitos = tarefas
+        .iter()
+        .filter(|t| t.estado == "concluido")
+        .count();
+    log(&format!(
+        "plano {}: {} tarefa(s) ({}/{} concluido) em {key}",
+        if limpo { "limpo" } else { "atualizado" },
+        tarefas.len(),
+        feitos,
+        tarefas.len()
+    ));
+    // o evento da TUI (o bloco fixo) — o sink so ha no chat c/
+    // stream; sem ele o plano fica guardado e no prompt do proximo
+    // ask
+    if let Some(s) = &sink {
+        let ev: Vec<J> = tarefas
+            .iter()
+            .map(|t| json!({"texto": t.texto, "estado": t.estado}))
+            .collect();
+        let _ = s.evento(json!({"t": "todo", "tarefas": ev}));
+    }
+    if limpo {
+        ToolResult::Material("plano limpo".to_string())
+    } else {
+        ToolResult::Material(format!(
+            "plano ({}/{} concluido):\n{}",
+            feitos,
+            tarefas.len(),
+            todo_render(&tarefas)
+        ))
+    }
+}
+
 /// 5.11 (S7): a pista curta do que a tool esta a fazer (o alvo: o
 /// ficheiro, o comando, a url). Vazia para tools sem alvo claro
 /// (memoria_procurar: a consulta ja e visivel no log do daemon;
@@ -9205,6 +9376,8 @@ fn exec_tool(
         // 5.12 (P1.1): os processos em segundo plano
         "consultar_processo" => tool_consultar_processo(env, args),
         "matar_processo" => tool_matar_processo(env, args),
+        // 5.12 (P1.2): o plano da conversa
+        "todo" => tool_todo(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some(Ok(t)) if t.trim().is_empty() => {
                 ToolResult::Vazio("(a ferramenta nao devolveu nada)".to_string())
@@ -10823,7 +10996,10 @@ considera que e mais confiavel.";
         reg.consultar(id).is_some_and(|(e, _, _)| e == est)
     }
 
-    fn toolenv_teste(reg: &ProcReg) -> ToolEnv<'_> {
+    fn toolenv_teste<'a>(
+        reg: &'a ProcReg,
+        todos: &'a Mutex<HashMap<String, Vec<Tarefa>>>,
+    ) -> ToolEnv<'a> {
         ToolEnv {
             cwd: PathBuf::from("."),
             allow: vec!["echo".to_string(), "ping".to_string(), "sleep".to_string()],
@@ -10834,6 +11010,8 @@ considera que e mais confiavel.";
             snap_rid: None,
             cancel: None,
             procs: Some(reg),
+            todos: Some(todos),
+            todo_key: Some("c:\\projeto-teste".to_string()),
         }
     }
 
@@ -10894,20 +11072,20 @@ considera que e mais confiavel.";
         assert!(reg.matar("proc-99").is_err());
     }
 
+    /// o sink que guarda os eventos (os testes do P1.1/P1.2)
+    struct SinkCap(Arc<Mutex<Vec<J>>>);
+    impl StreamSink for SinkCap {
+        fn delta(&self, _s: &str) -> bool {
+            true
+        }
+        fn evento(&self, ev: J) -> bool {
+            self.0.lock().unwrap().push(ev);
+            true
+        }
+    }
+
     #[test]
     fn proc_eventos_no_sink_do_ask_que_lancou() {
-        use std::sync::Arc;
-        use std::sync::Mutex;
-        struct SinkCap(Arc<Mutex<Vec<J>>>);
-        impl StreamSink for SinkCap {
-            fn delta(&self, _s: &str) -> bool {
-                true
-            }
-            fn evento(&self, ev: J) -> bool {
-                self.0.lock().unwrap().push(ev);
-                true
-            }
-        }
         let evs = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
         let reg = ProcReg::novo();
@@ -10933,6 +11111,8 @@ considera que e mais confiavel.";
             snap_rid: None,
             cancel: None,
             procs: None, // sem stream: sem segundo plano
+            todos: None,
+            todo_key: None,
         };
         let args = json!({"cmd": "echo x", "background": true});
         let r = tool_executar(Some(&mut env), &args, &|_| {});
@@ -10956,7 +11136,8 @@ considera que e mais confiavel.";
     #[test]
     fn executar_background_regista_e_consulta_processo() {
         let reg = ProcReg::novo();
-        let mut env = toolenv_teste(&reg);
+        let todos = Mutex::new(HashMap::new());
+        let mut env = toolenv_teste(&reg, &todos);
         let args = json!({"cmd": "echo bg-da-tool", "background": true});
         let r = tool_executar(Some(&mut env), &args, &|_| {});
         match r {
@@ -10968,32 +11149,181 @@ considera que e mais confiavel.";
         }
         // o processo terminou e a tool de consulta devolve a saida
         assert!(proc_esperar_estado(&reg, "proc-1", 1, 15), "nao terminou");
-        let mut env2 = toolenv_teste(&reg);
+        let mut env2 = toolenv_teste(&reg, &todos);
         let r = tool_consultar_processo(Some(&mut env2), &json!({}));
         match r {
             ToolResult::Material(t) => assert!(t.contains("proc-1"), "{t}"),
             other => panic!("esperava a tabela, veio: {}", toolres_str(&other)),
         }
-        let mut env3 = toolenv_teste(&reg);
+        let mut env3 = toolenv_teste(&reg, &todos);
         let r = tool_consultar_processo(Some(&mut env3), &json!({"id": "proc-1"}));
         match r {
             ToolResult::Material(s) => assert!(s.contains("bg-da-tool"), "{s}"),
             other => panic!("esperava a saida, veio: {}", toolres_str(&other)),
         }
         // id desconhecido = erro que orienta (a tabela sem id)
-        let mut env4 = toolenv_teste(&reg);
+        let mut env4 = toolenv_teste(&reg, &todos);
         let r = tool_consultar_processo(Some(&mut env4), &json!({"id": "proc-99"}));
         match r {
             ToolResult::Erro(e) => assert!(e.contains("proc-99"), "{e}"),
             other => panic!("esperava erro, veio: {}", toolres_str(&other)),
         }
         // matar_processo sem id = erro claro
-        let mut env5 = toolenv_teste(&reg);
+        let mut env5 = toolenv_teste(&reg, &todos);
         let r = tool_matar_processo(Some(&mut env5), &json!({}));
         match r {
             ToolResult::Erro(e) => assert!(e.contains("id"), "{e}"),
             other => panic!("esperava erro, veio: {}", toolres_str(&other)),
         }
+    }
+
+    // --- 5.12 (P1.2): o plano da conversa (tool todo) ---
+
+    #[test]
+    fn todo_validar_estado_invalido_e_limites() {
+        // ok: os tres estados
+        let ok = todo_validar(&json!([
+            {"texto": "ler o ficheiro", "estado": "pendente"},
+            {"texto": "editar", "estado": "EM_CURSO"},
+            {"texto": "testar", "estado": "concluido"}
+        ]))
+        .unwrap();
+        assert_eq!(ok.len(), 3);
+        assert_eq!(ok[1].estado, "em_curso"); // normalizado
+        // estado invalido = erro que orienta
+        assert!(todo_validar(&json!([
+            {"texto": "x", "estado": "feito"}
+        ]))
+        .is_err());
+        // texto vazio = erro
+        assert!(todo_validar(&json!([
+            {"texto": "  ", "estado": "pendente"}
+        ]))
+        .is_err());
+        // nao lista = erro
+        assert!(todo_validar(&json!("x")).is_err());
+        // acima do teto = erro
+        let muitas: Vec<J> = (0..(TODO_TAREFAS_MAX + 1))
+            .map(|i| json!({"texto": format!("t{i}"), "estado": "pendente"}))
+            .collect();
+        assert!(todo_validar(&J::from(muitas)).is_err());
+    }
+
+    #[test]
+    fn todo_render_marcadores_por_estado() {
+        let ts = vec![
+            Tarefa {
+                texto: "a".into(),
+                estado: "pendente".into(),
+            },
+            Tarefa {
+                texto: "b".into(),
+                estado: "em_curso".into(),
+            },
+            Tarefa {
+                texto: "c".into(),
+                estado: "concluido".into(),
+            },
+        ];
+        let s = todo_render(&ts);
+        assert!(s.contains("[ ] a"), "{s}");
+        assert!(s.contains("[>] b"), "{s}");
+        assert!(s.contains("[x] c"), "{s}");
+        assert!(todo_render(&[]).is_empty());
+    }
+
+    #[test]
+    fn tool_todo_guarda_substitui_limpa_e_emite_evento() {
+        let reg = ProcReg::novo();
+        let todos = Mutex::new(HashMap::new());
+        let evs = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
+        // a tool nao tem um env partilhado para injetar o sink:
+        // monta um com o sink de captura (o mesmo caminho do chat)
+        let mut env = ToolEnv {
+            cwd: PathBuf::from("."),
+            allow: vec![],
+            always: vec![],
+            always_path: None,
+            auth: None,
+            sink: Some(sink),
+            snap_rid: None,
+            cancel: None,
+            procs: Some(&reg),
+            todos: Some(&todos),
+            todo_key: Some("c:\\projeto-a".to_string()),
+        };
+        // cria o plano
+        let r = tool_todo(
+            Some(&mut env),
+            &json!({"tarefas": [
+                {"texto": "ler", "estado": "em_curso"},
+                {"texto": "editar", "estado": "pendente"},
+                {"texto": "testar", "estado": "pendente"}
+            ]}),
+            &|_| {},
+        );
+        match r {
+            ToolResult::Material(s) => {
+                // 0 concluido (a primeira e em_curso, as outras
+                // pendentes)
+                assert!(s.contains("(0/3 concluido)"), "{s}");
+                assert!(s.contains("[>] ler"), "{s}");
+            }
+            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+        }
+        // guardado para a chave do CWD (o prompt do proximo ask le aqui)
+        assert!(todos.lock().unwrap().get("c:\\projeto-a").is_some());
+        // o evento foi emitido (a TUI desenha o bloco)
+        let evs = evs.lock().unwrap();
+        assert_eq!(evs[0]["t"], "todo");
+        assert_eq!(evs[0]["tarefas"].as_array().unwrap().len(), 3);
+        drop(evs);
+        // a segunda chamada SUBSTITUI (a lista completa)
+        let r = tool_todo(
+            Some(&mut env),
+            &json!({"tarefas": [
+                {"texto": "ler", "estado": "concluido"},
+                {"texto": "editar", "estado": "em_curso"}
+            ]}),
+            &|_| {},
+        );
+        match r {
+            ToolResult::Material(s) => assert!(s.contains("(1/2 concluido)"), "{s}"),
+            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+        }
+        assert_eq!(
+            todos.lock().unwrap().get("c:\\projeto-a").unwrap().len(),
+            2
+        );
+        // lista vazia = limpar
+        let r = tool_todo(Some(&mut env), &json!({"tarefas": []}), &|_| {});
+        match r {
+            ToolResult::Material(s) => assert!(s == "plano limpo", "{s}"),
+            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+        }
+        assert!(todos.lock().unwrap().get("c:\\projeto-a").unwrap().is_empty());
+        // outro CWD = plano independente (o multi-projeto)
+        let mut env_b = ToolEnv {
+            cwd: PathBuf::from("."),
+            allow: vec![],
+            always: vec![],
+            always_path: None,
+            auth: None,
+            sink: None,
+            snap_rid: None,
+            cancel: None,
+            procs: Some(&reg),
+            todos: Some(&todos),
+            todo_key: Some("c:\\projeto-b".to_string()),
+        };
+        let _ = tool_todo(
+            Some(&mut env_b),
+            &json!({"tarefas": [{"texto": "x", "estado": "pendente"}]}),
+            &|_| {},
+        );
+        assert!(todos.lock().unwrap().get("c:\\projeto-b").is_some());
+        assert!(todos.lock().unwrap().get("c:\\projeto-a").unwrap().is_empty());
     }
 
     #[test]

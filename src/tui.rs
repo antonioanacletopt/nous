@@ -40,6 +40,9 @@ pub enum Pedido {
     /// 5.10 (B): o rid do ask em stream (Esc = /v1/cancel); None
     /// = o ask terminou
     Rid(Option<String>),
+    /// 5.12 (P1.2): o plano da conversa (a tool do agente) —
+    /// (texto, estado); substitui o bloco inteiro
+    Todo(Vec<(String, String)>),
     Entrada { dev: mpsc::Sender<Option<String>> },
     Pergunta { rotulo: String, dev: mpsc::Sender<String> },
     Fim,
@@ -88,6 +91,11 @@ impl Face for Remota {
     fn stream_rid(&mut self, rid: Option<&str>) {
         self.tx
             .send(Pedido::Rid(rid.map(str::to_string)))
+            .ok();
+    }
+    fn todo(&mut self, tarefas: &[(String, String)]) {
+        self.tx
+            .send(Pedido::Todo(tarefas.to_vec()))
             .ok();
     }
 }
@@ -162,6 +170,9 @@ struct Tui {
     rid_pendente: Option<String>,
     // 5.10 (B): a base do daemon (o /v1/cancel vai para aqui)
     base: String,
+    // 5.12 (P1.2): o plano da conversa (texto, estado) — o bloco
+    // fixo entre as mensagens e a entrada
+    todo: Vec<(String, String)>,
 }
 
 impl Tui {
@@ -188,6 +199,7 @@ impl Tui {
             in_stream: false,
             rid_pendente: None,
             base: String::new(),
+            todo: Vec::new(),
         }
     }
 
@@ -238,6 +250,9 @@ impl Tui {
             }
             // 5.10 (B): o rid do ask em stream (Esc = cancel)
             Pedido::Rid(r) => self.rid_pendente = r,
+            // 5.12 (P1.2): o plano mudou — o bloco e substituido
+            // por inteiro (a tool envia a lista completa)
+            Pedido::Todo(t) => self.todo = t,
             // o cerebro pede a palavra ao user: o foco volta ao
             // prompt (design 5.3.3)
             Pedido::Entrada { dev } => {
@@ -914,19 +929,22 @@ enum Colado {
 /// mesmo)
 const MAX_IN: usize = 4;
 
-/// build 5.5: o layout da ecran (cabecalho, mensagens, entrada,
-/// rodape) — partilhado pelo desenhar e pelo clique do rato (o
-/// clique tem de saber onde esta a caixa de entrada; as
-/// constrangas nao se duplicam)
+/// build 5.5: o layout da ecran (cabecalho, mensagens, plano,
+/// entrada, rodape) — partilhado pelo desenhar e pelo clique do
+/// rato (o clique tem de saber onde esta a caixa de entrada; as
+/// constrangas nao se duplicam). 5.12 (P1.2): o bloco do plano
+/// (Length 0 = inexistente, o layout segue o de antes)
 fn layout_tela(
     area: ratatui::layout::Rect,
     n_in: usize,
+    n_todo: usize,
 ) -> std::rc::Rc<[ratatui::layout::Rect]> {
     Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(2),
+            Constraint::Length(n_todo as u16),
             Constraint::Length(n_in as u16),
             Constraint::Length(1),
         ])
@@ -1238,6 +1256,49 @@ fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
 /// resposta longa nao se via por inteiro, nem pelo fim). O
 /// scroll (PgUp/PgDn) passa a contar LINHAS DESENHADAS. A caixa
 /// de entrada cresce (1..4 linhas) conforme o texto.
+/// 5.12 (P1.2): as linhas do bloco do plano — cabecalho com o
+/// progresso + as tarefas (teto 7 + marcador). Puro e testavel.
+/// Estados: pendente [ ] / em_curso [>] / concluido [x]
+fn linhas_todo(tarefas: &[(String, String)]) -> Vec<Line<'static>> {
+    if tarefas.is_empty() {
+        return Vec::new();
+    }
+    let feitos = tarefas
+        .iter()
+        .filter(|(_, e)| e == "concluido")
+        .count();
+    let mut out = vec![Line::from(vec![
+        Span::styled(
+            "plano",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" ({}/{})", feitos, tarefas.len()),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+    ])];
+    for (t, e) in tarefas.iter().take(7) {
+        let (m, cor) = match e.as_str() {
+            "concluido" => ("[x]", Color::Green),
+            "em_curso" => ("[>]", Color::Yellow),
+            _ => ("[ ]", Color::DarkGray),
+        };
+        out.push(Line::from(Span::styled(
+            format!("{m} {t}"),
+            Style::default().fg(cor),
+        )));
+    }
+    if tarefas.len() > 7 {
+        out.push(Line::from(Span::styled(
+            format!("(+{} mais)", tarefas.len() - 7),
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+    out
+}
+
 fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     // build 5.3.1: o estado e reparado ANTES de qualquer uso — a
     // TUI nunca panica sobre a entrada (a log do sanear apanha o
@@ -1253,8 +1314,15 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     // a caixa primeiro: a sua altura muda o layout das mensagens
     let (in_linhas, cur_disp, cur_col, _mapeo) =
         caixa_input(tui, area.width as usize, MAX_IN);
-    let partes =
-        layout_tela(ratatui::layout::Rect::new(0, 0, area.width, area.height), in_linhas.len());
+    // 5.12 (P1.2): o bloco do plano (fixo, entre as mensagens e a
+    // entrada; vazio = o layout de antes)
+    let todo_lines = linhas_todo(&tui.todo);
+    let n_todo = todo_lines.len();
+    let partes = layout_tela(
+        ratatui::layout::Rect::new(0, 0, area.width, area.height),
+        in_linhas.len(),
+        n_todo,
+    );
     let cab = Line::from(vec![
         Span::styled(
             "nous",
@@ -1415,8 +1483,12 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                     .set_style(Style::default().add_modifier(Modifier::DIM));
             }
         }
-        frame.render_widget(Paragraph::new(entrada), partes[2]);
-        frame.render_widget(Paragraph::new(rodape), partes[3]);
+        // 5.12 (P1.2): o plano (vazio = rect de altura 0)
+        if !todo_lines.is_empty() {
+            frame.render_widget(Paragraph::new(todo_lines), partes[2]);
+        }
+        frame.render_widget(Paragraph::new(entrada), partes[3]);
+        frame.render_widget(Paragraph::new(rodape), partes[4]);
     })?;
     Ok(())
 }
@@ -1529,8 +1601,9 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                             let partes = layout_tela(
                                 ratatui::layout::Rect::new(0, 0, area.width, area.height),
                                 in_linhas.len(),
+                                linhas_todo(&tui.todo).len(),
                             );
-                            let caixa = partes[2];
+                            let caixa = partes[3];
                             let msg_area = partes[1];
                             let na_caixa = ponto_na_area(
                                 m.row,
@@ -2211,5 +2284,37 @@ mod tests {
         let mut t = Tui::novo();
         t.pedido(Pedido::Fim);
         assert!(t.fim, "o Fim do fio da conversa fecha a TUI (S10)");
+    }
+
+    // 5.12 (P1.2): o plano da conversa (o bloco fixo)
+
+    #[test]
+    fn o_bloco_do_plano_e_substituido_por_inteiro() {
+        let mut t = Tui::novo();
+        assert!(t.todo.is_empty());
+        assert!(linhas_todo(&t.todo).is_empty());
+        t.pedido(Pedido::Todo(vec![
+            ("ler o ficheiro".into(), "em_curso".into()),
+            ("editar".into(), "pendente".into()),
+        ]));
+        assert_eq!(t.todo.len(), 2);
+        // cabecalho + as 2 tarefas
+        assert_eq!(linhas_todo(&t.todo).len(), 3);
+        // a 2a chamada SUBSTITUI (a tool envia a lista completa)
+        t.pedido(Pedido::Todo(vec![("editar".into(), "concluido".into())]));
+        assert_eq!(t.todo.len(), 1);
+        // lista vazia = o bloco desaparece
+        t.pedido(Pedido::Todo(vec![]));
+        assert!(t.todo.is_empty());
+        assert!(linhas_todo(&t.todo).is_empty());
+    }
+
+    #[test]
+    fn o_bloco_do_plano_capita_a_sete_tarefas() {
+        let ts: Vec<(String, String)> = (0..10)
+            .map(|i| (format!("tarefa {i}"), "pendente".to_string()))
+            .collect();
+        // cabecalho + 7 + o marcador "(+3 mais)"
+        assert_eq!(linhas_todo(&ts).len(), 9);
     }
 }

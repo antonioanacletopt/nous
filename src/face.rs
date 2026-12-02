@@ -61,6 +61,31 @@ pub trait Face {
     /// 5.10 (B): o rid do ask em stream (para o Esc poder cancelar
     /// no daemon). None = o ask terminou. Default: ignorar
     fn stream_rid(&mut self, _rid: Option<&str>) {}
+    /// 5.12 (P1.2): o plano da conversa mudou (a tool do agente).
+    /// (texto, estado) — a TUI mostra num bloco fixo; a cara de
+    /// texto desenha as linhas (o default)
+    fn todo(&mut self, tarefas: &[(String, String)]) {
+        let feitos = tarefas
+            .iter()
+            .filter(|(_, e)| e == "concluido")
+            .count();
+        if tarefas.is_empty() {
+            self.linha(Tomo::Meta, "plano limpo");
+            return;
+        }
+        self.linha(
+            Tomo::Meta,
+            &format!("plano ({}/{})", feitos, tarefas.len()),
+        );
+        for (t, e) in tarefas {
+            let m = match e.as_str() {
+                "concluido" => "[x]",
+                "em_curso" => "[>]",
+                _ => "[ ]",
+            };
+            self.linha(Tomo::Meta, &format!("{m} {t}"));
+        }
+    }
 }
 
 /// a cara de texto: o REPL de sempre (pipe, ssh, log, fallback

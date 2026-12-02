@@ -1237,6 +1237,26 @@ fn ask_stream(
                         face.linha(face::Tomo::Meta, &s);
                     }
                 }
+                // 5.12 (P1.2): o plano da conversa mudou (a tool do
+                // agente) — o bloco fixo da TUI (a cara de texto
+                // desenha as linhas)
+                Some("todo") => {
+                    let tarefas: Vec<(String, String)> = ev
+                        .get("tarefas")
+                        .and_then(|t| t.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| {
+                                    Some((
+                                        t["texto"].as_str()?.to_string(),
+                                        t["estado"].as_str()?.to_string(),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    face.todo(&tarefas);
+                }
                 Some("auth") => {
                     let id = ev
                         .get("id")
