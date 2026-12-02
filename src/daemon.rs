@@ -5189,23 +5189,26 @@ modelo {} (fallback automatico).\n\n",
         diff: &str,
         sink: Option<&dyn StreamSink>,
     ) -> bool {
+        // sem stream nao ha quem pergunte: a edicao segue sem review
+        // (a bandeira so tem sentido na porta do user; o safety net
+        // do diff/revert por ask continua a valer)
+        let Some(sink) = sink else {
+            return true;
+        };
         let id = format!("rev{}", now_ts());
         let slot = Arc::new(AuthSlot::new());
         self.auth_pending
             .lock()
             .unwrap()
             .insert(id.clone(), slot.clone());
-        let vivo = sink
-            .map(|s| {
-                s.evento(json!({
-                    "t": "revisao",
-                    "id": id,
-                    "ficheiro": ficheiro,
-                    "diff": diff
-                }))
-            })
-            .unwrap_or(false);
-        if !vivo {
+        // canal morto (o client saiu) = recusa (conservador: nao
+        // escrever sem quem viu o diff)
+        if !sink.evento(json!({
+            "t": "revisao",
+            "id": id,
+            "ficheiro": ficheiro,
+            "diff": diff
+        })) {
             self.auth_pending.lock().unwrap().remove(&id);
             return false;
         }
