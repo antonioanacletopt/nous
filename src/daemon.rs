@@ -128,6 +128,41 @@ fn espera_retry_after(
         .flatten()
 }
 
+/// 5.11 (C7b): liveness do kernel com espera limitada. A race do
+/// logon: no logon o daemon (nous-daemon.bat) e o Ollama
+/// (Ollama.lnk) arrancam em paralelo, e a verificacao one-shot
+/// falhava de imediato se o Ollama ainda nao estivesse pronto
+/// (a inicializacao da GPU depois do Docker Desktop pode levar
+/// mais de 10s). Repete a cada `intervalo_s` segundos, ate
+/// `teto_s` no total; depois falha ALTO com o ultimo erro (o
+/// comportamento antigo, so que depois de uma espera real).
+/// `aguardar` e `registrar` sao injetados (teste sem sleeps reais)
+fn kernel_check_ate(
+    mut tentar: impl FnMut() -> Result<(), String>,
+    mut registrar: impl FnMut(&str),
+    mut aguardar: impl FnMut(u64),
+    intervalo_s: u64,
+    teto_s: u64,
+) -> Result<()> {
+    let mut gasto = 0u64;
+    loop {
+        match tentar() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                gasto += intervalo_s;
+                if gasto >= teto_s {
+                    anyhow::bail!("kernel indisponivel apos {teto_s}s: {e}");
+                }
+                registrar(&format!(
+                    "kernel: a aguardar ({}s/{teto_s}s): {e}",
+                    gasto - intervalo_s
+                ));
+                aguardar(intervalo_s);
+            }
+        }
+    }
+}
+
 /// 8: o modelo upstream do proxy de agente (configuravel). Tem o seu
 /// proprio breaker: um Acme caido nao abre o circuito do kernel
 /// local (o fallback precisa dele vivo).
@@ -1175,9 +1210,22 @@ impl Daemon {
         // propoe, o user aprova.
         self.gates.check_startup(&self.cfg.llm.base_url)?;
         // 3.8 (plano RAG): liveness do kernel — o modelo esperado tem
-        // de estar a correr antes de a casa abrir; se nao, falhar alto
+        // de estar a correr antes de a casa abrir; se nao, falhar alto.
+        // 5.11 (C7b): no logon o daemon e o Ollama arrancam em
+        // paralelo (ambos na Startup): a verificacao one-shot perdia
+        // a race. Espera limitada (10s de intervalo, 3min de teto):
+        // o falhar-alto mantem-se, so que depois de uma espera real
         let api_key = self.cfg.api_key()?;
-        crate::llm::check(&self.cfg.llm.base_url, &self.cfg.llm.model, &api_key)?;
+        kernel_check_ate(
+            || {
+                crate::llm::check(&self.cfg.llm.base_url, &self.cfg.llm.model, &api_key)
+                    .map_err(|e| e.to_string())
+            },
+            |l| self.log(l),
+            |s| std::thread::sleep(Duration::from_secs(s)),
+            10,
+            180,
+        )?;
         self.graph.set_meta("kernel_check_ts", now_ts()).ok();
         // 7: keep-warm do kernel (1 token/4min, keep_alive 14400 no
         // endpoint nativo) — mantem o modelo carregado entre periodos
@@ -11301,5 +11349,60 @@ content-length: {}\r\nconnection: close\r\n\r\n",
                 .and_then(|f| f.as_str()),
             Some("stop")
         );
+    }
+
+    // 5.11 (C7b): a race do logon — o daemon e o Ollama arrancam em
+    // paralelo (ambos na Startup); a verificacao one-shot do kernel
+    // perdia a race e o daemon saia. Espera limitada: retry a cada
+    // intervalo ate o teto, e so depois falha ALTO. Testes sem
+    // sleeps reais (aguardar e injetado)
+    #[test]
+    fn kernel_check_aguarda_e_sobe() {
+        let mut tentativas = 0u32;
+        let mut esperas: Vec<u64> = Vec::new();
+        let r = kernel_check_ate(
+            || {
+                tentativas += 1;
+                if tentativas < 3 {
+                    Err("kernel ainda a arrancar".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |l| {
+                let _ = l;
+            },
+            |s| esperas.push(s),
+            10,
+            180,
+        );
+        assert!(r.is_ok(), "sobe quando o kernel fica pronto: {r:?}");
+        assert_eq!(tentativas, 3, "2 falhas + 1 sucesso");
+        assert_eq!(esperas, vec![10, 10], "esperou os 2 intervalos");
+    }
+
+    #[test]
+    fn kernel_check_falha_alto_apos_o_teto() {
+        let mut tentativas = 0u32;
+        let mut esperas = 0u64;
+        let r = kernel_check_ate(
+            || {
+                tentativas += 1;
+                Err("Ollama nao responde".to_string())
+            },
+            |_l| {},
+            |s| esperas += s,
+            10,
+            30,
+        );
+        let msg = r.unwrap_err().to_string();
+        assert!(
+            msg.contains("kernel indisponivel apos 30s"),
+            "falha ALTO com o teto: {msg}"
+        );
+        assert!(msg.contains("Ollama nao responde"), "mantem o erro real: {msg}");
+        // 3 falhas (10s, 20s, 30s = teto); a 3a nao espera mais
+        assert_eq!(tentativas, 3, "tentou ate ao teto");
+        assert_eq!(esperas, 20, "nao espera depois da ultima tentativa");
     }
 }
