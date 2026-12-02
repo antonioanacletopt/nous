@@ -586,6 +586,7 @@ const CODING_AGENT: &str = "\
 \n- Comando fora da allowlist (git, cargo) pede autorizacao ao user: nao prometes o que ele ainda nao autorizou. Prefere comandos nao interactivos (flags explicitas -m/-y: um comando que faz prompt fica bloqueado e e cortado no tempo).\
 \n- O user pedir um 'review' = achar primeiro os problemas (bugs, riscos, regressees), por severidade, com ficheiro/linha; a resumo vem depois, breve.\
 \n- Tarefas com mais de 3 passos: primeiro cria o plano com a tool todo (passos curtos, todos pendente); a cada passo atualizas o plano (1 em_curso por vez; concluido SO depois de verificado com ferramenta — build/teste/reler). O user ve o plano no ecran.\
+\n- Explorar um repo grande (mapear, procurar em varios ficheiros/modulos) gasta o contexto da conversa: delega com a tool tarefa (tipo explore, pedido autonomo c/ caminhos e contexto) e trabalha com o resumo — nao leias ficheiro a ficheiro no fio principal.\
 \n- A memoria do user esta nas claims do system; para detalhe, usa memoria_procurar.\
 \n- Resposta final: curta, em texto simples, comeca pelo RESULTADO (o que mudou e onde), nao pelos passos. Nao colas conteudo de ficheiros no chat — referencias o caminho. Se nao podes correr o build/teste, dizes-o e sugeres o passo de verificacao.";
 
@@ -4872,7 +4873,7 @@ nao tem tools; a rota passa a {m} (coding agent)"
         // executa tools; o agente externo executa as suas — o proxy
         // devolve os tool_calls tal qual, protocolo OpenAI)
         if from_chat {
-            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream);
+            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream, None);
         }
         // usage real do upstream (o 8B do fallback tambem o
         // devolve); sem ele, zeros
@@ -5016,8 +5017,10 @@ modelo {} (fallback automatico).\n\n",
     /// ([chat].rodadas, defeito 8, clamp 2..=12); a 2a chamada
     /// identica = nudge (nao executa — o padrao do opencode/codex);
     /// a 3a ou o teto = resposta final forcada (chamada sem tools).
-    /// So from_chat: o cliente do chat e o TUI, que nao executa
-    /// tools
+    /// 5.12 (P1.4): `sub` = um loop a correr COMO SUB-AGENTE (teto
+    /// fixo por tipo, plano isolado, Esc do parente) — as guardas
+    /// sao as mesmas. So from_chat: o cliente do chat e o TUI, que
+    /// nao executa tools
     fn chat_tool_loop(
         &self,
         up: &Upstream,
@@ -5025,12 +5028,16 @@ modelo {} (fallback automatico).\n\n",
         resp: &mut J,
         rid: &str,
         stream: Option<&StreamCtx>,
+        sub: Option<&SubCtx>,
     ) {
         // 5.12 (P1.3): quantas vezes ja foi pedida cada chamada exata
         // (chave = tool + args); o teto de rodadas e configuravel
-        // ([chat].rodadas, clampado)
+        // ([chat].rodadas, clampado) — ou fixo por tipo no
+        // sub-agente (P1.4)
         let mut contagens: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let max_rounds = rodadas_chat(self.cfg.chat.rodadas) as usize;
+        let max_rounds = sub
+            .map(|s| s.max_rounds)
+            .unwrap_or(rodadas_chat(self.cfg.chat.rodadas) as usize);
         let mut round = 0;
         // 5.10: o contexto das tools novas (ficheiros + shell). O
         // CWD vem do corpo (o TUI envia o CWD do user). auth/sink
@@ -5074,14 +5081,25 @@ modelo {} (fallback automatico).\n\n",
             auth: has_sink.then(|| self as &dyn AskAuth),
             sink: stream.map(|sc| sc.sink.clone()),
             snap_rid,
-            cancel: stream.map(|sc| sc.cancel.clone()),
+            // 5.12 (P1.4): o sub-agente herda o Esc do parente (o
+            // user para tambem a sub-tarefa e o comando em curso)
+            cancel: sub
+                .and_then(|s| s.cancel.cloned())
+                .or(stream.map(|sc| sc.cancel.clone())),
             procs: has_sink.then(|| self.procs.as_ref()),
-            todos: Some(&self.todos),
+            // 5.12 (P1.4): o sub-agente tem o SEU plano (isolado —
+            // nunca toca no do parente)
+            todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
             todo_key,
         };
         loop {
-            // 5.10 (B): Esc no TUI = parar ja (sem nova chamada)
-            if stream_cancelado(stream.as_deref()) {
+            // 5.10 (B): Esc no TUI = parar ja (sem nova chamada);
+            // no sub-agente (P1.4) o Esc do parente faz o mesmo
+            if stream_cancelado(stream.as_deref())
+                || sub.is_some_and(|s| {
+                    s.cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+                })
+            {
                 self.log(&format!("{rid}: chat tools: cancelado pelo user"));
                 break;
             }
@@ -5202,9 +5220,41 @@ vazio falhou ({e})"
                 }
                 break;
             }
-            // executar cada ferramenta no daemon
-            let mut results: Vec<(String, String)> = Vec::new();
-            for (id, name, args, n) in &parsed {
+            // executar cada ferramenta no daemon. 5.12 (P1.4): as
+            // chamadas de tarefa (sub-agentes) correm em primeiro
+            // lugar, em lotes de 2 em paralelo (o 3o espera); o
+            // resto, em sequencia, como sempre
+            let mut resultados: Vec<Option<String>> = vec![None; parsed.len()];
+            let sub_idx: Vec<usize> =
+                (0..parsed.len()).filter(|i| parsed[*i].1 == "tarefa").collect();
+            if !sub_idx.is_empty() {
+                // o sub-agente usa o MESMO modelo do ask (o que o
+                // router escolheu) e o MESMO CWD (o projeto do user)
+                let modelo = b2
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or(&up.model)
+                    .to_string();
+                let cwd_s = b2
+                    .get("cwd")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.subagentes_lancar(
+                    up,
+                    &parsed,
+                    &sub_idx,
+                    &mut resultados,
+                    &modelo,
+                    &cwd_s,
+                    rid,
+                    stream,
+                );
+            }
+            for (i, (_id, name, args, n)) in parsed.iter().enumerate() {
+                if name == "tarefa" {
+                    continue; // correu no lote acima (ou nudge)
+                }
                 // 5.12 (P1.3): a 2a chamada identica NAO corre — o
                 // resultado E o nudge (o user ve a tool a "correr"
                 // como nas outras; o protocolo OpenAI so precisa de
@@ -5221,13 +5271,7 @@ vazio falhou ({e})"
                             "alvo": "repetida (nao executada)",
                         }));
                     }
-                    results.push((
-                        id.clone(),
-                        "Esta chamada e identica a uma anterior e NAO foi \
-executada. Muda de estrategia (outra ferramenta, outros \
-argumentos, outra forma de procurar) ou, se a repeticao for mesmo \
-necessaria, diz por que na resposta final.".to_string(),
-                    ));
+                    resultados[i] = Some(NUDGE_REPETICAO.to_string());
                     continue;
                 }
                 // 5.10 (B): a TUI ve a tool a comecar (sem esperar
@@ -5267,8 +5311,16 @@ necessaria, diz por que na resposta final.".to_string(),
                     t0.elapsed().as_millis(),
                     txt.chars().count()
                 ));
-                results.push((id.clone(), txt));
+                resultados[i] = Some(txt);
             }
+            // o protocolo OpenAI quer um resultado por chamada, na
+            // ordem das calls; o que nao correu (o client saiu no
+            // meio) volta vazio
+            let results: Vec<(String, String)> = parsed
+                .iter()
+                .zip(resultados)
+                .map(|((id, _, _, _), r)| (id.clone(), r.unwrap_or_default()))
+                .collect();
             // anexar as mensagens (protocolo OpenAI): o assistant
             // com os tool_calls + um resultado por chamada
             let content = resp
@@ -5302,6 +5354,224 @@ necessaria, diz por que na resposta final.".to_string(),
                     break;
                 }
             }
+        }
+    }
+
+    /// 5.12 (P1.4): as chamadas de tarefa da ronda — a repetida
+    /// (n==2) recebe o MESMO nudge de qualquer tool (P1.3); o resto
+    /// corre como sub-agente em lotes de 2 em paralelo (o 3o espera
+    /// — o teto de paralelismo). Os resultados entram em `resultados`
+    /// no indice da chamada (a ordem e o protocolo OpenAI)
+    fn subagentes_lancar(
+        &self,
+        up: &Upstream,
+        parsed: &[(String, String, J, u32)],
+        sub_idx: &[usize],
+        resultados: &mut [Option<String>],
+        modelo: &str,
+        cwd: &str,
+        rid: &str,
+        stream: Option<&StreamCtx>,
+    ) {
+        let mut novos: Vec<usize> = Vec::new();
+        for i in sub_idx {
+            if parsed[*i].3 == 2 {
+                // a MESMA tarefa repetida = nudge (nao re-executa)
+                let t = sub_tipo_validar(
+                    parsed[*i]
+                        .2
+                        .get("tipo")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or(""),
+                );
+                let tag = t.map(sub_tipo_tag).unwrap_or("?");
+                self.log(&format!(
+                    "{rid}: tool tarefa: chamada repetida — nudge \
+(nao executada)"
+                ));
+                if let Some(sc) = stream {
+                    let _ = sc.sink.evento(json!({
+                        "t": "subagente",
+                        "tipo": tag,
+                        "estado": "repetida (nao executada)",
+                    }));
+                }
+                resultados[*i] = Some(NUDGE_REPETICAO.to_string());
+            } else {
+                novos.push(*i);
+            }
+        }
+        for lote in sub_lotear(novos.len()) {
+            let idxs: Vec<usize> = lote.into_iter().map(|p| novos[p]).collect();
+            if idxs.len() == 1 {
+                // um so: inline (sem thread)
+                let i = idxs[0];
+                resultados[i] =
+                    Some(self.subagente_executar(up, &parsed[i], modelo, cwd, rid, stream));
+            } else {
+                // 2 em paralelo (o thread recebe referencias: o
+                // Daemon e Sync — os asks ja correm em threads)
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = idxs
+                        .iter()
+                        .map(|i| {
+                            let i = *i;
+                            s.spawn(move || {
+                                self.subagente_executar(up, &parsed[i], modelo, cwd, rid, stream)
+                            })
+                        })
+                        .collect();
+                    for (i, h) in idxs.iter().zip(handles) {
+                        resultados[*i] = Some(
+                            h.join()
+                                .unwrap_or_else(|_| "erro: a thread do sub-agente falhou".to_string()),
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    /// 5.12 (P1.4): UM sub-agente — valida o pedido, emite os
+    /// eventos da TUI (arrancado/concluido), corre o loop e devolve
+    /// o resumo com o teto (4000 chars)
+    fn subagente_executar(
+        &self,
+        up: &Upstream,
+        call: &(String, String, J, u32),
+        modelo: &str,
+        cwd: &str,
+        rid: &str,
+        stream: Option<&StreamCtx>,
+    ) -> String {
+        let args = &call.2;
+        let pedido = args
+            .get("pedido")
+            .and_then(|p| p.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let tipo_s = args
+            .get("tipo")
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        let tipo = match sub_tipo_validar(tipo_s) {
+            Some(t) => t,
+            None => {
+                return format!(
+                    "erro: tipo invalido '{tipo_s}' (validos: explore, geral)"
+                )
+            }
+        };
+        if pedido.is_empty() {
+            return "erro: falta o argumento 'pedido' (autonomo: o sub-agente nao ve a conversa principal — da-lhe os caminhos e o contexto)".to_string();
+        }
+        let tag = sub_tipo_tag(tipo);
+        self.log(&format!(
+            "{rid}: sub-agente {tag}: arrancado (pedido {} chars)",
+            pedido.chars().count()
+        ));
+        if let Some(sc) = stream {
+            // a TUI ve a sub-tarefa a comecar (o user sabe o que o
+            // agente delegou); o trabalho interno fica invisivel
+            let curto: String = pedido.chars().take(60).collect();
+            let _ = sc.sink.evento(json!({
+                "t": "subagente",
+                "tipo": tag,
+                "estado": "arrancado",
+                "pedido": curto,
+            }));
+        }
+        let t0 = Instant::now();
+        let resumo = self.subagente_loop(up, modelo, cwd, tipo, &pedido, rid, stream);
+        self.log(&format!(
+            "{rid}: sub-agente {tag}: {}ms, {} chars no resumo",
+            t0.elapsed().as_millis(),
+            resumo.chars().count()
+        ));
+        if let Some(sc) = stream {
+            let _ = sc.sink.evento(json!({
+                "t": "subagente",
+                "tipo": tag,
+                "estado": "concluido",
+            }));
+        }
+        sub_resumo_cortar(&resumo)
+    }
+
+    /// 5.12 (P1.4): o loop do sub-agente — o MESMO chat_tool_loop do
+    /// parente, com o contexto proprio (system curto + o pedido; sem
+    /// sessao, sem plano do parente, sem auth — trabalho bounded e
+    /// isolado; Esc do parente ativo) e o toolset do tipo
+    fn subagente_loop(
+        &self,
+        up: &Upstream,
+        modelo: &str,
+        cwd: &str,
+        tipo: SubTipo,
+        pedido: &str,
+        rid: &str,
+        stream: Option<&StreamCtx>,
+    ) -> String {
+        let sys = format!(
+            "{}{}",
+            sub_system(tipo),
+            bloco_env(if cwd.is_empty() { None } else { Some(cwd) })
+        );
+        // so o toolset do tipo (sem MCP, sem plano, sem canvas —
+        // bounded)
+        let nomes = sub_toolset(tipo);
+        let tools: Vec<J> = tools::builtin_defs()
+            .iter()
+            .filter(|d| nomes.iter().any(|n| *n == d.name))
+            .map(|d| d.to_ollama())
+            .collect();
+        let mut b2 = json!({
+            "model": modelo,
+            "stream": false,
+            "cwd": cwd,
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": pedido},
+            ],
+            "tools": tools,
+        });
+        // o plano ISOLADO (o sub nunca toca no do parente) + o teto
+        // de rodadas do tipo + o Esc do parente
+        let todos_local: Mutex<HashMap<String, Vec<Tarefa>>> = Mutex::new(HashMap::new());
+        let sub = SubCtx {
+            max_rounds: match tipo {
+                SubTipo::Explore => SUB_EXPLORE_RODADAS,
+                SubTipo::Geral => SUB_GERAL_RODADAS,
+            },
+            cancel: stream.map(|sc| &sc.cancel),
+            todos: &todos_local,
+        };
+        let mut resp = match upstream_call(up, &b2, None) {
+            Ok(r) => r,
+            Err(e) => {
+                return format!("erro: o sub-agente nao conseguiu ligar ao modelo ({e})");
+            }
+        };
+        self.chat_tool_loop(
+            up,
+            &mut b2,
+            &mut resp,
+            &format!("{rid}-sub"),
+            None,
+            Some(&sub),
+        );
+        let txt = resp
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        if txt.trim().is_empty() {
+            "(o sub-agente terminou sem resumo)".to_string()
+        } else {
+            txt.to_string()
         }
     }
 
@@ -8550,6 +8820,112 @@ fn rodadas_chat(n: u32) -> u32 {
     n.clamp(2, 12)
 }
 
+/// 5.12 (P1.3): o resultado de uma chamada repetida (o nudge) — o
+/// modelo le-o no resultado da tool e muda de estrategia
+const NUDGE_REPETICAO: &str = "Esta chamada e identica a uma anterior e NAO foi \
+executada. Muda de estrategia (outra ferramenta, outros \
+argumentos, outra forma de procurar) ou, se a repeticao for mesmo \
+necessaria, diz por que na resposta final.";
+
+/// 5.12 (P1.4): o tipo de sub-agente (a task tool do opencode) —
+/// explore = so leitura (explorar o repo sem poluir a conversa
+/// principal); geral = as tools de coding do chat (bounded)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubTipo {
+    Explore,
+    Geral,
+}
+
+/// a validacao do argumento 'tipo' (pura, testavel)
+fn sub_tipo_validar(s: &str) -> Option<SubTipo> {
+    match s.trim().to_lowercase().as_str() {
+        "explore" => Some(SubTipo::Explore),
+        "geral" => Some(SubTipo::Geral),
+        _ => None,
+    }
+}
+
+/// a tag nos logs e nos eventos da TUI
+fn sub_tipo_tag(t: SubTipo) -> &'static str {
+    match t {
+        SubTipo::Explore => "explore",
+        SubTipo::Geral => "geral",
+    }
+}
+
+/// o toolset por tipo (nomes das builtin). geral NAO tem: todo (o
+/// plano e do parente — isolado), canvas (efeito lateral no
+/// browser), consultar/matar_processo (so existem no chat com
+/// stream), MCP (trabalho bounded, sem servidores externos)
+fn sub_toolset(t: SubTipo) -> Vec<&'static str> {
+    match t {
+        SubTipo::Explore => vec![
+            "ficheiro_ler",
+            "ficheiro_procurar",
+            "ficheiro_glob",
+            "web_fetch",
+        ],
+        SubTipo::Geral => vec![
+            "ficheiro_ler",
+            "ficheiro_procurar",
+            "ficheiro_glob",
+            "ficheiro_escrever",
+            "ficheiro_editar",
+            "executar",
+            "web_fetch",
+            "memoria_procurar",
+        ],
+    }
+}
+
+/// o teto de rodadas do sub-agente por tipo (bounded como tudo)
+const SUB_EXPLORE_RODADAS: usize = 4;
+const SUB_GERAL_RODADAS: usize = 8;
+/// o teto do resumo que volta para a conversa principal
+const SUB_RESUMO_MAX: usize = 4000;
+/// os sub-agentes em paralelo (o 3o espera o lote anterior)
+const SUB_PARALELO_MAX: usize = 2;
+
+/// o loteamento dos sub-agentes (puro, testavel): grupos de ate
+/// SUB_PARALELO_MAX (o resto espera — o teto de paralelismo)
+fn sub_lotear(n: usize) -> Vec<Vec<usize>> {
+    (0..n)
+        .collect::<Vec<usize>>()
+        .chunks(SUB_PARALELO_MAX)
+        .map(|c| c.to_vec())
+        .collect()
+}
+
+/// o teto do resumo (corte a cabeca: o sub-agente e instruido a
+/// comecar pelo resultado, como a resposta final)
+fn sub_resumo_cortar(s: &str) -> String {
+    if s.chars().count() <= SUB_RESUMO_MAX {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(SUB_RESUMO_MAX).collect();
+    out.push_str("\n[resumo cortado no teto]");
+    out
+}
+
+/// o system do sub-agente (curto e autonomo: o user NAO o ve —
+/// chega-lhe so o resumo final; a conversa principal NAO se ve)
+fn sub_system(t: SubTipo) -> &'static str {
+    match t {
+        SubTipo::Explore => "ERES um sub-agente de exploracao: fazes a busca pedida e devolves um resumo conciso (caminhos de ficheiro + numeros de linha + a conclusao em poucas frases). Tens so leitura: NAO mudes nada. NAO ves a conversa principal: o pedido e autonomo — executa a busca e responde direto, sem perguntas.",
+        SubTipo::Geral => "ERES um sub-agente de trabalho: executas a sub-tarefa pedida com as ferramentas de coding e devolves um resumo conciso: o que fizeste (ficheiro/linha), como verificaste (build/teste/reler) e o que ficou por fazer. NAO ves a conversa principal: o pedido e autonomo. NAO falas com o user: o resumo final e o que chega a ele. Shell: so os programas permitidos correm (os outros falham — nao os prometas).",
+    }
+}
+
+/// 5.12 (P1.4): o contexto do sub-agente dentro do loop do parente
+/// — o teto de rodadas (por tipo), o cancel do parente (o Esc para
+/// tambem a sub-tarefa) e o plano ISOLADO (o sub nunca toca no
+/// plano do parente)
+struct SubCtx<'a> {
+    max_rounds: usize,
+    cancel: Option<&'a Arc<AtomicBool>>,
+    todos: &'a Mutex<HashMap<String, Vec<Tarefa>>>,
+}
+
 /// 5.10 (A3): o canal de autorizacao — o Daemon implementa:
 /// regista a autorizacao pendente, emite o evento no stream e
 /// bloqueia ate o /v1/auth (ou o timeout). A execucao e thread por
@@ -11272,6 +11648,66 @@ considera que e mais confiavel.";
         assert_eq!(rodadas_chat(6), 6); // o antigo valor segue a funcionar
         assert_eq!(rodadas_chat(12), 12); // o teto
         assert_eq!(rodadas_chat(99), 12); // o config so sugere
+    }
+
+    // --- 5.12 (P1.4): os sub-agentes (a tool tarefa) ---
+
+    #[test]
+    fn sub_tipo_valida_explore_e_geral() {
+        assert_eq!(sub_tipo_validar("explore"), Some(SubTipo::Explore));
+        assert_eq!(sub_tipo_validar("  explore  "), Some(SubTipo::Explore));
+        assert_eq!(sub_tipo_validar("GERAL"), Some(SubTipo::Geral));
+        assert_eq!(sub_tipo_validar("x"), None);
+        assert_eq!(sub_tipo_validar(""), None);
+    }
+
+    #[test]
+    fn sub_toolset_por_tipo_e_bounded() {
+        let e = sub_toolset(SubTipo::Explore);
+        // explore: so leitura (e a web)
+        assert!(e.contains(&"ficheiro_ler"));
+        assert!(e.contains(&"ficheiro_procurar"));
+        assert!(e.contains(&"ficheiro_glob"));
+        assert!(e.contains(&"web_fetch"));
+        assert!(!e.contains(&"ficheiro_escrever"));
+        assert!(!e.contains(&"executar"));
+        // nenhum tipo toca no plano do parente, no canvas ou no MCP
+        assert!(!e.contains(&"todo"));
+        assert!(!e.contains(&"canvas_desenhar"));
+        let g = sub_toolset(SubTipo::Geral);
+        // geral: coding (shell so o permitido, sem pedir)
+        assert!(g.contains(&"ficheiro_escrever"));
+        assert!(g.contains(&"ficheiro_editar"));
+        assert!(g.contains(&"executar"));
+        assert!(!g.contains(&"todo"));
+        assert!(!g.contains(&"canvas_desenhar"));
+        // processos so existem no chat com stream (nao no sub)
+        assert!(!g.contains(&"consultar_processo"));
+        assert!(!g.contains(&"matar_processo"));
+    }
+
+    #[test]
+    fn sub_lotear_ate_dois_em_paralelo() {
+        assert_eq!(sub_lotear(0), Vec::<Vec<usize>>::new());
+        assert_eq!(sub_lotear(1), vec![vec![0]]);
+        assert_eq!(sub_lotear(2), vec![vec![0, 1]]);
+        // o 3o espera (lote de 2, depois o resto)
+        assert_eq!(sub_lotear(3), vec![vec![0, 1], vec![2]]);
+        assert_eq!(sub_lotear(4), vec![vec![0, 1], vec![2, 3]]);
+    }
+
+    #[test]
+    fn sub_resumo_corta_no_teto() {
+        // dentro do teto: intato
+        assert_eq!(sub_resumo_cortar("resumo curto"), "resumo curto");
+        // exato: intato
+        let exato: String = std::iter::repeat('a').take(SUB_RESUMO_MAX).collect();
+        assert_eq!(sub_resumo_cortar(&exato), exato);
+        // acima: corte a cabeca c/ marcador
+        let longo: String = std::iter::repeat('a').take(SUB_RESUMO_MAX + 500).collect();
+        let c = sub_resumo_cortar(&longo);
+        assert!(c.chars().count() <= SUB_RESUMO_MAX + 30);
+        assert!(c.ends_with("[resumo cortado no teto]"));
     }
 
     // --- 5.12 (P1.2): o plano da conversa (tool todo) ---

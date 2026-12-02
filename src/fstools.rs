@@ -16,8 +16,13 @@ use std::path::{Path, PathBuf};
 /// o resto com offset/limit — o mesmo criterio do read do opencode)
 pub const READ_MAX_LINES: usize = 2000;
 /// leitura/grep: teto de bytes de um ficheiro (acima disso e binario
-/// ou gigante; o user nao quer que o agente le um .git inteiro)
-pub const READ_MAX_BYTES: u64 = 512 * 1024;
+/// ou gigante; o user nao quer que o agente le um .git inteiro).
+/// 5.12 (P1.4): MEDIDO — o teto antigo (512KB) deixava o agente CEGO
+/// ao proprio daemon.rs (542KB): o grep saltava o ficheiro em
+/// silencio e o modelo concluia que os simbolos nao existiam. Um
+/// ficheiro de codigo de 4MB ja e anormal; o read pagina (2000
+/// linhas por chamada), por isso ler ate 4MB em memoria e barato
+pub const READ_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// grep: teto de linhas de resultado (o modelo refina o padrao)
 pub const GREP_MAX_LINES: usize = 100;
 /// grep: teto de chars por linha no resultado (a linha fica legivel)
@@ -466,6 +471,28 @@ mod tests {
         // sem resultados
         let out = procurar(&d, "zzz-nao-ha", None).unwrap();
         assert!(out.contains("nenhum resultado"));
+    }
+
+    #[test]
+    fn procurar_acha_em_ficheiro_grande_acima_do_antigo_teto() {
+        // 5.12 (P1.4): regressao do MEDIDO — o teto antigo (512KB)
+        // deixava o grep cego ao daemon.rs (542KB): saltava em
+        // silencio e o modelo concluia que os simbolos nao existiam.
+        // Um ficheiro de ~600KB (acima do teto antigo, abaixo do
+        // novo) tem de ser procuravel
+        let d = dir();
+        let p = d.join("grande.rs");
+        let mut s = String::new();
+        // ~600KB de linhas de recheio + o simbolo no fim (o caso do
+        // daemon.rs: o simbolo existe, so que o ficheiro e grande)
+        while s.len() < 600 * 1024 {
+            s.push_str("fn recheio() { /* linha de recheio do arquivo */ }\n");
+        }
+        s.push_str("fn simbolo_escondido_no_fim() {}\n");
+        std::fs::write(&p, s).unwrap();
+        let out = procurar(&d, "simbolo_escondido", None).unwrap();
+        assert!(out.contains("grande.rs"), "{out}");
+        assert!(out.contains("simbolo_escondido_no_fim"), "{out}");
     }
 
     #[test]

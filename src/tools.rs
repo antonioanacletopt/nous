@@ -367,6 +367,39 @@ chamada substitui a anterior); lista vazia = limpar o plano."
                 "required": ["tarefas"]
             }),
         },
+        // 5.12 (P1.4): o sub-agente (a task tool do opencode) — o
+        // trabalho isolado volta como resumo pequeno; o contexto da
+        // conversa principal fica limpo
+        ToolDef {
+            name: "tarefa".to_string(),
+            description: "Lanca um sub-agente: uma conversa FILHA, \
+isolada da conversa principal, que executa o pedido e devolve \
+um resumo conciso. Usa quando a tarefa gastaria muito contexto \
+(explorar um repo grande, mapear/procurar em varios \
+ficheiros/modulos) ou quando a sub-tarefa e isolada (testar uma \
+coisa, resumir um modulo). Tipos: 'explore' (so leitura: \
+ficheiro_ler, ficheiro_procurar, ficheiro_glob, web_fetch; \
+rapido) e 'geral' (coding: ler, escrever, editar, executar so \
+os comandos permitidos, web, memoria). Ate 2 em paralelo. O \
+pedido tem de ser AUTONOMO: o sub-agente NAO ve a conversa \
+principal — da-lhe tudo o que precisa (caminhos, contexto, o que \
+devolver).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pedido": {
+                        "type": "string",
+                        "description": "o pedido completo e autonomo (o sub-agente nao ve a conversa)"
+                    },
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["explore", "geral"],
+                        "description": "explore = so leitura (busca/mapear); geral = coding (ler/editar/executar o permitido)"
+                    }
+                },
+                "required": ["pedido", "tipo"]
+            }),
+        },
     ]
 }
 
@@ -549,8 +582,8 @@ mod tests {
         let defs = builtin_defs();
         // web_fetch + memoria_procurar + canvas_desenhar + as 5 de
         // ficheiro (ler/escrever/editar/procurar/glob) + executar +
-        // consultar_processo + matar_processo + todo
-        assert_eq!(defs.len(), 12);
+        // consultar_processo + matar_processo + todo + tarefa
+        assert_eq!(defs.len(), 13);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -568,6 +601,7 @@ mod tests {
             "consultar_processo",
             "matar_processo",
             "todo",
+            "tarefa",
         ] {
             assert!(nomes.contains(&n), "falta a tool {n}");
         }

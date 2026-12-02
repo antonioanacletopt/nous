@@ -1237,6 +1237,25 @@ fn ask_stream(
                         face.linha(face::Tomo::Meta, &s);
                     }
                 }
+                // 5.12 (P1.4): um sub-agente arrancou/terminou — a
+                // linha meta da TUI (o trabalho interno do sub e
+                // invisivel; o resumo volta no resultado da tool)
+                Some("subagente") => {
+                    let tipo = ev.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+                    let est = ev.get("estado").and_then(|e| e.as_str()).unwrap_or("");
+                    if !tipo.is_empty() && !est.is_empty() {
+                        let ped = ev
+                            .get("pedido")
+                            .and_then(|p| p.as_str())
+                            .unwrap_or("");
+                        let s = if est == "arrancado" && !ped.is_empty() {
+                            format!("[subagente {tipo}: {ped}]")
+                        } else {
+                            format!("[subagente {tipo}: {est}]")
+                        };
+                        face.linha(face::Tomo::Meta, &s);
+                    }
+                }
                 // 5.12 (P1.2): o plano da conversa mudou (a tool do
                 // agente) — o bloco fixo da TUI (a cara de texto
                 // desenha as linhas)
