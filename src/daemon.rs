@@ -2525,6 +2525,16 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                     if let Some(c) = &cwd {
                         b["cwd"] = json!(c);
                     }
+                    // 5.12 (P2.4): o agente da conversa (o TUI pede
+                    // com /agente <nome>; o proxy usa as instrucoes
+                    // dele no lugar do CODING_AGENT)
+                    if let Some(a) = v
+                        .get("agente")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        b["agente"] = json!(a);
+                    }
                     // 5.10 (A4): o snapshot (diff/revert depois) + o
                     // RID DO ASK (o snapshot e chaveado por ele; o rid
                     // do proxy a{seq} e so de log) — o TUI faz o
@@ -4567,6 +4577,54 @@ Resposta do autor:\n{ans}",
             .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
             .and_then(|m| m.get("content").and_then(|c| c.as_str()));
         let ctx = caller_context(hdr_context, body, client_system);
+        // 5.12 (P2.4): o agente personalizado da conversa (so no
+        // chat: o TUI pede-o no corpo; os agentes externos trazem o
+        // seu contexto). O projeto (o cwd do ask) vence a casa.
+        // Nao encontrado = erro explicito (o user pediu este
+        // agente; adivinhar outro seria pior)
+        let raiz = body
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let agente = match body
+            .get("agente")
+            .and_then(|a| a.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(nome) if from_chat => match crate::agentes::achar(&raiz, &nome) {
+                Some(a) => {
+                    let tools_s = if a.tools.is_empty() {
+                        "todas".to_string()
+                    } else {
+                        a.tools.join(",")
+                    };
+                    self.log(&format!(
+                        "{rid}: proxy: agente={} (origem={}, modelo={}, \
+tools={tools_s})",
+                        a.nome,
+                        a.origem,
+                        a.modelo.as_deref().unwrap_or("router")
+                    ));
+                    Some(a)
+                }
+                None => {
+                    let msg = format!(
+                        "agente '{nome}' nao encontrado (.nous\\agents \
+do projeto + %LOCALAPPDATA%\\Nous\\agents)"
+                    );
+                    self.log(&format!("{rid}: proxy: {msg}"));
+                    return (
+                        json!({"error": msg}).to_string(),
+                        false,
+                        "application/json",
+                    );
+                }
+            },
+            _ => None,
+        };
         let sections = match self.agent_sections(&ctx.label, last_user.as_deref()) {
             Ok(s) => s,
             Err(e) => {
@@ -4628,19 +4686,38 @@ Resposta do autor:\n{ans}",
             bloco_env(body.get("cwd").and_then(|c| c.as_str()))
         );
         // 5.11 (S3): a disciplina de coding agent (so no chat — o
-        // oraculo e os agentes externos nao mudam, byte a byte)
+        // oraculo e os agentes externos nao mudam, byte a byte).
+        // 5.12 (P2.4): com agente personalizado, as instrucoes do
+        // agente entram NO LUGAR do CODING_AGENT (o resto do
+        // system nao muda)
         let sys_text = if from_chat {
-            let mut s = format!("{sys_text}{CODING_AGENT}");
+            let mut s = match &agente {
+                Some(a) => format!(
+                    "{sys_text}\n\nAGENTE PERSONALIZADO (instrucoes \
+do user para esta conversa):\n{}",
+                    a.instrucoes
+                ),
+                None => format!("{sys_text}{CODING_AGENT}"),
+            };
             // 5.12 (P1.2): o plano ATUAL (quando existe para este
             // CWD) — o modelo ve-o em cada ask e o atualiza com a
             // tool (a disciplina e no CODING_AGENT); a chave e a
-            // MESMA string do body que a tool usa
-            if let Some(cwd) = body.get("cwd").and_then(|c| c.as_str()) {
-                if let Some(lista) = self.todos.lock().unwrap().get(cwd) {
-                    if !lista.is_empty() {
-                        s.push_str("\n\nPLANO ATUAL (atualiza-o com a tool todo; \
+            // MESMA string do body que a tool usa. Com agente, so
+            // se injeta se o agente tem a tool todo (subset vazio =
+            // todas)
+            let tem_todo = match &agente {
+                Some(a) => a.tools.is_empty()
+                    || a.tools.iter().any(|t| t == "todo"),
+                None => true,
+            };
+            if tem_todo {
+                if let Some(cwd) = body.get("cwd").and_then(|c| c.as_str()) {
+                    if let Some(lista) = self.todos.lock().unwrap().get(cwd) {
+                        if !lista.is_empty() {
+                            s.push_str("\n\nPLANO ATUAL (atualiza-o com a tool todo; \
 envia sempre a lista completa):\n");
-                        s.push_str(&todo_render(lista));
+                            s.push_str(&todo_render(lista));
+                        }
                     }
                 }
             }
@@ -4733,6 +4810,22 @@ nao tem tools; a rota passa a {m}"
                 }
             }
         }
+        // 5.12 (P2.4): o agente fixa o modelo (o user escolheu-o
+        // explicitamente no frontmatter). O swap de tools em baixo
+        // ancora o fix: se o modelo fixo nao tem tools, a rota
+        // passa para um sadio com tools
+        if let Some(ag) = &agente {
+            if let Some(m) = &ag.modelo {
+                if !m.trim().is_empty() && *m != model {
+                    self.log(&format!(
+                        "{rid}: proxy: agente '{}': modelo fixo \
+{m} (o router tinha escolvido {model})",
+                        ag.nome
+                    ));
+                    model = m.clone();
+                }
+            }
+        }
         // 5.10: o Nounz e um coding agent (80% do tempo do user e
         // codigo) e o user quer "sempre o melhor resultado". As
         // ferramentas (ficheiro/shell/canvas/web) so existem no
@@ -4803,7 +4896,13 @@ nao tem tools; a rota passa a {m} (coding agent)"
                 None => model == up.model,
             };
             if supported {
-                b2["tools"] = json!(self.tool_defs());
+                // 5.12 (P2.4): o agente traz o SEU subset de tools
+                // (vazio = todas; typo num nome e ignorado — o
+                // agente fica com o que existe)
+                b2["tools"] = json!(match &agente {
+                    Some(a) => crate::agentes::tools_filtrar(&a.tools, &self.tool_defs()),
+                    None => self.tool_defs(),
+                });
             }
         }
         // 5.10 (B): com stream, a chamada vai em stream (os deltas

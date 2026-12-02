@@ -6,8 +6,10 @@
 ///   ask     -> conversa epistemica (LLM de bancada + grafo)
 ///   stats   -> as medicoes do prototipo
 mod actionpol;
+mod agentes;
 mod anscache;
 mod clip;
+mod comandos;
 mod config;
 mod coremem;
 mod daemon;
@@ -1347,11 +1349,17 @@ fn repl_ask(
     imagens: &[String],
     cwd: &std::path::Path,
     rid: &str,
+    agente: Option<&str>,
 ) -> Result<()> {
     face.pensar("a pensar");
     let mut body = serde_json::json!({ "pergunta": line, "ctx": ctx });
     if !imagens.is_empty() {
         body["imagens"] = serde_json::json!(imagens);
+    }
+    // 5.12 (P2.4): o agente da conversa (instrucoes + modelo +
+    // tools no lugar do padrao de coding agent)
+    if let Some(a) = agente {
+        body["agente"] = serde_json::json!(a);
     }
     // 5.10: o CWD do user (as tools de ficheiro/shell operam aqui e
     // o bloco <env> do prompt tambem o usa); o rid e nosso (Esc =
@@ -1570,7 +1578,7 @@ fn repl(base: &str) -> Result<()> {
     conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
@@ -1582,6 +1590,9 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
     // 5.10 (A4): o rid do ultimo ask (os comandos diff/revert
     // apontam para ele; o user ve o que o Nous mudou e desfaz)
     let mut last_rid: Option<String> = None;
+    // 5.12 (P2.4): o agente da conversa (None = o coding agent
+    // padrao; /agente <nome> troca, /agente none volta)
+    let mut agente_atual: Option<String> = None;
     loop {
         let line = match face.entrada()? {
             Some(l) => l,
@@ -1594,6 +1605,14 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             "sair" | "exit" | "quit" | "q" => break,
             "ajuda" | "help" | "?" => {
                 face.linha(face::Tomo::Meta, AJUDA);
+                // 5.12 (P2.3): os comandos personalizados
+                // disponiveis (projeto + casa; o projeto vence)
+                for (nome, cam) in comandos::listar(cwd) {
+                    face.linha(
+                        face::Tomo::Meta,
+                        &format!("/{}  ({})", nome, cam.display()),
+                    );
+                }
                 continue;
             }
             // 5.10 (A4): ver o que o ultimo ask mudou / desfazer
@@ -1687,6 +1706,60 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             tools_action(base, face)?;
             continue;
         }
+        // 5.12 (P2.4): /agente — o agente da conversa (sem nome =
+        // a lista; none = voltar ao coding agent padrao)
+        if let Some(rest) = line.strip_prefix("/agente") {
+            agente_action(face, cwd, rest, &mut agente_atual);
+            continue;
+        }
+        // 5.12 (P2.3): comandos personalizados /nome [args] — o
+        // corpo do .md vira o pedido ($ARGUMENTOS = os argumentos;
+        // o projeto vence a casa). Nome invalido = a linha vai ao
+        // modelo como pergunta normal (zero surpresa)
+        if let Some(rest) = line.strip_prefix('/') {
+            if !rest.starts_with('/') {
+                let mut partes = rest.splitn(2, ' ');
+                let nome = partes.next().unwrap_or("").trim().to_lowercase();
+                let args = partes.next().unwrap_or("").trim();
+                if comandos::nome_valido(&nome) {
+                    match comandos::achar(cwd, &nome) {
+                        Some((corpo, cam)) => {
+                            let expandido = comandos::expandir(&corpo, args);
+                            face.linha(
+                                face::Tomo::Meta,
+                                &format!("[comando /{nome}: {}]", cam.display()),
+                            );
+                            let rid = novo_rid();
+                            last_rid = Some(rid.clone());
+                            repl_ask(
+                                base,
+                                face,
+                                ctx,
+                                &expandido,
+                                &[],
+                                cwd,
+                                &rid,
+                                agente_atual.as_deref(),
+                            )?;
+                        }
+                        None => {
+                            let (proj, casa) = comandos::dirs(cwd);
+                            face.linha(
+                                face::Tomo::Meta,
+                                &format!(
+                                    "comando '/{nome}' nao existe (procura em {} e {})",
+                                    proj.display(),
+                                    casa
+                                        .map(|c| c.display().to_string())
+                                        .unwrap_or_else(|| "nenhum (sem dir de user)".into())
+                                ),
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         // build 5.4: a linha pode ter caminhos de imagem (colados ou
         // arrastados). Separa em texto + caminhos validos; o texto
         // limpo vai ao modelo e os caminhos ao daemon (que le e
@@ -1700,7 +1773,7 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             );
             let rid = novo_rid();
             last_rid = Some(rid.clone());
-            repl_ask(base, face, ctx, &pergunta, &imgs, cwd, &rid)?;
+            repl_ask(base, face, ctx, &pergunta, &imgs, cwd, &rid, agente_atual.as_deref())?;
             continue;
         }
         // saudação: o cenario de aceitacao ("ola" -> canvas com um
@@ -1710,7 +1783,7 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         if intent::classify(&line) == intent::Intent::Greeting {
             let rid = novo_rid();
             last_rid = Some(rid.clone());
-            repl_ask(base, face, ctx, &line, &[], cwd, &rid)?;
+            repl_ask(base, face, ctx, &line, &[], cwd, &rid, agente_atual.as_deref())?;
             let n = crate::text::norm_pt(&line);
             let despedida = n.contains("tchau") || n.contains("adeus");
             let agradecimento =
@@ -1722,10 +1795,97 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         }
         let rid = novo_rid();
         last_rid = Some(rid.clone());
-        repl_ask(base, face, ctx, &line, &[], cwd, &rid)?;
+        repl_ask(base, face, ctx, &line, &[], cwd, &rid, agente_atual.as_deref())?;
     }
     face.linha(face::Tomo::Meta, "ate a proxima.");
     Ok(())
+}
+
+/// 5.12 (P2.4): o comando /agente — sem nome = a lista dos
+/// disponiveis (projeto + casa) + o atual; /agente <nome> troca o
+/// agente da conversa (instrucoes + modelo + subset de tools);
+/// /agente none volta ao coding agent padrao
+fn agente_action(
+    face: &mut dyn face::Face,
+    cwd: &Path,
+    rest: &str,
+    atual: &mut Option<String>,
+) {
+    let nome = rest.trim();
+    if nome.is_empty() {
+        let lista = agentes::listar(cwd);
+        if lista.is_empty() {
+            face.linha(
+                face::Tomo::Meta,
+                "sem agentes personalizados (ficheiros .md em .nous\\agents \
+ do projeto ou %LOCALAPPDATA%\\Nous\\agents; /agente <nome> para \
+ usar, /agente none para voltar ao padrao)",
+            );
+        } else {
+            for a in &lista {
+                face.linha(
+                    face::Tomo::Meta,
+                    &format!(
+                        "/agente {}  ({})  {}{}",
+                        a.nome,
+                        a.origem,
+                        a.modelo.as_deref().unwrap_or("router escolhe o modelo"),
+                        if a.tools.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  [tools: {}]", a.tools.join(", "))
+                        }
+                    ),
+                );
+                if let Some(p) = a.instrucoes.lines().next() {
+                    face.linha(face::Tomo::Meta, &format!("    {p}"));
+                }
+            }
+        }
+        face.linha(
+            face::Tomo::Meta,
+            &format!(
+                "agente atual: {}",
+                atual.as_deref().unwrap_or("padrao (coding agent)")
+            ),
+        );
+        return;
+    }
+    if nome == "none" || nome == "padrao" {
+        *atual = None;
+        face.linha(face::Tomo::Ok, "agente: voltou ao padrao (coding agent)");
+        return;
+    }
+    match agentes::achar(cwd, nome) {
+        Some(a) => {
+            *atual = Some(a.nome.clone());
+            let tools_s = if a.tools.is_empty() {
+                "todas".to_string()
+            } else {
+                a.tools.join(", ")
+            };
+            face.linha(
+                face::Tomo::Ok,
+                &format!(
+                    "agente {}: modelo {} | tools {tools_s}",
+                    a.nome,
+                    a.modelo.as_deref().unwrap_or("router escolhe")
+                ),
+            );
+            if let Some(p) = a.instrucoes.lines().next() {
+                face.linha(face::Tomo::Meta, &format!("instrucoes: {p}"));
+            }
+        }
+        None => {
+            face.linha(
+                face::Tomo::Meta,
+                &format!(
+                    "agente '{nome}' nao encontrado (.nous\\agents do \
+projeto + %LOCALAPPDATA%\\Nous\\agents; /agente para a lista)"
+                ),
+            );
+        }
+    }
 }
 
 fn main() -> Result<()> {
