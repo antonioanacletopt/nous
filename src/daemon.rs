@@ -10177,7 +10177,25 @@ fn exec_tool(
             }
             Some(Ok(t)) => ToolResult::Material(t),
             Some(Err(e)) => ToolResult::Erro(format!("erro: {e}")),
-            None => ToolResult::Erro(format!("ferramenta desconhecida: {other}")),
+            // 5.12 (P2.6): ferramenta desconhecida com ORIENTACAO —
+            // o modelo ve as que existem e usa uma delas (em vez de
+            // repetir o nome inventado)
+            None => {
+                let mut disponiveis: Vec<String> = tools::builtin_defs()
+                    .into_iter()
+                    .map(|d| d.name)
+                    .collect();
+                if let Some(r) = mcp {
+                    for d in r.tools() {
+                        disponiveis.push(d.name.clone());
+                    }
+                }
+                ToolResult::Erro(format!(
+                    "ferramenta desconhecida: {other}. As disponiveis \
+sao: {}",
+                    disponiveis.join(", ")
+                ))
+            }
         },
     }
 }

@@ -568,7 +568,13 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
     let texto = crate::daemon::extrair_texto_html(&String::from_utf8_lossy(&bytes));
     let texto: String = texto.chars().take(WEB_FETCH_CAP).collect();
     if texto.trim().is_empty() {
-        return Err("sem texto extraiivel na pagina (so JS?)".to_string());
+        // 5.12 (P2.6): sem texto e orientacao (o proximo passo, nao
+        // o fim da linha)
+        return Err(
+            "sem texto extraiivel na pagina (so JS?). Tenta outra URL \
+(ou a versao www) ou procura o facto na memoria (memoria_procurar)"
+                .to_string(),
+        );
     }
     Ok(texto)
 }
