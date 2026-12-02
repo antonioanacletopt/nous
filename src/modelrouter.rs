@@ -105,7 +105,13 @@ pub struct ModelRouter {
     breaker: Arc<crate::guardrails::CircuitBreaker>,
     /// instante da ultima tentativa de renovação (sucesso OU falha —
     /// nunca martelar o provider num erro)
-    last_refresh: std::sync::Mutex<std::time::Instant>,
+    /// 5.11 (C7): None = ainda nao refreshou ("nasce vencido").
+    /// NAO fazer `Instant::now() - REFRESH_SECS` para isso: no
+    /// Windows o epoch do Instant e o boot do sistema, e um
+    /// reboot recente (uptime < REFRESH_SECS) daria overflow
+    /// (panico no arranque do daemon — MEDIDO no reboot de
+    /// 2026-12-02)
+    last_refresh: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl ModelRouter {
@@ -149,10 +155,9 @@ impl ModelRouter {
                 guard.breaker_threshold,
                 guard.breaker_cooldown_secs,
             )),
-            // nasce "vencida": a primeira chamada renova o catalogo
-            last_refresh: std::sync::Mutex::new(
-                std::time::Instant::now() - Duration::from_secs(REFRESH_SECS),
-            ),
+            // nasce "vencida" (None): a primeira chamada renova o
+            // catalogo (o C7 do 5.11: sem o overflow do reboot)
+            last_refresh: std::sync::Mutex::new(None),
         }
     }
 
@@ -162,9 +167,13 @@ impl ModelRouter {
     pub fn maybe_refresh(&self) {
         let stale = {
             let mut t = self.last_refresh.lock().unwrap();
-            let stale = t.elapsed() >= Duration::from_secs(REFRESH_SECS);
+            // None (ainda nao refreshou) = vencido
+            let stale = match *t {
+                None => true,
+                Some(i) => i.elapsed() >= Duration::from_secs(REFRESH_SECS),
+            };
             if stale {
-                *t = std::time::Instant::now();
+                *t = Some(std::time::Instant::now());
             }
             stale
         };
@@ -609,6 +618,29 @@ mod tests {
         let (r, _d) = router();
         assert_eq!(r.select(false, false, false), ("preferred".into(), None));
         assert_eq!(r.select(false, true, true), ("preferred".into(), None));
+    }
+
+    // 5.11 (C7): regresso do bug do reboot MEDIDO em 2026-12-02 —
+    // o "nasce vencido" era `Instant::now() - REFRESH_SECS`: no
+    // Windows o epoch do Instant e o boot do sistema, entao com
+    // uptime < REFRESH_SECS o constructor panicoava (overflow) e o
+    // daemon morria antes de logar (o auto-arranque no logon
+    // parecia "nao funcionar"). Com Option, None = vencido: o
+    // constructor nunca subtrai e a primeira maybe_refresh vai a
+    // rede (endpoint morto do helper = best-effort, nao fatal)
+    #[test]
+    fn nasce_vencido_sem_overflow_do_uptime() {
+        let (r, _d) = router();
+        assert!(
+            r.last_refresh.lock().unwrap().is_none(),
+            "nasce vencido (None), nunca uma subtracao de Instant"
+        );
+        r.maybe_refresh();
+        assert!(
+            r.last_refresh.lock().unwrap().is_some(),
+            "a primeira refresh marca o instante (e nao falha em \
+ponto morto do endpoint)"
+        );
     }
 
     #[test]

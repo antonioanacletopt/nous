@@ -8821,10 +8821,12 @@ impl SleepWatcher {
         let warn_stale = Duration::from_secs(self.cfg.idle.warn_stale_hours.saturating_mul(3600));
         let mut prev: Option<(u64, u64)> = sysmon::cpu_sample();
         let mut idle_since: Option<Instant> = None;
-        // build 3: nasce vencida para a primeira sync acontecer na
-        // primeira volta do loop (~60s apos o arranque)
-        let mut last_telem =
-            Instant::now() - Duration::from_secs(TELEMETRY_SYNC_SECS);
+        // build 3: nasce vencida (None) para a primeira sync
+        // acontecer na primeira volta do loop (~60s apos o
+        // arranque). 5.11 (C7): Option em vez de `now - 3600s`
+        // (overflow se o uptime do sistema for menor — reboot
+        // recente; o mesmo bug matava o router no arranque)
+        let mut last_telem: Option<Instant> = None;
 
         loop {
             std::thread::sleep(check);
@@ -8863,8 +8865,12 @@ impl SleepWatcher {
             // build 3: telemetria do router para o grafo (sempre
             // automatica, por decisao do user): no maximo 1x/hora;
             // so escreve se a classe de algum modelo mudou
-            if last_telem.elapsed() >= Duration::from_secs(TELEMETRY_SYNC_SECS) {
-                last_telem = Instant::now();
+            let telem_due = match last_telem {
+                None => true,
+                Some(t) => t.elapsed() >= Duration::from_secs(TELEMETRY_SYNC_SECS),
+            };
+            if telem_due {
+                last_telem = Some(Instant::now());
                 if let Some(r) = &self.models {
                     match upsert_model_telemetry_claim(&self.graph, r) {
                         Ok(Some(id)) => append_log(
