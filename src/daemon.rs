@@ -2465,7 +2465,10 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 // processada do RAW e a conversa em curso (entra no
                 // prompt; o oraculo lembra-se do que se disse nesta
                 // sessao)
-                let session_entries = self.session_pending();
+                // 5.12 (P2.1): a sessao e por PROJETO — a cauda so
+                // do MESMO CWD (o user muda de projeto no mesmo TUI
+                // sem levar o contexto do outro). Sem CWD = global
+                let session_entries = self.session_para(cwd.as_deref());
                 // build 5.7 (compaction): o resumo rolante da parte
                 // da conversa que envelheceu para alem da janela
                 // verbatim (o timing do opencode: lazy, antes do
@@ -2693,14 +2696,18 @@ degraded={degraded})"
         let cancelado = stream
             .map(|s| s.cancel.load(Ordering::SeqCst))
             .unwrap_or(false);
+        // 5.12 (P2.1): o CWD no contexto do RAW — a sessao por
+        // projeto filtra por ele (o TUI/REPL ja escrevem "CWD: ...";
+        // um ctx livre fica filtravel quando o ask tem CWD)
+        let ctx_raw = ctx_com_cwd(&ctx, cwd.as_deref());
         if cancelado {
             // nada
         } else if ok {
             self.raw
-                .append_answer("cli", Some(&ctx), &raw_q, Some(&raw), Some(&status))
+                .append_answer("cli", Some(&ctx_raw), &raw_q, Some(&raw), Some(&status))
                 .ok();
         } else {
-            self.raw.append("cli", Some(&ctx), &raw_q).ok();
+            self.raw.append("cli", Some(&ctx_raw), &raw_q).ok();
         }
         if ok {
             (
@@ -4389,9 +4396,19 @@ Resposta do autor:\n{ans}",
     /// passo 2: a conversa em curso (cauda nao processada do RAW) —
     /// a mesma leitura em todas as superficies (ask, api, proxy): um
     /// cursor, um bloco.
-    fn session_pending(&self) -> Vec<crate::raw::RawEntry> {
+    /// 5.12 (P2.1): a cauda so do MESMO projeto — o CWD do ask
+    /// bate com o CWD embutido no contexto da troca (o TUI/REPL ja
+    /// escrevem "CWD: <caminho>" no contexto — sem migrar nada).
+    /// `cwd` None/vazio = a cauda global, byte a byte a de antes
+    /// (o oraculo, o eval e os agentes externos).
+    fn session_para(&self, cwd: Option<&str>) -> Vec<crate::raw::RawEntry> {
         let cursor = self.graph.meta_value("raw_cursor").unwrap_or(0) as u64;
-        self.raw.pending(cursor).unwrap_or_default()
+        self.raw
+            .pending(cursor)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| sessao_bate(cwd, e))
+            .collect()
     }
 
     /// build 5.7: as ferramentas do kernel — as builtin (sempre) +
@@ -4522,7 +4539,19 @@ Resposta do autor:\n{ans}",
         // linguagem) — o upstream tambem fala pt-PT e ve a conversa
         // em curso (o RAW e partilhado pelas superficies: REPL, api,
         // proxy; o sono consolida)
-        let session_entries = self.session_pending();
+        // 5.12 (P2.1): a sessao do CHAT e por projeto (o CWD do
+        // corpo bate com o do contexto da troca). O agente EXTERNO
+        // traz o seu proprio contexto: a cauda global segue, byte a
+        // byte (o system deles nao muda)
+        let cwd_ask = if from_chat {
+            body
+                .get("cwd")
+                .and_then(|c| c.as_str())
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let session_entries = self.session_para(cwd_ask);
         // 5.11 (S1): no chat (from_chat) a sessao e MENSAGENS REAIS
         // (o padrao do kernel, conceito do opencode): o follow-up
         // curto ("agora muda a outra linha") e a proxima mensagem da
@@ -5602,9 +5631,12 @@ vazio falhou ({e})"
             Vec::new()
         };
         // pista B (h): a conversa em curso (cauda nao processada do
-        // RAW) so entra nos asks do user
+        // RAW) so entra nos asks do user. 5.12 (P2.1): o oraculo
+        // local (a API OpenAI dos agentes externos) NAO filtra por
+        // projeto — o agent traz o seu contexto (byte a byte o de
+        // antes)
         let session_entries = if user {
-            Some(self.session_pending())
+            Some(self.session_para(None))
         } else {
             None
         };
@@ -6182,6 +6214,74 @@ fn shared_tail_sections(session: Option<&[crate::raw::RawEntry]>) -> String {
     }
     s.push_str(LINGUAGEM_FEW_SHOT);
     s
+}
+
+/// 5.12 (P2.1): o CWD embutido no contexto do RAW. O TUI/REPL escreve
+/// "TUI interativa. CWD: <caminho>..."; o agente externo (o proxy)
+/// escreve "projeto 'X' (directoria <caminho>)". Puro, testavel.
+/// Nao ha formato unico (o contexto e texto livre do chamador), por
+/// isso o parser so reconhece os dois marcadores que o proprio
+/// Nounz produz; qualquer outro = None (fora da sessao filtrada).
+fn cwd_do_contexto(ctx: &str) -> Option<String> {
+    if let Some(i) = ctx.find("CWD: ") {
+        let resto = &ctx[i + "CWD: ".len()..];
+        // o caminho vai ate ao marcador do projeto (o caminho pode
+        // conter espacos e pontos; o ". Projeto atual:" e o fim)
+        let fim = resto.find(". Projeto atual:").unwrap_or(resto.len());
+        let c = resto[..fim].trim();
+        if !c.is_empty() {
+            return Some(c.to_string());
+        }
+    }
+    if let Some(i) = ctx.find("(directoria ") {
+        let resto = &ctx[i + "(directoria ".len()..];
+        let fim = resto.find(')').unwrap_or(resto.len());
+        let c = resto[..fim].trim();
+        if !c.is_empty() {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+/// 5.12 (P2.1): normalizacao para comparar CWDs (case-insensitive,
+/// sem separadores finais) — a mesma pasta escrita de formas
+/// ligeiramente diferentes e o mesmo projeto
+fn cwd_norm(c: &str) -> String {
+    c.trim()
+        .trim_end_matches(['/', '\\'])
+        .to_lowercase()
+}
+
+/// 5.12 (P2.1): o CWD no contexto do RAW — a sessao por projeto
+/// filtra por ele. O contexto do client ja com o marcador "CWD: "
+/// (TUI/REPL) fica tal qual; o ask tem CWD mas o contexto nao tem o
+/// marcador = anexo (o client livre fica filtravel); sem CWD = tal
+/// qual (byte a byte). Puro, testavel.
+fn ctx_com_cwd(ctx: &str, cwd: Option<&str>) -> String {
+    match cwd {
+        Some(c) if !c.trim().is_empty() && !ctx.contains("CWD: ") => {
+            format!("{ctx}. CWD: {c}")
+        }
+        _ => ctx.to_string(),
+    }
+}
+
+/// 5.12 (P2.1): a troca pertence a esta conversa de projeto?
+/// `cwd` None/vazio = sem filtro (o oraculo, o eval e os agentes
+/// externos mantem a cauda global, byte a byte). Troca sem contexto
+/// (ou contexto sem CWD reconhecido) = FORA da sessao filtrada
+/// (o acordado: as trocas antigas sem contexto nao poluem o projeto
+/// novo). Puro, testavel.
+fn sessao_bate(cwd: Option<&str>, e: &crate::raw::RawEntry) -> bool {
+    let Some(c) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return true;
+    };
+    e.context
+        .as_deref()
+        .and_then(cwd_do_contexto)
+        .map(|c2| cwd_norm(&c2) == cwd_norm(c))
+        .unwrap_or(false)
 }
 
 /// build 5.7 (continuidade estrutural, conceito do opencode): a
@@ -11708,6 +11808,90 @@ considera que e mais confiavel.";
         let c = sub_resumo_cortar(&longo);
         assert!(c.chars().count() <= SUB_RESUMO_MAX + 30);
         assert!(c.ends_with("[resumo cortado no teto]"));
+    }
+
+    // --- 5.12 (P2.1): a sessao por projeto (o filtro do CWD) ---
+
+    #[test]
+    fn p21_cwd_do_contexto_extrai_os_formatos() {
+        // TUI com projeto (o formato que o TUI escreve)
+        let tui = "TUI interativa. CWD: C:\\Users\\x\\AI - Studies\\nous. Projeto atual: nous (detetado por .git)";
+        assert_eq!(
+            cwd_do_contexto(tui),
+            Some("C:\\Users\\x\\AI - Studies\\nous".to_string())
+        );
+        // REPL sem projeto (o caminho vai ate ao fim)
+        let cli = "CLI interativa (REPL). CWD: C:\\proj";
+        assert_eq!(cwd_do_contexto(cli), Some("C:\\proj".to_string()));
+        // o caminho PODE conter ". " (ponto + espaco) — o fim e o
+        // marcador do projeto, nao um ponto qualquer
+        let dot = "TUI interativa. CWD: C:\\Docs. Final. Projeto atual: x (detetado por m)";
+        assert_eq!(cwd_do_contexto(dot), Some("C:\\Docs. Final".to_string()));
+        // o agente externo (o proxy escreve a directory entre parenteses)
+        let ext = "projeto 'AI - Studies' (directoria C:\\Users\\x\\AI - Studies)";
+        assert_eq!(
+            cwd_do_contexto(ext),
+            Some("C:\\Users\\x\\AI - Studies".to_string())
+        );
+        // sem CWD reconhecido = None
+        assert_eq!(cwd_do_contexto("desconhecido"), None);
+        assert_eq!(cwd_do_contexto(""), None);
+        assert_eq!(cwd_do_contexto("contexto livre do chamador"), None);
+    }
+
+    #[test]
+    fn p21_sessao_bate_por_projeto() {
+        let mk = |ctx: Option<&str>| crate::raw::RawEntry {
+            ts: 1,
+            source: "cli".into(),
+            text: "pergunta".into(),
+            context: ctx.map(|s| s.to_string()),
+            answer: Some("resposta".into()),
+            status: Some("upstream".into()),
+        };
+        let a = mk(Some(
+            "TUI interativa. CWD: C:\\projs\\A. Projeto atual: A (detetado por .git)",
+        ));
+        let b = mk(Some("TUI interativa. CWD: C:\\projs\\B"));
+        let sem_ctx = mk(None);
+        let ctx_sem_cwd = mk(Some("desconhecido"));
+        // o MESMO projeto bate (case-insensitive + separador final
+        // nao mudam o projeto)
+        assert!(sessao_bate(Some("C:\\projs\\A"), &a));
+        assert!(sessao_bate(Some("c:\\projs\\a\\"), &a));
+        // outro projeto = fora
+        assert!(!sessao_bate(Some("C:\\projs\\B"), &a));
+        assert!(sessao_bate(Some("C:\\projs\\B"), &b));
+        // sem contexto, ou contexto sem CWD = FORA (o acordado)
+        assert!(!sessao_bate(Some("C:\\projs\\A"), &sem_ctx));
+        assert!(!sessao_bate(Some("C:\\projs\\A"), &ctx_sem_cwd));
+        // sem filtro (oraculo/eval/externo) = tudo fica, byte a byte
+        assert!(sessao_bate(None, &a));
+        assert!(sessao_bate(None, &sem_ctx));
+        // cwd vazio = sem filtro
+        assert!(sessao_bate(Some("  "), &sem_ctx));
+    }
+
+    #[test]
+    fn p21_ctx_com_cwd_garante_o_marcar_no_raw() {
+        // ctx livre + CWD no ask = o CWD e anexado (fica filtravel)
+        assert_eq!(
+            ctx_com_cwd("smoke-p21", Some("C:\\projs\\A")),
+            "smoke-p21. CWD: C:\\projs\\A"
+        );
+        // o TUI/REPL ja levam o marcador = tal qual (sem duplicar)
+        let tui = "TUI interativa. CWD: C:\\projs\\A. Projeto atual: A (detetado por .git)";
+        assert_eq!(ctx_com_cwd(tui, Some("C:\\projs\\A")), tui);
+        // sem CWD no ask = tal qual (byte a byte)
+        assert_eq!(ctx_com_cwd("smoke-p21", None), "smoke-p21");
+        // CWD vazio = tal qual
+        assert_eq!(ctx_com_cwd("smoke-p21", Some("  ")), "smoke-p21");
+        // o round-trip: o ctx anexado e extrai o MESMO CWD
+        let c = ctx_com_cwd("smoke-p21", Some("C:\\projs\\A"));
+        assert_eq!(
+            cwd_do_contexto(&c),
+            Some("C:\\projs\\A".to_string())
+        );
     }
 
     // --- 5.12 (P1.2): o plano da conversa (tool todo) ---
