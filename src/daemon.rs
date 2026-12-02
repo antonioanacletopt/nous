@@ -5176,6 +5176,66 @@ modelo {} (fallback automatico).\n\n",
         }
     }
 
+    /// 5.12 (P2.5): a review de edicoes (a approval opcional do
+    /// opencode/codex) — o MESMO mecanismo da autorizacao do shell
+    /// (evento no stream + slot + poll): o daemon envia o diff, a
+    /// TUI mostra e pergunta s/n, a resposta volta pelo /v1/auth (o
+    /// id e unico). Sem stream = a edicao segue sem review (a
+    /// bandeira so tem sentido na porta do user). Timeout / recusa
+    /// = a edicao NAO corre (o caminho conservador)
+    fn pedir_revisao(
+        &self,
+        ficheiro: &str,
+        diff: &str,
+        sink: Option<&dyn StreamSink>,
+    ) -> bool {
+        let id = format!("rev{}", now_ts());
+        let slot = Arc::new(AuthSlot::new());
+        self.auth_pending
+            .lock()
+            .unwrap()
+            .insert(id.clone(), slot.clone());
+        let vivo = sink
+            .map(|s| {
+                s.evento(json!({
+                    "t": "revisao",
+                    "id": id,
+                    "ficheiro": ficheiro,
+                    "diff": diff
+                }))
+            })
+            .unwrap_or(false);
+        if !vivo {
+            self.auth_pending.lock().unwrap().remove(&id);
+            return false;
+        }
+        let limite = Duration::from_secs(SHELL_AUTH_TIMEOUT_SECS);
+        let start = Instant::now();
+        let mut resp = String::new();
+        loop {
+            let g = slot.ans.lock().unwrap();
+            if let Some(v) = g.as_deref() {
+                resp = v.to_string();
+                break;
+            }
+            drop(g);
+            if start.elapsed() >= limite {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.auth_pending.lock().unwrap().remove(&id);
+        if resp.is_empty() {
+            self.log(&format!(
+                "revisao: sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s) — \
+tratada como recusa"
+            ));
+            false
+        } else {
+            resp == "s"
+        }
+    }
+
     /// build 5.8: o loop de agente do chat (o conceito do opencode,
     /// executado no daemon): o upstream pede uma ferramenta
     /// (web_fetch, memoria_procurar, MCP); o daemon executa-a
@@ -5453,6 +5513,55 @@ vazio falhou ({e})"
                         "alvo": tool_alvo(name, args),
                     })) {
                         break;
+                    }
+                }
+                // 5.12 (P2.5): a review de edicoes (opcional):
+                // antes de cada escrever/editar, o diff na TUI +
+                // s/n. Recusa = a tool NAO corre (o modelo recebe o
+                // erro em texto e adapta)
+                if (name == "ficheiro_escrever" || name == "ficheiro_editar")
+                    && self.cfg.chat.revisao_edicoes
+                {
+                    let p = args
+                        .get("path")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let full = crate::fstools::resolver(&env.cwd, p);
+                    let antes = std::fs::read_to_string(&full).unwrap_or_default();
+                    // o "depois" sem tocar no disco: escrever = o
+                    // conteudo novo; editar = o atual c/ a troca
+                    // (se a troca nao bater, a tool vai dar erro de
+                    // qualquer forma — o diff e a melhor
+                    // aproximacao, como o user ja vai ver)
+                    let depois = if name == "ficheiro_escrever" {
+                        args.get("content")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        let old = args
+                            .get("old_string")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        let novo = args
+                            .get("new_string")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        antes.replace(old, &novo)
+                    };
+                    let d = crate::diff::diff_linhas(&antes, &depois);
+                    let preview = crate::diff::revisao_preview(&d);
+                    if !self.pedir_revisao(p, &preview, stream.as_deref().map(|sc| sc.sink.as_ref())) {
+                        self.log(&format!(
+                            "{rid}: tool {name}: recusa do user em review"
+                        ));
+                        resultados[i] = Some(
+                            "review: o user RECUSOU esta mudanca no ficheiro. \
+Nao a faças; explica o que querias fazer e pede ao user como \
+proceder."
+                                .to_string(),
+                        );
+                        continue;
                     }
                 }
                 let t0 = Instant::now();
@@ -9221,6 +9330,8 @@ tratada como recusa"
         }
     }
 }
+
+
 
 /// 5.12 (P1.2): o plano da conversa (a tool `todo` do agente) —
 /// a lista de tarefas c/ estado, keyed pelo CWD do user (a sessao

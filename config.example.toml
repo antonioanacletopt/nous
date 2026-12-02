@@ -38,6 +38,10 @@ port = 8642
 # por tarefa (5.12: configuravel, clampado 2..=12 no daemon)
 routing = true
 rodadas = 8
+# review de edicoes (5.12 P2.5): true = a TUI mostra o diff ANTES
+# de cada escrever/editar e pergunta s/n (desligado por defeito: o
+# padrao continua rapido; o diff/revert por ask ja da o safety net)
+revisao_edicoes = false
 
 [idle]
 # limiares do sono autonomo (P6). O daemon avisa (daemon.log e stats)

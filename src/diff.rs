@@ -103,6 +103,47 @@ pub fn diff_texto(diff: &[DiffLine]) -> String {
         .join("\n")
 }
 
+/// 5.12 (P2.5): o preview da review de edicoes (o que a TUI mostra
+/// ANTES de perguntar s/n): so as linhas MUDADAS (o contexto nao
+/// ajuda a decidir), teto de 40 linhas mudadas (o resto vai na
+/// contagem final) e de 200 chars por linha (uma linha gigante nao
+/// e reviewavel). Puro, testavel
+pub fn revisao_preview(diff: &[DiffLine]) -> String {
+    const LINHAS_MUDADAS_MAX: usize = 40;
+    const LINHA_MAX: usize = 200;
+    let mut out = Vec::new();
+    let mut mudadas = 0usize;
+    let mut cortadas_linhas = 0usize;
+    for l in diff {
+        if l.signo == b' ' {
+            continue; // contexto: fora do preview
+        }
+        if mudadas >= LINHAS_MUDADAS_MAX {
+            cortadas_linhas += 1;
+            continue;
+        }
+        mudadas += 1;
+        let chars: Vec<char> = l.texto.chars().collect();
+        let txt: String = if chars.len() > LINHA_MAX {
+            let t: String = chars[..LINHA_MAX].iter().collect();
+            format!("{t} ... ({} chars)", chars.len())
+        } else {
+            l.texto.trim_end_matches('\n').to_string()
+        };
+        out.push(format!("{}{}", l.signo as char, txt));
+    }
+    let (plus, minus) = contagem(diff);
+    if out.is_empty() {
+        return "(sem mudancas)".to_string();
+    }
+    let mut s = out.join("\n");
+    s.push_str(&format!("\n[+{plus} -{minus} linhas]"));
+    if cortadas_linhas > 0 {
+        s.push_str(&format!(" ({} linhas cortadas)", cortadas_linhas));
+    }
+    s
+}
+
 /// conta as mudancas (a badge do diff: "+3 -1")
 pub fn contagem(diff: &[DiffLine]) -> (usize, usize) {
     let (mut plus, mut minus) = (0usize, 0usize);
@@ -180,5 +221,41 @@ mod tests {
         assert!(t.contains('+'));
         assert!(t.contains("a\n"));
         assert!(t.contains("b\n"));
+    }
+
+    #[test]
+    fn p25_preview_so_as_mudadas_e_a_contagem() {
+        let d = diff_linhas("a\nx\nc\n", "a\ny\nc\n");
+        let p = revisao_preview(&d);
+        // so as linhas mudadas (a e c, de contexto, nao aparecem)
+        assert!(p.contains("-x"));
+        assert!(p.contains("+y"));
+        assert!(!p.contains(" c"));
+        assert!(p.contains("[+1 -1 linhas]"));
+        // sem mudancas: o aviso explicito
+        assert_eq!(revisao_preview(&diff_linhas("a\n", "a\n")), "(sem mudancas)");
+    }
+
+    #[test]
+    fn p25_preview_capita_linhas_e_tamanho() {
+        // 60 linhas mudadas: 40 no preview + a contagem das cortadas
+        let antes = (0..60).map(|i| format!("a{i}\n")).collect::<String>();
+        let depois = (0..60).map(|i| format!("b{i}\n")).collect::<String>();
+        let d = diff_linhas(&antes, &depois);
+        let p = revisao_preview(&d);
+        // 120 mudadas (60 menos + 60 mais): 40 no preview, o resto
+        // na contagem
+        assert!(p.contains("80 linhas cortadas"));
+        assert!(p.contains("[+60 -60 linhas]"));
+        // as primeiras mudadas aparecem (o diff emite as remocoes
+        // antes das adicoes quando nao ha linha comum)
+        assert!(p.contains("-a0"));
+        assert!(!p.contains("+b0"));
+        // uma linha gigante: cortada a 200 chars com o marcador
+        let d = diff_linhas("x\n", &format!("y{}\n", "z".repeat(500)));
+        let p = revisao_preview(&d);
+        assert!(p.contains("... ("));
+        let linha: Vec<&str> = p.lines().filter(|l| l.starts_with('+')).collect();
+        assert!(linha.iter().all(|l| l.chars().count() < 230));
     }
 }

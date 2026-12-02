@@ -1278,6 +1278,47 @@ fn ask_stream(
                         .unwrap_or_default();
                     face.todo(&tarefas);
                 }
+                // 5.12 (P2.5): a review de edicoes (opcional) — o
+                // diff no ecran (a cor da TUI pelo signo) e a
+                // pergunta s/n; a resposta volta pelo /v1/auth (o
+                // MESMO endpoint da shell, o id e unico)
+                Some("revisao") => {
+                    let id = ev
+                        .get("id")
+                        .and_then(|i| i.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let ficheiro = ev
+                        .get("ficheiro")
+                        .and_then(|f| f.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let diff = ev
+                        .get("diff")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    face.linha(
+                        face::Tomo::Titulo,
+                        &format!("[review] {ficheiro}"),
+                    );
+                    for l in diff.lines() {
+                        face.linha(face::Tomo::Diff, l);
+                    }
+                    let r = face
+                        .pergunta("[review] aplicar esta mudanca? (s/N) ")
+                        .unwrap_or_default();
+                    let norm = if r.trim().to_lowercase().starts_with('s') {
+                        "s"
+                    } else {
+                        "n"
+                    };
+                    let _ = post_json(
+                        base,
+                        "/v1/auth",
+                        &serde_json::json!({ "id": id, "resposta": norm }),
+                    );
+                }
                 Some("auth") => {
                     let id = ev
                         .get("id")

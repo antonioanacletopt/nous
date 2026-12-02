@@ -57,6 +57,13 @@ pub struct ChatConfig {
     /// coding (defeito 8; clampado 2..=12 no daemon — bounded)
     #[serde(default = "default_chat_rodadas")]
     pub rodadas: u32,
+    /// 5.12 (P2.5): review de edicoes (a approval do opencode/codex,
+    /// opcional): true = a TUI mostra o diff ANTES de cada
+    /// escrever/editar e pergunta s/n. Desligado por defeito: o
+    /// padrao continua rapido (o diff/revert por ask ja da o
+    /// safety net; o executar ja pede autorizacao)
+    #[serde(default)]
+    pub revisao_edicoes: bool,
 }
 
 impl Default for ChatConfig {
@@ -64,6 +71,7 @@ impl Default for ChatConfig {
         Self {
             routing: true,
             rodadas: 8,
+            revisao_edicoes: false,
         }
     }
 }
