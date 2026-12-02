@@ -3069,25 +3069,86 @@ degraded={degraded})"
             let (payload, _status) = self2.handle_ask_core(&v, &rid2, Some(&ctx));
             let _ = sink.evento(json!({"t": "f", "payload": payload}));
         });
-        let resp = tiny_http::Response::new(
-            tiny_http::StatusCode(200),
-            vec![
-                "Content-Type: text/event-stream; charset=utf-8"
-                    .parse()
-                    .unwrap(),
-                "Cache-Control: no-cache".parse().unwrap(),
-            ],
-            StreamLineReader {
-                rx,
-                buf: Vec::new(),
-                fim: false,
-            },
-            None,
-            None,
+        // 5.12 (P2.5, MEDIDO): o respond() do tiny_http pone o corpo
+        // num BufWriter de 1024 bytes que so esvazia quando enche ou
+        // o ask termina: numa pausa do stream (tool a correr, espera
+        // da review) os eventos pendentes (a review c/ o diff!)
+        // nunca chegam ao client — o client, sem ver a review, cai
+        // no bufferizado (sem review e com um ask duplicado). Aqui
+        // escrevo a resposta eu mesmo no writer cru: framing chunked
+        // (HTTP/1.1) e flush EXPLICITO por evento (o evento chega ao
+        // ecran no momento em que o daemon o emite)
+        use std::io::Write;
+        let http11 = *request.http_version() >= (1, 1);
+        let mut w = request.into_writer();
+        let versao = if http11 { "HTTP/1.1" } else { "HTTP/1.0" };
+        // HTTP/1.0 nao tem chunked: o corpo termina c/ a ligacao
+        let codificacao = if http11 {
+            "Transfer-Encoding: chunked\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
+        let cab = format!(
+            "{versao} 200 OK\r\nContent-Type: text/event-stream; \
+             charset=utf-8\r\nCache-Control: no-cache\r\n{codificacao}\r\n"
         );
-        // bloqueia ate o EOF (o ask dropar o tx); se o client sair,
-        // devolve erro e o ask para pelo canal morto
-        let _ = request.respond(resp);
+        let mut client_foi = w.write_all(cab.as_bytes()).is_err()
+            || w.flush().is_err();
+        while !client_foi {
+            let linha = match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(l) => l,
+                // o ask terminou (dropou o tx): sai do loop
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                // 10s sem eventos (o modelo a pensar, tool/sub-agente a
+                // correr): um ping mantém o corpo vivo para o client —
+                // o reqwest do TUI morre em ~30s de stream sem dados
+                // (MEDIDO: "error decoding response body" aos 30.0s)
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let ok = if http11 {
+                        // {"t":"ping"}\n = 13 bytes
+                        w.write_all(b"13\r\n{\"t\":\"ping\"}\n\r\n").is_ok()
+                    } else {
+                        w.write_all(b"{\"t\":\"ping\"}\n").is_ok()
+                    };
+                    if !ok || w.flush().is_err() {
+                        cancel.store(true, Ordering::SeqCst);
+                        client_foi = true;
+                    }
+                    continue;
+                }
+            };
+            // o sink nao porem o \n (o StreamLineReader antigo o punha)
+            let mut bloco = linha.into_bytes();
+            bloco.push(b'\n');
+            let ok = if http11 {
+                let cab_chunk = format!("{:x}\r\n", bloco.len());
+                w.write_all(cab_chunk.as_bytes()).is_ok()
+                    && w.write_all(&bloco).is_ok()
+                    && w.write_all(b"\r\n").is_ok()
+            } else {
+                w.write_all(&bloco).is_ok()
+            };
+            // o ponto da correcao: flush por evento (o tiny_http
+            // guardava no buffer de 1KB ate o fim do ask)
+            if !ok || w.flush().is_err() {
+                // o client saiu: o ask aborta (cancel = a review e a
+                // auth pendentes recuam já, o loop para e nao guarda
+                // no RAW)
+                cancel.store(true, Ordering::SeqCst);
+                client_foi = true;
+            }
+        }
+        if http11 && !client_foi {
+            // o fim do stream (chunk final)
+            let _ = w.write_all(b"0\r\n\r\n");
+            let _ = w.flush();
+        }
+        // canal morto: se o client saiu, o rx morre aqui e o proximo
+        // evento do ask (se ainda correr) falha ja
+        if client_foi {
+            drop(rx);
+        }
+        drop(w);
         ask_h.join().ok();
         self.cancel_flags.lock().unwrap().remove(&rid);
     }
@@ -5225,13 +5286,22 @@ modelo {} (fallback automatico).\n\n",
             if start.elapsed() >= limite {
                 break;
             }
+            // 5.12 (P2.5): o client saiu (Esc/desconexao) — nao
+            // manter o ask vivo ate ao timeout
+            if sink.cancelado() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
         self.auth_pending.lock().unwrap().remove(&id);
         if resp.is_empty() {
+            let por_que: &str = if sink.cancelado() {
+                "o client saiu"
+            } else {
+                &format!("sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s)")
+            };
             self.log(&format!(
-                "revisao: sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s) — \
-tratada como recusa"
+                "revisao: {por_que} — tratada como recusa"
             ));
             false
         } else {
@@ -5793,14 +5863,31 @@ proceder."
         rid: &str,
         stream: Option<&StreamCtx>,
     ) -> String {
-        let sys = format!(
+        // 5.12 (P2.5): com a review ON, o sub-agente NAO escreve —
+        // o diff/review so existe na porta do user (a conversa
+        // principal): as tools de escrita saem do toolset e o sub
+        // descreve as mudancas no resumo (o parente aplica-as, e a
+        // review e que as pe)
+        let review_on = self.cfg.chat.revisao_edicoes;
+        let mut sys = format!(
             "{}{}",
             sub_system(tipo),
             bloco_env(if cwd.is_empty() { None } else { Some(cwd) })
         );
+        if review_on {
+            sys.push_str(
+                "\n\n- NAO podes escrever nem editar ficheiros (a \
+review do user so existe na conversa principal): descreve no \
+resumo as mudancas exatas (ficheiro + conteudo ou diff) para o \
+parente as aplicar.",
+            );
+        }
         // so o toolset do tipo (sem MCP, sem plano, sem canvas —
         // bounded)
-        let nomes = sub_toolset(tipo);
+        let mut nomes = sub_toolset(tipo);
+        if review_on {
+            nomes.retain(|n| *n != "ficheiro_escrever" && *n != "ficheiro_editar");
+        }
         let tools: Vec<J> = tools::builtin_defs()
             .iter()
             .filter(|d| nomes.iter().any(|n| *n == d.name))
@@ -9319,13 +9406,22 @@ impl AskAuth for Daemon {
             if start.elapsed() >= limite {
                 break;
             }
+            // 5.12 (P2.5): o client saiu — nao manter o ask vivo
+            // ate ao timeout
+            if sink.map_or(false, |s| s.cancelado()) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
         self.auth_pending.lock().unwrap().remove(&id);
         if resp.is_empty() {
+            let por_que: &str = if sink.map_or(false, |s| s.cancelado()) {
+                "o client saiu"
+            } else {
+                &format!("sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s)")
+            };
             self.log(&format!(
-                "shell: autorizacao sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s) — \
-tratada como recusa"
+                "shell: autorizacao {por_que} — tratada como recusa"
             ));
             "n".to_string()
         } else {
@@ -9456,6 +9552,12 @@ trait StreamSink: Send + Sync {
     fn delta(&self, s: &str) -> bool;
     /// um evento ({"t":"tool",...}, {"t":"auth",...}); false = foi-se
     fn evento(&self, ev: J) -> bool;
+    /// 5.12 (P2.5): o client saiu (Esc/desconexao) — as esperas
+    /// pendentes (review, auth do shell) abortam já em vez de
+    /// ficarem ate ao timeout de 120s
+    fn cancelado(&self) -> bool {
+        false
+    }
 }
 
 /// 5.10 (B): o estado de um ask em stream — o sink (o canal para a
@@ -9484,6 +9586,9 @@ impl StreamSink for HttpSink {
     fn evento(&self, ev: J) -> bool {
         self.enviar(ev)
     }
+    fn cancelado(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
 }
 
 impl HttpSink {
@@ -9496,38 +9601,6 @@ impl HttpSink {
             self.cancel.store(true, Ordering::SeqCst);
         }
         ok
-    }
-}
-
-/// o outro lado do canal: um `Read` sobre o mpsc — cada string
-/// recetada vira uma linha (\n incluido). EOF quando o tx e dropado
-struct StreamLineReader {
-    rx: std::sync::mpsc::Receiver<String>,
-    buf: Vec<u8>,
-    fim: bool,
-}
-
-impl std::io::Read for StreamLineReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.buf.is_empty() {
-            if self.fim {
-                return Ok(0);
-            }
-            match self.rx.recv() {
-                Ok(s) => {
-                    self.buf = s.into_bytes();
-                    self.buf.push(b'\n');
-                }
-                Err(_) => {
-                    self.fim = true;
-                    return Ok(0);
-                }
-            }
-        }
-        let n = std::cmp::min(out.len(), self.buf.len());
-        out[..n].copy_from_slice(&self.buf[..n]);
-        self.buf.drain(..n);
-        Ok(n)
     }
 }
 
