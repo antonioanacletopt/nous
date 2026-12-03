@@ -9,7 +9,7 @@
 /// - Sono autonomo: so quando ha inatividade sustentada (CPU/RAM),
 ///   com limite de entradas por sono; avisa se o buffer anda por
 ///   dormir ha demasiado tempo (para o user ajustar o config)
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
@@ -1621,6 +1621,19 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 None => (json!({"error": "corpo ilegivel"}), 400),
             };
             Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/memoria/ficheiro" {
+            // build 5.14: o ficheiro local como fonte da memoria
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_memoria_ficheiro(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if !is_post && url == "/v1/memoria/ficheiros" {
+            // build 5.14: os .md na memoria (o comando `memoria`)
+            let payload = self.handle_memoria_ficheiros();
+            request
+                .respond(tiny_http::Response::from_string(payload.to_string()))
+                .ok();
         } else if is_post && url == "/v1/canvas" {
             // pista B: canvas sob demanda (sorriso + saudação)
             let (payload, status) = match Self::read_body(&mut request) {
@@ -3779,6 +3792,184 @@ sonda bounded do catalogo (max {})",
             json!({"ok": true, "claim_ids": ids, "chars": texto.chars().count(), "host": host}),
             200,
         )
+    }
+
+    /// build 5.14: o ficheiro local como fonte da memoria. O user da o
+    /// caminho de um .md (comando `memoria <ficheiro .md>` na TUI/REPL);
+    /// o daemon le e guarda no grafo em pedacos ([fonte: ficheiro], 1
+    /// pedaco = 1 claim, attrs c/ caminho + hash) — o pipeline do web
+    /// (5.6) como molde. Frescura: sha256 igual = sem mudancas (0
+    /// claims novas); hash mudou = re-ingesta + supersede os pedacos
+    /// antigos (a mesma disciplina da re-busca da url). O ficheiro e
+    /// memoria e nao sessao: o /novo nao o toca
+    fn handle_memoria_ficheiro(&self, body: &str) -> (J, u16) {
+        let v: J = serde_json::from_str(body).unwrap_or_default();
+        let cam_bruto = v
+            .get("caminho")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let falhar = |msg: String, code: u16| -> (J, u16) {
+            self.log(&format!("memoria/ficheiro: {msg}"));
+            (json!({"error": msg}), code)
+        };
+        if cam_bruto.is_empty() || !cam_bruto.to_lowercase().ends_with(".md") {
+            return falhar("uso: memoria <ficheiro .md>".to_string(), 400);
+        }
+        // canonicalize: caminho absoluto + resolve a existencia (o
+        // ficheiro apagado = erro claro aqui, nao uma ingesta vazia)
+        let cam = match std::fs::canonicalize(&cam_bruto) {
+            Ok(c) => c,
+            Err(_) => {
+                return falhar(
+                    format!("ficheiro nao encontrado: {cam_bruto} (apagado ou caminho errado)"),
+                    404,
+                )
+            }
+        };
+        let cam_s = cam.to_string_lossy().to_string();
+        let bytes = match std::fs::read(&cam) {
+            Ok(b) => b,
+            Err(e) => return falhar(format!("leitura: {e}"), 500),
+        };
+        if bytes.len() > MEMORIA_MAX_BYTES {
+            return falhar("ficheiro acima do teto (512 KB)".to_string(), 413);
+        }
+        let texto = String::from_utf8_lossy(&bytes).into_owned();
+        if texto.chars().count() < WEB_MIN_CHARS {
+            return falhar(
+                "ficheiro sem texto para ingerir (demasiado pequeno?)".to_string(),
+                422,
+            );
+        }
+        let hash = ficheiro_hash(&bytes);
+        // os pedacos antigos deste ficheiro: re-ingesta = supersede
+        let velhos: Vec<crate::graph::Claim> = self
+            .graph
+            .list_claims(100_000)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| {
+                c.source == "ficheiro"
+                    && crate::graph::claim_attr(&c, "caminho").as_deref() == Some(cam_s.as_str())
+                    && c.status != "false"
+            })
+            .collect();
+        let hash_ant: Option<String> =
+            velhos.first().and_then(|c| crate::graph::claim_attr(c, "hash"));
+        if ficheiro_igual(&hash_ant, &hash) {
+            self.log(&format!(
+                "memoria/ficheiro: sem mudancas ({cam_s}, hash {}...)",
+                &hash[..8]
+            ));
+            return (
+                json!({
+                    "ok": true,
+                    "mudancas": false,
+                    "claims": velhos.len(),
+                    "hash": hash
+                }),
+                200,
+            );
+        }
+        let nome = cam
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ficheiro".to_string());
+        let pedacos = cortar_em_pedacos(&texto, WEB_CHUNK_CHARS);
+        let mut ids: Vec<String> = Vec::new();
+        for (n, p) in pedacos.iter().enumerate() {
+            let id = match self.graph.next_claim_id() {
+                Ok(id) => id,
+                Err(e) => return falhar(format!("grafo: {e}"), 500),
+            };
+            let draft = ClaimDraft {
+                text: p.clone(),
+                status: "verified".into(),
+                score: 0.9,
+                source: "ficheiro".into(),
+                domain: nome.clone(),
+                kind: "fact".into(),
+                sensitivity: "personal".into(),
+                attrs: serde_json::json!({
+                    "caminho": cam_s,
+                    "hash": hash,
+                    "chunk": n
+                })
+                .to_string(),
+                event_time: now_ts(),
+            };
+            if let Err(e) = self.graph.create_claim(&id, &draft) {
+                return falhar(format!("grafo: {e}"), 500);
+            }
+            ids.push(id);
+        }
+        for c in &velhos {
+            for n in &ids {
+                let _ = self
+                    .graph
+                    .add_edge(n, &c.id, "SUPERSEDES", "re-ingest do mesmo ficheiro");
+            }
+            let _ = self.graph.update_claim(&c.id, Some("superseded"), None);
+        }
+        self.log(&format!(
+            "memoria/ficheiro: {cam_s} -> {} pedaco(s), hash {}...{}",
+            ids.len(),
+            &hash[..8],
+            if velhos.is_empty() {
+                String::new()
+            } else {
+                format!(" (supersede {} antigos)", velhos.len())
+            }
+        ));
+        (
+            json!({
+                "ok": true,
+                "mudancas": true,
+                "claim_ids": ids,
+                "hash": hash,
+                "superseded": velhos.len()
+            }),
+            200,
+        )
+    }
+
+    /// build 5.14: os .md na memoria (o comando `memoria` sem args). As
+    /// claims sao o registo (agrupadas pelo attr caminho — sem tabela a
+    /// parte, nada para sincronizar). Ficheiro apagado do disco = aviso
+    /// (a memoria e o grafo e fica; o aviso e sobre o disco)
+    fn handle_memoria_ficheiros(&self) -> J {
+        let mut mapa: BTreeMap<String, (usize, String, i64)> = BTreeMap::new();
+        for c in self.graph.list_claims(100_000).unwrap_or_default() {
+            if c.source != "ficheiro" || c.status == "false" || c.status == "superseded" {
+                continue;
+            }
+            let Some(cam) = crate::graph::claim_attr(&c, "caminho") else {
+                continue;
+            };
+            let e = mapa.entry(cam).or_default();
+            e.0 += 1;
+            if e.1.is_empty() {
+                e.1 = crate::graph::claim_attr(&c, "hash").unwrap_or_default();
+            }
+            if c.updated > e.2 {
+                e.2 = c.updated;
+            }
+        }
+        let ficheiros = mapa
+            .into_iter()
+            .map(|(cam, (n, hash, ts))| {
+                json!({
+                    "caminho": cam,
+                    "hash": hash.chars().take(8).collect::<String>(),
+                    "atualizado": crate::raw::fmt_ts(ts),
+                    "claims": n,
+                    "apagado": !Path::new(&cam).exists(),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"ficheiros": ficheiros})
     }
 
     /// pista B: executar um comando no shell do user — so com
@@ -7652,6 +7843,29 @@ const WEB_MAX_BYTES: usize = 5 * 1024 * 1024;
 const WEB_MIN_CHARS: usize = 50;
 const WEB_MAX_CHARS: usize = 12_000;
 const WEB_CHUNK_CHARS: usize = 1_500;
+
+/// build 5.14: o ficheiro local como fonte da memoria — o teto do
+/// ficheiro a ingerir (.md local; o texto nao tem teto em chars: o
+/// fracionamento ja limita o contexto, 1 pedaco = 1 claim e o
+/// retrieval so traz os pedacos relevantes)
+const MEMORIA_MAX_BYTES: usize = 512 * 1024;
+
+/// build 5.14: o hash do ficheiro (sha256) — o marcador de frescura
+/// que vai nos attrs da claim (hash igual = sem mudancas; mudou =
+/// re-ingesta + supersede, a disciplina do web)
+fn ficheiro_hash(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+/// build 5.14: a frescura do ficheiro (pura, testavel) — as claims
+/// antigas do mesmo ficheiro trazem o mesmo hash? Igual = sem
+/// mudancas (0 claims novas, 0 supersedes); nenhum ou diferente =
+/// ingesta
+fn ficheiro_igual(hash_anterior: &Option<String>, hash_nova: &str) -> bool {
+    hash_anterior.as_deref() == Some(hash_nova)
+}
 
 /// build 5.6: extrair o texto legivel de uma pagina HTML (funcao
 /// pura, testavel). Pipeline simples e robusto, zero dependencias
@@ -13913,5 +14127,28 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         // timestamp decide
         assert!(!sessao_ativa(None, &antes, 150));
         assert!(sessao_ativa(None, &depois, 150));
+    }
+
+    // build 5.14: o ficheiro local como fonte da memoria — o hash e
+    // a frescura (hash igual = sem mudancas)
+    #[test]
+    fn memoria_ficheiro_hash_e_frescura() {
+        // vetor sha256 conhecido ("abc")
+        assert_eq!(
+            ficheiro_hash(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(
+            ficheiro_igual(&Some("h".into()), "h"),
+            "hash igual = sem mudancas"
+        );
+        assert!(
+            !ficheiro_igual(&Some("h1".into()), "h2"),
+            "hash mudou = re-ingesta"
+        );
+        assert!(
+            !ficheiro_igual(&None, "h"),
+            "sem hash anterior = primeira ingesta"
+        );
     }
 }

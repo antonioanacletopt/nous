@@ -311,6 +311,35 @@ fn post_json(base: &str, path: &str, body: &serde_json::Value) -> Result<serde_j
     Ok(v)
 }
 
+/// build 5.14: POST tolerante ao 4xx do daemon — o corpo de erro
+/// ({"error": ...}) e devolvido como valor, para o cliente mostrar a
+/// mensagem do daemon (ficheiro nao encontrado, teto, uso) em vez do
+/// erro generico do reqwest
+fn post_json_suave(
+    base: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let resp = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()?
+        .post(format!("{base}{path}"))
+        .json(body)
+        .send()?;
+    let ok = resp.status().is_success();
+    let v: serde_json::Value = resp.json()?;
+    Ok(if ok {
+        v
+    } else {
+        serde_json::json!({
+            "error": v
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("falha no daemon")
+        })
+    })
+}
+
 /// build 5.7: GET simples (a listagem das ferramentas do kernel)
 fn get_json(base: &str, path: &str) -> Result<serde_json::Value> {
     let v: serde_json::Value = reqwest::blocking::Client::builder()
@@ -927,6 +956,76 @@ posso responder sobre ela",
             face::Tomo::Erro,
             &format!("web: {}", v["error"].as_str().unwrap_or("falha na busca")),
         ),
+    }
+    Ok(())
+}
+
+/// build 5.14: memoria <ficheiro .md> / memoria (listagem) — o
+/// ficheiro local como fonte da memoria. O daemon le o ficheiro e
+/// guarda no grafo como claims [fonte: ficheiro] c/ hash para a
+/// frescura; re-executar no mesmo ficheiro sem mudancas = 0 claims
+/// novas, mudou = re-ingesta + supersede
+fn memoria_action(base: &str, face: &mut dyn face::Face, resto: &str) -> Result<()> {
+    if resto.is_empty() {
+        face.pensar("a listar os ficheiros na memoria");
+        let v = get_json(base, "/v1/memoria/ficheiros")?;
+        face.parar_pensar();
+        match v["ficheiros"].as_array() {
+            Some(fs) if !fs.is_empty() => {
+                for f in fs {
+                    face.linha(
+                        face::Tomo::Meta,
+                        &format!(
+                            "{}  [{}]  {} pedaco(s)  {}{}",
+                            f["caminho"].as_str().unwrap_or("?"),
+                            f["hash"].as_str().unwrap_or("?"),
+                            f["claims"].as_u64().unwrap_or(0),
+                            f["atualizado"].as_str().unwrap_or("data desconhecida"),
+                            if f["apagado"].as_bool().unwrap_or(false) {
+                                "  (ficheiro apagado do disco)"
+                            } else {
+                                ""
+                            },
+                        ),
+                    );
+                }
+            }
+            _ => face.linha(
+                face::Tomo::Meta,
+                "(sem ficheiros .md na memoria; memoria <ficheiro .md> \
+para ingerir)",
+            ),
+        }
+        return Ok(());
+    }
+    let cam = resto.trim_matches('"').to_string();
+    face.pensar("a ler o ficheiro para a memoria");
+    let v =
+        post_json_suave(base, "/v1/memoria/ficheiro", &serde_json::json!({"caminho": cam}))?;
+    face.parar_pensar();
+    if let Some(e) = v["error"].as_str() {
+        face.linha(face::Tomo::Erro, &format!("memoria: {e}"));
+        return Ok(());
+    }
+    if v["mudancas"].as_bool().unwrap_or(true) {
+        let n = v["claim_ids"].as_array().map(|a| a.len()).unwrap_or(0);
+        face.linha(
+            face::Tomo::Ok,
+            &format!(
+                "ficheiro guardado na memoria ({n} pedaco(s), hash {}) — \
+posso responder sobre ele",
+                v["hash"].as_str().unwrap_or("").chars().take(8).collect::<String>()
+            ),
+        );
+    } else {
+        face.linha(
+            face::Tomo::Meta,
+            &format!(
+                "sem mudancas (hash igual) — o ficheiro ja esta na \
+memoria ({} pedaco(s))",
+                v["claims"].as_u64().unwrap_or(0)
+            ),
+        );
     }
     Ok(())
 }
@@ -1635,7 +1734,7 @@ fn repl(base: &str) -> Result<()> {
     conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
@@ -1755,6 +1854,18 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                 web_action(base, face, url)?;
             }
             continue;
+        }
+        // build 5.14: o ficheiro local como fonte da memoria.
+        // `memoria` = lista; `memoria <ficheiro .md>` = ingesta. So
+        // intercepta se o argumento acabar em .md (senao a linha e
+        // uma pergunta normal ao modelo — zero surpresa, a
+        // disciplina dos comandos personalizados)
+        if line == "memoria" || line.starts_with("memoria ") {
+            let resto = line["memoria".len()..].trim().to_string();
+            if resto.is_empty() || resto.to_lowercase().ends_with(".md") {
+                memoria_action(base, face, &resto)?;
+                continue;
+            }
         }
         // build 5.7: as ferramentas do kernel (builtin + MCP) — o
         // user ve o que o Nous tem a sua disposicao (e o estado dos
