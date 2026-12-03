@@ -144,7 +144,7 @@ ficheiro_editar."
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "o caminho do ficheiro (relativo ao CWD do user ou absoluto)"
+                        "description": "o caminho do ficheiro (relativo ao CWD do user ou absoluto; absoluto le fora do projeto, sem autorizacao)"
                     },
                     "offset": {
                         "type": "integer",

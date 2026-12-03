@@ -580,6 +580,7 @@ ficheiro e do shell resolvem aqui)",
 const CODING_AGENT: &str = "\
 \n\nCODING AGENT (tens ferramentas de ficheiro e de shell):\
 \n- Antes de mudar um ficheiro, le-o (ficheiro_ler); muda so o que foi pedido, sem mais.\
+\n- LER um ficheiro (dentro ou FORA do projeto) = SEMPRE ficheiro_ler: o caminho absoluto le qualquer lugar da maquina, sem autorizacao. NUNCA uses o shell para ler (type/Get-Content/cat) — o shell pede autorizacao ao user porque executa; ler nao executa.\
 \n- Verifica com as ferramentas (reler o ficheiro, git status, git diff, build/testes) — nunca adivinhas. Se a ferramenta nao correu, dizes que nao fizeste; nunca o contrario.\
 \n- Prefere editar ficheiros existentes: nao crias ficheiros novos a nao ser que o user peça (e NUNCA documentos/README por tua iniciativa).\
 \n- O repo pode ter mudancas do user: NUNCA as desfazes (git reset --hard, git checkout -- e proibidos a nao ser que o user peça explicitamente). Antes de sobrescrever/apagar algo que nao e teu, le-o (pode ser trabalho do user). Se vires mudancas que nao fizeste nos ficheiros em que trabalhias, para e pergunta.\
