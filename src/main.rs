@@ -1333,6 +1333,15 @@ fn ask_stream(
                     // 5.13 (T2): o user escolhe a ESCOPO da
                     // autorizacao (o Nous so informava quando o
                     // stream caia — corrigido)
+                    // 5.13 (fix, MEDIDO): so no rodape o prompt era
+                    // facil perder no stream (o user nao o viu; o
+                    // Enter por hábito recuava o comando em 2s). A
+                    // pergunta tambem vai para a AREA DE MENSAGENS,
+                    // o mesmo padrao da review (P2.5)
+                    face.linha(
+                        face::Tomo::Titulo,
+                        &format!("[shell] autorizacao pedida: `{cmd}`"),
+                    );
                     let r = face
                         .pergunta(&format!(
                             "[shell] `{cmd}`? (s / sessao / projeto / global / n) "

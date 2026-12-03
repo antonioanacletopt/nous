@@ -358,11 +358,17 @@ reparado; estado: {input:?}",
         self.limpar_input();
         // a decisao pendente nao leva imagem (o anexo fica; o user
         // pode remove-lo com esc ou enviar de seguida)
+        // 5.13 (fix, MEDIDO): o Enter VAZIO com pergunta pendente
+        // NAO e resposta — o user nao viu o prompt no rodape e o
+        // Enter habitual mandava "", que o client normaliza para
+        // "n" (recusa em 2s sem o user decidir nada). So um texto
+        // explicito responde
+        if self.pergunta.is_some() && linha.is_empty() {
+            return;
+        }
         if let Some((_, dev)) = self.pergunta.take() {
-            if !linha.is_empty() {
-                self.historico.push(linha.clone());
-                self.msg(Tomo::Tu, linha.clone());
-            }
+            self.historico.push(linha.clone());
+            self.msg(Tomo::Tu, linha.clone());
             dev.send(linha).ok();
             return;
         }
@@ -1611,13 +1617,11 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         frame.render_widget(Paragraph::new(entrada), partes[3]);
         frame.render_widget(Paragraph::new(rodape), partes[4]);
         // 5.13 (T4): o painel de estado lateral — as linhas ja
-        // formatadas pelo fio do painel (daemon + mcp + projeto)
+        // formatadas pelo fio do painel (daemon + mcp + projeto);
+        // o estilo (rotulo atenuado, valor a cor do estado) e o
+        // do opencode (o pedido do user)
         if painel {
-            let pl: Vec<Line<'static>> = tui
-                .info
-                .iter()
-                .map(|s| Line::from(s.clone()))
-                .collect();
+            let pl = linhas_painel(&tui.info);
             frame.render_widget(
                 Paragraph::new(pl).block(
                     ratatui::widgets::Block::default()
@@ -1652,10 +1656,24 @@ fn rect_principal(area_w: u16, area_h: u16, painel: bool) -> (ratatui::layout::R
     }
 }
 
+/// 5.13 (T4 fix): o ultimo componente de um caminho para o painel
+/// ("C:\a\b\c" -> "c"); raiz/vazio devolve como esta. A largura do
+/// painel e 30 — o caminho completo nunca cabe
+fn fim_caminho(p: &str) -> String {
+    let t = p.trim_end_matches(['\\', '/']);
+    match t.rsplit(['\\', '/']).next() {
+        Some(c) if !c.is_empty() => c.to_string(),
+        _ => p.to_string(),
+    }
+}
+
 /// 5.13 (T4): as linhas do painel a partir dos dados do daemon
-/// (pura, testavel): cerebro + breaker + embed + grafo + asks +
-/// MCP + projeto/cwd. Cada seccao e fail-soft (campo ausente = a
-/// linha sai, o painel nunca panica)
+/// (pura, testavel): cerebro + breaker + embed + grafo + sono +
+/// asks + MCP + projeto/cwd. Cada seccao e fail-soft (campo
+/// ausente = a linha sai, o painel nunca panica). O MEDIDO do
+/// user: as linhas longas quebravam feio na largura de 30 —
+/// agora cada linha tem <= 28 chars (os detalhes em sub-linhas
+/// com 2 espacos)
 fn linhas_info_dados(
     stats: &serde_json::Value,
     tools: &serde_json::Value,
@@ -1670,7 +1688,8 @@ fn linhas_info_dados(
             let n = m["n"].as_u64().unwrap_or(0);
             let falhas = m["falhas"].as_u64().unwrap_or(0);
             let media = m["media_ms_sucesso"].as_u64().unwrap_or(0);
-            l.push(format!("  {n} chamadas, {falhas} falhas, media {media}ms"));
+            l.push(format!("  {n} chamadas, {falhas} falhas"));
+            l.push(format!("  media {media}ms"));
         }
     }
     let abertos = stats["breaker"]["abertos"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -1685,11 +1704,14 @@ fn linhas_info_dados(
     }
     if let Some(c) = stats["claims_total"].as_u64() {
         let pend = stats["pending_raw"].as_u64().unwrap_or(0);
-        l.push(format!("grafo: {c} claims ({pend} pendentes)"));
+        l.push(format!("grafo: {c} claims"));
+        l.push(format!("  {pend} pendentes"));
     }
-    if stats["a_dormir"].as_bool().unwrap_or(false) {
-        l.push("sono: a dormir".to_string());
-    }
+    l.push(if stats["a_dormir"].as_bool().unwrap_or(false) {
+        "sono: a dormir".to_string()
+    } else {
+        "sono: activo".to_string()
+    });
     if let Some(a) = stats["asks"].as_u64() {
         l.push(format!("asks: {a}"));
     }
@@ -1698,7 +1720,7 @@ fn linhas_info_dados(
         None => l.push("mcp: (sem dados)".to_string()),
         Some(arr) if arr.is_empty() => l.push("mcp: (nao configurado)".to_string()),
         Some(arr) => {
-            l.push(format!("mcp ({} server(s)):", arr.len()));
+            l.push(format!("mcp: {} server(s)", arr.len()));
             for s in arr {
                 let nome = s["nome"].as_str().unwrap_or("?");
                 let ativo = s["ativo"].as_bool().unwrap_or(false);
@@ -1711,9 +1733,64 @@ fn linhas_info_dados(
         }
     }
     l.push(String::new());
+    let projeto = if projeto.trim().is_empty() {
+        "(sem marcador)".to_string()
+    } else {
+        projeto.to_string()
+    };
     l.push(format!("projeto: {projeto}"));
-    l.push(format!("cwd: {cwd}"));
+    l.push(format!("cwd: {}", fim_caminho(cwd)));
     l
+}
+
+/// 5.13 (T4 fix): o estilo do painel no modelo do opencode (o
+/// MEDIDO do user: "mais bonitinho e profissional") — rotulo
+/// atenuado, valor a cor do estado: verde = bem (fechado/ok),
+/// vermelho = mal (fora), amarelo = atencao (ABERTO/a dormir).
+/// Sub-linhas (2 espacos) e linhas sem ":" ficam atenuadas
+fn linhas_painel(linhas: &[String]) -> Vec<Line<'static>> {
+    linhas
+        .iter()
+        .map(|s| {
+            if s.is_empty() {
+                return Line::default();
+            }
+            if s.starts_with(' ') {
+                return Line::from(Span::styled(
+                    s.clone(),
+                    Style::default().add_modifier(Modifier::DIM),
+                ));
+            }
+            match s.split_once(": ") {
+                None => Line::from(Span::styled(
+                    s.clone(),
+                    Style::default().add_modifier(Modifier::DIM),
+                )),
+                Some((rotulo, valor)) => {
+                    let cor = if valor.contains("fora") {
+                        Some(Color::Red)
+                    } else if valor.contains("ABERTO") || valor == "a dormir" {
+                        Some(Color::Yellow)
+                    } else if valor == "fechado" || valor == "ok" || valor.ends_with(" ok") {
+                        Some(Color::Green)
+                    } else {
+                        None
+                    };
+                    let mut st = Style::default();
+                    if let Some(c) = cor {
+                        st = st.fg(c);
+                    }
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{rotulo}: "),
+                            Style::default().add_modifier(Modifier::DIM),
+                        ),
+                        Span::styled(valor.to_string(), st),
+                    ])
+                }
+            }
+        })
+        .collect()
 }
 
 /// 5.13 (T4): as linhas do painel (o daemon responde em 10s; se
@@ -2739,15 +2816,92 @@ mod tests {
         let l = linhas_info_dados(&stats, &tools, "projeto-a", "C:\\x");
         let s = l.join("\n");
         assert!(s.contains("cerebro: gpt-4o-mini"), "{s}");
-        assert!(s.contains("157 chamadas, 11 falhas"), "{s}");
+        // o MEDIDO do user: a linha das metricas quebrava na
+        // largura de 30 — agora e sub-linha (<= 28 chars)
+        assert!(s.contains("  157 chamadas, 11 falhas"), "{s}");
+        assert!(s.contains("  media 11953ms"), "{s}");
         assert!(s.contains("breaker: fechado"), "{s}");
+        assert!(s.contains("sono: activo"), "{s}");
+        assert!(s.contains("  139 pendentes"), "{s}");
         assert!(s.contains("acme: ok (63 tools)"), "{s}");
         assert!(s.contains("caido: fora (0 tools)"), "{s}");
         assert!(s.contains("projeto: projeto-a"), "{s}");
+        // o cwd e o ultimo componente (o caminho nunca cabe em 30)
+        assert!(s.contains("cwd: x"), "{s}");
+        // NENHUMA linha passa dos 28 chars (a largura util do
+        // painel) — o que causou o desenho feio medido
+        assert!(
+            l.iter()
+                .all(|x| x.chars().count() <= 28),
+            "uma linha passa de 28: {s}"
+        );
+        // projeto vazio nao deixa o valor em branco
+        let l2 = linhas_info_dados(&stats, &tools, "", "C:\\x");
+        let s2 = l2.join("\n");
+        assert!(s2.contains("projeto: (sem marcador)"), "{s2}");
         // fail-soft: o JSON vazio nao panica (daemon fora de spec)
         let l = linhas_info_dados(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
         let s = l.join("\n");
         assert!(s.contains("mcp: (sem dados)"), "{s}");
         assert!(s.contains("projeto: p"), "{s}");
+    }
+
+    #[test]
+    fn fim_caminho_devolve_o_ultimo_componente() {
+        assert_eq!(fim_caminho(r"C:\Users\voce\source\AI - Studies"), "AI - Studies");
+        assert_eq!(fim_caminho(r"C:\x"), "x");
+        assert_eq!(fim_caminho("/a/b/c"), "c");
+        // raiz e vazio: como esta
+        assert_eq!(fim_caminho(r"C:\"), "C:");
+        assert_eq!(fim_caminho(""), "");
+        // separadores finais nao contam como componente
+        assert_eq!(fim_caminho(r"C:\a\b\"), "b");
+    }
+
+    #[test]
+    fn linhas_painel_estilo_do_opencode_rotulo_dim_e_valor_a_cor() {
+        let l = linhas_painel(&[
+            "breaker: fechado".to_string(),
+            "  157 chamadas, 11 falhas".to_string(),
+            "embed: bge-m3-cpu fora".to_string(),
+            "breaker: 1 ABERTO(S)".to_string(),
+            "sono: a dormir".to_string(),
+            String::new(),
+        ]);
+        // rotulo atenuado + valor a verde (fechado = bem)
+        assert!(
+            l[0].spans[0].style.add_modifier.contains(Modifier::DIM),
+            "o rotulo e DIM"
+        );
+        assert_eq!(l[0].spans[1].style.fg, Some(Color::Green));
+        // sub-linha: atenuada por inteiro
+        assert!(l[1].spans[0].style.add_modifier.contains(Modifier::DIM));
+        // fora = vermelho; ABERTO e a dormir = amarelo
+        assert_eq!(l[2].spans[1].style.fg, Some(Color::Red));
+        assert_eq!(l[3].spans[1].style.fg, Some(Color::Yellow));
+        assert_eq!(l[4].spans[1].style.fg, Some(Color::Yellow));
+        // linha vazia = vazio
+        assert!(l[5].spans.is_empty());
+    }
+
+    // ---------- 5.13 (fix): o Enter vazio nao recusa ----------
+
+    #[test]
+    fn enter_vazio_com_pergunta_pendente_nao_responde() {
+        // o MEDIDO: o user nao viu o prompt no rodape; o Enter
+        // por hábito (caixa vazia) mandava "" que o client
+        // normaliza para "n" — recusa em 2s sem o user decidir
+        let mut t = Tui::novo();
+        let (tx, rx) = mpsc::channel::<String>();
+        t.pergunta = Some(("[shell] `x`? (s / n)".to_string(), tx));
+        // Enter com a caixa vazia: a pergunta fica pendente
+        t.enviar();
+        assert!(t.pergunta.is_some(), "o Enter vazio nao responde");
+        assert!(rx.try_recv().is_err(), "nada foi enviado ao daemon");
+        // um texto explicito responde
+        t.input = vec!["s".to_string()];
+        t.enviar();
+        assert!(t.pergunta.is_none(), "a pergunta foi respondida");
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("s"));
     }
 }
