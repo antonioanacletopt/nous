@@ -5,16 +5,16 @@
 /// uma linha do diff: o signo (+/-/espaco) e o texto da linha
 /// (sem o \n; o desenho decide a cor e o prefixo)
 pub struct DiffLine {
-    pub signo: u8,
-    pub texto: String,
+    pub sign: u8,
+    pub text: String,
 }
 
 impl DiffLine {
     pub fn added(&self) -> bool {
-        self.signo == b'+'
+        self.sign == b'+'
     }
     pub fn removed(&self) -> bool {
-        self.signo == b'-'
+        self.sign == b'-'
     }
 }
 
@@ -36,24 +36,24 @@ pub fn diff_lines(antes: &str, depois: &str) -> Vec<DiffLine> {
     if n == 0 {
         return d
             .iter()
-            .map(|l| DiffLine { signo: b'+', texto: l.to_string() })
+            .map(|l| DiffLine { sign: b'+', text: l.to_string() })
             .collect();
     }
     if m == 0 {
         return a
             .iter()
-            .map(|l| DiffLine { signo: b'-', texto: l.to_string() })
+            .map(|l| DiffLine { sign: b'-', text: l.to_string() })
             .collect();
     }
     // tabela LCS (a[i..] x d[j..]) — bounded por LCS_TETO
     if n * m > LCS_TETO {
         let mut out: Vec<DiffLine> = a
             .iter()
-            .map(|l| DiffLine { signo: b'-', texto: l.to_string() })
+            .map(|l| DiffLine { sign: b'-', text: l.to_string() })
             .collect();
         out.extend(d.iter().map(|l| DiffLine {
-            signo: b'+',
-            texto: l.to_string(),
+            sign: b'+',
+            text: l.to_string(),
         }));
         return out;
     }
@@ -72,23 +72,23 @@ pub fn diff_lines(antes: &str, depois: &str) -> Vec<DiffLine> {
     let (mut i, mut j) = (0usize, 0usize);
     while i < n && j < m {
         if a[i] == d[j] {
-            out.push(DiffLine { signo: b' ', texto: a[i].to_string() });
+            out.push(DiffLine { sign: b' ', text: a[i].to_string() });
             i += 1;
             j += 1;
         } else if t[i + 1][j] >= t[i][j + 1] {
-            out.push(DiffLine { signo: b'-', texto: a[i].to_string() });
+            out.push(DiffLine { sign: b'-', text: a[i].to_string() });
             i += 1;
         } else {
-            out.push(DiffLine { signo: b'+', texto: d[j].to_string() });
+            out.push(DiffLine { sign: b'+', text: d[j].to_string() });
             j += 1;
         }
     }
     while i < n {
-        out.push(DiffLine { signo: b'-', texto: a[i].to_string() });
+        out.push(DiffLine { sign: b'-', text: a[i].to_string() });
         i += 1;
     }
     while j < m {
-        out.push(DiffLine { signo: b'+', texto: d[j].to_string() });
+        out.push(DiffLine { sign: b'+', text: d[j].to_string() });
         j += 1;
     }
     out
@@ -98,7 +98,7 @@ pub fn diff_lines(antes: &str, depois: &str) -> Vec<DiffLine> {
 /// linha
 pub fn diff_text(diff: &[DiffLine]) -> String {
     diff.iter()
-        .map(|l| format!("{}{}", l.signo as char, l.texto))
+        .map(|l| format!("{}{}", l.sign as char, l.text))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -115,7 +115,7 @@ pub fn review_preview(diff: &[DiffLine]) -> String {
     let mut mudadas = 0usize;
     let mut cortadas_linhas = 0usize;
     for l in diff {
-        if l.signo == b' ' {
+        if l.sign == b' ' {
             continue; // contexto: fora do preview
         }
         if mudadas >= LINHAS_MUDADAS_MAX {
@@ -123,14 +123,14 @@ pub fn review_preview(diff: &[DiffLine]) -> String {
             continue;
         }
         mudadas += 1;
-        let chars: Vec<char> = l.texto.chars().collect();
+        let chars: Vec<char> = l.text.chars().collect();
         let txt: String = if chars.len() > LINHA_MAX {
             let t: String = chars[..LINHA_MAX].iter().collect();
             format!("{t} ... ({} chars)", chars.len())
         } else {
-            l.texto.trim_end_matches('\n').to_string()
+            l.text.trim_end_matches('\n').to_string()
         };
-        out.push(format!("{}{}", l.signo as char, txt));
+        out.push(format!("{}{}", l.sign as char, txt));
     }
     let (plus, minus) = count(diff);
     if out.is_empty() {
@@ -181,14 +181,14 @@ mod tests {
         // 2 linhas de contexto + 1 mais (3 no total)
         assert_eq!(d.len(), 3);
         assert!(d[2].added());
-        assert_eq!(d[2].texto, "c\n");
+        assert_eq!(d[2].text, "c\n");
     }
 
     #[test]
     fn remover_do_meio() {
         let d = diff_lines("a\nb\nc\n", "a\nc\n");
         assert_eq!(count(&d), (0, 1));
-        assert!(d.iter().any(|l| l.removed() && l.texto == "b\n"));
+        assert!(d.iter().any(|l| l.removed() && l.text == "b\n"));
     }
 
     #[test]

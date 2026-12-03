@@ -602,8 +602,8 @@ o resto fica pendente",
             if let Ok(Some(m)) = core.replenish_from_claims(&all, now_ts()) {
                 eprintln!(
                     "core memory: reabastecida ({} chars, v{})",
-                    m.texto.chars().count(),
-                    m.versao
+                    m.text.chars().count(),
+                    m.version
                 );
             }
             let ents_table = crate::entities::EntityTable::open(
@@ -1302,7 +1302,7 @@ fn doom_error_log(err_log: &feedback::ErrorLog, sig: &str, stage: &str) {
         key: format!("dl-{stage}-{sig}"),
         ts: now_ts(),
         question: format!("doom-loop: chamada LLM '{stage}' repetida (assinatura {sig})"),
-        correcao:
+        correction:
             "nao repetir a mesma chamada identica 3 vezes; variar o prompt \
 ou o contexto antes de tentar de novo"
                 .to_string(),

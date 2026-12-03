@@ -51,13 +51,13 @@ pub const GATE_HIGH: f64 = 0.75;
 /// (a) a fracao de tokens de conteudo da pergunta com raiz em alguma
 /// claim viva e >= GATE_COV (o grafo tem o TEMAS das palavras da
 /// pergunta) OU (b) ha uma claim semanticamente proxima (max_sim >=
-/// GATE_SEM — a parafase: a pergunta usa outras palavras mas o vetor
+/// GATE_SEMANTIC — a parafase: a pergunta usa outras palavras mas o vetor
 /// bate). Abaixo dos dois = o grafo nao tem o tema -> "Nao sei" sem
 /// gastar o LLM. Calibrado no golden: g15 (tema ausente) cov 0.5 /
 /// sim 0.515; os 15 que respondem cov 1.0 (margem 0.5, contra 0.015
 /// do sim puro).
 pub const GATE_COV: f64 = 0.75;
-pub const GATE_SEM: f64 = 0.58;
+pub const GATE_SEMANTIC: f64 = 0.58;
 /// 2.8: fracao de termos da resposta que tem de aparecer na
 /// pergunta + claims injetadas
 pub const GROUND_MIN: f64 = 0.25;
@@ -272,12 +272,12 @@ pub fn content_coverage(question: &str, alive: &[Claim], ents: &[Entity]) -> f64
     covered as f64 / qtok.len() as f64
 }
 
-/// 10: o gate de cobertura (ver GATE_COV/GATE_SEM): o grafo tem
+/// 10: o gate de cobertura (ver GATE_COV/GATE_SEMANTIC): o grafo tem
 /// cobertura da pergunta? `max_sim`: a maior similaridade semantica
 /// da pergunta com as claims vivas embeddadas (0.0 sem embeds).
 /// Abstincao e `!coverage_ok`.
 pub fn coverage_ok(coverage: f64, max_sim: f64) -> bool {
-    coverage >= GATE_COV || max_sim >= GATE_SEM
+    coverage >= GATE_COV || max_sim >= GATE_SEMANTIC
 }
 
 /// 6.6: a constante classica do reciprocal rank fusion

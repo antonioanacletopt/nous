@@ -20,15 +20,15 @@ use std::path::{Path, PathBuf};
 
 /// a definicao de um agente (parseada, pronta a usar)
 pub struct AgentDef {
-    pub nome: String,
+    pub name: String,
     /// frontmatter "modelo:" (None = o router decide, como o padrao)
-    pub modelo: Option<String>,
+    pub model: Option<String>,
     /// frontmatter "tools:" (vazio = o conjunto completo)
     pub tools: Vec<String>,
     /// o corpo (as instrucoes que vao no system)
-    pub instrucoes: String,
+    pub instructions: String,
     /// onde foi encontrado: "projeto" | "casa"
-    pub origem: String,
+    pub origin: String,
 }
 
 /// o nome do ficheiro e o nome do agente (mesmas regras do
@@ -86,11 +86,11 @@ pub fn parse(nome: &str, texto: &str, origem: &str) -> Option<AgentDef> {
         return None;
     }
     Some(AgentDef {
-        nome: nome.to_string(),
-        modelo,
+        name: nome.to_string(),
+        model: modelo,
         tools,
-        instrucoes,
-        origem: origem.to_string(),
+        instructions: instrucoes,
+        origin: origem.to_string(),
     })
 }
 
@@ -147,7 +147,7 @@ pub fn list(cwd: &Path) -> Vec<AgentDef> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if !valid_name(&nome) || out.iter().any(|a| a.nome == nome) {
+            if !valid_name(&nome) || out.iter().any(|a| a.name == nome) {
                 continue;
             }
             if let Ok(t) = std::fs::read_to_string(&p) {
@@ -202,20 +202,20 @@ mod tests {
     fn parse_faz_o_frontmatter_e_o_corpo() {
         let txt = "---\nmodelo: gpt-4o-mini\ntools: ficheiro_ler, ficheiro_glob\noutra: x\n---\nSeja um revisor: so leitura, sem mudar nada.\n";
         let a = parse("revisor", txt, "casa").unwrap();
-        assert_eq!(a.modelo.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(a.model.as_deref(), Some("gpt-4o-mini"));
         assert_eq!(a.tools, vec!["ficheiro_ler", "ficheiro_glob"]);
-        assert_eq!(a.instrucoes, "Seja um revisor: so leitura, sem mudar nada.");
-        assert_eq!(a.origem, "casa");
+        assert_eq!(a.instructions, "Seja um revisor: so leitura, sem mudar nada.");
+        assert_eq!(a.origin, "casa");
         // chave desconhecida ignorada (fail-soft)
-        assert!(a.nome == "revisor");
+        assert!(a.name == "revisor");
     }
 
     #[test]
     fn parse_sem_frontmatter_e_so_instrucoes() {
         let a = parse("x", "apenas instrucoes\nna mais nada", "projeto").unwrap();
-        assert_eq!(a.modelo, None);
+        assert_eq!(a.model, None);
         assert!(a.tools.is_empty());
-        assert_eq!(a.instrucoes, "apenas instrucoes\nna mais nada");
+        assert_eq!(a.instructions, "apenas instrucoes\nna mais nada");
     }
 
     #[test]
@@ -230,8 +230,8 @@ mod tests {
         // fecho, o texto inteiro e corpo; o trim nao corta nada de
         // relevante (a linha "---" no inicio faria parte do corpo)
         let a = parse("x", "---\nmodelo: m\nso texto", "casa").unwrap();
-        assert!(a.modelo.is_none());
-        assert!(a.instrucoes.contains("so texto"));
+        assert!(a.model.is_none());
+        assert!(a.instructions.contains("so texto"));
     }
 
     #[test]
@@ -251,16 +251,16 @@ mod tests {
         let _ = std::fs::create_dir_all(&casa);
         std::fs::write(casa.join("revisor.md"), "da CASA\n").unwrap();
         let a = find_in(&proj, Some(&casa), "revisor").unwrap();
-        assert_eq!(a.origem, "casa");
+        assert_eq!(a.origin, "casa");
         std::fs::write(
             proj.join(".nous").join("agents").join("revisor.md"),
             "---\ntools: ficheiro_ler\n---\ndo PROJETO\n",
         )
         .unwrap();
         let a = find_in(&proj, Some(&casa), "revisor").unwrap();
-        assert_eq!(a.origem, "projeto");
+        assert_eq!(a.origin, "projeto");
         assert_eq!(a.tools, vec!["ficheiro_ler"]);
-        assert_eq!(a.instrucoes, "do PROJETO");
+        assert_eq!(a.instructions, "do PROJETO");
         // inexistente
         assert!(find_in(&proj, Some(&casa), "nada").is_none());
         // nome invalido

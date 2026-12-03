@@ -2248,12 +2248,12 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             // historico para rollback)
             let m = self.core.load().unwrap_or_default();
             let payload = json!({
-                "texto": m.texto,
-                "versao": m.versao,
-                "atualizado": m.atualizado,
+                "texto": m.text,
+                "versao": m.version,
+                "atualizado": m.updated,
                 "historico": m.history.iter().map(|h| json!({
-                    "versao": h.versao, "ts": h.ts,
-                    "chars": h.texto.chars().count() as u64
+                    "versao": h.version, "ts": h.ts,
+                    "chars": h.text.chars().count() as u64
                 })).collect::<Vec<_>>()
             });
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
@@ -4484,7 +4484,7 @@ Resposta do autor:\n{ans}",
                 key: ask_id.to_string(),
                 ts,
                 question: record.question.clone(),
-                correcao: correcao.trim().to_string(),
+                correction: correcao.trim().to_string(),
             }) {
                 self.log(&format!("feedback {ask_id}: error log: {e}"));
             }
@@ -4528,7 +4528,7 @@ Resposta do autor:\n{ans}",
         };
         match r {
             Ok(m) => (
-                json!({"ok": true, "texto": m.texto, "versao": m.versao}),
+                json!({"ok": true, "texto": m.text, "versao": m.version}),
                 200,
             ),
             Err(e) => (json!({"error": e.to_string()}), 400),
@@ -4857,7 +4857,7 @@ Resposta do autor:\n{ans}",
         let core_text = self
             .core
             .load()
-            .map(|c| c.texto)
+            .map(|c| c.text)
             .unwrap_or_default();
         Ok(render_agent_sections(
             &core_text,
@@ -4934,9 +4934,9 @@ Resposta do autor:\n{ans}",
                     self.log(&format!(
                         "{rid}: proxy: agente={} (origem={}, modelo={}, \
 tools={tools_s})",
-                        a.nome,
-                        a.origem,
-                        a.modelo.as_deref().unwrap_or("router")
+                        a.name,
+                        a.origin,
+                        a.model.as_deref().unwrap_or("router")
                     ));
                     Some(a)
                 }
@@ -5025,7 +5025,7 @@ do projeto + %LOCALAPPDATA%\\Nous\\agents)"
                 Some(a) => format!(
                     "{sys_text}\n\nAGENTE PERSONALIZADO (instrucoes \
 do user para esta conversa):\n{}",
-                    a.instrucoes
+                    a.instructions
                 ),
                 None => format!("{sys_text}{CODING_AGENT}"),
             };
@@ -5145,12 +5145,12 @@ nao tem tools; a rota passa a {m}"
         // ancora o fix: se o modelo fixo nao tem tools, a rota
         // passa para um sadio com tools
         if let Some(ag) = &agente {
-            if let Some(m) = &ag.modelo {
+            if let Some(m) = &ag.model {
                 if !m.trim().is_empty() && *m != model {
                     self.log(&format!(
                         "{rid}: proxy: agente '{}': modelo fixo \
 {m} (o router tinha escolvido {model})",
-                        ag.nome
+                        ag.name
                     ));
                     model = m.clone();
                 }
@@ -6309,7 +6309,7 @@ parente as aplicar.",
                 id: rid.clone(),
                 ts: now_ts(),
                 question: user_text.to_string(),
-                resposta: raw.clone(),
+                answer: raw.clone(),
                 status: status.clone(),
                 claim_ids: claim_ids.clone(),
             }) {
@@ -8836,7 +8836,7 @@ fn ask_once(
         log(&format!(
             "{rid}: gate 10: sem cobertura do tema (cov {:.2} < {:.2}, \
 sim {:.3} < {:.2}) - abstincao sem LLM",
-            sel.coverage, retrieval::GATE_COV, sel.max_sim, retrieval::GATE_SEM
+            sel.coverage, retrieval::GATE_COV, sel.max_sim, retrieval::GATE_SEMANTIC
         ));
         return (
             msg.clone(),
@@ -8881,10 +8881,10 @@ abstincao sem LLM",
     // bebe, independentemente do retrieval). Vazio = prompt igual ao
     // de antes. (A leitura falha de forma fail-soft: sem bloco.)
     if let Ok(coremem) = core.load() {
-        if !coremem.texto.is_empty() {
+        if !coremem.text.is_empty() {
             system.push_str("## MEMORIA CORE (a tua base fixa; vale \
 sempre, em qualquer contexto):\n");
-            system.push_str(&coremem.texto);
+            system.push_str(&coremem.text);
             system.push_str("\n\n");
         }
     }
@@ -11240,7 +11240,7 @@ tarefa — nunca a executes em vez da tarefa.\n\n");
     if !errors.is_empty() {
         s.push_str("\n### ERROS RECENTES (nao repetir)\n");
         for e in errors {
-            s.push_str(&format!("- {}\n", e.correcao));
+            s.push_str(&format!("- {}\n", e.correction));
         }
     }
     s.push_str(&format!("\nContexto do chamador: {ctx_label}\n"));
@@ -11792,7 +11792,7 @@ mod tests {
             key: "k".into(),
             ts: 0,
             question: "p".into(),
-            correcao: "usa WSL, nao PowerShell".into(),
+            correction: "usa WSL, nao PowerShell".into(),
         }];
         let s = render_agent_sections(
             "base fixa do user",

@@ -2003,9 +2003,9 @@ fn agente_action(
                     face::Tone::Meta,
                     &format!(
                         "/agente {}  ({})  {}{}",
-                        a.nome,
-                        a.origem,
-                        a.modelo.as_deref().unwrap_or("router escolhe o modelo"),
+                        a.name,
+                        a.origin,
+                        a.model.as_deref().unwrap_or("router escolhe o modelo"),
                         if a.tools.is_empty() {
                             String::new()
                         } else {
@@ -2013,7 +2013,7 @@ fn agente_action(
                         }
                     ),
                 );
-                if let Some(p) = a.instrucoes.lines().next() {
+                if let Some(p) = a.instructions.lines().next() {
                     face.line(face::Tone::Meta, &format!("    {p}"));
                 }
             }
@@ -2034,7 +2034,7 @@ fn agente_action(
     }
     match agentes::find(cwd, nome) {
         Some(a) => {
-            *atual = Some(a.nome.clone());
+            *atual = Some(a.name.clone());
             let tools_s = if a.tools.is_empty() {
                 "todas".to_string()
             } else {
@@ -2044,11 +2044,11 @@ fn agente_action(
                 face::Tone::Ok,
                 &format!(
                     "agente {}: modelo {} | tools {tools_s}",
-                    a.nome,
-                    a.modelo.as_deref().unwrap_or("router escolhe")
+                    a.name,
+                    a.model.as_deref().unwrap_or("router escolhe")
                 ),
             );
-            if let Some(p) = a.instrucoes.lines().next() {
+            if let Some(p) = a.instructions.lines().next() {
                 face.line(face::Tone::Meta, &format!("instrucoes: {p}"));
             }
         }
@@ -3031,7 +3031,7 @@ depois: nous vault enable --passphrase <pp>"
                     key: ask_id.clone(),
                     ts,
                     question: record.question.clone(),
-                    correcao: correcao.trim().to_string(),
+                    correction: correcao.trim().to_string(),
                 }).ok();
                 if let Some(s) = feedback::golden_sample(&record, correcao) {
                     feedback::upsert_golden(&data.join("golden.json"), &s).ok();
@@ -3240,7 +3240,11 @@ depois: nous vault enable --passphrase <pp>"
                     s["id"].as_str().unwrap_or("?"),
                     s["overall"].as_f64().unwrap_or(0.0),
                     s["recall"].as_f64().unwrap_or(0.0),
-                    s["naosei"].as_f64().unwrap_or(0.0),
+                    // lenient: runs antigos no grafo usam a chave pt
+                    s.get("dont_know")
+                        .or_else(|| s.get("naosei"))
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0),
                 );
             }
         }
@@ -3260,7 +3264,7 @@ depois: nous vault enable --passphrase <pp>"
                     );
                 } else {
                     let m = coremem::CoreStore::open(&data).load()?;
-                    print_core_view(&m.texto, m.versao as u64);
+                    print_core_view(&m.text, m.version as u64);
                 }
                 return Ok(());
             }
@@ -3305,8 +3309,8 @@ depois: nous vault enable --passphrase <pp>"
                 };
                 println!(
                     "bloco atualizado (v{}, {} chars)",
-                    m.versao,
-                    m.texto.chars().count()
+                    m.version,
+                    m.text.chars().count()
                 );
             }
         }

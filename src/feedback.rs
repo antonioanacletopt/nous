@@ -44,7 +44,8 @@ pub struct AskRecord {
     #[serde(alias = "pergunta")]
     pub question: String,
     /// resposta COM O TOKEN [[SEGREDO:cID]] (nunca o valor)
-    pub resposta: String,
+    #[serde(alias = "resposta")]
+    pub answer: String,
     pub status: String,
     pub claim_ids: Vec<String>,
 }
@@ -93,7 +94,8 @@ pub struct ErrorEntry {
     /// as palavras do user (motivo da rejeicao ou texto da edicao) —
     /// e o que entra no prompt; a resposta errada NUNCA e citada
     /// (o 8B pode parafrasea-la e o termo proibido voltaria)
-    pub correcao: String,
+    #[serde(alias = "correcao")]
+    pub correction: String,
 }
 
 pub struct ErrorLog {
@@ -213,7 +215,7 @@ aprendidos pelo bebe; segue-os como absolutos):\n",
     let mut matched: Vec<&ErrorEntry> = Vec::new();
     for e in errors {
         if match_score(question, &e.question) >= MATCH_MIN
-            || match_score(question, &e.correcao) >= MATCH_MIN
+            || match_score(question, &e.correction) >= MATCH_MIN
         {
             matched.push(e);
         }
@@ -227,7 +229,7 @@ user; a correcao do user manda):\n",
             let line = format!(
                 "- Pergunta anterior: \"{}\". A tua resposta foi \
 REJEITADA. Correcao do user: \"{}\". Responde de acordo com a correcao.",
-                e.question, e.correcao
+                e.question, e.correction
             );
             let truncated: String = line.chars().take(ERROR_LINE_MAX).collect();
             out.push_str(&truncated);
@@ -357,17 +359,17 @@ pub fn golden_sample(record: &AskRecord, correcao: &str) -> Option<Sample> {
     let esperadas = key_terms(correcao, 5);
     // a correcao do user e a ground truth: um termo dela nao pode ser
     // "proibido" na resposta certa
-    let mut proibidas = forbidden_terms(&strip_tokens(&record.resposta), &record.question, 5);
+    let mut proibidas = forbidden_terms(&strip_tokens(&record.answer), &record.question, 5);
     proibidas.retain(|t| !esperadas.contains(t));
     Some(Sample {
         id: format!("f-{}", record.id),
         question: record.question.clone(),
-        esperadas,
-        proibidas,
+        expected: esperadas,
+        forbidden: proibidas,
         // o user corrigiu para "nao sei" (a resposta certa e abster-se)
-        espera_naosei: norm_pt(correcao).starts_with("nao sei"),
+        expect_dont_know: norm_pt(correcao).starts_with("nao sei"),
         claim: None,
-        segredo: None,
+        secret: None,
     })
 }
 
@@ -415,7 +417,7 @@ mod tests {
             id: "r42".to_string(),
             ts: 1000,
             question: "Qual e o custo mensal da Netflix?".to_string(),
-            resposta: "O custo mensal e 13,99 EUR desde 2025.".to_string(),
+            answer: "O custo mensal e 13,99 EUR desde 2025.".to_string(),
             status: "ok".to_string(),
             claim_ids: vec!["c41".to_string()],
         }
@@ -458,18 +460,18 @@ mod tests {
         let s = golden_sample(&r, "o custo e 15,99 EUR desde janeiro").unwrap();
         assert_eq!(s.id, "f-r42");
         // os factos da correcao (o numero e a data) entram nas esperadas
-        assert!(s.esperadas.iter().any(|t| t == "15,99"));
-        assert!(s.esperadas.iter().any(|t| t == "janeiro"));
+        assert!(s.expected.iter().any(|t| t == "15,99"));
+        assert!(s.expected.iter().any(|t| t == "janeiro"));
         // os factos da resposta errada (o numero antigo e a data
         // antiga) entram nas proibidas
-        assert!(s.proibidas.iter().any(|t| t == "13,99"));
-        assert!(s.proibidas.iter().any(|t| t == "2025"));
+        assert!(s.forbidden.iter().any(|t| t == "13,99"));
+        assert!(s.forbidden.iter().any(|t| t == "2025"));
         // a correcao e a ground truth: nenhum termo dela e proibido
         assert!(s
-            .proibidas
+            .forbidden
             .iter()
-            .all(|t| !s.esperadas.contains(t)));
-        assert!(!s.espera_naosei);
+            .all(|t| !s.expected.contains(t)));
+        assert!(!s.expect_dont_know);
         // sem correcao nao ha amostra
         assert!(golden_sample(&r, "  ").is_none());
     }
@@ -478,7 +480,7 @@ mod tests {
     fn golden_sample_nao_sei() {
         let r = record();
         let s = golden_sample(&r, "nao sei, isso nao e da tua memoria").unwrap();
-        assert!(s.espera_naosei);
+        assert!(s.expect_dont_know);
     }
 
     #[test]
@@ -512,8 +514,8 @@ mod tests {
     fn error_log_idempotente_e_recente() {
         let d = tmp_dir("err");
         let log = ErrorLog::open(d.join("error_log.jsonl"));
-        let e1 = ErrorEntry { key: "r1".into(), ts: 1, question: "p1".into(), correcao: "c1".into() };
-        let e2 = ErrorEntry { key: "r2".into(), ts: 2, question: "p2".into(), correcao: "c2".into() };
+        let e1 = ErrorEntry { key: "r1".into(), ts: 1, question: "p1".into(), correction: "c1".into() };
+        let e2 = ErrorEntry { key: "r2".into(), ts: 2, question: "p2".into(), correction: "c2".into() };
         assert!(log.append(&e1).unwrap());
         assert!(!log.append(&e1).unwrap(), "o mesmo ask nao loga duas vezes");
         assert!(log.append(&e2).unwrap());
@@ -534,8 +536,8 @@ mod tests {
     #[test]
     fn working_block_somente_erros_que_batem() {
         let errs = vec![
-            ErrorEntry { key: "r1".into(), ts: 1, question: "qual e o custo da netflix".into(), correcao: "15,99".into() },
-            ErrorEntry { key: "r2".into(), ts: 2, question: "quem e o fundadod da microsoft".into(), correcao: "bill".into() },
+            ErrorEntry { key: "r1".into(), ts: 1, question: "qual e o custo da netflix".into(), correction: "15,99".into() },
+            ErrorEntry { key: "r2".into(), ts: 2, question: "quem e o fundadod da microsoft".into(), correction: "bill".into() },
         ];
         let b = working_block("Qual e o custo da Netflix?", &[], &errs);
         assert!(b.contains("ERROS RECENTES"));

@@ -24,19 +24,22 @@ pub const CORE_HISTORY: usize = 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CoreSnapshot {
-    pub versao: u32,
-    pub texto: String,
+    #[serde(alias = "versao")]
+    pub version: u32,
+    // alias: o core em disco de builds antigas usa o nome pt
+    #[serde(alias = "texto")]
+    pub text: String,
     pub ts: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CoreMemory {
-    #[serde(default)]
-    pub texto: String,
-    #[serde(default)]
-    pub versao: u32,
-    #[serde(default)]
-    pub atualizado: i64,
+    #[serde(default, alias = "texto")]
+    pub text: String,
+    #[serde(default, alias = "versao")]
+    pub version: u32,
+    #[serde(default, alias = "atualizado")]
+    pub updated: i64,
     #[serde(default, alias = "historico")]
     pub history: Vec<CoreSnapshot>,
 }
@@ -80,19 +83,19 @@ impl CoreStore {
             );
         }
         let mut mem = self.load()?;
-        if !mem.texto.is_empty() {
+        if !mem.text.is_empty() {
             mem.history.push(CoreSnapshot {
-                versao: mem.versao,
-                texto: mem.texto.clone(),
-                ts: mem.atualizado,
+                version: mem.version,
+                text: mem.text.clone(),
+                ts: mem.updated,
             });
             while mem.history.len() > CORE_HISTORY {
                 mem.history.remove(0);
             }
         }
-        mem.texto = texto;
-        mem.versao += 1;
-        mem.atualizado = ts;
+        mem.text = texto;
+        mem.version += 1;
+        mem.updated = ts;
         self.save(&mem)?;
         Ok(mem)
     }
@@ -106,10 +109,10 @@ impl CoreStore {
         ts: i64,
     ) -> Result<CoreMemory> {
         let mem = self.load()?;
-        if mem.texto.is_empty() {
+        if mem.text.is_empty() {
             anyhow::bail!("bloco vazio (usa set)");
         }
-        let count = mem.texto.matches(old).count();
+        let count = mem.text.matches(old).count();
         if count == 0 {
             anyhow::bail!("substring nao encontrada no bloco");
         }
@@ -120,7 +123,7 @@ contexto, ou set com o bloco inteiro)"
             );
         }
         let mut mem = mem;
-        let next = mem.texto.replacen(old, new, 1);
+        let next = mem.text.replacen(old, new, 1);
         if next.chars().count() > CORE_MAX_CHARS {
             anyhow::bail!(
                 "a substituicao deixa o bloco cheio ({} > {} chars): \
@@ -130,16 +133,16 @@ consolida primeiro",
             );
         }
         mem.history.push(CoreSnapshot {
-            versao: mem.versao,
-            texto: mem.texto.clone(),
-            ts: mem.atualizado,
+            version: mem.version,
+            text: mem.text.clone(),
+            ts: mem.updated,
         });
         while mem.history.len() > CORE_HISTORY {
             mem.history.remove(0);
         }
-        mem.texto = next;
-        mem.versao += 1;
-        mem.atualizado = ts;
+        mem.text = next;
+        mem.version += 1;
+        mem.updated = ts;
         self.save(&mem)?;
         Ok(mem)
     }
@@ -151,13 +154,13 @@ consolida primeiro",
             anyhow::bail!("nada para reverter");
         };
         mem.history.push(CoreSnapshot {
-            versao: mem.versao,
-            texto: mem.texto.clone(),
-            ts: mem.atualizado,
+            version: mem.version,
+            text: mem.text.clone(),
+            ts: mem.updated,
         });
-        mem.texto = prev.texto;
-        mem.versao += 1;
-        mem.atualizado = ts;
+        mem.text = prev.text;
+        mem.version += 1;
+        mem.updated = ts;
         self.save(&mem)?;
         Ok(mem)
     }
@@ -172,7 +175,7 @@ consolida primeiro",
         ts: i64,
     ) -> Result<Option<CoreMemory>> {
         let mem = self.load()?;
-        if !mem.texto.is_empty() {
+        if !mem.text.is_empty() {
             return Ok(None);
         }
         let mut best: Vec<&crate::graph::Claim> = claims
@@ -215,12 +218,12 @@ mod tests {
     fn set_replace_rollback_e_chedo() {
         let s = CoreStore::open(&tmp());
         let m = s.set("a b c", 1).unwrap();
-        assert_eq!(m.versao, 1);
+        assert_eq!(m.version, 1);
         let m = s.replace("b", "B", 2).unwrap();
-        assert_eq!(m.texto, "a B c");
-        assert_eq!(m.versao, 2);
+        assert_eq!(m.text, "a B c");
+        assert_eq!(m.version, 2);
         let m = s.rollback(3).unwrap();
-        assert_eq!(m.texto, "a b c");
+        assert_eq!(m.text, "a b c");
         // replace com substring nao unica falha
         s.set("x y x", 4).unwrap();
         assert!(s.replace("x", "z", 5).is_err());
@@ -257,7 +260,7 @@ mod tests {
         let claims = vec![c.clone(), c];
         // vazio -> semeia
         let m = s.replenish_from_claims(&claims, 1).unwrap();
-        assert!(m.is_some() && m.unwrap().texto.contains("Acme"));
+        assert!(m.is_some() && m.unwrap().text.contains("Acme"));
         // agora ocupado -> o sono nao reescreve
         assert!(s.replenish_from_claims(&claims, 2).unwrap().is_none());
     }
