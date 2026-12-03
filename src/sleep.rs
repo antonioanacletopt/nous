@@ -1301,7 +1301,7 @@ fn doom_error_log(err_log: &feedback::ErrorLog, sig: &str, stage: &str) {
     let e = ErrorEntry {
         key: format!("dl-{stage}-{sig}"),
         ts: now_ts(),
-        pergunta: format!("doom-loop: chamada LLM '{stage}' repetida (assinatura {sig})"),
+        question: format!("doom-loop: chamada LLM '{stage}' repetida (assinatura {sig})"),
         correcao:
             "nao repetir a mesma chamada identica 3 vezes; variar o prompt \
 ou o contexto antes de tentar de novo"

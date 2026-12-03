@@ -161,7 +161,7 @@ impl RawLog {
     /// ordem cronologica. E a fonte do RESTAURO da conversa na TUI
     /// (o user nao perde a conversa se o TUI fechar/cair): a
     /// conversa continua disponivel mesmo depois do sono
-    pub fn historico(&self) -> Result<Vec<RawEntry>> {
+    pub fn history(&self) -> Result<Vec<RawEntry>> {
         let mut all = self.arquivo_ler()?;
         all.extend(self.lines()?);
         Ok(all)
@@ -367,14 +367,14 @@ mod tests {
         // o buffer so tem o pendente
         assert_eq!(log.total().unwrap(), 2);
         // o historico tem os tres, na ordem em que aconteceram
-        let h = log.historico().unwrap();
+        let h = log.history().unwrap();
         assert_eq!(h.len(), 3);
         assert_eq!(h[0].text, "p1");
         assert_eq!(h[1].text, "p2");
         assert_eq!(h[2].text, "p3");
         // sem arquivo = so o buffer (mesma coisa)
         let _ = std::fs::remove_file(d.join("raw-archive.jsonl"));
-        let h = log.historico().unwrap();
+        let h = log.history().unwrap();
         assert_eq!(h.len(), 2);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_dir_all(&d);

@@ -409,7 +409,7 @@ devolver).".to_string(),
 /// javascript:, e referencias externas (http/https num desenho
 /// nao e arte legítima). Rejeitado = erro em texto para o modelo
 /// (o loop continua; o modelo pode enviar um SVG limpo).
-pub fn sanear_svg(svg: &str) -> Result<String, String> {
+pub fn sanitize_svg(svg: &str) -> Result<String, String> {
     let s = svg.trim();
     if s.is_empty() {
         return Err("svg vazio: escreve o elemento <svg> completo".to_string());
@@ -565,7 +565,7 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
     if bytes.len() > WEB_FETCH_MAX_BYTES {
         return Err("pagina acima do teto (5 MB)".to_string());
     }
-    let texto = crate::daemon::extrair_texto_html(&String::from_utf8_lossy(&bytes));
+    let texto = crate::daemon::extract_html_text(&String::from_utf8_lossy(&bytes));
     let texto: String = texto.chars().take(WEB_FETCH_CAP).collect();
     if texto.trim().is_empty() {
         // 5.12 (P2.6): sem texto e orientacao (o proximo passo, nao
@@ -618,28 +618,28 @@ mod tests {
         let svg = "<svg width=\"100\" height=\"100\"><circle cx=\"50\" \
 cy=\"50\" r=\"40\" fill=\"red\"/><path d=\"M10 80 Q50 95 90 80\" \
 stroke=\"blue\" fill=\"none\"/></svg>";
-        assert_eq!(sanear_svg(svg).unwrap(), svg);
+        assert_eq!(sanitize_svg(svg).unwrap(), svg);
         // o trim aplica-se (whitespace de fora nao conta)
-        assert_eq!(sanear_svg(&format!("  {svg}  ")).unwrap(), svg);
+        assert_eq!(sanitize_svg(&format!("  {svg}  ")).unwrap(), svg);
     }
 
     #[test]
     fn sanear_svg_rejeita_conteudo_perigoso() {
-        assert!(sanear_svg("").is_err());
-        assert!(sanear_svg("<svg onload='x'></svg>").is_err());
-        assert!(sanear_svg("<svg><script>x</script></svg>").is_err());
-        assert!(sanear_svg("<svg><a href=\"javascript:alert(1)\">a</a></svg>").is_err());
-        assert!(sanear_svg("<svg><image href=\"http://x/y.png\"/></svg>").is_err());
-        assert!(sanear_svg("<svg><iframe src=\"z\"></iframe></svg>").is_err());
+        assert!(sanitize_svg("").is_err());
+        assert!(sanitize_svg("<svg onload='x'></svg>").is_err());
+        assert!(sanitize_svg("<svg><script>x</script></svg>").is_err());
+        assert!(sanitize_svg("<svg><a href=\"javascript:alert(1)\">a</a></svg>").is_err());
+        assert!(sanitize_svg("<svg><image href=\"http://x/y.png\"/></svg>").is_err());
+        assert!(sanitize_svg("<svg><iframe src=\"z\"></iframe></svg>").is_err());
         // o handler so conta com o separador (font-family passa)
         let ok = "<svg font-family=\"sans\"><text>on de verde</text></svg>";
-        assert!(sanear_svg(ok).is_ok());
+        assert!(sanitize_svg(ok).is_ok());
     }
 
     #[test]
     fn sanear_svg_capita_o_tamanho() {
         let longo = format!("<svg><circle r=\"1\"/>{}</svg>", "x".repeat(CANVAS_SVG_MAX));
-        assert!(sanear_svg(&longo).is_err());
+        assert!(sanitize_svg(&longo).is_err());
     }
 
     #[test]

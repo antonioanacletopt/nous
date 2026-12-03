@@ -31,7 +31,7 @@ mod win {
 /// copia texto para o clipboard (UTF-16, CF_UNICODETEXT). No
 /// sucesso a memoria passa a ser do clipboard (nao se liberta);
 /// nas falhas tudo o que foi alocado e libertado
-pub fn set_texto(texto: &str) -> Result<()> {
+pub fn set_text(texto: &str) -> Result<()> {
     if texto.is_empty() {
         anyhow::bail!("sem texto para copiar");
     }

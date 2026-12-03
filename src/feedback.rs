@@ -40,7 +40,9 @@ pub const ERROR_KEEP: usize = 500;
 pub struct AskRecord {
     pub id: String,
     pub ts: i64,
-    pub pergunta: String,
+    // alias: ask_log.jsonl de builds antigas usa o nome pt
+    #[serde(alias = "pergunta")]
+    pub question: String,
     /// resposta COM O TOKEN [[SEGREDO:cID]] (nunca o valor)
     pub resposta: String,
     pub status: String,
@@ -85,7 +87,9 @@ pub struct ErrorEntry {
     /// = ask_id: chave idempotente (um ask nunca loga duas vezes)
     pub key: String,
     pub ts: i64,
-    pub pergunta: String,
+    // alias: error log de builds antigas usa o nome pt
+    #[serde(alias = "pergunta")]
+    pub question: String,
     /// as palavras do user (motivo da rejeicao ou texto da edicao) —
     /// e o que entra no prompt; a resposta errada NUNCA e citada
     /// (o 8B pode parafrasea-la e o termo proibido voltaria)
@@ -208,7 +212,7 @@ aprendidos pelo bebe; segue-os como absolutos):\n",
     // um erro de outro tema e ruido, nao correcao
     let mut matched: Vec<&ErrorEntry> = Vec::new();
     for e in errors {
-        if match_score(question, &e.pergunta) >= MATCH_MIN
+        if match_score(question, &e.question) >= MATCH_MIN
             || match_score(question, &e.correcao) >= MATCH_MIN
         {
             matched.push(e);
@@ -223,7 +227,7 @@ user; a correcao do user manda):\n",
             let line = format!(
                 "- Pergunta anterior: \"{}\". A tua resposta foi \
 REJEITADA. Correcao do user: \"{}\". Responde de acordo com a correcao.",
-                e.pergunta, e.correcao
+                e.question, e.correcao
             );
             let truncated: String = line.chars().take(ERROR_LINE_MAX).collect();
             out.push_str(&truncated);
@@ -353,11 +357,11 @@ pub fn golden_sample(record: &AskRecord, correcao: &str) -> Option<Sample> {
     let esperadas = key_terms(correcao, 5);
     // a correcao do user e a ground truth: um termo dela nao pode ser
     // "proibido" na resposta certa
-    let mut proibidas = forbidden_terms(&strip_tokens(&record.resposta), &record.pergunta, 5);
+    let mut proibidas = forbidden_terms(&strip_tokens(&record.resposta), &record.question, 5);
     proibidas.retain(|t| !esperadas.contains(t));
     Some(Sample {
         id: format!("f-{}", record.id),
-        pergunta: record.pergunta.clone(),
+        question: record.question.clone(),
         esperadas,
         proibidas,
         // o user corrigiu para "nao sei" (a resposta certa e abster-se)
@@ -410,7 +414,7 @@ mod tests {
         AskRecord {
             id: "r42".to_string(),
             ts: 1000,
-            pergunta: "Qual e o custo mensal da Netflix?".to_string(),
+            question: "Qual e o custo mensal da Netflix?".to_string(),
             resposta: "O custo mensal e 13,99 EUR desde 2025.".to_string(),
             status: "ok".to_string(),
             claim_ids: vec!["c41".to_string()],
@@ -508,8 +512,8 @@ mod tests {
     fn error_log_idempotente_e_recente() {
         let d = tmp_dir("err");
         let log = ErrorLog::open(d.join("error_log.jsonl"));
-        let e1 = ErrorEntry { key: "r1".into(), ts: 1, pergunta: "p1".into(), correcao: "c1".into() };
-        let e2 = ErrorEntry { key: "r2".into(), ts: 2, pergunta: "p2".into(), correcao: "c2".into() };
+        let e1 = ErrorEntry { key: "r1".into(), ts: 1, question: "p1".into(), correcao: "c1".into() };
+        let e2 = ErrorEntry { key: "r2".into(), ts: 2, question: "p2".into(), correcao: "c2".into() };
         assert!(log.append(&e1).unwrap());
         assert!(!log.append(&e1).unwrap(), "o mesmo ask nao loga duas vezes");
         assert!(log.append(&e2).unwrap());
@@ -530,8 +534,8 @@ mod tests {
     #[test]
     fn working_block_somente_erros_que_batem() {
         let errs = vec![
-            ErrorEntry { key: "r1".into(), ts: 1, pergunta: "qual e o custo da netflix".into(), correcao: "15,99".into() },
-            ErrorEntry { key: "r2".into(), ts: 2, pergunta: "quem e o fundadod da microsoft".into(), correcao: "bill".into() },
+            ErrorEntry { key: "r1".into(), ts: 1, question: "qual e o custo da netflix".into(), correcao: "15,99".into() },
+            ErrorEntry { key: "r2".into(), ts: 2, question: "quem e o fundadod da microsoft".into(), correcao: "bill".into() },
         ];
         let b = working_block("Qual e o custo da Netflix?", &[], &errs);
         assert!(b.contains("ERROS RECENTES"));

@@ -412,19 +412,19 @@ fn detect_project(cwd: &std::path::Path) -> (String, String) {
 /// nada e executado (nem o daemon e consultado).
 fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
     if cmd.is_empty() {
-        face.linha(face::Tomo::Meta, "uso: ! <comando>");
+        face.line(face::Tone::Meta, "uso: ! <comando>");
         return Ok(());
     }
-    face.linha(
-        face::Tomo::Meta,
+    face.line(
+        face::Tone::Meta,
         &format!("o Nous vai executar no shell: {cmd}"),
     );
-    let resp = face.pergunta("autorizar? (s/N) ")?;
+    let resp = face.question("autorizar? (s/N) ")?;
     if !matches!(
         resp.to_lowercase().as_str(),
         "s" | "sim" | "y" | "yes"
     ) {
-        face.linha(face::Tomo::Meta, "nao autorizado — nada foi executado.");
+        face.line(face::Tone::Meta, "nao autorizado — nada foi executado.");
         return Ok(());
     }
     let v = post_json(
@@ -433,13 +433,13 @@ fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
         &serde_json::json!({ "cmd": cmd, "approved": true }),
     )?;
     if v.get("ok") == Some(&serde_json::json!(true)) {
-        face.linha(face::Tomo::Saida, v["saida"].as_str().unwrap_or(""));
+        face.line(face::Tone::Output, v["saida"].as_str().unwrap_or(""));
         linha_exit(face, v["exit"].as_i64().unwrap_or(-1));
     } else if v.get("ok") == Some(&serde_json::json!(false)) {
-        face.linha(face::Tomo::Saida, v["saida"].as_str().unwrap_or(""));
+        face.line(face::Tone::Output, v["saida"].as_str().unwrap_or(""));
     } else {
-        face.linha(
-            face::Tomo::Erro,
+        face.line(
+            face::Tone::Error,
             &format!(
                 "erro: {}",
                 v["error"].as_str().unwrap_or("falha ao executar")
@@ -453,9 +453,9 @@ fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
 fn linha_exit(face: &mut dyn face::Face, exit: i64) {
     let s = format!("[exit {exit}]");
     if exit == 0 {
-        face.linha(face::Tomo::Ok, &s);
+        face.line(face::Tone::Ok, &s);
     } else {
-        face.linha(face::Tomo::Erro, &s);
+        face.line(face::Tone::Error, &s);
     }
 }
 
@@ -476,23 +476,23 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
     let mut task = task.to_string();
     'tentativa: loop {
         let mut passos: Vec<serde_json::Value> = Vec::new();
-        face.linha(
-            face::Tomo::Titulo,
+        face.line(
+            face::Tone::Title,
             &format!("tarefa: {task} (max {MAX_STEPS} passos)"),
         );
         for passo in 1..=MAX_STEPS {
-        face.pensar("a pensar");
+        face.thinking("a pensar");
         let v = post_json(
             base,
             "/v1/agent/step",
             &serde_json::json!({"tarefa": &task, "ctx": ctx, "passos": &passos}),
         )?;
-        face.parar_pensar();
+        face.stop_thinking();
         let tipo = v["tipo"].as_str().unwrap_or("fim");
         if tipo == "fim" {
             let ans = v["resposta"].as_str().unwrap_or("").to_string();
             if !ans.trim().is_empty() {
-                face.linha(face::Tomo::Corpo, &ans);
+                face.line(face::Tone::Body, &ans);
             }
             // build 3: o painel de revisao so responde nas tarefas
             // pesadas com execucao (o daemon decide); o painel so
@@ -514,9 +514,9 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         if tipo == "memoria" {
             let q = v["pergunta"].as_str().unwrap_or("").to_string();
             let r = v["resposta"].as_str().unwrap_or("").to_string();
-            face.linha(face::Tomo::Memoria, &format!("[memoria] {q}"));
-            face.linha(face::Tomo::Corpo, &r);
-            let cap = crate::daemon::AGENT_SAIDA_CAP;
+            face.line(face::Tone::Memory, &format!("[memoria] {q}"));
+            face.line(face::Tone::Body, &r);
+            let cap = crate::daemon::AGENT_OUTPUT_CAP;
             let mut s = r;
             if s.chars().count() > cap {
                 s = s.chars().take(cap).collect::<String>() + "...";
@@ -528,14 +528,14 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         }
         let cmd = v["cmd"].as_str().unwrap_or("").to_string();
         if cmd.is_empty() {
-            face.linha(face::Tomo::Meta, "(o Nous devolveu uma acao vazia; a parar)");
+            face.line(face::Tone::Meta, "(o Nous devolveu uma acao vazia; a parar)");
             return Ok(());
         }
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             &format!("passo {passo}/{MAX_STEPS} — o Nous quer executar:"),
         );
-        face.linha(face::Tomo::Titulo, &cmd);
+        face.line(face::Tone::Title, &cmd);
         let pol: serde_json::Value =
             post_json(base, "/v1/policy", &serde_json::json!({"cmd": cmd, "cwd": cwd}))?;
         // build 4: guard de backup — comando destrutivo ganha a
@@ -547,15 +547,15 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         }
         let mut aprovado = pol["autorizado"].as_bool().unwrap_or(false);
         if aprovado {
-            face.linha(
-                face::Tomo::Meta,
+            face.line(
+                face::Tone::Meta,
                 &format!(
                     "(auto-aprovado pela regra {} no grafo)",
                     pol["regra"].as_str().unwrap_or("?")
                 ),
             );
         } else {
-            let resp = face.pergunta("autorizar? (s=uma vez, sempre, N=recusar) ")?;
+            let resp = face.question("autorizar? (s=uma vez, sempre, N=recusar) ")?;
             match resp.to_lowercase().as_str() {
                 "s" | "sim" | "y" | "yes" => aprovado = true,
                 "sempre" | "a" | "always" => {
@@ -565,8 +565,8 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                         &serde_json::json!({"cmd": cmd}),
                     )?;
                     if r["ok"].as_bool().unwrap_or(false) {
-                        face.linha(
-                            face::Tomo::Ok,
+                        face.line(
+                            face::Tone::Ok,
                             &format!(
                                 "excecao criada: {} (este comando passa a ser auto-aprovado)",
                                 r["id"].as_str().unwrap_or("?")
@@ -574,8 +574,8 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                         );
                         aprovado = true;
                     } else {
-                        face.linha(
-                            face::Tomo::Aviso,
+                        face.line(
+                            face::Tone::Warning,
                             &format!(
                                 "nao criei a excecao ({}); executo uma vez",
                                 r["error"].as_str().unwrap_or("duplicado")
@@ -585,8 +585,8 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                     }
                 }
                 _ => {
-                    face.linha(
-                        face::Tomo::Meta,
+                    face.line(
+                        face::Tone::Meta,
                         "recusado — o Nous adapta-se (o passo fica no transcript)",
                     );
                     passos.push(serde_json::json!({"cmd": cmd, "aprovado": false}));
@@ -602,12 +602,12 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         let saida = r["saida"].as_str().unwrap_or("").to_string();
         let exit = r["exit"].as_i64().unwrap_or(-1);
         if !saida.is_empty() {
-            face.linha(face::Tomo::Saida, &saida);
+            face.line(face::Tone::Output, &saida);
         }
         linha_exit(face, exit);
         // o cap do transcript (daemon::AGENT_SAIDA_CAP) vale no
         // prompt; o REPL so guarda o que o daemon vai usar
-        let cap = crate::daemon::AGENT_SAIDA_CAP;
+        let cap = crate::daemon::AGENT_OUTPUT_CAP;
         let mut s = saida;
         if s.chars().count() > cap {
             s = s.chars().take(cap).collect::<String>() + "...";
@@ -616,8 +616,8 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
             "cmd": cmd, "aprovado": true, "exit": exit, "saida": s
         }));
         }
-        face.linha(
-            face::Tomo::Aviso,
+        face.line(
+            face::Tone::Warning,
             &format!("(limite de {MAX_STEPS} passos atingido; a tarefa fica em suspenso)"),
         );
         return Ok(());
@@ -642,18 +642,18 @@ fn review_final_word(
     passos: &[serde_json::Value],
     ans: &str,
 ) -> Result<ReviewWord> {
-    face.pensar("o painel a rever");
+    face.thinking("o painel a rever");
     let rv: serde_json::Value = post_json(
         base,
         "/v1/agent/review",
         &serde_json::json!({"tarefa": task, "passos": passos, "resposta": ans}),
     )?;
-    face.parar_pensar();
+    face.stop_thinking();
     if rv["review"].as_bool() != Some(true) {
         return Ok(ReviewWord::Aceitar);
     }
-    face.linha(
-        face::Tomo::Revisao,
+    face.line(
+        face::Tone::Review,
         &format!(
             "[revisao] painel ({} modelos diferentes do autor):",
             rv["revisores"].as_array().map(|a| a.len()).unwrap_or(0)
@@ -665,22 +665,22 @@ fn review_final_word(
             let m = r["modelo"].as_str().unwrap_or("?");
             let d = r["duvidas"].as_array().cloned().unwrap_or_default();
             if d.is_empty() {
-                face.linha(face::Tomo::Meta, &format!("{m}: sem duvidas"));
+                face.line(face::Tone::Meta, &format!("{m}: sem duvidas"));
             } else {
                 for p in d {
                     let p = p.as_str().unwrap_or("").to_string();
-                    face.linha(face::Tomo::Revisao, &format!("{m}: {p}"));
+                    face.line(face::Tone::Review, &format!("{m}: {p}"));
                     duvidas.push(p);
                 }
             }
         }
     }
     if duvidas.is_empty() {
-        face.linha(face::Tomo::Meta, "(nenhuma duvida — a resposta fica)");
+        face.line(face::Tone::Meta, "(nenhuma duvida — a resposta fica)");
         return Ok(ReviewWord::Aceitar);
     }
     loop {
-        let r = face.pergunta(
+        let r = face.question(
             "palavra final (aceitar / outra via = reexecutar com as \
 duvidas / abandonar): ",
         )?;
@@ -688,7 +688,7 @@ duvidas / abandonar): ",
             "" | "aceitar" | "a" => return Ok(ReviewWord::Aceitar),
             "outra via" | "v" => return Ok(ReviewWord::OutraVia(duvidas.join("; "))),
             "abandonar" | "b" | "n" => return Ok(ReviewWord::Abandonar),
-            _ => face.linha(face::Tomo::Meta, "(usa aceitar, outra via ou abandonar)"),
+            _ => face.line(face::Tone::Meta, "(usa aceitar, outra via ou abandonar)"),
         }
     }
 }
@@ -707,44 +707,44 @@ fn backup_dialog(
     b: &serde_json::Value,
 ) -> Result<()> {
     match b["modo"].as_str().unwrap_or("") {
-        "git" => face.linha(
-            face::Tomo::Guard,
+        "git" => face.line(
+            face::Tone::Guard,
             &format!(
                 "[guard] comando destrutivo. Repo git ({}): {} ficheiros por commit.",
                 b["repo"].as_str().unwrap_or("?"),
                 b["por_commitar"].as_u64().unwrap_or(0)
             ),
         ),
-        _ => face.linha(
-            face::Tomo::Guard,
+        _ => face.line(
+            face::Tone::Guard,
             &format!(
                 "[guard] comando destrutivo. Este diretorio nao e git: \nposso copiar {cwd} para uma pasta temp."
             ),
         ),
     }
-    face.linha(
-        face::Tomo::Guard,
+    face.line(
+        face::Tone::Guard,
         "[guard] backup antes de executar? (1=o sistema faz, 2=eu faco, 3=nao agora)",
     );
     loop {
-        let r = face.pergunta("[guard] ")?;
+        let r = face.question("[guard] ")?;
         match r.to_lowercase().as_str() {
             "1" | "s" | "sistema" => {
-                face.pensar("a proteger");
+                face.thinking("a proteger");
                 let v = post_json(
                     base,
                     "/v1/backup",
                     &serde_json::json!({"cmd": cmd, "cwd": cwd}),
                 )?;
-                face.parar_pensar();
+                face.stop_thinking();
                 if v["ok"].as_bool().unwrap_or(false) {
-                    face.linha(
-                        face::Tomo::Ok,
+                    face.line(
+                        face::Tone::Ok,
                         &format!("[guard] {}", v["info"].as_str().unwrap_or("backup feito")),
                     );
                 } else {
-                    face.linha(
-                        face::Tomo::Guard,
+                    face.line(
+                        face::Tone::Guard,
                         &format!(
                             "[guard] o backup falhou ({}): sigo sem ele \n(o guard sugere, nunca bloqueia).",
                             v["error"].as_str().unwrap_or("erro desconhecido")
@@ -754,21 +754,21 @@ fn backup_dialog(
                 return Ok(());
             }
             "2" | "e" | "eu" => {
-                face.linha(
-                    face::Tomo::Guard,
+                face.line(
+                    face::Tone::Guard,
                     "[guard] faz o teu backup; pressiona Enter quando estiver pronto.",
                 );
-                face.pergunta("")?;
+                face.question("")?;
                 return Ok(());
             }
             "3" | "n" | "nao" => {
-                face.linha(
-                    face::Tomo::Meta,
+                face.line(
+                    face::Tone::Meta,
                     "[guard] sem backup (a tua escolha; o comando segue se o autorizares)",
                 );
                 return Ok(());
             }
-            _ => face.linha(face::Tomo::Meta, "[guard] usa 1, 2 ou 3"),
+            _ => face.line(face::Tone::Meta, "[guard] usa 1, 2 ou 3"),
         }
     }
 }
@@ -922,10 +922,10 @@ valer, para o antigo e roda `nous daemon`",
 fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()> {
     let v = post_json(base, "/v1/canvas", &serde_json::json!({ "msg": msg }))?;
     if v.get("ok") == Some(&serde_json::json!(true)) {
-        face.linha(face::Tomo::Meta, "(canvas aberto no browser)");
+        face.line(face::Tone::Meta, "(canvas aberto no browser)");
     } else {
-        face.linha(
-            face::Tomo::Erro,
+        face.line(
+            face::Tone::Error,
             &format!("erro no canvas: {}", v["error"].as_str().unwrap_or("falha")),
         );
     }
@@ -937,14 +937,14 @@ fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()>
 /// texto e guarda no grafo como claims [fonte: web]. A pergunta
 /// sobre o tema e respondida a partir da memoria.
 fn web_action(base: &str, face: &mut dyn face::Face, url: &str) -> Result<()> {
-    face.pensar("a buscar a pagina");
+    face.thinking("a buscar a pagina");
     let v = post_json(base, "/v1/web", &serde_json::json!({ "url": url }))?;
-    face.parar_pensar();
+    face.stop_thinking();
     match v["claim_ids"].as_array() {
         Some(ids) => {
             let chars = v["chars"].as_u64().unwrap_or(0);
-            face.linha(
-                face::Tomo::Meta,
+            face.line(
+                face::Tone::Meta,
                 &format!(
                     "memoria: pagina guardada ({chars} chars, {} pedaco(s)) — \
 posso responder sobre ela",
@@ -952,8 +952,8 @@ posso responder sobre ela",
                 ),
             );
         }
-        None => face.linha(
-            face::Tomo::Erro,
+        None => face.line(
+            face::Tone::Error,
             &format!("web: {}", v["error"].as_str().unwrap_or("falha na busca")),
         ),
     }
@@ -967,14 +967,14 @@ posso responder sobre ela",
 /// novas, mudou = re-ingesta + supersede
 fn memoria_action(base: &str, face: &mut dyn face::Face, resto: &str) -> Result<()> {
     if resto.is_empty() {
-        face.pensar("a listar os ficheiros na memoria");
+        face.thinking("a listar os ficheiros na memoria");
         let v = get_json(base, "/v1/memoria/ficheiros")?;
-        face.parar_pensar();
+        face.stop_thinking();
         match v["ficheiros"].as_array() {
             Some(fs) if !fs.is_empty() => {
                 for f in fs {
-                    face.linha(
-                        face::Tomo::Meta,
+                    face.line(
+                        face::Tone::Meta,
                         &format!(
                             "{}  [{}]  {} pedaco(s)  {}{}",
                             f["caminho"].as_str().unwrap_or("?"),
@@ -990,8 +990,8 @@ fn memoria_action(base: &str, face: &mut dyn face::Face, resto: &str) -> Result<
                     );
                 }
             }
-            _ => face.linha(
-                face::Tomo::Meta,
+            _ => face.line(
+                face::Tone::Meta,
                 "(sem ficheiros .md na memoria; memoria <ficheiro .md> \
 para ingerir)",
             ),
@@ -999,18 +999,18 @@ para ingerir)",
         return Ok(());
     }
     let cam = resto.trim_matches('"').to_string();
-    face.pensar("a ler o ficheiro para a memoria");
+    face.thinking("a ler o ficheiro para a memoria");
     let v =
         post_json_suave(base, "/v1/memoria/ficheiro", &serde_json::json!({"caminho": cam}))?;
-    face.parar_pensar();
+    face.stop_thinking();
     if let Some(e) = v["error"].as_str() {
-        face.linha(face::Tomo::Erro, &format!("memoria: {e}"));
+        face.line(face::Tone::Error, &format!("memoria: {e}"));
         return Ok(());
     }
     if v["mudancas"].as_bool().unwrap_or(true) {
         let n = v["claim_ids"].as_array().map(|a| a.len()).unwrap_or(0);
-        face.linha(
-            face::Tomo::Ok,
+        face.line(
+            face::Tone::Ok,
             &format!(
                 "ficheiro guardado na memoria ({n} pedaco(s), hash {}) — \
 posso responder sobre ele",
@@ -1018,8 +1018,8 @@ posso responder sobre ele",
             ),
         );
     } else {
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             &format!(
                 "sem mudancas (hash igual) — o ficheiro ja esta na \
 memoria ({} pedaco(s))",
@@ -1039,8 +1039,8 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     match v["ferramentas"].as_array() {
         Some(fs) if !fs.is_empty() => {
             for f in fs {
-                face.linha(
-                    face::Tomo::Meta,
+                face.line(
+                    face::Tone::Meta,
                     &format!(
                         "{}: {}",
                         f["nome"].as_str().unwrap_or("?"),
@@ -1049,13 +1049,13 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
                 );
             }
         }
-        _ => face.linha(face::Tomo::Meta, "(sem ferramentas)"),
+        _ => face.line(face::Tone::Meta, "(sem ferramentas)"),
     }
     // o estado dos servidores MCP (vazio = nenhum declarado)
     if let Some(ms) = v["mcp"].as_array() {
         if ms.is_empty() {
-            face.linha(
-                face::Tomo::Meta,
+            face.line(
+                face::Tone::Meta,
                 "mcp: nenhum servidor declarado ([mcp] no config)",
             );
         } else {
@@ -1065,8 +1065,8 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
                 } else {
                     "caido"
                 };
-                face.linha(
-                    face::Tomo::Meta,
+                face.line(
+                    face::Tone::Meta,
                     &format!(
                         "mcp {}: {} ferramenta(s), {}",
                         m["nome"].as_str().unwrap_or("?"),
@@ -1112,8 +1112,8 @@ fn candidatos_imagem(input: &str) -> Vec<String> {
     // pedacos que ja nao parecem caminho. Regra simples: dentro de
     // cada linha, o sufixo que comeca numa unidade (X:\) ou UNC
     // (\\) e termina numa extensao de imagem E o caminho inteiro
-    for linha in input.lines() {
-        let l = linha.trim_end();
+    for line in input.lines() {
+        let l = line.trim_end();
         let c: Vec<char> = l.chars().collect();
         let mut j = 0;
         while j < c.len() {
@@ -1229,12 +1229,12 @@ fn imagens_de(cwd: &Path, input: &str) -> (String, Vec<String>) {
         texto = texto.replace('"', " ");
     }
     let texto: String = texto.split_whitespace().collect::<Vec<_>>().join(" ");
-    let pergunta = if texto.trim().is_empty() {
+    let question = if texto.trim().is_empty() {
         "analisa esta imagem".to_string()
     } else {
         texto
     };
-    (pergunta, ok)
+    (question, ok)
 }
 
 /// 5.10 (B): o ask EM STREAM (JSON lines do /v1/ask-stream). Os
@@ -1275,22 +1275,22 @@ fn ask_stream(
         }
         use std::io::BufRead;
         let mut reader = std::io::BufReader::new(resp);
-        let mut linha = String::new();
+        let mut line = String::new();
         loop {
-            linha.clear();
-            let n = match reader.read_line(&mut linha) {
+            line.clear();
+            let n = match reader.read_line(&mut line) {
                 Ok(n) => n,
                 Err(_) => return (None, acum),
             };
             if n == 0 {
                 return (None, acum);
             }
-            let linha = linha.trim();
-            if linha.is_empty() {
+            let line = line.trim();
+            if line.is_empty() {
                 continue;
             }
             let ev: serde_json::Value =
-                serde_json::from_str(linha).unwrap_or_else(|_| serde_json::json!({}));
+                serde_json::from_str(line).unwrap_or_else(|_| serde_json::json!({}));
             match ev.get("t").and_then(|t| t.as_str()) {
                 Some("d") => {
                     if let Some(s) = ev.get("s").and_then(|s| s.as_str()) {
@@ -1312,7 +1312,7 @@ fn ask_stream(
                         } else {
                             format!("[ferramenta: {nm} {alvo}]")
                         };
-                        face.linha(face::Tomo::Meta, &s);
+                        face.line(face::Tone::Meta, &s);
                     }
                 }
                 // 5.12 (P1.1): um processo em segundo plano mudou de
@@ -1335,7 +1335,7 @@ fn ask_stream(
                                 cod.unwrap_or(-1)
                             )
                         };
-                        face.linha(face::Tomo::Meta, &s);
+                        face.line(face::Tone::Meta, &s);
                     }
                 }
                 // 5.12 (P1.4): um sub-agente arrancou/terminou — a
@@ -1354,7 +1354,7 @@ fn ask_stream(
                         } else {
                             format!("[subagente {tipo}: {est}]")
                         };
-                        face.linha(face::Tomo::Meta, &s);
+                        face.line(face::Tone::Meta, &s);
                     }
                 }
                 // 5.12 (P1.2): o plano da conversa mudou (a tool do
@@ -1397,15 +1397,15 @@ fn ask_stream(
                         .and_then(|d| d.as_str())
                         .unwrap_or("")
                         .to_string();
-                    face.linha(
-                        face::Tomo::Titulo,
+                    face.line(
+                        face::Tone::Title,
                         &format!("[review] {ficheiro}"),
                     );
                     for l in diff.lines() {
-                        face.linha(face::Tomo::Diff, l);
+                        face.line(face::Tone::Diff, l);
                     }
                     let r = face
-                        .pergunta("[review] aplicar esta mudanca? (s/N) ")
+                        .question("[review] aplicar esta mudanca? (s/N) ")
                         .unwrap_or_default();
                     let norm = if r.trim().to_lowercase().starts_with('s') {
                         "s"
@@ -1437,12 +1437,12 @@ fn ask_stream(
                     // Enter por hábito recuava o comando em 2s). A
                     // pergunta tambem vai para a AREA DE MENSAGENS,
                     // o mesmo padrao da review (P2.5)
-                    face.linha(
-                        face::Tomo::Titulo,
+                    face.line(
+                        face::Tone::Title,
                         &format!("[shell] autorizacao pedida: `{cmd}`"),
                     );
                     let r = face
-                        .pergunta(&format!(
+                        .question(&format!(
                             "[shell] `{cmd}`? (s / sessao / projeto / global / n) "
                         ))
                         .unwrap_or_default();
@@ -1469,10 +1469,10 @@ fn ask_stream(
                     // resposta (erro/cancelado): finalize o
                     // parcial (o user ve ate onde chegou)
                     match payload.get("resposta").and_then(|r| r.as_str()) {
-                        Some(ans) => face.delta_fim(ans),
+                        Some(ans) => face.delta_end(ans),
                         None => {
                             if !acum.is_empty() {
-                                face.delta_fim(&acum);
+                                face.delta_end(&acum);
                             }
                         }
                     }
@@ -1490,7 +1490,7 @@ fn ask_stream(
             // houve) para nao contaminar a proxima mensagem e devolve
             // o erro (o caller cai no bufferizado)
             if !acum.is_empty() {
-                face.delta_fim(&acum);
+                face.delta_end(&acum);
             }
             anyhow::bail!("o stream caiu (sem evento final)")
         }
@@ -1507,7 +1507,7 @@ fn repl_ask(
     rid: &str,
     agente: Option<&str>,
 ) -> Result<()> {
-    face.pensar("a pensar");
+    face.thinking("a pensar");
     let mut body = serde_json::json!({ "pergunta": line, "ctx": ctx });
     if !imagens.is_empty() {
         body["imagens"] = serde_json::json!(imagens);
@@ -1535,28 +1535,28 @@ fn repl_ask(
     } else {
         (post_json(base, "/v1/ask", &body)?, false)
     };
-    face.parar_pensar();
+    face.stop_thinking();
     match v["resposta"].as_str() {
         Some(ans) => {
             if let Some(st) = v["status"].as_str() {
                 if st != "ok" {
-                    face.linha(face::Tomo::Aviso, &format!("[status: {st}]"));
+                    face.line(face::Tone::Warning, &format!("[status: {st}]"));
                 }
             }
             // build 5.8: qual cerebro respondeu (o daemon decide:
             // local / upstream:modelo / visao:modelo) — a
             // transparencia do proxy dos agentes, agora no chat
             if let Some(cb) = v["cerebro"].as_str() {
-                face.linha(face::Tomo::Meta, &format!("[cerebro: {cb}]"));
+                face.line(face::Tone::Meta, &format!("[cerebro: {cb}]"));
             }
             // no stream a resposta ja saiu (o DeltaFim final
             // substituiu o parcial) — so o bufferizado a mostra
             if !streamed {
-                face.linha(face::Tomo::Corpo, ans);
+                face.line(face::Tone::Body, ans);
             }
         }
-        None => face.linha(
-            face::Tomo::Erro,
+        None => face.line(
+            face::Tone::Error,
             &format!("erro: {}", v["error"].as_str().unwrap_or("falha no ask")),
         ),
     }
@@ -1573,8 +1573,8 @@ fn diff_action(
     last_rid: Option<&str>,
 ) -> Result<()> {
     let Some(rid) = last_rid else {
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             "sem ask anterior: primeiro pede ao Nous para mudar algo",
         );
         return Ok(());
@@ -1582,12 +1582,12 @@ fn diff_action(
     let body = serde_json::json!({ "rid": rid, "cwd": cwd.display().to_string() });
     let v = post_json(base, "/v1/diff", &body)?;
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-        face.linha(face::Tomo::Erro, &format!("diff: {err}"));
+        face.line(face::Tone::Error, &format!("diff: {err}"));
         return Ok(());
     }
     if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             v["nota"].as_str().unwrap_or("sem snapshots"),
         );
         return Ok(());
@@ -1601,8 +1601,8 @@ fn diff_action(
             // 5.11 (S6): ficheiro CRIADO pelo ask (o revert apaga-o)
             let novo = f["novo"].as_bool().unwrap_or(false);
             total += 1;
-            face.linha(
-                face::Tomo::Titulo,
+            face.line(
+                face::Tone::Title,
                 &format!(
                     "{path}  (+{mais} -{menos}){}",
                     if novo { "  [novo: revert apaga]" } else { "" }
@@ -1610,16 +1610,16 @@ fn diff_action(
             );
             if let Some(txt) = f["texto"].as_str() {
                 for l in txt.lines() {
-                    face.linha(face::Tomo::Diff, l);
+                    face.line(face::Tone::Diff, l);
                 }
             }
         }
     }
     if total == 0 {
-        face.linha(face::Tomo::Meta, "sem ficheiros para diff");
+        face.line(face::Tone::Meta, "sem ficheiros para diff");
     } else {
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             "revert desfaz estas mudancas; diff volta a mostrar",
         );
     }
@@ -1635,8 +1635,8 @@ fn revert_action(
     last_rid: Option<&str>,
 ) -> Result<()> {
     let Some(rid) = last_rid else {
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             "sem ask anterior para reverter",
         );
         return Ok(());
@@ -1644,12 +1644,12 @@ fn revert_action(
     let body = serde_json::json!({ "rid": rid, "cwd": cwd.display().to_string() });
     let v = post_json(base, "/v1/revert", &body)?;
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-        face.linha(face::Tomo::Erro, &format!("revert: {err}"));
+        face.line(face::Tone::Error, &format!("revert: {err}"));
         return Ok(());
     }
     if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             v["nota"].as_str().unwrap_or("nada para reverter"),
         );
         return Ok(());
@@ -1658,8 +1658,8 @@ fn revert_action(
         let nomes: Vec<&str> =
             rest.iter().filter_map(|x| x.as_str()).collect();
         if !nomes.is_empty() {
-            face.linha(
-                face::Tomo::Ok,
+            face.line(
+                face::Tone::Ok,
                 &format!("restaurado(s): {}", nomes.join(", ")),
             );
         }
@@ -1668,8 +1668,8 @@ fn revert_action(
     if let Some(ap) = v.get("apagados").and_then(|a| a.as_array()) {
         let nomes: Vec<&str> = ap.iter().filter_map(|x| x.as_str()).collect();
         if !nomes.is_empty() {
-            face.linha(
-                face::Tomo::Ok,
+            face.line(
+                face::Tone::Ok,
                 &format!("apagado(s) (criacoes do ask): {}", nomes.join(", ")),
             );
         }
@@ -1682,26 +1682,26 @@ fn revert_action(
 fn processos_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     let v = post_json(base, "/v1/proc", &serde_json::json!({}))?;
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-        face.linha(face::Tomo::Erro, &format!("processos: {err}"));
+        face.line(face::Tone::Error, &format!("processos: {err}"));
         return Ok(());
     }
     if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             "sem processos em segundo plano (executar background=true os lanca)",
         );
         return Ok(());
     }
     if let Some(ps) = v.get("processos").and_then(|p| p.as_array()) {
         for p in ps {
-            face.linha(
-                face::Tomo::Meta,
+            face.line(
+                face::Tone::Meta,
                 p.as_str().unwrap_or("").trim(),
             );
         }
     }
-    face.linha(
-        face::Tomo::Meta,
+    face.line(
+        face::Tone::Meta,
         "matar <id> para parar um; o Nous consulta-os com consultar_processo",
     );
     Ok(())
@@ -1730,7 +1730,7 @@ fn repl(base: &str) -> Result<()> {
         println!("projeto: {projeto} (por {marker})");
     }
     println!("ajuda para os comandos; a conversa fica no grafo.");
-    let mut face = face::Texto;
+    let mut face = face::Text;
     conversa(base, &mut face, &ctx, &cwd)
 }
 
@@ -1750,7 +1750,7 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
     // padrao; /agente <nome> troca, /agente none volta)
     let mut agente_atual: Option<String> = None;
     loop {
-        let line = match face.entrada()? {
+        let line = match face.pending_input()? {
             Some(l) => l,
             None => break, // EOF (a cara de texto: Ctrl+D)
         };
@@ -1760,12 +1760,12 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         match line.as_str() {
             "sair" | "exit" | "quit" | "q" => break,
             "ajuda" | "help" | "?" => {
-                face.linha(face::Tomo::Meta, AJUDA);
+                face.line(face::Tone::Meta, AJUDA);
                 // 5.12 (P2.3): os comandos personalizados
                 // disponiveis (projeto + casa; o projeto vence)
-                for (nome, cam) in comandos::listar(cwd) {
-                    face.linha(
-                        face::Tomo::Meta,
+                for (nome, cam) in comandos::list(cwd) {
+                    face.line(
+                        face::Tone::Meta,
                         &format!("/{}  ({})", nome, cam.display()),
                     );
                 }
@@ -1791,13 +1791,13 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         if let Some(id) = line.strip_prefix("matar ") {
             let id = id.trim();
             if id.is_empty() {
-                face.linha(face::Tomo::Meta, "uso: matar <id>  (processos para ver os ids)");
+                face.line(face::Tone::Meta, "uso: matar <id>  (processos para ver os ids)");
             } else {
                 let v = post_json(base, "/v1/proc/kill", &serde_json::json!({ "id": id }))?;
                 if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                    face.linha(face::Tomo::Erro, &format!("matar: {err}"));
+                    face.line(face::Tone::Error, &format!("matar: {err}"));
                 } else {
-                    face.linha(face::Tomo::Ok, &format!("{id} morto"));
+                    face.line(face::Tone::Ok, &format!("{id} morto"));
                 }
             }
             continue;
@@ -1812,8 +1812,8 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         if let Some(task) = line.strip_prefix('@') {
             let task = task.trim();
             if task.is_empty() {
-                face.linha(
-                    face::Tomo::Meta,
+                face.line(
+                    face::Tone::Meta,
                     "uso: @ <tarefa>  (o Nous decide os comandos e pede cada um)",
                 );
             } else {
@@ -1833,11 +1833,11 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         if let Some(url) = line.strip_prefix("abrir ") {
             let url = url.trim();
             if url.is_empty() {
-                face.linha(face::Tomo::Meta, "uso: abrir <url>");
+                face.line(face::Tone::Meta, "uso: abrir <url>");
             } else if let Err(e) = crate::daemon::open_in_browser(url) {
-                face.linha(face::Tomo::Erro, &format!("erro: {e}"));
+                face.line(face::Tone::Error, &format!("erro: {e}"));
             } else {
-                face.linha(face::Tomo::Meta, &format!("(aberto no browser: {url})"));
+                face.line(face::Tone::Meta, &format!("(aberto no browser: {url})"));
             }
             continue;
         }
@@ -1846,8 +1846,8 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         if let Some(u) = line.strip_prefix("web ") {
             let url = u.trim();
             if url.is_empty() {
-                face.linha(
-                    face::Tomo::Meta,
+                face.line(
+                    face::Tone::Meta,
                     "uso: web <url>  (busca a pagina e guarda na memoria)",
                 );
             } else {
@@ -1897,12 +1897,12 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                 let mut partes = rest.splitn(2, ' ');
                 let nome = partes.next().unwrap_or("").trim().to_lowercase();
                 let args = partes.next().unwrap_or("").trim();
-                if comandos::nome_valido(&nome) {
-                    match comandos::achar(cwd, &nome) {
+                if comandos::valid_name(&nome) {
+                    match comandos::find(cwd, &nome) {
                         Some((corpo, cam)) => {
-                            let expandido = comandos::expandir(&corpo, args);
-                            face.linha(
-                                face::Tomo::Meta,
+                            let expandido = comandos::expand(&corpo, args);
+                            face.line(
+                                face::Tone::Meta,
                                 &format!("[comando /{nome}: {}]", cam.display()),
                             );
                             let rid = novo_rid();
@@ -1920,8 +1920,8 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                         }
                         None => {
                             let (proj, casa) = comandos::dirs(cwd);
-                            face.linha(
-                                face::Tomo::Meta,
+                            face.line(
+                                face::Tone::Meta,
                                 &format!(
                                     "comando '/{nome}' nao existe (procura em {} e {})",
                                     proj.display(),
@@ -1941,15 +1941,15 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         // limpo vai ao modelo e os caminhos ao daemon (que le e
         // codifica). Uma linha com imagem NAO e saudação nem
         // comando: e visao. Sem imagem = o caminho exato de antes
-        let (pergunta, imgs) = imagens_de(cwd, &line);
+        let (question, imgs) = imagens_de(cwd, &line);
         if !imgs.is_empty() {
-            face.linha(
-                face::Tomo::Meta,
+            face.line(
+                face::Tone::Meta,
                 &format!("a enviar {} imagem(ns) ao modelo de visao", imgs.len()),
             );
             let rid = novo_rid();
             last_rid = Some(rid.clone());
-            repl_ask(base, face, ctx, &pergunta, &imgs, cwd, &rid, agente_atual.as_deref())?;
+            repl_ask(base, face, ctx, &question, &imgs, cwd, &rid, agente_atual.as_deref())?;
             continue;
         }
         // saudação: o cenario de aceitacao ("ola" -> canvas com um
@@ -1973,7 +1973,7 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         last_rid = Some(rid.clone());
         repl_ask(base, face, ctx, &line, &[], cwd, &rid, agente_atual.as_deref())?;
     }
-    face.linha(face::Tomo::Meta, "ate a proxima.");
+    face.line(face::Tone::Meta, "ate a proxima.");
     Ok(())
 }
 
@@ -1989,18 +1989,18 @@ fn agente_action(
 ) {
     let nome = rest.trim();
     if nome.is_empty() {
-        let lista = agentes::listar(cwd);
+        let lista = agentes::list(cwd);
         if lista.is_empty() {
-            face.linha(
-                face::Tomo::Meta,
+            face.line(
+                face::Tone::Meta,
                 "sem agentes personalizados (ficheiros .md em .nous\\agents \
  do projeto ou %LOCALAPPDATA%\\Nous\\agents; /agente <nome> para \
  usar, /agente none para voltar ao padrao)",
             );
         } else {
             for a in &lista {
-                face.linha(
-                    face::Tomo::Meta,
+                face.line(
+                    face::Tone::Meta,
                     &format!(
                         "/agente {}  ({})  {}{}",
                         a.nome,
@@ -2014,12 +2014,12 @@ fn agente_action(
                     ),
                 );
                 if let Some(p) = a.instrucoes.lines().next() {
-                    face.linha(face::Tomo::Meta, &format!("    {p}"));
+                    face.line(face::Tone::Meta, &format!("    {p}"));
                 }
             }
         }
-        face.linha(
-            face::Tomo::Meta,
+        face.line(
+            face::Tone::Meta,
             &format!(
                 "agente atual: {}",
                 atual.as_deref().unwrap_or("padrao (coding agent)")
@@ -2029,10 +2029,10 @@ fn agente_action(
     }
     if nome == "none" || nome == "padrao" {
         *atual = None;
-        face.linha(face::Tomo::Ok, "agente: voltou ao padrao (coding agent)");
+        face.line(face::Tone::Ok, "agente: voltou ao padrao (coding agent)");
         return;
     }
-    match agentes::achar(cwd, nome) {
+    match agentes::find(cwd, nome) {
         Some(a) => {
             *atual = Some(a.nome.clone());
             let tools_s = if a.tools.is_empty() {
@@ -2040,8 +2040,8 @@ fn agente_action(
             } else {
                 a.tools.join(", ")
             };
-            face.linha(
-                face::Tomo::Ok,
+            face.line(
+                face::Tone::Ok,
                 &format!(
                     "agente {}: modelo {} | tools {tools_s}",
                     a.nome,
@@ -2049,12 +2049,12 @@ fn agente_action(
                 ),
             );
             if let Some(p) = a.instrucoes.lines().next() {
-                face.linha(face::Tomo::Meta, &format!("instrucoes: {p}"));
+                face.line(face::Tone::Meta, &format!("instrucoes: {p}"));
             }
         }
         None => {
-            face.linha(
-                face::Tomo::Meta,
+            face.line(
+                face::Tone::Meta,
                 &format!(
                     "agente '{nome}' nao encontrado (.nous\\agents do \
 projeto + %LOCALAPPDATA%\\Nous\\agents; /agente para a lista)"
@@ -2078,14 +2078,14 @@ fn sessao_nova_action(base: &str, face: &mut dyn face::Face, cwd: &Path) {
         &serde_json::json!({"cwd": cwd.display().to_string()}),
     ) {
         Ok(_) => {
-            face.limpar();
-            face.linha(
-                face::Tomo::Ok,
+            face.clear();
+            face.line(
+                face::Tone::Ok,
                 "nova sessao iniciada neste projeto (a conversa anterior \
 ficou na memoria; /novo de novo para recomecar outra vez)",
             );
         }
-        Err(e) => face.linha(face::Tomo::Erro, &format!("nova sessao falhou: {e}")),
+        Err(e) => face.line(face::Tone::Error, &format!("nova sessao falhou: {e}")),
     }
 }
 
@@ -3030,7 +3030,7 @@ depois: nous vault enable --passphrase <pp>"
                 error_log.append(&feedback::ErrorEntry {
                     key: ask_id.clone(),
                     ts,
-                    pergunta: record.pergunta.clone(),
+                    question: record.question.clone(),
                     correcao: correcao.trim().to_string(),
                 }).ok();
                 if let Some(s) = feedback::golden_sample(&record, correcao) {

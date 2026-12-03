@@ -5,7 +5,7 @@
 // TUI so desenha e recolhe teclas. Sem TTY nao ha TUI: o caller
 // cai para a cara de texto.
 
-use crate::face::{Face, Tomo};
+use crate::face::{Face, Tone};
 use anyhow::Result;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent,
@@ -29,14 +29,14 @@ use std::time::{Duration, Instant};
 /// o pedido do cerebro para a TUI (o cerebro corre noutro fio; o
 /// canal e unidireccional e a resposta de entrada/pergunta usa um
 /// canal de uso unico)
-pub enum Pedido {
-    Linha(Tomo, String),
-    Pensar(String),
-    PararPensar,
+pub enum Request {
+    Line(Tone, String),
+    Thinking(String),
+    StopThinking,
     /// 5.10 (B): um delta do stream (appenda a mensagem em stream)
     Delta(String),
     /// 5.10 (B): o texto final do stream (substitui a em stream)
-    DeltaFim(String),
+    DeltaEnd(String),
     /// 5.10 (B): o rid do ask em stream (Esc = /v1/cancel); None
     /// = o ask terminou
     Rid(Option<String>),
@@ -48,69 +48,69 @@ pub enum Pedido {
     Info(Vec<String>),
     /// 5.13 (nova sessao): o /novo — a area de mensagens fica
     /// vazia (o contexto novo começa aqui)
-    Limpar,
-    Entrada { dev: mpsc::Sender<Option<String>> },
-    Pergunta { rotulo: String, dev: mpsc::Sender<String> },
-    Fim,
+    Clear,
+    Input { dev: mpsc::Sender<Option<String>> },
+    Question { rotulo: String, dev: mpsc::Sender<String> },
+    End,
 }
 
 /// a Face do cerebro quando a conversa corre para a TUI (fio
 /// proprio; as linhas so saem, as entradas bloqueiam ate ao
 /// user)
 struct Remota {
-    tx: mpsc::Sender<Pedido>,
+    tx: mpsc::Sender<Request>,
 }
 
 impl Face for Remota {
-    fn linha(&mut self, tomo: Tomo, s: &str) {
-        self.tx.send(Pedido::Linha(tomo, s.to_string())).ok();
+    fn line(&mut self, tomo: Tone, s: &str) {
+        self.tx.send(Request::Line(tomo, s.to_string())).ok();
     }
-    fn pergunta(&mut self, rotulo: &str) -> Result<String> {
+    fn question(&mut self, rotulo: &str) -> Result<String> {
         let (tx, rx) = mpsc::channel();
         self.tx
-            .send(Pedido::Pergunta {
+            .send(Request::Question {
                 rotulo: rotulo.to_string(),
                 dev: tx,
             })
             .map_err(|e| anyhow::anyhow!("a TUI saiu: {e}"))?;
         rx.recv().map_err(|e| anyhow::anyhow!("a TUI saiu antes da resposta: {e}"))
     }
-    fn entrada(&mut self) -> Result<Option<String>> {
+    fn pending_input(&mut self) -> Result<Option<String>> {
         let (tx, rx) = mpsc::channel();
         self.tx
-            .send(Pedido::Entrada { dev: tx })
+            .send(Request::Input { dev: tx })
             .map_err(|e| anyhow::anyhow!("a TUI saiu: {e}"))?;
         rx.recv().map_err(|e| anyhow::anyhow!("a TUI saiu antes da resposta: {e}"))
     }
-    fn pensar(&mut self, rotulo: &str) {
-        self.tx.send(Pedido::Pensar(rotulo.to_string())).ok();
+    fn thinking(&mut self, rotulo: &str) {
+        self.tx.send(Request::Thinking(rotulo.to_string())).ok();
     }
-    fn parar_pensar(&mut self) {
-        self.tx.send(Pedido::PararPensar).ok();
+    fn stop_thinking(&mut self) {
+        self.tx.send(Request::StopThinking).ok();
     }
     fn delta(&mut self, s: &str) {
-        self.tx.send(Pedido::Delta(s.to_string())).ok();
+        self.tx.send(Request::Delta(s.to_string())).ok();
     }
-    fn delta_fim(&mut self, s: &str) {
-        self.tx.send(Pedido::DeltaFim(s.to_string())).ok();
+    fn delta_end(&mut self, s: &str) {
+        self.tx.send(Request::DeltaEnd(s.to_string())).ok();
     }
     fn stream_rid(&mut self, rid: Option<&str>) {
         self.tx
-            .send(Pedido::Rid(rid.map(str::to_string)))
+            .send(Request::Rid(rid.map(str::to_string)))
             .ok();
     }
     fn todo(&mut self, tarefas: &[(String, String)]) {
         self.tx
-            .send(Pedido::Todo(tarefas.to_vec()))
+            .send(Request::Todo(tarefas.to_vec()))
             .ok();
     }
-    fn limpar(&mut self) {
-        self.tx.send(Pedido::Limpar).ok();
+    fn clear(&mut self) {
+        self.tx.send(Request::Clear).ok();
     }
 }
 
 struct Msg {
-    tomo: Tomo,
+    tomo: Tone,
     texto: String,
 }
 
@@ -129,12 +129,12 @@ struct Tui {
     // de char)
     cur_line: usize,
     cur_col: usize,
-    historico: Vec<String>,
+    history: Vec<String>,
     hist: Option<usize>,
     // a decisao pendente do cerebro (o rotulo vai para o rodape)
-    pergunta: Option<(String, mpsc::Sender<String>)>,
+    question: Option<(String, mpsc::Sender<String>)>,
     // a entrada principal pendente
-    entrada: Option<mpsc::Sender<Option<String>>>,
+    pending_input: Option<mpsc::Sender<Option<String>>>,
     // o indicador "a pensar" (rotulo + quando comecou)
     pensando: Option<(String, Instant)>,
     // linhas de scroll para tras na area de mensagens
@@ -205,10 +205,10 @@ impl Tui {
             input: vec![String::new()],
             cur_line: 0,
             cur_col: 0,
-            historico: Vec::new(),
+            history: Vec::new(),
             hist: None,
-            pergunta: None,
-            entrada: None,
+            question: None,
+            pending_input: None,
             pensando: None,
             tras: 0,
             ultimo: Instant::now(),
@@ -241,20 +241,20 @@ impl Tui {
     /// - Fim fecha a TUI (5.10: o Fim do fio so saia do while
     ///   interno e a TUI ficava CONGELADA depois do "sair" — so o
     ///   Ctrl+C fechava)
-    fn pedido(&mut self, p: Pedido) {
+    fn pedido(&mut self, p: Request) {
         match p {
-            Pedido::Linha(tomo, s) => {
+            Request::Line(tomo, s) => {
                 self.in_stream = false;
                 self.msg(tomo, s);
             }
-            Pedido::Pensar(s) => self.pensando = Some((s, Instant::now())),
-            Pedido::PararPensar => self.pensando = None,
+            Request::Thinking(s) => self.pensando = Some((s, Instant::now())),
+            Request::StopThinking => self.pensando = None,
             // 5.10 (B): delta do stream — appenda a mensagem em
             // stream (cria-a na primeira)
-            Pedido::Delta(s) => {
+            Request::Delta(s) => {
                 if !self.in_stream {
                     self.msgs.push(Msg {
-                        tomo: Tomo::Corpo,
+                        tomo: Tone::Body,
                         texto: String::new(),
                     });
                     self.tras = 0;
@@ -267,27 +267,27 @@ impl Tui {
             // 5.10 (B): o texto final do stream — substitui o que
             // foi em stream (autoritativo: segredos resolvidos);
             // sem stream em curso, cria a mensagem
-            Pedido::DeltaFim(s) => {
+            Request::DeltaEnd(s) => {
                 if self.in_stream {
                     if let Some(m) = self.msgs.last_mut() {
                         m.texto = s;
                     }
                 } else {
-                    self.msg(Tomo::Corpo, s);
+                    self.msg(Tone::Body, s);
                 }
                 self.in_stream = false;
             }
             // 5.10 (B): o rid do ask em stream (Esc = cancel)
-            Pedido::Rid(r) => self.rid_pendente = r,
+            Request::Rid(r) => self.rid_pendente = r,
             // 5.12 (P1.2): o plano mudou — o bloco e substituido
             // por inteiro (a tool envia a lista completa)
-            Pedido::Todo(t) => self.todo = t,
+            Request::Todo(t) => self.todo = t,
             // 5.13 (T4): o painel de estado actualizou
-            Pedido::Info(l) => self.info = l,
+            Request::Info(l) => self.info = l,
             // 5.13 (nova sessao): o /novo — a area fica vazia e a
             // vista volta ao fim (a confirmacao chega a seguir,
             // como Linha)
-            Pedido::Limpar => {
+            Request::Clear => {
                 self.msgs.clear();
                 self.ini = 0;
                 self.tras = 0;
@@ -295,19 +295,19 @@ impl Tui {
             }
             // o cerebro pede a palavra ao user: o foco volta ao
             // prompt (design 5.3.3)
-            Pedido::Entrada { dev } => {
-                self.entrada = Some(dev);
+            Request::Input { dev } => {
+                self.pending_input = Some(dev);
                 self.foco = false;
             }
-            Pedido::Pergunta { rotulo, dev } => {
-                self.pergunta = Some((rotulo, dev));
+            Request::Question { rotulo, dev } => {
+                self.question = Some((rotulo, dev));
                 self.foco = false;
             }
-            Pedido::Fim => self.fim = true,
+            Request::End => self.fim = true,
         }
     }
 
-    fn msg(&mut self, tomo: Tomo, texto: String) {
+    fn msg(&mut self, tomo: Tone, texto: String) {
         self.msgs.push(Msg { tomo, texto });
         self.tras = 0; // uma mensagem nova volta ao fim
     }
@@ -369,7 +369,7 @@ reparado; estado: {input:?}",
     /// historico e a mensagem mostrada ao user NUNCA mostram o path
     /// (so o placeholder [img]; conceito do opencode)
     fn enviar(&mut self) {
-        let linha = self.texto_input();
+        let line = self.texto_input();
         self.limpar_input();
         // a decisao pendente nao leva imagem (o anexo fica; o user
         // pode remove-lo com esc ou enviar de seguida)
@@ -378,35 +378,35 @@ reparado; estado: {input:?}",
         // Enter habitual mandava "", que o client normaliza para
         // "n" (recusa em 2s sem o user decidir nada). So um texto
         // explicito responde
-        if self.pergunta.is_some() && linha.is_empty() {
+        if self.question.is_some() && line.is_empty() {
             return;
         }
-        if let Some((_, dev)) = self.pergunta.take() {
-            self.historico.push(linha.clone());
-            self.msg(Tomo::Tu, linha.clone());
-            dev.send(linha).ok();
+        if let Some((_, dev)) = self.question.take() {
+            self.history.push(line.clone());
+            self.msg(Tone::User, line.clone());
+            dev.send(line).ok();
             return;
         }
         let img = self.img_anexada.take();
-        let a_enviar = match (&linha, &img) {
-            (_, Some(p)) if !linha.is_empty() => format!("{linha}\n\"{p}\""),
+        let a_enviar = match (&line, &img) {
+            (_, Some(p)) if !line.is_empty() => format!("{line}\n\"{p}\""),
             (_, Some(p)) => format!("\"{p}\""),
-            _ => linha.clone(),
+            _ => line.clone(),
         };
-        if !linha.is_empty() {
-            self.historico.push(linha.clone());
+        if !line.is_empty() {
+            self.history.push(line.clone());
             self.msg(
-                Tomo::Tu,
+                Tone::User,
                 if img.is_some() {
-                    format!("{linha} [img]")
+                    format!("{line} [img]")
                 } else {
-                    linha.clone()
+                    line.clone()
                 },
             );
         } else if img.is_some() {
-            self.msg(Tomo::Tu, "[img]".to_string());
+            self.msg(Tone::User, "[img]".to_string());
         }
-        if let Some(dev) = self.entrada.take() {
+        if let Some(dev) = self.pending_input.take() {
             dev.send(Some(a_enviar)).ok();
         }
     }
@@ -429,13 +429,13 @@ reparado; estado: {input:?}",
     /// posiciona o cursor; clicar fora da caixa nao faz nada.
     fn clique(&mut self, row: usize, col: usize, mapeo: &[(usize, usize, usize)]) {
         self.foco = false;
-        let Some(&(linha, start, lead)) = mapeo.get(row) else {
+        let Some(&(line, start, lead)) = mapeo.get(row) else {
             return;
         };
-        let texto = self.input.get(linha).cloned().unwrap_or_default();
+        let texto = self.input.get(line).cloned().unwrap_or_default();
         let max = texto.chars().count();
         let alvo = (start + lead + col).min(max);
-        self.cur_line = linha;
+        self.cur_line = line;
         self.cur_col = texto[..alvo].len();
         self.hist = None;
     }
@@ -454,7 +454,7 @@ reparado; estado: {input:?}",
             self.sel = None;
             return;
         }
-        match crate::clip::set_texto(&txt) {
+        match crate::clip::set_text(&txt) {
             Ok(()) => self.msg_estado = Some((
                 format!("copiado ({} chars)", txt.chars().count()),
                 Instant::now(),
@@ -562,7 +562,7 @@ exit 1\r\n";
                     Instant::now(),
                 ));
             }
-            Colado::Texto if texto_por_terminal => {}
+            Colado::Text if texto_por_terminal => {}
             _ => {
                 self.msg_estado = Some((
                     "clipboard: sem imagem (clique direito ou F8 colam screenshots ou um ficheiro .png/.jpg copiado)"
@@ -654,14 +654,14 @@ exit 1\r\n";
                 }
             }
             KeyCode::Backspace => {
-                let linha = self.input[self.cur_line].clone();
+                let line = self.input[self.cur_line].clone();
                 if self.cur_col > 0 {
-                    let start = linha[..self.cur_col]
+                    let start = line[..self.cur_col]
                         .char_indices()
                         .next_back()
                         .map(|(i, _)| i)
                         .unwrap_or(0);
-                    let mut l = linha;
+                    let mut l = line;
                     l.replace_range(start..self.cur_col, "");
                     self.input[self.cur_line] = l;
                     self.cur_col = start;
@@ -696,14 +696,14 @@ exit 1\r\n";
                 self.hist = None;
             }
             KeyCode::Delete => {
-                let linha = self.input[self.cur_line].clone();
-                if self.cur_col < linha.len() {
-                    let len = linha[self.cur_col..]
+                let line = self.input[self.cur_line].clone();
+                if self.cur_col < line.len() {
+                    let len = line[self.cur_col..]
                         .chars()
                         .next()
                         .map(|c| c.len_utf8())
                         .unwrap_or(1);
-                    let mut l = linha;
+                    let mut l = line;
                     l.replace_range(self.cur_col..self.cur_col + len, "");
                     self.input[self.cur_line] = l;
                 } else if self.cur_line + 1 < self.input.len() {
@@ -725,9 +725,9 @@ exit 1\r\n";
                 }
             }
             KeyCode::Right => {
-                let linha = &self.input[self.cur_line];
-                if self.cur_col < linha.len() {
-                    let next = linha[self.cur_col..]
+                let line = &self.input[self.cur_line];
+                if self.cur_col < line.len() {
+                    let next = line[self.cur_col..]
                         .char_indices()
                         .next()
                         .map(|(_, c)| c.len_utf8())
@@ -888,7 +888,7 @@ exit 1\r\n";
     /// carrega uma entrada do historico para a caixa (o texto
     /// juntado volta a ser linhas no \n)
     fn carregar_hist(&mut self, i: usize) {
-        self.input = self.historico[i]
+        self.input = self.history[i]
             .split('\n')
             .map(|s| s.to_string())
             .collect();
@@ -897,10 +897,10 @@ exit 1\r\n";
     }
 
     fn hist_prev(&mut self) {
-        if self.historico.is_empty() {
+        if self.history.is_empty() {
             return;
         }
-        let n = self.historico.len();
+        let n = self.history.len();
         let i = match self.hist {
             Some(i) if i > 0 => i - 1,
             Some(_) => 0,
@@ -925,22 +925,22 @@ exit 1\r\n";
     }
 }
 
-fn estilo(tomo: Tomo) -> Style {
+fn estilo(tomo: Tone) -> Style {
     match tomo {
-        Tomo::Titulo => Style::default()
+        Tone::Title => Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
-        Tomo::Meta => Style::default().add_modifier(Modifier::DIM),
-        Tomo::Memoria => Style::default().fg(Color::Blue),
-        Tomo::Guard => Style::default().fg(Color::Yellow),
-        Tomo::Revisao => Style::default().fg(Color::Magenta),
-        Tomo::Ok => Style::default().fg(Color::Green),
-        Tomo::Aviso => Style::default().fg(Color::Yellow),
-        Tomo::Erro => Style::default().fg(Color::Red),
-        Tomo::Saida => Style::default().add_modifier(Modifier::DIM),
+        Tone::Meta => Style::default().add_modifier(Modifier::DIM),
+        Tone::Memory => Style::default().fg(Color::Blue),
+        Tone::Guard => Style::default().fg(Color::Yellow),
+        Tone::Review => Style::default().fg(Color::Magenta),
+        Tone::Ok => Style::default().fg(Color::Green),
+        Tone::Warning => Style::default().fg(Color::Yellow),
+        Tone::Error => Style::default().fg(Color::Red),
+        Tone::Output => Style::default().add_modifier(Modifier::DIM),
         // o diff tem a sua propria arm no desenho (cor por linha)
-        Tomo::Diff => Style::default().add_modifier(Modifier::DIM),
-        Tomo::Tu | Tomo::Corpo => Style::default(),
+        Tone::Diff => Style::default().add_modifier(Modifier::DIM),
+        Tone::User | Tone::Body => Style::default(),
     }
 }
 
@@ -951,8 +951,8 @@ fn estilo(tomo: Tomo) -> Style {
 fn render_markdown(texto: &str) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut em_codigo = false;
-    for linha in texto.lines() {
-        let t = linha.trim_end();
+    for line in texto.lines() {
+        let t = line.trim_end();
         if let Some(rest) = t.strip_prefix("```") {
             if em_codigo {
                 em_codigo = false;
@@ -1083,7 +1083,7 @@ fn envolver(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, u
 #[derive(PartialEq, Debug)]
 enum Colado {
     Imagem(String),
-    Texto,
+    Text,
     Nada,
 }
 
@@ -1105,7 +1105,7 @@ fn interpretar_colado(saida: &str, destino: &std::path::Path) -> Colado {
             return Colado::Imagem(pb.to_string_lossy().into_owned());
         }
     } else if s == "TXT" {
-        return Colado::Texto;
+        return Colado::Text;
     }
     Colado::Nada
 }
@@ -1156,8 +1156,8 @@ fn caixa_input(
     let mut mapeo: Vec<(usize, usize, usize)> = Vec::new();
     let mut cur_disp = 0usize;
     let mut cur_col = 0usize;
-    for (idx, linha) in tui.input.iter().enumerate() {
-        let ch: Vec<(char, Style)> = linha
+    for (idx, line) in tui.input.iter().enumerate() {
+        let ch: Vec<(char, Style)> = line
             .chars()
             .map(|c| (c, Style::default()))
             .collect();
@@ -1176,7 +1176,7 @@ fn caixa_input(
             // aplicava-se o offset do cursor a TODAS as linhas —
             // com a linha 1 mais curta que o offset da linha 2, o
             // slice "linha[..cur_col]" panico fora da guarda
-            let target = linha[..tui.cur_col].chars().count();
+            let target = line[..tui.cur_col].chars().count();
             let mut achou = false;
             for (k, (chars, start, cons)) in wrapped.iter().enumerate() {
                 if target < start + cons {
@@ -1252,8 +1252,8 @@ fn linhas_disp(msgs: &[Msg], w: usize) -> Vec<Vec<char>> {
             disp.push(Vec::new());
             continue;
         }
-        for (linha, _, _) in envolver(&ch, w) {
-            disp.push(linha.iter().map(|(c, _)| *c).collect());
+        for (line, _, _) in envolver(&ch, w) {
+            disp.push(line.iter().map(|(c, _)| *c).collect());
         }
     }
     disp
@@ -1278,21 +1278,21 @@ fn texto_sel(linhas: &[Vec<char>], ra: usize, ca: usize, rb: usize, cb: usize) -
     let hi_row = hi.0.min(ultimo);
     let mut out = String::new();
     for i in lo.0..=hi_row {
-        let linha = &linhas[i];
+        let line = &linhas[i];
         let start = if i == lo.0 { lo.1 } else { 0 };
         let end = if i == hi_row {
             if hi.0 > ultimo {
-                linha.len() // a ponta passa do fim: a linha toda
+                line.len() // a ponta passa do fim: a linha toda
             } else {
                 hi.1.saturating_add(1) // inclusive na ponta final
             }
         } else {
-            linha.len()
+            line.len()
         };
-        let start = start.min(linha.len());
-        let end = end.min(linha.len());
+        let start = start.min(line.len());
+        let end = end.min(line.len());
         if end > start {
-            out.push_str(&linha[start..end].iter().collect::<String>());
+            out.push_str(&line[start..end].iter().collect::<String>());
         }
         if i < hi_row {
             out.push('\n');
@@ -1364,7 +1364,7 @@ fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
             logicas.push(Line::default()); // o espaco entre mensagens
         }
         match m.tomo {
-            Tomo::Tu => {
+            Tone::User => {
                 logicas.push(Line::from(vec![
                     Span::styled(
                         "tu  ",
@@ -1375,7 +1375,7 @@ fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
                     Span::raw(m.texto.clone()),
                 ]));
             }
-            Tomo::Corpo => {
+            Tone::Body => {
                 let corpo = render_markdown(&m.texto);
                 let mut it = corpo.into_iter();
                 match it.next() {
@@ -1405,7 +1405,7 @@ fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
             }
             // 5.10 (A4): o diff — cor por linha pelo sinal (o
             // git do terminal: + verde, - vermelho, contexto dim)
-            Tomo::Diff => {
+            Tone::Diff => {
                 let st = match m.texto.chars().next() {
                     Some('+') => Style::default().fg(Color::Green),
                     Some('-') => Style::default().fg(Color::Red),
@@ -1531,8 +1531,8 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
             disp.push(Vec::new());
             continue;
         }
-        for (linha, _, _) in envolver(&ch, w) {
-            disp.push(linha);
+        for (line, _, _) in envolver(&ch, w) {
+            disp.push(line);
         }
     }
     let vis = partes[1].height as usize;
@@ -1558,7 +1558,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     let barra = scrollbar(total, vis, inicio);
     // a caixa de entrada (o cursor e um bloco; a decisao pendente
     // fica em amarelo; as linhas continuas alinham sob o "> ")
-    let decisor = tui.pergunta.is_some();
+    let decisor = tui.question.is_some();
     let estilo_input = if decisor {
         Style::default().fg(Color::Yellow)
     } else {
@@ -1579,7 +1579,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                 .add_modifier(Modifier::DIM),
         )
     });
-    let entrada: Vec<Line<'static>> = in_linhas
+    let pending_input: Vec<Line<'static>> = in_linhas
         .iter()
         .enumerate()
         .map(|(k, txt)| {
@@ -1635,7 +1635,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     } else {
         "tab: ler a resposta; arrastar/shift+setas: copiar; clique direito ou f8: colar imagem; f3: painel"
     };
-    let rodape = if let Some((rotulo, _)) = &tui.pergunta {
+    let rodape = if let Some((rotulo, _)) = &tui.question {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
     } else if let Some((r, desde)) = &tui.pensando {
         let t = (Instant::now().duration_since(*desde).as_millis() / 400) % 4;
@@ -1677,7 +1677,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         if !todo_lines.is_empty() {
             frame.render_widget(Paragraph::new(todo_lines), partes[2]);
         }
-        frame.render_widget(Paragraph::new(entrada), partes[3]);
+        frame.render_widget(Paragraph::new(pending_input), partes[3]);
         frame.render_widget(Paragraph::new(rodape), partes[4]);
         // 5.13 (T4): o painel de estado lateral — as linhas ja
         // formatadas pelo fio do painel (daemon + mcp + projeto);
@@ -1968,7 +1968,7 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
     );
     let base_own = base.to_string();
     let cwd_own = cwd.to_string();
-    let (tx, rx) = mpsc::channel::<Pedido>();
+    let (tx, rx) = mpsc::channel::<Request>();
     // 5.13 (T4): o clone do canal para o fio do painel (antes de o
     // original ir para o fio da conversa)
     let tx_painel = tx.clone();
@@ -1981,9 +1981,9 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
             std::path::Path::new(&cwd_own),
         );
         if let Err(e) = r {
-            face.linha(Tomo::Erro, &format!("erro: {e}"));
+            face.line(Tone::Error, &format!("erro: {e}"));
         }
-        face.tx.send(Pedido::Fim).ok();
+        face.tx.send(Request::End).ok();
     });
     // 5.13 (T4): o painel de estado — o fio atualiza as linhas a
     // cada 10s (stats + tools). O Drop guard para-o em qualquer
@@ -2002,7 +2002,7 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
     std::thread::spawn(move || {
         loop {
             let linhas = linhas_info(&base_p, &proj_p, &cwd_p);
-            let _ = tx_painel.send(Pedido::Info(linhas));
+            let _ = tx_painel.send(Request::Info(linhas));
             // 10s, acordando por segundo para ver o parar (a saida
             // da TUI nao fica presa no sleep)
             for _ in 0..10 {
@@ -2027,15 +2027,15 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                     t.get("resposta").and_then(|x| x.as_str()),
                 ) {
                     if !q.trim().is_empty() && !a.trim().is_empty() {
-                        tui.msg(Tomo::Tu, q.to_string());
-                        tui.msg(Tomo::Corpo, a.to_string());
+                        tui.msg(Tone::User, q.to_string());
+                        tui.msg(Tone::Body, a.to_string());
                     }
                 }
             }
         }
     }
     tui.msg(
-        Tomo::Meta,
+        Tone::Meta,
         "ajuda para os comandos; a conversa fica no grafo.".to_string(),
     );
     loop {
@@ -2324,7 +2324,7 @@ mod tests {
     #[test]
     fn linhas_disp_e_o_que_o_user_ve() {
         let msgs = vec![Msg {
-            tomo: Tomo::Tu,
+            tomo: Tone::User,
             texto: "ola".to_string(),
         }];
         // w=80: nao quebra; a linha do "tu" tem o prefixo proprio
@@ -2580,13 +2580,13 @@ mod tests {
         // o user mediu no ecran: sem espaco, a resposta colava com
         // a pergunta seguinte e nao se via onde uma acabava
         let duas = vec![
-            Msg { tomo: Tomo::Tu, texto: "ola".into() },
-            Msg { tomo: Tomo::Corpo, texto: "tudo bem".into() },
+            Msg { tomo: Tone::User, texto: "ola".into() },
+            Msg { tomo: Tone::Body, texto: "tudo bem".into() },
         ];
         let l = linhas_mensagens(&duas);
         assert_eq!(l.len(), 3, "tu + espaco + nous: {l:?}");
         assert!(l[1].spans.is_empty(), "a linha do meio e branca");
-        let uma = vec![Msg { tomo: Tomo::Tu, texto: "ola".into() }];
+        let uma = vec![Msg { tomo: Tone::User, texto: "ola".into() }];
         assert_eq!(linhas_mensagens(&uma).len(), 1);
         assert!(linhas_mensagens(&[]).is_empty());
     }
@@ -2650,7 +2650,7 @@ mod tests {
         t.tecla(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert_eq!(t.input[0], "olax");
         // up = historico (o scroll ja nao compete)
-        t.historico = vec!["pergunta anterior".to_string()];
+        t.history = vec!["pergunta anterior".to_string()];
         t.tecla(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(t.input, vec!["pergunta anterior".to_string()]);
     }
@@ -2740,30 +2740,30 @@ mod tests {
     fn a_linha_meta_no_stream_encerra_a_mensagem_em_stream() {
         let mut t = Tui::novo();
         // 1a ronda em stream
-        t.pedido(Pedido::Delta("vou ler o".into()));
-        t.pedido(Pedido::Delta(" ficheiro".into()));
+        t.pedido(Request::Delta("vou ler o".into()));
+        t.pedido(Request::Delta(" ficheiro".into()));
         assert!(t.in_stream);
         assert_eq!(t.msgs.last().unwrap().texto, "vou ler o ficheiro");
         // a tool corre: linha meta (antes do fix, os deltas da 2a
         // ronda appendavam AQUI)
-        t.pedido(Pedido::Linha(Tomo::Meta, "[ferramenta: ficheiro_ler a.txt]".into()));
+        t.pedido(Request::Line(Tone::Meta, "[ferramenta: ficheiro_ler a.txt]".into()));
         assert!(!t.in_stream, "a linha meta encerra o stream");
         // 2a ronda: nova mensagem, sem tocar na meta
-        t.pedido(Pedido::Delta("mudei a linha".into()));
+        t.pedido(Request::Delta("mudei a linha".into()));
         assert!(t.in_stream);
         // o texto final substitui so a ultima
-        t.pedido(Pedido::DeltaFim("Feito: a linha mudou".into()));
+        t.pedido(Request::DeltaEnd("Feito: a linha mudou".into()));
         assert!(!t.in_stream);
         assert_eq!(t.msgs.len(), 3);
         assert_eq!(t.msgs[0].texto, "vou ler o ficheiro");
-        assert!(matches!(t.msgs[1].tomo, Tomo::Meta));
+        assert!(matches!(t.msgs[1].tomo, Tone::Meta));
         assert_eq!(t.msgs[2].texto, "Feito: a linha mudou");
     }
 
     #[test]
     fn o_delta_fim_sem_stream_em_curso_cria_mensagem() {
         let mut t = Tui::novo();
-        t.pedido(Pedido::DeltaFim("resposta direta".into()));
+        t.pedido(Request::DeltaEnd("resposta direta".into()));
         assert_eq!(t.msgs.len(), 1);
         assert_eq!(t.msgs[0].texto, "resposta direta");
         assert!(!t.in_stream);
@@ -2772,7 +2772,7 @@ mod tests {
     #[test]
     fn o_fim_da_conversa_fecha_a_tui() {
         let mut t = Tui::novo();
-        t.pedido(Pedido::Fim);
+        t.pedido(Request::End);
         assert!(t.fim, "o Fim do fio da conversa fecha a TUI (S10)");
     }
 
@@ -2783,7 +2783,7 @@ mod tests {
         let mut t = Tui::novo();
         assert!(t.todo.is_empty());
         assert!(linhas_todo(&t.todo).is_empty());
-        t.pedido(Pedido::Todo(vec![
+        t.pedido(Request::Todo(vec![
             ("ler o ficheiro".into(), "em_curso".into()),
             ("editar".into(), "pendente".into()),
         ]));
@@ -2791,10 +2791,10 @@ mod tests {
         // cabecalho + as 2 tarefas
         assert_eq!(linhas_todo(&t.todo).len(), 3);
         // a 2a chamada SUBSTITUI (a tool envia a lista completa)
-        t.pedido(Pedido::Todo(vec![("editar".into(), "concluido".into())]));
+        t.pedido(Request::Todo(vec![("editar".into(), "concluido".into())]));
         assert_eq!(t.todo.len(), 1);
         // lista vazia = o bloco desaparece
-        t.pedido(Pedido::Todo(vec![]));
+        t.pedido(Request::Todo(vec![]));
         assert!(t.todo.is_empty());
         assert!(linhas_todo(&t.todo).is_empty());
     }
@@ -2966,15 +2966,15 @@ mod tests {
         // normaliza para "n" — recusa em 2s sem o user decidir
         let mut t = Tui::novo();
         let (tx, rx) = mpsc::channel::<String>();
-        t.pergunta = Some(("[shell] `x`? (s / n)".to_string(), tx));
+        t.question = Some(("[shell] `x`? (s / n)".to_string(), tx));
         // Enter com a caixa vazia: a pergunta fica pendente
         t.enviar();
-        assert!(t.pergunta.is_some(), "o Enter vazio nao responde");
+        assert!(t.question.is_some(), "o Enter vazio nao responde");
         assert!(rx.try_recv().is_err(), "nada foi enviado ao daemon");
         // um texto explicito responde
         t.input = vec!["s".to_string()];
         t.enviar();
-        assert!(t.pergunta.is_none(), "a pergunta foi respondida");
+        assert!(t.question.is_none(), "a pergunta foi respondida");
         assert_eq!(rx.try_recv().ok().as_deref(), Some("s"));
     }
 
@@ -3022,7 +3022,7 @@ mod tests {
 
     #[test]
     fn interpretar_colado_texto_e_nada() {
-        assert_eq!(interpretar_colado("TXT", std::path::Path::new("x")), Colado::Texto);
+        assert_eq!(interpretar_colado("TXT", std::path::Path::new("x")), Colado::Text);
         assert_eq!(
             interpretar_colado("NADA", std::path::Path::new("x")),
             Colado::Nada

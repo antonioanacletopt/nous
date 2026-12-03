@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 /// a definicao de um agente (parseada, pronta a usar)
-pub struct AgenteDef {
+pub struct AgentDef {
     pub nome: String,
     /// frontmatter "modelo:" (None = o router decide, como o padrao)
     pub modelo: Option<String>,
@@ -33,7 +33,7 @@ pub struct AgenteDef {
 
 /// o nome do ficheiro e o nome do agente (mesmas regras do
 /// comando: 1..=32 chars de [a-z0-9_-])
-pub fn nome_valido(n: &str) -> bool {
+pub fn valid_name(n: &str) -> bool {
     (1..=32).contains(&n.chars().count())
         && n
             .chars()
@@ -41,7 +41,7 @@ pub fn nome_valido(n: &str) -> bool {
 }
 
 /// o diretorio "casa" dos agentes (%LOCALAPPDATA%\Nous\agents)
-pub fn casa_dir() -> Option<PathBuf> {
+pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Nous").join("agents"))
 }
@@ -49,7 +49,7 @@ pub fn casa_dir() -> Option<PathBuf> {
 /// parse do ficheiro (puro, testavel): frontmatter opcional entre
 /// linhas "---" (modelo:, tools:) + o corpo = instrucoes. Sem
 /// corpo = None (um agente sem instrucoes nao serve)
-pub fn parse(nome: &str, texto: &str, origem: &str) -> Option<AgenteDef> {
+pub fn parse(nome: &str, texto: &str, origem: &str) -> Option<AgentDef> {
     let mut modelo: Option<String> = None;
     let mut tools: Vec<String> = Vec::new();
     let mut corpo = texto.to_string();
@@ -85,7 +85,7 @@ pub fn parse(nome: &str, texto: &str, origem: &str) -> Option<AgenteDef> {
     if instrucoes.is_empty() {
         return None;
     }
-    Some(AgenteDef {
+    Some(AgentDef {
         nome: nome.to_string(),
         modelo,
         tools,
@@ -97,8 +97,8 @@ pub fn parse(nome: &str, texto: &str, origem: &str) -> Option<AgenteDef> {
 /// achar um agente pelo nome (o nome e o nome do ficheiro sem o
 /// .md). O projeto tem precedencia sobre a casa; sem instrucoes =
 /// nao existe. Puro (testavel: a casa e passada)
-pub fn achar_em(cwd: &Path, casa: Option<&Path>, nome: &str) -> Option<AgenteDef> {
-    if !nome_valido(nome) {
+pub fn find_in(cwd: &Path, casa: Option<&Path>, nome: &str) -> Option<AgentDef> {
+    if !valid_name(nome) {
         return None;
     }
     let dirs = [Some(cwd.join(".nous").join("agents")), casa.map(PathBuf::from)];
@@ -119,17 +119,17 @@ pub fn achar_em(cwd: &Path, casa: Option<&Path>, nome: &str) -> Option<AgenteDef
 }
 
 /// a versao com a casa real do ambiente
-pub fn achar(cwd: &Path, nome: &str) -> Option<AgenteDef> {
-    achar_em(cwd, casa_dir().as_deref(), nome)
+pub fn find(cwd: &Path, nome: &str) -> Option<AgentDef> {
+    find_in(cwd, home_dir().as_deref(), nome)
 }
 
 /// a lista de agentes disponiveis (para o /agente sem nome):
 /// projeto + casa, sem duplicados (o projeto vence na colisao)
-pub fn listar(cwd: &Path) -> Vec<AgenteDef> {
-    let mut out: Vec<AgenteDef> = Vec::new();
+pub fn list(cwd: &Path) -> Vec<AgentDef> {
+    let mut out: Vec<AgentDef> = Vec::new();
     for (d, origem) in [
         (Some(cwd.join(".nous").join("agents")), "projeto"),
-        (casa_dir(), "casa"),
+        (home_dir(), "casa"),
     ]
     .into_iter()
     .filter_map(|(d, o)| d.map(|d| (d, o)))
@@ -147,7 +147,7 @@ pub fn listar(cwd: &Path) -> Vec<AgenteDef> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if !nome_valido(&nome) || out.iter().any(|a| a.nome == nome) {
+            if !valid_name(&nome) || out.iter().any(|a| a.nome == nome) {
                 continue;
             }
             if let Ok(t) = std::fs::read_to_string(&p) {
@@ -163,7 +163,7 @@ pub fn listar(cwd: &Path) -> Vec<AgenteDef> {
 /// as tools do agente sobre o conjunto (puro, testavel): subset
 /// vazio = tudo; nomes que nao existem sao ignorados (fail-soft: o
 /// typo num tool nao mata o agente, so nao o tem)
-pub fn tools_filtrar(subset: &[String], defs: &Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+pub fn filter_tools(subset: &[String], defs: &Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     if subset.is_empty() {
         return defs.clone();
     }
@@ -236,11 +236,11 @@ mod tests {
 
     #[test]
     fn nome_valido_como_os_comandos() {
-        assert!(nome_valido("revisor"));
-        assert!(nome_valido("a-b_c"));
-        assert!(!nome_valido(""));
-        assert!(!nome_valido("Revisor"));
-        assert!(!nome_valido("com espaco"));
+        assert!(valid_name("revisor"));
+        assert!(valid_name("a-b_c"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("Revisor"));
+        assert!(!valid_name("com espaco"));
     }
 
     #[test]
@@ -250,21 +250,21 @@ mod tests {
         let _ = std::fs::create_dir_all(proj.join(".nous").join("agents"));
         let _ = std::fs::create_dir_all(&casa);
         std::fs::write(casa.join("revisor.md"), "da CASA\n").unwrap();
-        let a = achar_em(&proj, Some(&casa), "revisor").unwrap();
+        let a = find_in(&proj, Some(&casa), "revisor").unwrap();
         assert_eq!(a.origem, "casa");
         std::fs::write(
             proj.join(".nous").join("agents").join("revisor.md"),
             "---\ntools: ficheiro_ler\n---\ndo PROJETO\n",
         )
         .unwrap();
-        let a = achar_em(&proj, Some(&casa), "revisor").unwrap();
+        let a = find_in(&proj, Some(&casa), "revisor").unwrap();
         assert_eq!(a.origem, "projeto");
         assert_eq!(a.tools, vec!["ficheiro_ler"]);
         assert_eq!(a.instrucoes, "do PROJETO");
         // inexistente
-        assert!(achar_em(&proj, Some(&casa), "nada").is_none());
+        assert!(find_in(&proj, Some(&casa), "nada").is_none());
         // nome invalido
-        assert!(achar_em(&proj, Some(&casa), "Nada").is_none());
+        assert!(find_in(&proj, Some(&casa), "Nada").is_none());
         let _ = std::fs::remove_dir_all(&proj);
         let _ = std::fs::remove_dir_all(&casa);
     }
@@ -277,18 +277,18 @@ mod tests {
             json!({"function": {"name": "c"}}),
         ];
         // subset vazio = tudo
-        assert_eq!(tools_filtrar(&[], &defs).len(), 3);
+        assert_eq!(filter_tools(&[], &defs).len(), 3);
         // subset filtra
-        let f = tools_filtrar(&["b".to_string(), "a".to_string()], &defs);
+        let f = filter_tools(&["b".to_string(), "a".to_string()], &defs);
         let nomes: Vec<&str> = f
             .iter()
             .map(|d| d["function"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(nomes, vec!["a", "b"]);
         // typo ignorado (o existente fica)
-        let f = tools_filtrar(&["b".to_string(), "zzz".to_string()], &defs);
+        let f = filter_tools(&["b".to_string(), "zzz".to_string()], &defs);
         assert_eq!(f.len(), 1);
         // tudo typo = vazio (o agente fica sem tools, so texto)
-        assert!(tools_filtrar(&["zzz".to_string()], &defs).is_empty());
+        assert!(filter_tools(&["zzz".to_string()], &defs).is_empty());
     }
 }

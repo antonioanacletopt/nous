@@ -55,23 +55,24 @@ pub struct ChatConfig {
     pub routing: bool,
     /// 5.12 (P1.3): o teto de rodadas de ferramentas do loop de
     /// coding (defeito 8; clampado 2..=12 no daemon — bounded)
-    #[serde(default = "default_chat_rodadas")]
-    pub rodadas: u32,
+    // alias: configs antigos (5.14 e antes) usam o nome pt
+    #[serde(default = "default_chat_rodadas", alias = "rodadas")]
+    pub rounds: u32,
     /// 5.12 (P2.5): review de edicoes (a approval do opencode/codex,
     /// opcional): true = a TUI mostra o diff ANTES de cada
     /// escrever/editar e pergunta s/n. Desligado por defeito: o
     /// padrao continua rapido (o diff/revert por ask ja da o
     /// safety net; o executar ja pede autorizacao)
-    #[serde(default)]
-    pub revisao_edicoes: bool,
+    #[serde(default, alias = "revisao_edicoes")]
+    pub edit_review: bool,
 }
 
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
             routing: true,
-            rodadas: 8,
-            revisao_edicoes: false,
+            rounds: 8,
+            edit_review: false,
         }
     }
 }

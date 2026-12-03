@@ -37,8 +37,8 @@ pub struct CoreMemory {
     pub versao: u32,
     #[serde(default)]
     pub atualizado: i64,
-    #[serde(default)]
-    pub historico: Vec<CoreSnapshot>,
+    #[serde(default, alias = "historico")]
+    pub history: Vec<CoreSnapshot>,
 }
 
 #[derive(Clone)]
@@ -81,13 +81,13 @@ impl CoreStore {
         }
         let mut mem = self.load()?;
         if !mem.texto.is_empty() {
-            mem.historico.push(CoreSnapshot {
+            mem.history.push(CoreSnapshot {
                 versao: mem.versao,
                 texto: mem.texto.clone(),
                 ts: mem.atualizado,
             });
-            while mem.historico.len() > CORE_HISTORY {
-                mem.historico.remove(0);
+            while mem.history.len() > CORE_HISTORY {
+                mem.history.remove(0);
             }
         }
         mem.texto = texto;
@@ -129,13 +129,13 @@ consolida primeiro",
                 CORE_MAX_CHARS
             );
         }
-        mem.historico.push(CoreSnapshot {
+        mem.history.push(CoreSnapshot {
             versao: mem.versao,
             texto: mem.texto.clone(),
             ts: mem.atualizado,
         });
-        while mem.historico.len() > CORE_HISTORY {
-            mem.historico.remove(0);
+        while mem.history.len() > CORE_HISTORY {
+            mem.history.remove(0);
         }
         mem.texto = next;
         mem.versao += 1;
@@ -147,10 +147,10 @@ consolida primeiro",
     /// 6.2: voltar ao texto anterior (e esvazia o historico ate ali)
     pub fn rollback(&self, ts: i64) -> Result<CoreMemory> {
         let mut mem = self.load()?;
-        let Some(prev) = mem.historico.pop() else {
+        let Some(prev) = mem.history.pop() else {
             anyhow::bail!("nada para reverter");
         };
-        mem.historico.push(CoreSnapshot {
+        mem.history.push(CoreSnapshot {
             versao: mem.versao,
             texto: mem.texto.clone(),
             ts: mem.atualizado,

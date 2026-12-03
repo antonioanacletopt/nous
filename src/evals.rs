@@ -19,7 +19,9 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sample {
     pub id: String,
-    pub pergunta: String,
+    // alias: golden.json de builds antigas usa o nome pt
+    #[serde(alias = "pergunta")]
+    pub question: String,
     /// termos que a resposta DEVE conter (normalizacao pt)
     #[serde(default)]
     pub esperadas: Vec<String>,
@@ -160,7 +162,7 @@ pub fn run(
             .segredo
             .as_deref()
             .and_then(|id| vault.retrieve(id).ok().flatten());
-        let (resp, _ok, ids) = answer(&s.pergunta);
+        let (resp, _ok, ids) = answer(&s.question);
         scores.push(score_sample(s, &resp, &ids, top_k, secret_value.as_deref()));
     }
     let total = samples.len();
@@ -218,7 +220,7 @@ mod tests {
     fn s(id: &str, p: &str) -> Sample {
         Sample {
             id: id.into(),
-            pergunta: p.into(),
+            question: p.into(),
             esperadas: vec![],
             proibidas: vec![],
             espera_naosei: false,

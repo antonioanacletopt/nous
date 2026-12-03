@@ -46,7 +46,7 @@ const GREP_SKIP_DIRS: &[&str] = &[
 /// Absoluto passa tal qual; relativo resolve contra a base. Nao ha
 /// sandbox (a maquina e do user; o shell ja executa qualquer coisa) —
 /// so nao deixamos o CWD vazio virar um erro: vazio = "."
-pub fn resolver(base: &Path, p: &str) -> PathBuf {
+pub fn resolve_path(base: &Path, p: &str) -> PathBuf {
     let t = p.trim();
     let pb = Path::new(if t.is_empty() { "." } else { t });
     if pb.is_absolute() {
@@ -118,8 +118,8 @@ esta tool",
 /// A: LER — o ficheiro com prefixo de linha ("N: "), offset/limit
 /// 1-based (o mesmo formato que o agente ja conhece do read). Devolve
 /// (texto, (inicio, fim, total)) para o caller montar o rodape
-pub fn ler(base: &Path, p: &str, offset: usize, limit: usize) -> Result<String, String> {
-    let path = resolver(base, p);
+pub fn read_file(base: &Path, p: &str, offset: usize, limit: usize) -> Result<String, String> {
+    let path = resolve_path(base, p);
     let texto = match ler_texto(&path) {
         Some(t) => t,
         None => return Err(ler_erro_caminho(&path)),
@@ -149,8 +149,8 @@ pub fn ler(base: &Path, p: &str, offset: usize, limit: usize) -> Result<String, 
 
 /// E: ESCREVER — cria os diretores pais e grava (overwrite). O
 /// resultado e curto: o modelo sabe o que fez
-pub fn escrever(base: &Path, p: &str, content: &str) -> Result<String, String> {
-    let path = resolver(base, p);
+pub fn write_file(base: &Path, p: &str, content: &str) -> Result<String, String> {
+    let path = resolve_path(base, p);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -172,14 +172,14 @@ pub fn escrever(base: &Path, p: &str, content: &str) -> Result<String, String> {
 /// classica: o modelo erra o indent ou a linha); replaceAll troca
 /// todas. CRLF: se o ficheiro usa \r\n, o old/new alinham a ele
 /// (o match e a gravação ficam na terminacao dominante)
-pub fn editar(
+pub fn edit_file(
     base: &Path,
     p: &str,
     old: &str,
     new: &str,
     replace_all: bool,
 ) -> Result<String, String> {
-    let path = resolver(base, p);
+    let path = resolve_path(base, p);
     if !path.is_file() {
         return Err(format!(
             "ficheiro nao existe: {}. Confere o caminho (usa \
@@ -250,10 +250,10 @@ EXATO, com a indentacao e as linhas certas)";
     match primeira {
         Some(p) => {
             let trecho: String = p.chars().take(120).collect();
-            let linha = texto
+            let line = texto
                 .lines()
                 .position(|l| l.trim().contains(&trecho));
-            match linha {
+            match line {
                 Some(n) => {
                     let context: String =
                         texto.lines().nth(n).unwrap_or("").chars().take(160).collect();
@@ -336,12 +336,12 @@ fn walk(d: &Path, limite: &mut usize, f: &mut impl FnMut(&Path)) {
 /// P: PROCURAR (grep) — substring case-insensitive num ficheiro ou
 /// num diretorio (varrido, bounded). `caminho` vazio = a base (o
 /// CWD do user)
-pub fn procurar(base: &Path, padrao: &str, caminho: Option<&str>) -> Result<String, String> {
+pub fn search_text(base: &Path, padrao: &str, caminho: Option<&str>) -> Result<String, String> {
     if padrao.trim().is_empty() {
         return Err("padrao de procura vazio".to_string());
     }
     let alvo = match caminho {
-        Some(c) if !c.trim().is_empty() => resolver(base, c),
+        Some(c) if !c.trim().is_empty() => resolve_path(base, c),
         _ => base.to_path_buf(),
     };
     if !alvo.exists() {
@@ -379,7 +379,7 @@ distincao de caixa; tenta um trecho mais curto ou confere a grafia",
 
 /// G: GLOB — o padrao de caminhos (*, **, ?) contra a base. Devolve
 /// os caminhos relativos, um por linha, ate GLOB_MAX_MATCHES
-pub fn glob_procurar(base: &Path, padrao: &str) -> Result<String, String> {
+pub fn glob_search(base: &Path, padrao: &str) -> Result<String, String> {
     if padrao.trim().is_empty() {
         return Err("padrao glob vazio".to_string());
     }
@@ -482,10 +482,10 @@ mod tests {
     #[test]
     fn resolver_junta_relativo_e_passa_absoluto() {
         let base = Path::new("C:\\proj");
-        assert_eq!(resolver(base, "src\\a.rs"), PathBuf::from("C:\\proj\\src\\a.rs"));
-        assert_eq!(resolver(base, "C:\\outro\\b.rs"), PathBuf::from("C:\\outro\\b.rs"));
+        assert_eq!(resolve_path(base, "src\\a.rs"), PathBuf::from("C:\\proj\\src\\a.rs"));
+        assert_eq!(resolve_path(base, "C:\\outro\\b.rs"), PathBuf::from("C:\\outro\\b.rs"));
         // vazio = a propria base (".")
-        assert!(resolver(base, "").to_string_lossy().contains("proj"));
+        assert!(resolve_path(base, "").to_string_lossy().contains("proj"));
     }
 
     #[test]
@@ -493,12 +493,12 @@ mod tests {
         let d = dir();
         let p = d.join("a.txt");
         std::fs::write(&p, "alpha\nbravo\ncarola\ndelta\n").unwrap();
-        let out = ler(&d, "a.txt", 1, 0).unwrap();
+        let out = read_file(&d, "a.txt", 1, 0).unwrap();
         assert!(out.contains("1: alpha"));
         assert!(out.contains("4: delta"));
         assert!(out.contains("(linhas 1-4 de 4)"));
         // offset 2, limit 2 = so o meio
-        let out = ler(&d, "a.txt", 2, 2).unwrap();
+        let out = read_file(&d, "a.txt", 2, 2).unwrap();
         assert!(out.contains("2: bravo"));
         assert!(out.contains("3: carola"));
         assert!(!out.contains("alpha"));
@@ -508,15 +508,15 @@ mod tests {
     #[test]
     fn ler_rejeita_inexistente_e_offset_alem() {
         let d = dir();
-        assert!(ler(&d, "nao-existe.txt", 1, 0).is_err());
+        assert!(read_file(&d, "nao-existe.txt", 1, 0).is_err());
         std::fs::write(d.join("b.txt"), "x\n").unwrap();
-        assert!(ler(&d, "b.txt", 5, 0).is_err());
+        assert!(read_file(&d, "b.txt", 5, 0).is_err());
     }
 
     #[test]
     fn escrever_cria_os_pais_e_grava() {
         let d = dir();
-        let out = escrever(&d, "sub\\novo\\c.txt", "ola\n").unwrap();
+        let out = write_file(&d, "sub\\novo\\c.txt", "ola\n").unwrap();
         assert!(out.contains("gravado"));
         assert_eq!(std::fs::read_to_string(d.join("sub\\novo\\c.txt")).unwrap(), "ola\n");
     }
@@ -527,19 +527,19 @@ mod tests {
         let p = d.join("e.txt");
         std::fs::write(&p, "let a = 1;\nlet b = 2;\nlet a = 3;\n").unwrap();
         // unico
-        editar(&d, "e.txt", "let b = 2;", "let b = 20;", false).unwrap();
+        edit_file(&d, "e.txt", "let b = 2;", "let b = 20;", false).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("let b = 20;"));
         // ambiguo (dois "let a =") sem replaceAll = erro
-        assert!(editar(&d, "e.txt", "let a", "let z", false).is_err());
+        assert!(edit_file(&d, "e.txt", "let a", "let z", false).is_err());
         // replaceAll troca tudo
-        editar(&d, "e.txt", "let a", "let z", true).unwrap();
+        edit_file(&d, "e.txt", "let a", "let z", true).unwrap();
         let fim = std::fs::read_to_string(&p).unwrap();
         assert_eq!(fim.matches("let z").count(), 2);
         assert!(!fim.contains("let a"));
         // old nao encontrado = erro
-        assert!(editar(&d, "e.txt", "nao-ha", "x", false).is_err());
+        assert!(edit_file(&d, "e.txt", "nao-ha", "x", false).is_err());
         // identico = erro
-        assert!(editar(&d, "e.txt", "let z", "let z", false).is_err());
+        assert!(edit_file(&d, "e.txt", "let z", "let z", false).is_err());
     }
 
     #[test]
@@ -548,7 +548,7 @@ mod tests {
         let p = d.join("c.txt");
         std::fs::write(&p, "linha1\r\nalvo\r\nlinha3\r\n").unwrap();
         // o old envia \n; o ficheiro e \r\n — tem de bater
-        editar(&d, "c.txt", "alvo", "TROCA", false).unwrap();
+        edit_file(&d, "c.txt", "alvo", "TROCA", false).unwrap();
         let fim = std::fs::read(&p).unwrap();
         let s = String::from_utf8_lossy(&fim).to_string();
         assert!(s.contains("linha1\r\nTROCA\r\nlinha3\r\n"));
@@ -561,15 +561,15 @@ mod tests {
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("sub\\y.rs"), "pub struct Alvo;\n").unwrap();
         // num ficheiro
-        let out = procurar(&d, "alvo", Some("x.rs")).unwrap();
+        let out = search_text(&d, "alvo", Some("x.rs")).unwrap();
         assert!(out.contains("x.rs"));
         assert!(out.contains("alvo aqui"));
         // no diretorio (varre o sub)
-        let out = procurar(&d, "alvo", None).unwrap();
+        let out = search_text(&d, "alvo", None).unwrap();
         assert!(out.contains("x.rs"));
         assert!(out.contains("y.rs"));
         // sem resultados
-        let out = procurar(&d, "zzz-nao-ha", None).unwrap();
+        let out = search_text(&d, "zzz-nao-ha", None).unwrap();
         assert!(out.contains("nenhum resultado"));
     }
 
@@ -590,7 +590,7 @@ mod tests {
         }
         s.push_str("fn simbolo_escondido_no_fim() {}\n");
         std::fs::write(&p, s).unwrap();
-        let out = procurar(&d, "simbolo_escondido", None).unwrap();
+        let out = search_text(&d, "simbolo_escondido", None).unwrap();
         assert!(out.contains("grande.rs"), "{out}");
         assert!(out.contains("simbolo_escondido_no_fim"), "{out}");
     }
@@ -602,18 +602,18 @@ mod tests {
         std::fs::write(d.join("src\\a.rs"), "").unwrap();
         std::fs::write(d.join("src\\deeper\\b.rs"), "").unwrap();
         std::fs::write(d.join("src\\c.txt"), "").unwrap();
-        let out = glob_procurar(&d, "**/*.rs").unwrap();
+        let out = glob_search(&d, "**/*.rs").unwrap();
         assert!(out.contains("src\\a.rs"));
         assert!(out.contains("src\\deeper\\b.rs"));
         assert!(!out.contains("c.txt"));
-        let out = glob_procurar(&d, "src/*.rs").unwrap();
+        let out = glob_search(&d, "src/*.rs").unwrap();
         assert!(out.contains("src\\a.rs"));
         assert!(!out.contains("deeper"));
         // so na raiz; c.txt esta em src = sem match (a mensagem do
         // "nenhum" ecoa o padrao — o marcador e a prova)
-        let out = glob_procurar(&d, "*.txt").unwrap();
+        let out = glob_search(&d, "*.txt").unwrap();
         assert!(out.contains("nenhum caminho"));
-        assert!(glob_procurar(&d, "src/c.txt").unwrap().contains("c.txt"));
+        assert!(glob_search(&d, "src/c.txt").unwrap().contains("c.txt"));
     }
 
     // --- 5.12 (P2.6): os erros orientam o modelo (a proxima acao) ---
@@ -622,18 +622,18 @@ mod tests {
     fn p26_ler_distingue_as_causas_do_erro() {
         let d = dir();
         // inexistente: a dica do glob com o nome do ficheiro
-        let e = ler(&d, "nao-ha.txt", 1, 0).unwrap_err();
+        let e = read_file(&d, "nao-ha.txt", 1, 0).unwrap_err();
         assert!(e.contains("ficheiro nao existe"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
         assert!(e.contains("**/nao-ha.txt"), "{e}");
         // diretorio: manda para o glob
         std::fs::create_dir_all(d.join("sub")).unwrap();
-        let e = ler(&d, "sub", 1, 0).unwrap_err();
+        let e = read_file(&d, "sub", 1, 0).unwrap_err();
         assert!(e.contains("e um diretorio"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
         // binario (NUL nos primeiros bytes)
         std::fs::write(d.join("b.bin"), [0u8, 1, 2, 3]).unwrap();
-        let e = ler(&d, "b.bin", 1, 0).unwrap_err();
+        let e = read_file(&d, "b.bin", 1, 0).unwrap_err();
         assert!(e.contains("binario"), "{e}");
         // acima do teto (4MB): manda para o procurar + janelas
         std::fs::write(
@@ -641,7 +641,7 @@ mod tests {
             "x".repeat((READ_MAX_BYTES as usize) + 16),
         )
         .unwrap();
-        let e = ler(&d, "grande.txt", 1, 0).unwrap_err();
+        let e = read_file(&d, "grande.txt", 1, 0).unwrap_err();
         assert!(e.contains("acima do teto"), "{e}");
         assert!(e.contains("ficheiro_procurar"), "{e}");
     }
@@ -651,7 +651,7 @@ mod tests {
         let d = dir();
         let p = d.join("e.rs");
         // inexistente: a dica do glob
-        let e = editar(&d, "nao-ha.rs", "a", "b", false).unwrap_err();
+        let e = edit_file(&d, "nao-ha.rs", "a", "b", false).unwrap_err();
         assert!(e.contains("ficheiro nao existe"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
         // oldString sem bater, mas a 1a linha bate numa linha =
@@ -663,7 +663,7 @@ mod tests {
         .unwrap();
         // o old INTEIRO nao bate (a 2a linha esta sem a indentacao
         // certa), mas a 1a linha bate numa linha do ficheiro
-        let e = editar(
+        let e = edit_file(
             &d,
             "e.rs",
             "let x = 1;\n// comentario",
@@ -675,12 +675,12 @@ mod tests {
         assert!(e.contains("mais perto"), "{e}");
         assert!(e.contains("linha 2"), "{e}");
         // nem a 1a linha bate = manda ler o ficheiro
-        let e = editar(&d, "e.rs", "let z = 999;", "y", false).unwrap_err();
+        let e = edit_file(&d, "e.rs", "let z = 999;", "y", false).unwrap_err();
         assert!(e.contains("nenhuma linha do oldString"), "{e}");
         assert!(e.contains("ficheiro_ler"), "{e}");
         // ambiguo: a orientacao ja existia (mais contexto / replaceAll)
         std::fs::write(&p, "let a = 1;\nlet a = 2;\n").unwrap();
-        let e = editar(&d, "e.rs", "let a", "let b", false).unwrap_err();
+        let e = edit_file(&d, "e.rs", "let a", "let b", false).unwrap_err();
         assert!(e.contains("2 vezes"), "{e}");
         assert!(e.contains("replaceAll"), "{e}");
     }
@@ -689,16 +689,16 @@ mod tests {
     fn p26_procurar_e_glob_orientam_sem_resultados() {
         let d = dir();
         // procurar: caminho inexistente = dica do glob
-        let e = procurar(&d, "x", Some("pasta-nao-ha")).unwrap_err();
+        let e = search_text(&d, "x", Some("pasta-nao-ha")).unwrap_err();
         assert!(e.contains("caminho nao existe"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
         // procurar: sem resultados = refina (trecho mais curto)
         std::fs::write(d.join("a.rs"), "fn main() {}\n").unwrap();
-        let out = procurar(&d, "zzz-nao-ha", None).unwrap();
+        let out = search_text(&d, "zzz-nao-ha", None).unwrap();
         assert!(out.contains("nenhum resultado"), "{out}");
         assert!(out.contains("tenta um trecho mais curto"), "{out}");
         // glob: sem matches = confere o padrao
-        let out = glob_procurar(&d, "*.nao-ha").unwrap();
+        let out = glob_search(&d, "*.nao-ha").unwrap();
         assert!(out.contains("nenhum caminho"), "{out}");
         assert!(out.contains("Confere o padrao"), "{out}");
     }

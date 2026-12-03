@@ -1059,7 +1059,7 @@ impl Daemon {
     /// claim entra/sai do prompt; o golden set calibra-se contra
     /// isto. A mesma populacao e os mesmos textos do ask
     /// (retrieval::alive + claim_hay_embed).
-    fn debug_select(&self, pergunta: &str, limit: usize) -> J {
+    fn debug_select(&self, question: &str, limit: usize) -> J {
         let claims = match self.graph.list_claims(100_000) {
             Ok(c) => c,
             Err(e) => return json!({"error": format!("grafo: {e}")}),
@@ -1072,11 +1072,11 @@ impl Daemon {
                     .iter()
                     .map(|c| (c.id.clone(), retrieval::claim_hay_embed(c, &ents)))
                     .collect();
-                crate::embed::build_hybrid(ec, &self.embed_cache, pergunta, &texts).ok()
+                crate::embed::build_hybrid(ec, &self.embed_cache, question, &texts).ok()
             }
             None => None,
         };
-        let sel = retrieval::select(pergunta, &claims, &|id| {
+        let sel = retrieval::select(question, &claims, &|id| {
             self.graph.relations(id).unwrap_or_default()
         }, &ents, hybrid.as_ref(), &self.graph);
         let in_primary: std::collections::HashSet<&str> = sel
@@ -1086,8 +1086,8 @@ impl Daemon {
             .collect();
         let (embed_on, candidatos) = match &hybrid {
             Some(h) => {
-                let kw = retrieval::score_question(pergunta, &alive, &ents);
-                let qdate = retrieval::question_date(&crate::text::tokenize(pergunta));
+                let kw = retrieval::score_question(question, &alive, &ents);
+                let qdate = retrieval::question_date(&crate::text::tokenize(question));
                 let cands: Vec<J> = retrieval::hybrid_detail(&kw, &alive, h, qdate)
                     .into_iter()
                     .take(limit)
@@ -1114,7 +1114,7 @@ impl Daemon {
             None => (false, Vec::new()),
         };
         json!({
-            "pergunta": pergunta,
+            "pergunta": question,
             "embed": embed_on,
             "top_rel": round3(sel.top_rel),
             "gates": sel.gates.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
@@ -1129,7 +1129,7 @@ impl Daemon {
     /// embed (a pool do gate de cobertura semantica; o debug/select
     /// so mostra o top do ranking fundido, que pode esconder uma
     /// claim semanticamente perto e lexicalmente invisivel).
-    fn debug_semmax(&self, pergunta: &str) -> J {
+    fn debug_semmax(&self, question: &str) -> J {
         let claims = match self.graph.list_claims(100_000) {
             Ok(c) => c,
             Err(e) => return json!({"error": format!("grafo: {e}")}),
@@ -1142,7 +1142,7 @@ impl Daemon {
                     .iter()
                     .map(|c| (c.id.clone(), retrieval::claim_hay_embed(c, &ents)))
                     .collect();
-                crate::embed::build_hybrid(ec, &self.embed_cache, pergunta, &texts).ok()
+                crate::embed::build_hybrid(ec, &self.embed_cache, question, &texts).ok()
             }
             None => None,
         };
@@ -1169,13 +1169,13 @@ impl Daemon {
     /// ctx configuravel. Serve para reproduzir uma amostra do golden
     /// em isolado e ver o texto da resposta (o eval so devolve o
     /// score). O custo e o de um ask normal (~15-25s).
-    fn debug_ask(&self, pergunta: &str, ctx: &str) -> J {
+    fn debug_ask(&self, question: &str, ctx: &str) -> J {
         let rid = format!("dbg{}", now_ts());
         let (ans, _raw, ok, ids, _pc, status, error) = ask_once(
             &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
             &self.core, &self.entities, None,
             self.embed.as_deref(), &self.embed_cache, &rid,
-            None, pergunta, ctx, &[],
+            None, question, ctx, &[],
             None,
             // build 5.7: debug = medicao pura (sem tools, como o eval)
             &[],
@@ -2251,7 +2251,7 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 "texto": m.texto,
                 "versao": m.versao,
                 "atualizado": m.atualizado,
-                "historico": m.historico.iter().map(|h| json!({
+                "historico": m.history.iter().map(|h| json!({
                     "versao": h.versao, "ts": h.ts,
                     "chars": h.texto.chars().count() as u64
                 })).collect::<Vec<_>>()
@@ -2936,11 +2936,11 @@ degraded={degraded})"
             }
             let antes = std::fs::read_to_string(snap).unwrap_or_default();
             let depois = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
-            let d = crate::diff::diff_linhas(&antes, &depois);
-            let (plus, minus) = crate::diff::contagem(&d);
+            let d = crate::diff::diff_lines(&antes, &depois);
+            let (plus, minus) = crate::diff::count(&d);
             ficheiros.push(json!({
                 "path": rel.to_string_lossy().to_string(),
-                "texto": crate::diff::diff_texto(&d),
+                "texto": crate::diff::diff_text(&d),
                 "mais": plus,
                 "menos": minus,
             }));
@@ -2958,12 +2958,12 @@ degraded={degraded})"
             }
             n -= 1;
             let depois = std::fs::read_to_string(&p).unwrap_or_default();
-            let d = crate::diff::diff_linhas("", &depois);
-            let (plus, minus) = crate::diff::contagem(&d);
+            let d = crate::diff::diff_lines("", &depois);
+            let (plus, minus) = crate::diff::count(&d);
             ficheiros.push(json!({
                 "path": rel,
                 "novo": true,
-                "texto": crate::diff::diff_texto(&d),
+                "texto": crate::diff::diff_text(&d),
                 "mais": plus,
                 "menos": minus,
             }));
@@ -3153,7 +3153,7 @@ degraded={degraded})"
         let mut client_foi = w.write_all(cab.as_bytes()).is_err()
             || w.flush().is_err();
         while !client_foi {
-            let linha = match rx.recv_timeout(Duration::from_secs(10)) {
+            let line = match rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(l) => l,
                 // o ask terminou (dropou o tx): sai do loop
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3176,7 +3176,7 @@ degraded={degraded})"
                 }
             };
             // o sink nao porem o \n (o StreamLineReader antigo o punha)
-            let mut bloco = linha.into_bytes();
+            let mut bloco = line.into_bytes();
             bloco.push(b'\n');
             let ok = if http11 {
                 w.write_all(&Self::chunk_http(&bloco)).is_ok()
@@ -3561,7 +3561,7 @@ valores {} na pergunta",
         let cands = self
             .models
             .as_ref()
-            .map(|r| r.visao_candidados(&up.model))
+            .map(|r| r.vision_candidates(&up.model))
             .unwrap_or_else(|| vec![up.model.clone()]);
         let t0 = Instant::now();
         let mut ultimo_err: String = String::new();
@@ -3604,7 +3604,7 @@ valores {} na pergunta",
         }
         // todos os conhecidos rejeitaram: a descoberta empirica
         if let Some(r) = &self.models {
-            if crate::modelrouter::deve_descobrir(now_ts(), &r.vision_cache()) {
+            if crate::modelrouter::needs_discovery(now_ts(), &r.vision_cache()) {
                 self.log(&format!(
                     "{rid}: visao: nenhum modelo conhecido aceitou — \
 sonda bounded do catalogo (max {})",
@@ -3724,7 +3724,7 @@ sonda bounded do catalogo (max {})",
         if bytes.len() > WEB_MAX_BYTES {
             return falhar("pagina acima do teto (5 MB)".to_string(), 413);
         }
-        let texto = extrair_texto_html(&String::from_utf8_lossy(&bytes));
+        let texto = extract_html_text(&String::from_utf8_lossy(&bytes));
         if texto.chars().count() < WEB_MIN_CHARS {
             return falhar(
                 "sem texto extraiivel na pagina (so JS?)".to_string(),
@@ -4192,7 +4192,7 @@ fica em suspenso ate o user autorizar algo."
                 ));
                 (json!({"tipo": "acao", "cmd": cmd}), 200)
             }
-            AgentDecision::Memoria(q) => {
+            AgentDecision::Memory(q) => {
                 // leitura no grafo: AskMode::Memoria = parametros do
                 // eval/debug (sem cache — uma leitura interna
                 // efemera nao pode envenenar a cache partilhada do
@@ -4201,7 +4201,7 @@ fica em suspenso ate o user autorizar algo."
                 // respostas anteriores do proprio agente, por vezes
                 // erradas, e biaisava a leitura, MEDIDO)
                 let (ans, ok, _ids, _rid, _status) =
-                    self.answer_internal(&q, &ctx, None, AskMode::Memoria);
+                    self.answer_internal(&q, &ctx, None, AskMode::Memory);
                 let ans = plainify(&ans);
                 self.log(&format!(
                     "{rid}: agente: memoria ({} chars) ok={}",
@@ -4483,7 +4483,7 @@ Resposta do autor:\n{ans}",
             if let Err(e) = self.error_log.append(&feedback::ErrorEntry {
                 key: ask_id.to_string(),
                 ts,
-                pergunta: record.pergunta.clone(),
+                question: record.question.clone(),
                 correcao: correcao.trim().to_string(),
             }) {
                 self.log(&format!("feedback {ask_id}: error log: {e}"));
@@ -4777,7 +4777,7 @@ Resposta do autor:\n{ans}",
     fn sessao_historico(&self, cwd: Option<&str>, n: usize) -> Vec<(String, String)> {
         let inicio = cwd.as_deref().map(|c| self.sessao_inicio(c)).unwrap_or(0);
         self.raw
-            .historico()
+            .history()
             .unwrap_or_default()
             .into_iter()
             .filter(|e| e.answer.is_some())
@@ -4924,7 +4924,7 @@ Resposta do autor:\n{ans}",
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            Some(nome) if from_chat => match crate::agentes::achar(&raiz, &nome) {
+            Some(nome) if from_chat => match crate::agentes::find(&raiz, &nome) {
                 Some(a) => {
                     let tools_s = if a.tools.is_empty() {
                         "todas".to_string()
@@ -5230,7 +5230,7 @@ nao tem tools; a rota passa a {m} (coding agent)"
                 // (vazio = todas; typo num nome e ignorado — o
                 // agente fica com o que existe)
                 b2["tools"] = json!(match &agente {
-                    Some(a) => crate::agentes::tools_filtrar(&a.tools, &self.tool_defs()),
+                    Some(a) => crate::agentes::filter_tools(&a.tools, &self.tool_defs()),
                     None => self.tool_defs(),
                 });
             }
@@ -5607,7 +5607,7 @@ modelo {} (fallback automatico).\n\n",
         let mut contagens: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let max_rounds = sub
             .map(|s| s.max_rounds)
-            .unwrap_or(rodadas_chat(self.cfg.chat.rodadas) as usize);
+            .unwrap_or(rodadas_chat(self.cfg.chat.rounds) as usize);
         let mut round = 0;
         // 5.10: o contexto das tools novas (ficheiros + shell). O
         // CWD vem do corpo (o TUI envia o CWD do user). auth/sink
@@ -5869,13 +5869,13 @@ vazio falhou ({e})"
                 // s/n. Recusa = a tool NAO corre (o modelo recebe o
                 // erro em texto e adapta)
                 if (name == "ficheiro_escrever" || name == "ficheiro_editar")
-                    && self.cfg.chat.revisao_edicoes
+                    && self.cfg.chat.edit_review
                 {
                     let p = args
                         .get("path")
                         .and_then(|x| x.as_str())
                         .unwrap_or("");
-                    let full = crate::fstools::resolver(&env.cwd, p);
+                    let full = crate::fstools::resolve_path(&env.cwd, p);
                     let antes = std::fs::read_to_string(&full).unwrap_or_default();
                     // o "depois" sem tocar no disco: escrever = o
                     // conteudo novo; editar = o atual c/ a troca
@@ -5898,8 +5898,8 @@ vazio falhou ({e})"
                             .unwrap_or("");
                         antes.replace(old, &novo)
                     };
-                    let d = crate::diff::diff_linhas(&antes, &depois);
-                    let preview = crate::diff::revisao_preview(&d);
+                    let d = crate::diff::diff_lines(&antes, &depois);
+                    let preview = crate::diff::review_preview(&d);
                     if !self.pedir_revisao(p, &preview, stream.as_deref().map(|sc| sc.sink.as_ref())) {
                         self.log(&format!(
                             "{rid}: tool {name}: recusa do user em review"
@@ -5928,7 +5928,7 @@ proceder."
                 let txt = match res {
                     ToolResult::Material(t) => t,
                     ToolResult::Vazio(t) => t,
-                    ToolResult::Erro(t) => t,
+                    ToolResult::Error(t) => t,
                 };
                 // 5.10 (C1): truncar o MEIO (head+tail), como o resto
                 let txt = tools::truncate_result(&txt);
@@ -6144,7 +6144,7 @@ proceder."
         // principal): as tools de escrita saem do toolset e o sub
         // descreve as mudancas no resumo (o parente aplica-as, e a
         // review e que as pe)
-        let review_on = self.cfg.chat.revisao_edicoes;
+        let review_on = self.cfg.chat.edit_review;
         let mut sys = format!(
             "{}{}",
             sub_system(tipo),
@@ -6308,7 +6308,7 @@ parente as aplicar.",
             if let Err(e) = self.ask_log.append(&AskRecord {
                 id: rid.clone(),
                 ts: now_ts(),
-                pergunta: user_text.to_string(),
+                question: user_text.to_string(),
                 resposta: raw.clone(),
                 status: status.clone(),
                 claim_ids: claim_ids.clone(),
@@ -7574,7 +7574,7 @@ impl ProcReg {
     }
 
     /// a linha curta de um processo (a tabela do user)
-    fn linha(&self, p: &Proc) -> String {
+    fn line(&self, p: &Proc) -> String {
         let seg = p.criado.elapsed().as_secs();
         let est = match p.estado.load(Ordering::SeqCst) {
             0 => "a correr".to_string(),
@@ -7596,7 +7596,7 @@ impl ProcReg {
         let m = self.map.lock().unwrap();
         let mut ps: Vec<&Arc<Proc>> = m.values().collect();
         ps.sort_by(|a, b| a.criado.cmp(&b.criado));
-        ps.iter().map(|p| self.linha(p)).collect()
+        ps.iter().map(|p| self.line(p)).collect()
     }
 
     /// (estado, codigo, saida retida) — a saida ja pode ter
@@ -7621,7 +7621,7 @@ impl ProcReg {
         if p.estado.load(Ordering::SeqCst) != 0 {
             return Err(format!(
                 "{id} ja nao esta a correr ({})",
-                self.linha(p)
+                self.line(p)
             ));
         }
         p.estado.store(2, Ordering::SeqCst);
@@ -7874,7 +7874,7 @@ fn ficheiro_igual(hash_anterior: &Option<String>, hash_nova: &str) -> bool {
 /// sobrevive a extracao), remove as tags, decodifica as entidades
 /// comuns e colapsa espacos. Nao e um parser HTML completo — e o
 /// suficiente para o conteudo de uma pagina entrar na memoria.
-pub(crate) fn extrair_texto_html(html: &str) -> String {
+pub(crate) fn extract_html_text(html: &str) -> String {
     let low: Vec<char> = html.to_lowercase().chars().collect();
     let chars: Vec<char> = html.chars().collect();
     let mut t = String::with_capacity(html.len());
@@ -7980,8 +7980,8 @@ fn cortar_em_pedacos(texto: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
     let mut out: Vec<String> = Vec::new();
     let mut atual = String::new();
-    for linha in texto.lines() {
-        let mut resto = linha;
+    for line in texto.lines() {
+        let mut resto = line;
         // uma linha acima do maximo: parte-se sozinha
         while resto.chars().count() > max {
             if !atual.trim().is_empty() {
@@ -8219,7 +8219,7 @@ const AGENT_CMD_CAP: usize = 200;
 /// ficheiros que cabiam (11) em vez dos 33 reais — a saida truncada
 /// perde o essencial da decisao. pub: o REPL nao pre-trunca menos
 /// que isto (o cap do daemon e o que vale no prompt)
-pub const AGENT_SAIDA_CAP: usize = 2000;
+pub const AGENT_OUTPUT_CAP: usize = 2000;
 /// os passos ANTIGOS no transcript: contexto, nao a decisao. O teto
 /// por recencia mantem o prompt bounded (5 passos: 2000 + 4x500 +
 /// sobra << 8192 do ctx do kernel)
@@ -8252,7 +8252,7 @@ struct AgentStep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AskMode {
     User,
-    Memoria,
+    Memory,
 }
 
 /// a decisao do passo, ja parseada em codigo
@@ -8261,7 +8261,7 @@ enum AgentDecision {
     Action(String),
     /// consulto a memoria do grafo (pergunta) — leitura, sem acao
     /// no sistema do user (nao passa pela politica de autorizacao)
-    Memoria(String),
+    Memory(String),
     Final(String),
 }
 
@@ -8311,7 +8311,7 @@ fn agent_user_text(ctx: &str, task: &str, steps: &[AgentStep]) -> String {
     }
     for (i, s) in steps.iter().enumerate() {
         let cap = if i == steps.len() - 1 {
-            AGENT_SAIDA_CAP
+            AGENT_OUTPUT_CAP
         } else {
             AGENT_SAIDA_CAP_OLD
         };
@@ -8358,7 +8358,7 @@ fn parse_agent_reply(text: &str) -> AgentDecision {
         let rest = t[i + "[memoria:".len()..].trim();
         let q = rest.strip_suffix(']').unwrap_or(rest).trim().to_string();
         if !q.is_empty() && q.chars().count() <= AGENT_CMD_CAP {
-            return AgentDecision::Memoria(q);
+            return AgentDecision::Memory(q);
         }
         // marcador mas sem pergunta (ou narrativa): fail-safe
     }
@@ -9467,13 +9467,13 @@ o que falta, se houver.",
 enum ToolResult {
     Material(String),
     Vazio(String),
-    Erro(String),
+    Error(String),
 }
 
 impl ToolResult {
     fn text(&self) -> &str {
         match self {
-            ToolResult::Material(t) | ToolResult::Vazio(t) | ToolResult::Erro(t) => t,
+            ToolResult::Material(t) | ToolResult::Vazio(t) | ToolResult::Error(t) => t,
         }
     }
     fn is_material(&self) -> bool {
@@ -10041,7 +10041,7 @@ fn snap_coow(rid: &str, cwd: &Path, p: &str) {
     let Some(root) = std::fs::canonicalize(cwd).ok() else {
         return;
     };
-    let abs = crate::fstools::resolver(cwd, p);
+    let abs = crate::fstools::resolve_path(cwd, p);
     let Ok(file) = std::fs::canonicalize(&abs) else {
         return; // inexistente (ficheiro novo) ou inatingivel
     };
@@ -10110,7 +10110,7 @@ fn snap_criado(rid: &str, cwd: &Path, p: &str) {
     let Some(root) = std::fs::canonicalize(cwd).ok() else {
         return;
     };
-    let abs = crate::fstools::resolver(cwd, p);
+    let abs = crate::fstools::resolve_path(cwd, p);
     let Ok(file) = std::fs::canonicalize(&abs) else {
         return;
     };
@@ -10127,13 +10127,13 @@ fn snap_criado(rid: &str, cwd: &Path, p: &str) {
     if std::fs::create_dir_all(&d).is_ok() {
         let mf = d.join(".criados");
         let atual = std::fs::read_to_string(&mf).unwrap_or_default();
-        let linha = rel.to_string_lossy().to_string();
-        if !atual.lines().any(|l| l == linha) {
+        let line = rel.to_string_lossy().to_string();
+        if !atual.lines().any(|l| l == line) {
             let mut s = atual;
             if !s.is_empty() && !s.ends_with('\n') {
                 s.push('\n');
             }
-            s.push_str(&linha);
+            s.push_str(&line);
             s.push('\n');
             let _ = std::fs::write(&mf, s);
         }
@@ -10194,29 +10194,29 @@ fn rid_seguro(s: &str) -> Option<String> {
 /// 5.10 (A2): ler — o ficheiro com prefixo de linha + rodape
 fn tool_ficheiro_ler(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
-        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+        return ToolResult::Error("erro: a tool de ficheiros precisa do CWD do user".to_string());
     };
     let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
     if path.trim().is_empty() {
-        return ToolResult::Erro("erro: falta o argumento 'path'".to_string());
+        return ToolResult::Error("erro: falta o argumento 'path'".to_string());
     }
     let offset = args.get("offset").and_then(|o| o.as_u64()).unwrap_or(1).max(1) as usize;
     let limit = args.get("limit").and_then(|o| o.as_u64()).unwrap_or(0) as usize;
-    match crate::fstools::ler(&env.cwd, &path, offset, limit) {
+    match crate::fstools::read_file(&env.cwd, &path, offset, limit) {
         Ok(t) => ToolResult::Material(t),
-        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+        Err(e) => ToolResult::Error(format!("erro: {e}")),
     }
 }
 
 /// 5.10 (A2): escrever — cria/reescreve o ficheiro
 fn tool_ficheiro_escrever(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
-        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+        return ToolResult::Error("erro: a tool de ficheiros precisa do CWD do user".to_string());
     };
     let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
     let content = args.get("content").and_then(|c| c.as_str()).unwrap_or("");
     if path.trim().is_empty() {
-        return ToolResult::Erro("erro: falta o argumento 'path'".to_string());
+        return ToolResult::Error("erro: falta o argumento 'path'".to_string());
     }
     if let Some(rid) = &env.snap_rid {
         snap_coow(rid, &env.cwd, &path);
@@ -10225,13 +10225,13 @@ fn tool_ficheiro_escrever(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     // criacoes fica registado DEPOIS do write (o canonicalize so
     // bate quando o ficheiro existe) — o revert apaga-o e o diff
     // mostra-o (todas as linhas "+")
-    let novo = std::fs::metadata(&crate::fstools::resolver(
+    let novo = std::fs::metadata(&crate::fstools::resolve_path(
         &env.cwd,
         &path,
     ))
     .map(|m| !m.is_file())
     .unwrap_or(true);
-    match crate::fstools::escrever(&env.cwd, &path, content) {
+    match crate::fstools::write_file(&env.cwd, &path, content) {
         Ok(t) => {
             if novo {
                 if let Some(rid) = &env.snap_rid {
@@ -10240,61 +10240,61 @@ fn tool_ficheiro_escrever(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
             }
             ToolResult::Material(t)
         }
-        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+        Err(e) => ToolResult::Error(format!("erro: {e}")),
     }
 }
 
 /// 5.10 (A2): editar — old_string/new_string (match exato + unico)
 fn tool_ficheiro_editar(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
-        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+        return ToolResult::Error("erro: a tool de ficheiros precisa do CWD do user".to_string());
     };
     let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
     let old = args.get("old_string").and_then(|o| o.as_str()).unwrap_or("");
     let new = args.get("new_string").and_then(|n| n.as_str()).unwrap_or("");
     let replace_all = args.get("replace_all").and_then(|r| r.as_bool()).unwrap_or(false);
     if path.trim().is_empty() {
-        return ToolResult::Erro("erro: falta o argumento 'path'".to_string());
+        return ToolResult::Error("erro: falta o argumento 'path'".to_string());
     }
     if let Some(rid) = &env.snap_rid {
         snap_coow(rid, &env.cwd, &path);
     }
-    match crate::fstools::editar(&env.cwd, &path, old, new, replace_all) {
+    match crate::fstools::edit_file(&env.cwd, &path, old, new, replace_all) {
         Ok(t) => ToolResult::Material(t),
-        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+        Err(e) => ToolResult::Error(format!("erro: {e}")),
     }
 }
 
 /// 5.10 (A2): procurar (grep) — substring case-insensitive
 fn tool_ficheiro_procurar(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
-        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+        return ToolResult::Error("erro: a tool de ficheiros precisa do CWD do user".to_string());
     };
     let pattern = args.get("pattern").and_then(|p| p.as_str()).unwrap_or("").to_string();
     if pattern.trim().is_empty() {
-        return ToolResult::Erro("erro: falta o argumento 'pattern'".to_string());
+        return ToolResult::Error("erro: falta o argumento 'pattern'".to_string());
     }
     let caminho = args.get("path").and_then(|p| p.as_str()).map(str::to_string);
-    match crate::fstools::procurar(&env.cwd, &pattern, caminho.as_deref()) {
+    match crate::fstools::search_text(&env.cwd, &pattern, caminho.as_deref()) {
         Ok(t) if t.starts_with("nenhum resultado") => ToolResult::Vazio(t),
         Ok(t) => ToolResult::Material(t),
-        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+        Err(e) => ToolResult::Error(format!("erro: {e}")),
     }
 }
 
 /// 5.10 (A2): glob — os caminhos que batem com o padrao
 fn tool_ficheiro_glob(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
-        return ToolResult::Erro("erro: a tool de ficheiros precisa do CWD do user".to_string());
+        return ToolResult::Error("erro: a tool de ficheiros precisa do CWD do user".to_string());
     };
     let pattern = args.get("pattern").and_then(|p| p.as_str()).unwrap_or("").to_string();
     if pattern.trim().is_empty() {
-        return ToolResult::Erro("erro: falta o argumento 'pattern'".to_string());
+        return ToolResult::Error("erro: falta o argumento 'pattern'".to_string());
     }
-    match crate::fstools::glob_procurar(&env.cwd, &pattern) {
+    match crate::fstools::glob_search(&env.cwd, &pattern) {
         Ok(t) if t.starts_with("nenhum caminho") => ToolResult::Vazio(t),
         Ok(t) => ToolResult::Material(t),
-        Err(e) => ToolResult::Erro(format!("erro: {e}")),
+        Err(e) => ToolResult::Error(format!("erro: {e}")),
     }
 }
 
@@ -10303,11 +10303,11 @@ fn tool_ficheiro_glob(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
 /// antes. O output volta truncado no meio (head+tail, como o codex)
 fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
     let Some(env) = env else {
-        return ToolResult::Erro("erro: a tool de shell precisa do CWD do user".to_string());
+        return ToolResult::Error("erro: a tool de shell precisa do CWD do user".to_string());
     };
     let cmd = args.get("cmd").and_then(|c| c.as_str()).unwrap_or("").to_string();
     if cmd.trim().is_empty() {
-        return ToolResult::Erro("erro: falta o argumento 'cmd'".to_string());
+        return ToolResult::Error("erro: falta o argumento 'cmd'".to_string());
     }
     let sessao_now = env.sessao.lock().unwrap().clone();
     let decision = shell_decision(
@@ -10366,7 +10366,7 @@ fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> Too
                     _ => {}
                 }
                 if !autorizado {
-                    return ToolResult::Erro(
+                    return ToolResult::Error(
                         "o user nao autorizou o comando. Adapta a estrategia: \
 usa um comando da allowlist (git, cargo, ...) ou pede ao user para o \
 executar com ! <cmd>".to_string(),
@@ -10378,7 +10378,7 @@ executar com ! <cmd>".to_string(),
                     "shell: {cmd} fora da allowlist e sem canal para \
 perguntar — nao executado"
                 ));
-                return ToolResult::Erro(
+                return ToolResult::Error(
                     "comando nao autorizado (fora da allowlist e sem como \
 perguntar ao user). Adapta: usa git/cargo ou pede ao user para executar \
 com ! <cmd>".to_string(),
@@ -10396,7 +10396,7 @@ com ! <cmd>".to_string(),
         .unwrap_or(false);
     if background {
         let Some(reg) = env.procs else {
-            return ToolResult::Erro(
+            return ToolResult::Error(
                 "execucao em segundo plano so existe na sessao \
 interactiva (com TUI). Corre em foreground ou pede ao user".to_string(),
             );
@@ -10412,7 +10412,7 @@ interactiva (com TUI). Corre em foreground ou pede ao user".to_string(),
 continua ate terminar. Consulta com consultar_processo (id: \"{id}\"); \
 para o matares, matar_processo (id: \"{id}\").",
             )),
-            Err(e) => ToolResult::Erro(e),
+            Err(e) => ToolResult::Error(e),
         };
     }
     // executar (timeout bounded; o output vai truncado no meio;
@@ -10433,13 +10433,13 @@ para o matares, matar_processo (id: \"{id}\").",
             if o.status.success() {
                 ToolResult::Material(tools::truncate_result(&saida))
             } else {
-                ToolResult::Erro(format!(
+                ToolResult::Error(format!(
                     "exit {exit}\n{}",
                     tools::truncate_result(&saida)
                 ))
             }
         }
-        Err(e) => ToolResult::Erro(format!("erro ao executar: {e}")),
+        Err(e) => ToolResult::Error(format!("erro ao executar: {e}")),
     }
 }
 
@@ -10448,7 +10448,7 @@ para o matares, matar_processo (id: \"{id}\").",
 /// chegando ao vivo: uma build a meio ja mostra o que ja disse)
 fn tool_consultar_processo(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(reg) = env.and_then(|e| e.procs) else {
-        return ToolResult::Erro(
+        return ToolResult::Error(
             "a tabela de processos so existe na sessao interactiva"
                 .to_string(),
         );
@@ -10481,7 +10481,7 @@ fn tool_consultar_processo(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
             s.push_str(&saida);
             ToolResult::Material(tools::truncate_result(&s))
         }
-        None => ToolResult::Erro(format!(
+        None => ToolResult::Error(format!(
             "processo nao encontrado: {id} (chama \
 consultar_processo sem id para ver a tabela)"
         )),
@@ -10491,7 +10491,7 @@ consultar_processo sem id para ver a tabela)"
 /// 5.12 (P1.1): matar um processo em segundo plano
 fn tool_matar_processo(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(reg) = env.and_then(|e| e.procs) else {
-        return ToolResult::Erro(
+        return ToolResult::Error(
             "a tabela de processos so existe na sessao interactiva"
                 .to_string(),
         );
@@ -10503,11 +10503,11 @@ fn tool_matar_processo(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
         .trim()
         .to_string();
     if id.is_empty() {
-        return ToolResult::Erro("erro: falta o argumento 'id'".to_string());
+        return ToolResult::Error("erro: falta o argumento 'id'".to_string());
     }
     match reg.matar(&id) {
         Ok(()) => ToolResult::Material(format!("{id} morto")),
-        Err(e) => ToolResult::Erro(e),
+        Err(e) => ToolResult::Error(e),
     }
 }
 
@@ -10520,21 +10520,21 @@ fn tool_todo(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolRes
         Some(e) => match (e.todos, e.todo_key.clone(), e.sink.clone()) {
             (Some(t), Some(k), s) => (t, k, s),
             _ => {
-                return ToolResult::Erro(
+                return ToolResult::Error(
                     "a tool do plano so existe na conversa interactiva (com CWD do user)"
                         .to_string(),
                 )
             }
         },
         None => {
-            return ToolResult::Erro(
+            return ToolResult::Error(
                 "a tool do plano so existe na conversa interactiva (com CWD do user)".to_string(),
             )
         }
     };
     let tarefas = match todo_validar(args.get("tarefas").unwrap_or(&J::Null)) {
         Ok(t) => t,
-        Err(e) => return ToolResult::Erro(e),
+        Err(e) => return ToolResult::Error(e),
     };
     let limpo = tarefas.is_empty();
     todos
@@ -10667,9 +10667,9 @@ fn exec_tool(
                     ToolResult::Vazio("(a pagina nao devolveu texto)".to_string())
                 }
                 Ok(t) => ToolResult::Material(t),
-                Err(e) => ToolResult::Erro(format!("erro: {e}")),
+                Err(e) => ToolResult::Error(format!("erro: {e}")),
             },
-            None => ToolResult::Erro("erro: falta o argumento 'url'".to_string()),
+            None => ToolResult::Error("erro: falta o argumento 'url'".to_string()),
         },
         "memoria_procurar" => match args
             .get("consulta")
@@ -10677,7 +10677,7 @@ fn exec_tool(
             .map(|s| s.to_string())
         {
             Some(c) => tool_memoria(graph, entities, embed, embed_cache, &c),
-            None => ToolResult::Erro("erro: falta o argumento 'consulta'".to_string()),
+            None => ToolResult::Error("erro: falta o argumento 'consulta'".to_string()),
         },
         "canvas_desenhar" => tool_canvas(graph, args),
         // 5.10 (A2/A3): o coding agent — ficheiros e shell
@@ -10697,7 +10697,7 @@ fn exec_tool(
                 ToolResult::Vazio("(a ferramenta nao devolveu nada)".to_string())
             }
             Some(Ok(t)) => ToolResult::Material(t),
-            Some(Err(e)) => ToolResult::Erro(format!("erro: {e}")),
+            Some(Err(e)) => ToolResult::Error(format!("erro: {e}")),
             // 5.12 (P2.6): ferramenta desconhecida com ORIENTACAO —
             // o modelo ve as que existem e usa uma delas (em vez de
             // repetir o nome inventado)
@@ -10711,7 +10711,7 @@ fn exec_tool(
                         disponiveis.push(d.name.clone());
                     }
                 }
-                ToolResult::Erro(format!(
+                ToolResult::Error(format!(
                     "ferramenta desconhecida: {other}. As disponiveis \
 sao: {}",
                     disponiveis.join(", ")
@@ -10734,11 +10734,11 @@ fn tool_memoria(
 ) -> ToolResult {
     let claims = match graph.list_claims(100_000) {
         Ok(c) => c,
-        Err(e) => return ToolResult::Erro(format!("erro no grafo: {e}")),
+        Err(e) => return ToolResult::Error(format!("erro no grafo: {e}")),
     };
     let ents = match entities.load() {
         Ok(e) => e,
-        Err(e) => return ToolResult::Erro(format!("erro nas entidades: {e}")),
+        Err(e) => return ToolResult::Error(format!("erro nas entidades: {e}")),
     };
     let alive = retrieval::alive(&claims);
     let hybrid: Option<crate::embed::HybridData> = match embed {
@@ -10782,26 +10782,26 @@ fn tool_memoria(
 fn tool_canvas(graph: &Graph, args: &J) -> ToolResult {
     let svg = match args.get("svg").and_then(|s| s.as_str()) {
         Some(s) => s,
-        None => return ToolResult::Erro("erro: falta o argumento 'svg'".to_string()),
+        None => return ToolResult::Error("erro: falta o argumento 'svg'".to_string()),
     };
     let msg = args
         .get("msg")
         .and_then(|m| m.as_str())
         .unwrap_or("Aqui esta o que pediste.")
         .to_string();
-    let svg = match tools::sanear_svg(svg) {
+    let svg = match tools::sanitize_svg(svg) {
         Ok(s) => s,
-        Err(e) => return ToolResult::Erro(format!("erro: {e}")),
+        Err(e) => return ToolResult::Error(format!("erro: {e}")),
     };
     let nome = identity_display_name(graph);
     let path = std::env::temp_dir().join("nous-canvas.html");
     if let Err(e) = std::fs::write(&path, canvas_page(&nome, &msg, &svg)) {
-        return ToolResult::Erro(format!(
+        return ToolResult::Error(format!(
             "erro: nao consegui escrever o canvas: {e}"
         ));
     }
     if let Err(e) = open_in_browser(&path.to_string_lossy()) {
-        return ToolResult::Erro(format!("erro: {e}"));
+        return ToolResult::Error(format!("erro: {e}"));
     }
     ToolResult::Material(
         "Canvas aberto no browser do user com o desenho. Responde em \
@@ -11791,7 +11791,7 @@ mod tests {
         let errors = vec![feedback::ErrorEntry {
             key: "k".into(),
             ts: 0,
-            pergunta: "p".into(),
+            question: "p".into(),
             correcao: "usa WSL, nao PowerShell".into(),
         }];
         let s = render_agent_sections(
@@ -12243,7 +12243,7 @@ considera que e mais confiavel.";
 <style>body {{ color: red; }}</style>\
 <script>var x = 1; console.log('oi')</script></head>\
 <body><h1>poema</h1><p>linha um</p><p>linha dois</p></body></html>";
-        let t = extrair_texto_html(html);
+        let t = extract_html_text(html);
         assert!(!t.contains("color: red"), "{t}");
         assert!(!t.contains("console.log"), "{t}");
         assert!(t.contains("poema"), "{t}");
@@ -12254,13 +12254,13 @@ considera que e mais confiavel.";
     #[test]
     fn web_decodifica_entidades_e_colapsa_espacos() {
         let html = "<p>a&nbsp;b&amp;c</p><div>  x\t\t y </div>";
-        let t = extrair_texto_html(html);
+        let t = extract_html_text(html);
         assert!(t.contains("a b&c"), "{t}");
         assert!(t.contains("x y"), "{t}");
         assert!(!t.contains("  "), "{t}");
         // &amp;lt; decodifica UMA vez (para "&lt;", nao para "<")
         assert_eq!(
-            extrair_texto_html("<p>&amp;lt;</p>"),
+            extract_html_text("<p>&amp;lt;</p>"),
             "&lt;"
         );
     }
@@ -12269,7 +12269,7 @@ considera que e mais confiavel.";
     fn web_mantem_as_quebras_de_linha_do_bloco() {
         // o formato do poema tem de sobreviver a extracao
         let html = "<div><p>sob o efeito</p><p>do infinito</p></div>";
-        let t = extrair_texto_html(html);
+        let t = extract_html_text(html);
         assert!(t.contains("sob o efeito\ndo infinito") || t.contains("sob o efeito\n\ndo infinito"), "{t}");
     }
 
@@ -12455,7 +12455,7 @@ considera que e mais confiavel.";
         let args = json!({"cmd": "echo x", "background": true});
         let r = tool_executar(Some(&mut env), &args, &|_| {});
         assert!(
-            matches!(&r, ToolResult::Erro(_)),
+            matches!(&r, ToolResult::Error(_)),
             "{}",
             toolres_str(&r)
         );
@@ -12467,7 +12467,7 @@ considera que e mais confiavel.";
         match r {
             ToolResult::Material(s) => format!("material: {s}"),
             ToolResult::Vazio(s) => format!("vazio: {s}"),
-            ToolResult::Erro(s) => format!("erro: {s}"),
+            ToolResult::Error(s) => format!("erro: {s}"),
         }
     }
 
@@ -12503,14 +12503,14 @@ considera que e mais confiavel.";
         let mut env4 = toolenv_teste(&reg, &todos);
         let r = tool_consultar_processo(Some(&mut env4), &json!({"id": "proc-99"}));
         match r {
-            ToolResult::Erro(e) => assert!(e.contains("proc-99"), "{e}"),
+            ToolResult::Error(e) => assert!(e.contains("proc-99"), "{e}"),
             other => panic!("esperava erro, veio: {}", toolres_str(&other)),
         }
         // matar_processo sem id = erro claro
         let mut env5 = toolenv_teste(&reg, &todos);
         let r = tool_matar_processo(Some(&mut env5), &json!({}));
         match r {
-            ToolResult::Erro(e) => assert!(e.contains("id"), "{e}"),
+            ToolResult::Error(e) => assert!(e.contains("id"), "{e}"),
             other => panic!("esperava erro, veio: {}", toolres_str(&other)),
         }
     }
@@ -12890,12 +12890,12 @@ considera que e mais confiavel.";
     fn parse_agente_memoria_e_prioridade() {
         // memoria pura
         match parse_agent_reply("[MEMORIA: Que modelo e o kernel local do Nous?]") {
-            AgentDecision::Memoria(q) => assert_eq!(q, "Que modelo e o kernel local do Nous?"),
+            AgentDecision::Memory(q) => assert_eq!(q, "Que modelo e o kernel local do Nous?"),
             other => panic!("esperava memoria, veio: {other:?}"),
         }
         // memoria em minusculas + espacos (o 8B varia)
         match parse_agent_reply("  [memoria:   qual o daemon?   ]  ") {
-            AgentDecision::Memoria(q) => assert_eq!(q, "qual o daemon?"),
+            AgentDecision::Memory(q) => assert_eq!(q, "qual o daemon?"),
             other => panic!("esperava memoria, veio: {other:?}"),
         }
         // prioridade: acao > memoria > fim
@@ -12904,7 +12904,7 @@ considera que e mais confiavel.";
             other => panic!("esperava acao, veio: {other:?}"),
         }
         match parse_agent_reply("[MEMORIA: x] [FIM: y]") {
-            AgentDecision::Memoria(_) => {}
+            AgentDecision::Memory(_) => {}
             other => panic!("esperava memoria, veio: {other:?}"),
         }
         // memoria vazia = fail-safe (nao e uma leitura valida)
@@ -13005,14 +13005,14 @@ considera que e mais confiavel.";
             memoria: false,
             aprovado: true,
             exit: Some(0),
-            saida: "a".repeat(AGENT_SAIDA_CAP * 2),
+            saida: "a".repeat(AGENT_OUTPUT_CAP * 2),
         };
         let new = AgentStep {
             cmd: "type recente.txt".into(),
             memoria: false,
             aprovado: true,
             exit: Some(0),
-            saida: "b".repeat(AGENT_SAIDA_CAP + 500),
+            saida: "b".repeat(AGENT_OUTPUT_CAP + 500),
         };
         let t2 = agent_user_text("ctx", "t", &[old, new]);
         let saidas: Vec<&str> = t2.lines().filter(|l| l.starts_with("  saida: ")).collect();
@@ -13022,7 +13022,7 @@ considera que e mais confiavel.";
             "passo antigo tem de ficar comprimido: {t2}"
         );
         assert!(
-            saidas[1].len() > AGENT_SAIDA_CAP,
+            saidas[1].len() > AGENT_OUTPUT_CAP,
             "o passo recente tem de ir completo: {t2}"
         );
         // sem passos: o prompt diz isso (o 8B nao inventa passos)

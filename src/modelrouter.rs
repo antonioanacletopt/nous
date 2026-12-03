@@ -59,7 +59,7 @@ pub struct VisionCache {
 
 /// build 5.4: deve rodar a descoberta? (funcao pura — o relogio
 /// entra por parametro, testavel sem tempo real)
-pub fn deve_descobrir(agora: i64, cache: &VisionCache) -> bool {
+pub fn needs_discovery(agora: i64, cache: &VisionCache) -> bool {
     if cache.last_probe == 0 {
         return true;
     }
@@ -289,7 +289,7 @@ impl ModelRouter {
     pub fn discover_vision(&self) -> (Vec<String>, bool) {
         let agora = crate::raw::now_ts();
         let cache = self.vision.lock().unwrap().clone();
-        if !deve_descobrir(agora, &cache) {
+        if !needs_discovery(agora, &cache) {
             return (cache.visao, false);
         }
         let _ = self.refresh();
@@ -352,7 +352,7 @@ impl ModelRouter {
     /// primeiro (a escolha do user manda), depois os MEDIDOS (a
     /// descoberta empirica; sem config = o preferred decide, por
     /// experiencia do user com o modelo diario)
-    pub fn visao_candidados(&self, preferred: &str) -> Vec<String> {
+    pub fn vision_candidates(&self, preferred: &str) -> Vec<String> {
         if !self.caps.visao.is_empty() {
             return self.caps.visao.clone();
         }
@@ -404,7 +404,7 @@ impl ModelRouter {
         }
         self.maybe_refresh();
         let primary = if has_image {
-            self.visao_candidados(&self.preferred)
+            self.vision_candidates(&self.preferred)
                 .into_iter()
                 .find(|m| self.healthy(m))
                 .unwrap_or_else(|| self.preferred.clone())
@@ -795,25 +795,25 @@ ponto morto do endpoint)"
     #[test]
     fn deve_descobrir_respeita_o_cooldown() {
         // nunca sondou: sim
-        assert!(deve_descobrir(1_000_000, &VisionCache::default()));
+        assert!(needs_discovery(1_000_000, &VisionCache::default()));
         // rodou ha pouco e achou: nao
         let c = VisionCache {
             visao: vec!["a".into()],
             last_probe: 1_000_000,
         };
-        assert!(!deve_descobrir(1_000_000 + 100, &c));
-        assert!(!deve_descobrir(1_000_000 + VISION_COOLDOWN_SECS - 1, &c));
+        assert!(!needs_discovery(1_000_000 + 100, &c));
+        assert!(!needs_discovery(1_000_000 + VISION_COOLDOWN_SECS - 1, &c));
         // passou o cooldown: sim
-        assert!(deve_descobrir(1_000_000 + VISION_COOLDOWN_SECS, &c));
+        assert!(needs_discovery(1_000_000 + VISION_COOLDOWN_SECS, &c));
         // sem resultados a janela e mais curta
         let vazio = VisionCache {
             visao: vec![],
             last_probe: 1_000_000,
         };
-        assert!(!deve_descobrir(1_000_000 + 100, &vazio));
-        assert!(deve_descobrir(1_000_000 + VISION_EMPTY_SECS, &vazio));
+        assert!(!needs_discovery(1_000_000 + 100, &vazio));
+        assert!(needs_discovery(1_000_000 + VISION_EMPTY_SECS, &vazio));
         // relatorio antes da primeira sonda: nunca (sem panics)
-        assert!(!deve_descobrir(0, &VisionCache {
+        assert!(!needs_discovery(0, &VisionCache {
             visao: vec![],
             last_probe: 1_000_000
         }));
@@ -825,19 +825,19 @@ ponto morto do endpoint)"
         // config vazio: preferred primeiro, depois os medidos
         r.vision.lock().unwrap().visao = vec!["medido-1".into(), "medido-2".into()];
         assert_eq!(
-            r.visao_candidados("preferred"),
+            r.vision_candidates("preferred"),
             vec!["preferred".to_string(), "medido-1".to_string(), "medido-2".to_string()]
         );
         // sem cache: so o preferred
         let (r2, _d2) = router_auto();
-        assert_eq!(r2.visao_candidados("preferred"), vec!["preferred".to_string()]);
+        assert_eq!(r2.vision_candidates("preferred"), vec!["preferred".to_string()]);
     }
 
     #[test]
     fn visao_candidados_config_e_o_override() {
         let (r, _d) = router();
         // config declarado: manda (nem o preferred entra)
-        assert_eq!(r.visao_candidados("preferred"), vec!["visao-a".to_string()]);
+        assert_eq!(r.vision_candidates("preferred"), vec!["visao-a".to_string()]);
     }
 
     // ===== build 5.8: capacidade "tools" (loop de agem do chat) =====
