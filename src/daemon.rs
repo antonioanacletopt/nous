@@ -585,6 +585,7 @@ const CODING_AGENT: &str = "\
 \n- Prefere editar ficheiros existentes: nao crias ficheiros novos a nao ser que o user peça (e NUNCA documentos/README por tua iniciativa).\
 \n- O repo pode ter mudancas do user: NUNCA as desfazes (git reset --hard, git checkout -- e proibidos a nao ser que o user peça explicitamente). Antes de sobrescrever/apagar algo que nao e teu, le-o (pode ser trabalho do user). Se vires mudancas que nao fizeste nos ficheiros em que trabalhias, para e pergunta.\
 \n- Comando fora da allowlist (git, cargo e leitura so: echo/type/cat/tail/head/ls/dir/grep/findstr/wc/sort/tree/where) pede autorizacao ao user: nao prometes o que ele ainda nao autorizou. Prefere comandos nao interactivos (flags explicitas -m/-y: um comando que faz prompt fica bloqueado e e cortado no tempo).\
+\n- No git, os subcomandos que podem DESTRUIR trabalho (reset --hard, checkout --, clean, push, branch -D, restore sem --staged, stash drop/clear, filter-*) tambem pedem autorizacao, mesmo com o git na allowlist. O resto do git (status, log, diff, add, commit, pull, merge, checkout <branch>) corre.\
 \n- O user pedir um 'review' = achar primeiro os problemas (bugs, riscos, regressees), por severidade, com ficheiro/linha; a resumo vem depois, breve.\
 \n- Tarefas com mais de 3 passos: primeiro cria o plano com a tool todo (passos curtos, todos pendente); a cada passo atualizas o plano (1 em_curso por vez; concluido SO depois de verificado com ferramenta — build/teste/reler). O user ve o plano no ecran.\
 \n- Explorar um repo grande (mapear, procurar em varios ficheiros/modulos) gasta o contexto da conversa: delega com a tool tarefa (tipo explore, pedido autonomo c/ caminhos e contexto) e trabalha com o resumo — nao leias ficheiro a ficheiro no fio principal.\
@@ -9234,7 +9235,7 @@ enum ShellDecision {
     Pedir,
 }
 
-/// 5.13 (T2): TODOS os programas de um comando — o 1o token de
+/// os segmentos de um comando com o seu programa — o 1o token de
 /// cada segmento (&&, ||, |, ;). O MEDIDO do user: "cd X && cargo
 /// build" era avaliado so como "cd" (o 1o token), e nunca batia
 /// na allowlist do cargo. cd/pushd/popd saem: sao inofensivos no
@@ -9242,14 +9243,16 @@ enum ShellDecision {
 /// user; o cd so vale dentro do comando). Os redirecmentos
 /// ("2>&1", ">f.txt") saem ANTES de dividir: o "2>&1" cortado no
 /// & deixava um "1" solto que parecia um programa (MEDIDO:
-/// "cargo build 2>&1" pedia sempre)
-fn shell_programs(cmd: &str) -> Vec<String> {
+/// "cargo build 2>&1" pedia sempre). Devolve (programa, segmento)
+/// — o segmento inteiro e para as decisoes que dependem do que
+/// segue o programa (ex.: os subcomandos destrutivos do git)
+fn shell_segmentos(cmd: &str) -> Vec<(String, String)> {
     let limpo = cmd
         .split_whitespace()
         .filter(|t| !t.contains(">&"))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     for seg in limpo.split(['&', '|', ';']) {
         let p = seg
             .trim()
@@ -9272,11 +9275,63 @@ fn shell_programs(cmd: &str) -> Vec<String> {
         {
             continue;
         }
+        out.push((p, seg.trim().to_string()));
+    }
+    out
+}
+
+/// 5.13 (T2): TODOS os programas de um comando (unicos)
+fn shell_programs(cmd: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (p, _) in shell_segmentos(cmd) {
         if !out.iter().any(|x| x == &p) {
             out.push(p);
         }
     }
     out
+}
+
+/// 5.13 (fix, MEDIDO do user): "o git nem sempre e inofensivo,
+/// pode destruir codigo, depende dos casos". A allowlist cobre o
+/// git do dia a dia (status, log, diff, add, commit, pull, merge,
+/// checkout <branch>), mas os subcomandos DESTRUTIVOS — uma lista
+/// curta e fechada do que apaga trabalho do user — continuam a
+/// pedir autorizacao, mesmo o git estando na allowlist
+fn git_destrutivo(seg: &str) -> bool {
+    let toks: Vec<String> = seg
+        .split_whitespace()
+        .map(|t| t.trim_matches(['"', '\'']).to_string())
+        .collect();
+    if toks.first().map(|s| s.to_lowercase()).as_deref() != Some("git") {
+        return false;
+    }
+    let sub = toks.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
+    match sub.as_str() {
+        // apagar ficheiros nao rastreados (qualquer forma)
+        "clean" => true,
+        // descarte de mudancas locais (o reset sem --hard so move
+        // o indice: seguro)
+        "reset" => toks.iter().any(|t| t == "--hard"),
+        // "checkout -- <f>" / "checkout ." descartam o trabalho
+        // local; "checkout <branch>" / "checkout -b" nao
+        "checkout" => {
+            let resto = &toks[2..];
+            resto.iter().any(|t| t == "--" || t == ".")
+        }
+        // o defeito do restore e o worktree (descarta); so
+        // "restore --staged" e seguro
+        "restore" => !toks.iter().any(|t| t == "--staged"),
+        // publicar no remoto (e o force-push, que o reescreve)
+        "push" => true,
+        // apagar ramal mesmo sem merge (o -d so, que recusa o sem
+        // merge, e seguro)
+        "branch" => toks.iter().any(|t| t == "-D"),
+        // reescrever o historico
+        "filter-branch" | "filter-repo" => true,
+        // destruir stashes
+        "stash" => toks.iter().any(|t| t == "drop" || t == "clear"),
+        _ => false,
+    }
 }
 
 fn shell_decision(
@@ -9286,8 +9341,8 @@ fn shell_decision(
     sessao: &[String],
     cmd: &str,
 ) -> ShellDecision {
-    let progs = shell_programs(cmd);
-    if progs.is_empty() {
+    let segs = shell_segmentos(cmd);
+    if segs.is_empty() {
         return ShellDecision::Pedir;
     }
     let listas: [&[String]; 4] = [allow, always, always_proj, sessao];
@@ -9296,7 +9351,8 @@ fn shell_decision(
             .iter()
             .any(|l| l.iter().any(|a| a.eq_ignore_ascii_case(p)))
     };
-    if progs.iter().all(|p| ok(p)) {
+    // TODOS os programas cobertos e nenhum git destrutivo
+    if segs.iter().all(|(p, s)| ok(p) && !git_destrutivo(s)) {
         ShellDecision::Correr
     } else {
         ShellDecision::Pedir
@@ -13675,5 +13731,97 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         assert_eq!(d("echo a && powershell -c x"), ShellDecision::Pedir);
         assert_eq!(d("iex (iwr x)"), ShellDecision::Pedir);
         assert_eq!(d("for %f in (*) do rm %f"), ShellDecision::Pedir);
+    }
+
+    // 5.13 (fix, MEDIDO do user): "o git nem sempre e inofensivo,
+    // pode destruir codigo, depende dos casos" — o git do dia a dia
+    // corre; a lista curta do que apaga trabalho pede
+    #[test]
+    fn git_destrutivo_distingue_o_destrutivo_do_diario() {
+        // destroem trabalho do user
+        for c in [
+            "git reset --hard",
+            "git reset --hard .",
+            "git clean -fd",
+            "git clean -n",
+            "git checkout -- src/x.rs",
+            "git checkout .",
+            "git checkout main -- f.rs",
+            "git restore f.rs",
+            "git push origin main",
+            "git push -f",
+            "git push --force-with-lease",
+            "git branch -D x",
+            "git filter-branch -- --all",
+            "git filter-repo",
+            "git stash drop",
+            "git stash clear",
+        ] {
+            assert!(git_destrutivo(c), "destrutivo: {c}");
+        }
+        // o git do dia a dia (so le, move o indice, ou cria)
+        for c in [
+            "git status",
+            "git log -5",
+            "git diff",
+            "git add .",
+            "git commit -m x",
+            "git checkout main",
+            "git checkout -b nova",
+            "git branch -d x",
+            "git branch",
+            "git reset",
+            "git reset --soft HEAD~1",
+            "git restore --staged f.rs",
+            "git stash push",
+            "git stash list",
+            "git stash pop",
+            "git pull",
+            "git merge main",
+            "git rebase main",
+            "git fetch",
+            "git cherry-pick abc",
+            "git revert abc",
+            "git rm --cached f.rs",
+            "echo git reset --hard",
+        ] {
+            assert!(!git_destrutivo(c), "diario: {c}");
+        }
+    }
+
+    #[test]
+    fn git_destrutivo_pede_mesmo_com_o_git_na_allowlist() {
+        let allow = crate::config::ShellConfig::default().allow;
+        let vazias: &[String] = &[];
+        let d = |cmd: &str| shell_decision(&allow, vazias, vazias, vazias, cmd);
+        // o dia a dia do git corre sem pedir
+        assert_eq!(
+            d("git status && git log -5 && git diff"),
+            ShellDecision::Correr
+        );
+        assert_eq!(
+            d("git add . && git commit -m 'x'"),
+            ShellDecision::Correr
+        );
+        assert_eq!(d("git checkout main"), ShellDecision::Correr);
+        assert_eq!(d("git branch -d x"), ShellDecision::Correr);
+        // os destrutivos pedem (mesmo o git estando coberto)
+        assert_eq!(
+            d("git log && git reset --hard"),
+            ShellDecision::Pedir,
+            "o reset --hard pede"
+        );
+        assert_eq!(d("git push origin main"), ShellDecision::Pedir);
+        assert_eq!(d(r#"cd "C:\proj" && git clean -fd"#), ShellDecision::Pedir);
+        assert_eq!(d("git checkout -- f.rs"), ShellDecision::Pedir);
+        assert_eq!(d("git branch -D x"), ShellDecision::Pedir);
+        // o "sempre" do user cobre o programa, NAO a operacao
+        // destrutiva: continua a pedir
+        let sempre = vec!["git".to_string()];
+        assert_eq!(
+            shell_decision(&allow, &sempre, vazias, vazias, "git push -f"),
+            ShellDecision::Pedir,
+            "destructivo pede mesmo com 'sempre'"
+        );
     }
 }
