@@ -1,5 +1,5 @@
 /// 5.12 (P2.4): agentes personalizados — os agent files do
-/// opencode, na casa do Nounz. Ficheiros .md com frontmatter
+/// opencode, na casa do Nous. Ficheiros .md com frontmatter
 /// opcional (modelo, tools) + o CORPO = as instrucoes do agente.
 /// A casa e %LOCALAPPDATA%\Nous\agents\*.md; o projeto e
 /// <cwd>\.nous\agents\*.md (o projeto tem precedencia — o mesmo

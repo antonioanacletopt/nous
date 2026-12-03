@@ -1330,12 +1330,19 @@ fn ask_stream(
                         .and_then(|c| c.as_str())
                         .unwrap_or("")
                         .to_string();
+                    // 5.13 (T2): o user escolhe a ESCOPO da
+                    // autorizacao (o Nous so informava quando o
+                    // stream caia — corrigido)
                     let r = face
-                        .pergunta(&format!("[shell] executar `{cmd}`? (s / sempre / n) "))
+                        .pergunta(&format!(
+                            "[shell] `{cmd}`? (s / sessao / projeto / global / n) "
+                        ))
                         .unwrap_or_default();
                     let norm = match r.trim().to_lowercase().as_str() {
                         "s" | "sim" | "y" => "s",
-                        "sempre" => "sempre",
+                        "sessao" => "sessao",
+                        "projeto" | "p" => "projeto",
+                        "global" | "sempre" | "g" => "global",
                         _ => "n",
                     };
                     let _ = post_json(

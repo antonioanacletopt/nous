@@ -1,5 +1,5 @@
 /// 5.12 (P2.3): comandos personalizados — os /cmd do opencode, na
-/// casa do Nounz. Ficheiros .md cujo CORPO vira o pedido quando o
+/// casa do Nous. Ficheiros .md cujo CORPO vira o pedido quando o
 /// user digita /nome [args] no TUI ($ARGUMENTOS substituido pelos
 /// argumentos). A casa e %LOCALAPPDATA%\Nous\commands\*.md; o
 /// projeto e <cwd>\.nous\commands\*.md (o projeto tem precedencia
