@@ -722,6 +722,9 @@ pub struct Daemon {
     /// 5.10 (A3): as excecoes "sempre" (data/shell-always.json) —
     /// estado de uso, nao configuracao
     shell_always_path: PathBuf,
+    /// 5.13 (T2): as autorizacoes "sessao" (em memoria; morrem no
+    /// restart do daemon) — o user escolheu "so nesta sessao"
+    shell_sessao: Arc<Mutex<Vec<String>>>,
     /// 5.10 (A3): as autorizacoes em curso — o daemon PERGUNTA ao
     /// user (via stream) e bloqueia ate a resposta (POST /v1/auth).
     /// Chave = id da autorizacao
@@ -828,6 +831,7 @@ impl Daemon {
             // 5.10 (A3): a tool de shell (allowlist + as excecoes)
             shell_allow: cfg.shell.allow.clone(),
             shell_always_path: data_dir.join("shell-always.json"),
+            shell_sessao: Arc::new(Mutex::new(Vec::new())),
             auth_pending: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             procs: Arc::new(ProcReg::novo()),
@@ -2645,11 +2649,16 @@ degraded={degraded})"
                         .clone()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let proj_always =
+                        cwd_p.join(".nous").join("shell-always.json");
                     let mut env = ToolEnv {
                         cwd: cwd_p,
                         allow: self.shell_allow.clone(),
                         always: shell_always_load(&self.shell_always_path),
                         always_path: Some(self.shell_always_path.clone()),
+                        always_proj: shell_always_load(&proj_always),
+                        always_proj_path: Some(proj_always),
+                        sessao: self.shell_sessao.clone(),
                         auth: None,
                         sink: None,
                         snap_rid: snap.then(|| rid.to_string()),
@@ -2768,7 +2777,16 @@ degraded={degraded})"
         };
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
         let r = v.get("resposta").and_then(|x| x.as_str()).unwrap_or("n");
-        let r = if matches!(r, "s" | "sim" | "sempre") { r } else { "n" };
+        // 5.13 (T2): as escopos (s=esta vez / sessao / projeto /
+        // global; "sempre" e o alias historico do global). Para a
+        // REVIEW de edicoes so valem s/n (o resto cai em n)
+        let r = match r {
+            "s" | "sim" | "y" => "s",
+            "sessao" => "sessao",
+            "projeto" => "projeto",
+            "global" | "sempre" => "global",
+            _ => "n",
+        };
         let m = self.auth_pending.lock().unwrap();
         match m.get(id) {
             Some(slot) => {
@@ -3020,6 +3038,20 @@ degraded={degraded})"
         }
     }
 
+    /// 5.13 (T1, MEDIDO): um chunk HTTP completo — "<hex>\r\n
+    /// <dados>\r\n". O tamanho do cabecalho e o EXATO dos dados
+    /// enviados. O erro medido: o ping ia com cabecalho "13"
+    /// (19 em hex) para 13 bytes de dados ({"t":"ping"}\n) e o
+    /// hyper do client morria no 1o ping c/ "Invalid chunk body
+    /// CR" (o stream caia e o TUI duplicava o ask no
+    /// bufferizado — sem canal de auth)
+    fn chunk_http(dados: &[u8]) -> Vec<u8> {
+        let mut v = format!("{:x}\r\n", dados.len()).into_bytes();
+        v.extend_from_slice(dados);
+        v.extend_from_slice(b"\r\n");
+        v
+    }
+
     /// 5.10 (B): o ask EM STREAM (a porta do TUI). O ask corre no
     /// seu proprio thread (o handler ja e um thread por pedido; o
     /// respond() a seguir bloqueia a escrever o stream, por isso o
@@ -3104,11 +3136,11 @@ degraded={degraded})"
                 // o reqwest do TUI morre em ~30s de stream sem dados
                 // (MEDIDO: "error decoding response body" aos 30.0s)
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let dados = b"{\"t\":\"ping\"}\n";
                     let ok = if http11 {
-                        // {"t":"ping"}\n = 13 bytes
-                        w.write_all(b"13\r\n{\"t\":\"ping\"}\n\r\n").is_ok()
+                        w.write_all(&Self::chunk_http(dados)).is_ok()
                     } else {
-                        w.write_all(b"{\"t\":\"ping\"}\n").is_ok()
+                        w.write_all(dados).is_ok()
                     };
                     if !ok || w.flush().is_err() {
                         cancel.store(true, Ordering::SeqCst);
@@ -3121,10 +3153,7 @@ degraded={degraded})"
             let mut bloco = linha.into_bytes();
             bloco.push(b'\n');
             let ok = if http11 {
-                let cab_chunk = format!("{:x}\r\n", bloco.len());
-                w.write_all(cab_chunk.as_bytes()).is_ok()
-                    && w.write_all(&bloco).is_ok()
-                    && w.write_all(b"\r\n").is_ok()
+                w.write_all(&Self::chunk_http(&bloco)).is_ok()
             } else {
                 w.write_all(&bloco).is_ok()
             };
@@ -4887,7 +4916,7 @@ nao tem tools; a rota passa a {m}"
                 }
             }
         }
-        // 5.10: o Nounz e um coding agent (80% do tempo do user e
+        // 5.10: o Nous e um coding agent (80% do tempo do user e
         // codigo) e o user quer "sempre o melhor resultado". As
         // ferramentas (ficheiro/shell/canvas/web) so existem no
         // modelo com a capacidade "tools" — e o auto-routing manda
@@ -5351,6 +5380,10 @@ modelo {} (fallback automatico).\n\n",
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let always = shell_always_load(&self.shell_always_path);
+        // 5.13 (T2): a excecao "sempre" do PROJETO (o arquivo do
+        // user por pasta — <cwd>/.nous/shell-always.json)
+        let proj_always = cwd.join(".nous").join("shell-always.json");
+        let always_proj = shell_always_load(&proj_always);
         // 5.10 (B): o sink (Arc) e partilhado entre o loop (deltas +
         // eventos) e a tool de shell (pedidos de auth). Quando ha
         // stream, a tool de shell PODE perguntar ao user
@@ -5379,6 +5412,9 @@ modelo {} (fallback automatico).\n\n",
             allow: self.shell_allow.clone(),
             always,
             always_path: Some(self.shell_always_path.clone()),
+            always_proj,
+            always_proj_path: Some(proj_always),
+            sessao: self.shell_sessao.clone(),
             auth: has_sink.then(|| self as &dyn AskAuth),
             sink: stream.map(|sc| sc.sink.clone()),
             snap_rid,
@@ -6559,7 +6595,7 @@ fn shared_tail_sections(session: Option<&[crate::raw::RawEntry]>) -> String {
 /// escreve "projeto 'X' (directoria <caminho>)". Puro, testavel.
 /// Nao ha formato unico (o contexto e texto livre do chamador), por
 /// isso o parser so reconhece os dois marcadores que o proprio
-/// Nounz produz; qualquer outro = None (fora da sessao filtrada).
+/// Nous produz; qualquer outro = None (fora da sessao filtrada).
 fn cwd_do_contexto(ctx: &str) -> Option<String> {
     if let Some(i) = ctx.find("CWD: ") {
         let resto = &ctx[i + "CWD: ".len()..];
@@ -9186,19 +9222,9 @@ const SHELL_TIMEOUT_SECS: u64 = 120;
 /// palavra final e dele; o timeout e tratado como recusa — fail-soft)
 const SHELL_AUTH_TIMEOUT_SECS: u64 = 120;
 
-/// 5.10 (A3): o programa de um comando (o 1o token, sem aspas) — e
-/// contra ELE que a allowlist e as excecoes "sempre" valem
-fn shell_program(cmd: &str) -> String {
-    cmd.trim()
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(['"', '\''])
-        .to_string()
-}
-
-/// 5.10 (A3): a decisao de execucao (pura, testavel) — na allowlist
-/// ou nas excecoes "sempre" = correr; o resto = pedir ao user
+/// 5.10 (A3): a decisao de execucao (pura, testavel) — TODOS os
+/// programas do comando cobertos (allowlist / "sempre" global /
+/// projeto / sessao) = correr; o resto = pedir ao user
 #[derive(Debug, PartialEq, Eq)]
 enum ShellDecision {
     /// autorizado sem pedir (allowlist / "sempre")
@@ -9207,13 +9233,69 @@ enum ShellDecision {
     Pedir,
 }
 
-fn shell_decision(allow: &[String], always: &[String], cmd: &str) -> ShellDecision {
-    let prog = shell_program(cmd);
-    if prog.is_empty() {
+/// 5.13 (T2): TODOS os programas de um comando — o 1o token de
+/// cada segmento (&&, ||, |, ;). O MEDIDO do user: "cd X && cargo
+/// build" era avaliado so como "cd" (o 1o token), e nunca batia
+/// na allowlist do cargo. cd/pushd/popd saem: sao inofensivos no
+/// shell one-shot (cada comando corre no seu processo, no CWD do
+/// user; o cd so vale dentro do comando). Os redirecmentos
+/// ("2>&1", ">f.txt") saem ANTES de dividir: o "2>&1" cortado no
+/// & deixava um "1" solto que parecia um programa (MEDIDO:
+/// "cargo build 2>&1" pedia sempre)
+fn shell_programs(cmd: &str) -> Vec<String> {
+    let limpo = cmd
+        .split_whitespace()
+        .filter(|t| !t.contains(">&"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: Vec<String> = Vec::new();
+    for seg in limpo.split(['&', '|', ';']) {
+        let p = seg
+            .trim()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(['"', '\''])
+            .to_lowercase();
+        // programacao? nao: redirecionamento (>, <, 2>, ...)
+        let redir = p.starts_with('>')
+            || p.starts_with('<')
+            || (p
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+                && (p.ends_with('>') || p.ends_with('<')));
+        if p.is_empty()
+            || matches!(p.as_str(), "cd" | "pushd" | "popd")
+            || redir
+        {
+            continue;
+        }
+        if !out.iter().any(|x| x == &p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn shell_decision(
+    allow: &[String],
+    always: &[String],
+    always_proj: &[String],
+    sessao: &[String],
+    cmd: &str,
+) -> ShellDecision {
+    let progs = shell_programs(cmd);
+    if progs.is_empty() {
         return ShellDecision::Pedir;
     }
-    let ok = |l: &[String]| l.iter().any(|a| a.eq_ignore_ascii_case(&prog));
-    if ok(allow) || ok(always) {
+    let listas: [&[String]; 4] = [allow, always, always_proj, sessao];
+    let ok = |p: &str| {
+        listas
+            .iter()
+            .any(|l| l.iter().any(|a| a.eq_ignore_ascii_case(p)))
+    };
+    if progs.iter().all(|p| ok(p)) {
         ShellDecision::Correr
     } else {
         ShellDecision::Pedir
@@ -9515,6 +9597,13 @@ struct ToolEnv<'a> {
     allow: Vec<String>,
     always: Vec<String>,
     always_path: Option<PathBuf>,
+    /// 5.13 (T2): as excecoes "sempre" do PROJETO
+    /// (<cwd>/.nous/shell-always.json) — o user escolheu "sempre
+    /// neste projeto"
+    always_proj: Vec<String>,
+    always_proj_path: Option<PathBuf>,
+    /// 5.13 (T2): as autorizacoes "sessao" (em memoria do daemon)
+    sessao: Arc<Mutex<Vec<String>>>,
     /// quem pergunta ao user (o Daemon). Some so quando ha stream
     /// (sem stream nao ha como perguntar — a tool de shell so corre
     /// a allowlist, fail-soft)
@@ -9891,7 +9980,14 @@ fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> Too
     if cmd.trim().is_empty() {
         return ToolResult::Erro("erro: falta o argumento 'cmd'".to_string());
     }
-    let decision = shell_decision(&env.allow, &env.always, &cmd);
+    let sessao_now = env.sessao.lock().unwrap().clone();
+    let decision = shell_decision(
+        &env.allow,
+        &env.always,
+        &env.always_proj,
+        &sessao_now,
+        &cmd,
+    );
     let mut autorizado = matches!(decision, ShellDecision::Correr);
     if !autorizado {
         // precisa de autorizacao: so e possivel com canal (stream).
@@ -9900,14 +9996,45 @@ fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> Too
             (Some(auth), Some(sink)) => {
                 log(&format!("shell: {cmd} fora da allowlist — a perguntar ao user"));
                 let resp = auth.pedir(&cmd, Some(sink));
-                autorizado = resp == "s" || resp == "sim" || resp == "sempre";
-                if resp == "sempre" {
-                    if let (Some(p), Some(prog)) = (
-                        env.always_path.as_ref(),
-                        non_empty_prog(&cmd),
-                    ) {
-                        shell_always_add(p, &prog, log);
+                // 5.13 (T2): o user escolhe a ESCOPO da autorizacao —
+                // s (so esta vez) / sessao (ate o restart do daemon)
+                // / projeto (<cwd>/.nous/shell-always.json) / global
+                // (data/shell-always.json; "sempre" continua a valer
+                // para tras)
+                let progs = shell_programs(&cmd);
+                match resp.as_str() {
+                    "s" | "sim" | "y" => autorizado = true,
+                    "sessao" => {
+                        let mut s = env.sessao.lock().unwrap();
+                        for p in &progs {
+                            if !s.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                                s.push(p.clone());
+                            }
+                        }
+                        log(&format!("shell: {progs:?} autorizados para a sessao"));
+                        autorizado = true;
                     }
+                    "projeto" => {
+                        if let Some(p) = env.always_proj_path.as_ref() {
+                            for prog in &progs {
+                                shell_always_add(p, prog, log);
+                            }
+                        }
+                        log(&format!(
+                            "shell: {progs:?} autorizados para o projeto"
+                        ));
+                        autorizado = true;
+                    }
+                    "global" | "sempre" => {
+                        if let Some(p) = env.always_path.as_ref() {
+                            for prog in &progs {
+                                shell_always_add(p, prog, log);
+                            }
+                        }
+                        log(&format!("shell: {progs:?} autorizados para sempre (global)"));
+                        autorizado = true;
+                    }
+                    _ => {}
                 }
                 if !autorizado {
                     return ToolResult::Erro(
@@ -10136,17 +10263,6 @@ fn tool_alvo(name: &str, args: &J) -> String {
         .chars()
         .take(60)
         .collect()
-}
-
-/// 5.10: o programa do comando, se nao vazio (para persistir no
-/// "sempre")
-fn non_empty_prog(cmd: &str) -> Option<String> {
-    let p = shell_program(cmd);
-    if p.is_empty() {
-        None
-    } else {
-        Some(p)
-    }
 }
 
 /// 5.10: o output de um comando (stdout + stderr) num texto com o
@@ -11892,6 +12008,9 @@ considera que e mais confiavel.";
             allow: vec!["echo".to_string(), "ping".to_string(), "sleep".to_string()],
             always: vec![],
             always_path: None,
+            always_proj: vec![],
+            always_proj_path: None,
+            sessao: Arc::new(Mutex::new(Vec::new())),
             auth: None,
             sink: None,
             snap_rid: None,
@@ -11993,6 +12112,9 @@ considera que e mais confiavel.";
             allow: vec!["echo".to_string()],
             always: vec![],
             always_path: None,
+            always_proj: vec![],
+            always_proj_path: None,
+            sessao: Arc::new(Mutex::new(Vec::new())),
             auth: None,
             sink: None,
             snap_rid: None,
@@ -12306,6 +12428,9 @@ considera que e mais confiavel.";
             allow: vec![],
             always: vec![],
             always_path: None,
+            always_proj: vec![],
+            always_proj_path: None,
+            sessao: Arc::new(Mutex::new(Vec::new())),
             auth: None,
             sink: Some(sink),
             snap_rid: None,
@@ -12370,6 +12495,9 @@ considera que e mais confiavel.";
             allow: vec![],
             always: vec![],
             always_path: None,
+            always_proj: vec![],
+            always_proj_path: None,
+            sessao: Arc::new(Mutex::new(Vec::new())),
             auth: None,
             sink: None,
             snap_rid: None,
@@ -13456,5 +13584,65 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         // 3 falhas (10s, 20s, 30s = teto); a 3a nao espera mais
         assert_eq!(tentativas, 3, "tentou ate ao teto");
         assert_eq!(esperas, 20, "nao espera depois da ultima tentativa");
+    }
+
+    // ---------- 5.13 (T1): o framing chunked do stream ----------
+
+    #[test]
+    fn chunk_http_tamanho_confere_com_os_dados() {
+        // o ping (o bug MEDIDO: ia c/ cabecalho "13" = 19 para 13
+        // bytes e o client morria c/ "Invalid chunk body CR")
+        let dados = b"{\"t\":\"ping\"}\n";
+        let chunk = Daemon::chunk_http(dados);
+        // "<hex>\r\n" + dados + "\r\n" (13 bytes = "d" em hex)
+        assert_eq!(chunk, b"d\r\n{\"t\":\"ping\"}\n\r\n");
+        // um evento normal: o tamanho do cabecalho e o exato dos
+        // dados (a propriedade que o hyper valida)
+        let ev = b"abc";
+        let chunk = Daemon::chunk_http(ev);
+        let fim_hdr = chunk.windows(2).position(|w| w == b"\r\n").unwrap();
+        let hdr = std::str::from_utf8(&chunk[..fim_hdr]).unwrap();
+        let tam = usize::from_str_radix(hdr, 16).unwrap();
+        assert_eq!(tam, 3, "o cabecalho declara os bytes exatos");
+        assert_eq!(&chunk[fim_hdr + 2..fim_hdr + 2 + tam], ev);
+    }
+
+    // ---------- 5.13 (T2): os programas e os scopes do shell ----------
+
+    #[test]
+    fn shell_programs_extrai_todos_os_segmentos() {
+        // o MEDIDO do user: "cd X && cargo build" so dava "cd"
+        assert_eq!(
+            shell_programs(r#"cd "C:\proj" && cargo build 2>&1 | tail -30"#),
+            vec!["cargo", "tail"]
+        );
+        assert_eq!(shell_programs("git log; git status"), vec!["git"]);
+        assert_eq!(
+            shell_programs("pushd x && find src -name '*.rs' || echo nada"),
+            vec!["find", "echo"]
+        );
+        // sem programas (so cd) = vazio (a decisao pede)
+        assert_eq!(shell_programs(r#"cd "C:\a b""#), Vec::<String>::new());
+    }
+
+    #[test]
+    fn shell_decision_todos_os_scopos_cobrem_o_comando() {
+        let allow = vec!["git".to_string()];
+        let global = vec!["cargo".to_string()];
+        let proj = vec!["tail".to_string()];
+        let sess = vec!["head".to_string()];
+        let d = |cmd: &str| {
+            shell_decision(&allow, &global, &proj, &sess, cmd)
+        };
+        assert_eq!(d("git log"), ShellDecision::Correr);
+        assert_eq!(d("cargo build && tail -5"), ShellDecision::Correr);
+        // um programa por cobrir = pedir (mesmo os outros estarem)
+        assert_eq!(
+            d("git log && wc -l x"),
+            ShellDecision::Pedir,
+            "wc nao esta em nenhum escopo"
+        );
+        assert_eq!(d(""), ShellDecision::Pedir, "comando vazio pede");
+        assert_eq!(d("cd /x && git log"), ShellDecision::Correr);
     }
 }
