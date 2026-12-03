@@ -43,6 +43,9 @@ pub enum Pedido {
     /// 5.12 (P1.2): o plano da conversa (a tool do agente) —
     /// (texto, estado); substitui o bloco inteiro
     Todo(Vec<(String, String)>),
+    /// 5.13 (T4): o painel de estado (o fio do painel actualiza a
+    /// cada 10s; as linhas ja formatadas)
+    Info(Vec<String>),
     Entrada { dev: mpsc::Sender<Option<String>> },
     Pergunta { rotulo: String, dev: mpsc::Sender<String> },
     Fim,
@@ -173,6 +176,20 @@ struct Tui {
     // 5.12 (P1.2): o plano da conversa (texto, estado) — o bloco
     // fixo entre as mensagens e a entrada
     todo: Vec<(String, String)>,
+    // 5.13 (T3): o Ctrl+C em duas etapas — a 1a arma (dica no
+    // rodape), a 2a (em <2s) sai. O MEDIDO do user: o Ctrl+C de
+    // "copiar" saia da TUI a primeiro toque
+    ctrl_c_armado: bool,
+    ctrl_c_q: Instant,
+    // 5.13 (T3): o total de linhas desenhadas e a largura das
+    // mensagens do ultimo frame (a selecao por teclado e a copia
+    // precisam deles sem recalcular o pipeline do desenho)
+    total_disp: usize,
+    w_disp: usize,
+    // 5.13 (T4): o painel de estado lateral (F3 liga/desliga;
+    // esconde em ecras estreitos) + as linhas atuais
+    painel: bool,
+    info: Vec<String>,
 }
 
 impl Tui {
@@ -200,6 +217,12 @@ impl Tui {
             rid_pendente: None,
             base: String::new(),
             todo: Vec::new(),
+            ctrl_c_armado: false,
+            ctrl_c_q: Instant::now(),
+            total_disp: 0,
+            w_disp: 80,
+            painel: true,
+            info: vec!["(a carregar...)".to_string()],
         }
     }
 
@@ -253,6 +276,8 @@ impl Tui {
             // 5.12 (P1.2): o plano mudou — o bloco e substituido
             // por inteiro (a tool envia a lista completa)
             Pedido::Todo(t) => self.todo = t,
+            // 5.13 (T4): o painel de estado actualizou
+            Pedido::Info(l) => self.info = l,
             // o cerebro pede a palavra ao user: o foco volta ao
             // prompt (design 5.3.3)
             Pedido::Entrada { dev } => {
@@ -533,8 +558,38 @@ exit 1\r\n";
         self.ultimo = agora;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
+            // 5.13 (T3): o Ctrl+C NAO e ja a saida — o MEDIDO do
+            // user: ele usa-o para copiar e saia da TUI. Com
+            // selecao: copia. Sem: 1o toque arma (dica no rodape),
+            // 2o (em <2s) sai
             KeyCode::Char('c') if ctrl => {
-                self.fim = true;
+                if let Some(s) = self.sel {
+                    self.copiar_selecao(s, self.w_disp);
+                } else if self.ctrl_c_armado
+                    && agora.duration_since(self.ctrl_c_q) < Duration::from_secs(2)
+                {
+                    self.fim = true;
+                } else {
+                    self.ctrl_c_armado = true;
+                    self.ctrl_c_q = agora;
+                    self.msg_estado = Some((
+                        "Ctrl+C de novo para sair".to_string(),
+                        agora,
+                    ));
+                }
+            }
+            // 5.13 (T4): F3 liga/desliga o painel de estado
+            KeyCode::F(3) => {
+                self.painel = !self.painel;
+                self.msg_estado = Some((
+                    if self.painel {
+                        "painel de estado: ligado"
+                    } else {
+                        "painel de estado: desligado"
+                    }
+                    .to_string(),
+                    agora,
+                ));
             }
             // build 5.5: F8 cola a IMAGEM do clipboard
             KeyCode::F(8) => self.colar_clipboard(false),
@@ -712,7 +767,19 @@ exit 1\r\n";
     /// e tocado por engano a ler a resposta)
     fn tecla_resposta(&mut self, k: &KeyEvent) {
         let page = (self.vis / 2).max(5);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
+            // 5.13 (T3): Shift+setas = SELECIONAR por teclado (o
+            // MEDIDO do user: para copiar muito texto, a selecao
+            // morria no fim da pagina e o Shift+seta-nao-deitava
+            // nao seguia). O auto-scroll leva o fim da selecao
+            // atraz ate ao fim da conversa; Ctrl+C copia
+            KeyCode::Down if shift => self.sel_teclado(1, 1),
+            KeyCode::Up if shift => self.sel_teclado(-1, 1),
+            KeyCode::PageDown if shift => self.sel_teclado(1, page),
+            KeyCode::PageUp if shift => self.sel_teclado(-1, page),
+            KeyCode::End if shift => self.sel_teclado_fim(true),
+            KeyCode::Home if shift => self.sel_teclado_fim(false),
             KeyCode::PageUp => self.tras = self.tras.saturating_add(page),
             KeyCode::PageDown => self.tras = self.tras.saturating_sub(page),
             KeyCode::Up => self.tras = self.tras.saturating_add(1),
@@ -720,9 +787,59 @@ exit 1\r\n";
             // o valor grande e limitado no desenho a total-vis
             KeyCode::Home => self.tras = self.tras.saturating_add(1_000_000),
             KeyCode::End => self.tras = 0,
-            KeyCode::Esc => self.foco = false,
+            KeyCode::Esc => {
+                // 5.13 (T3): o 1o Esc limpa a selecao (o user esta
+                // a ler; sair do foco ja e o 2o Esc)
+                if self.sel.take().is_some() {
+                    return;
+                }
+                self.foco = false;
+            }
             _ => {}
         }
+    }
+
+    /// 5.13 (T3): a ponta da selecao anda (o calculo e a funcao
+    /// pura sel_mover; aqui so aplico)
+    fn sel_teclado(&mut self, passo: i32, page: usize) {
+        let (sel, tras) = sel_mover(
+            self.sel,
+            self.ini,
+            self.vis,
+            self.total_disp,
+            self.tras,
+            passo,
+            page,
+        );
+        self.sel = sel;
+        self.tras = tras;
+    }
+
+    /// 5.13 (T3): Shift+End/Home — a ponta vai ao fim/inicio da
+    /// conversa (o auto-scroll tambem)
+    fn sel_teclado_fim(&mut self, fim: bool) {
+        let total = self.total_disp.max(1);
+        let (sel, tras) = match self.sel {
+            None => {
+                // sem selecao: ancora na 1a linha visivel e estende
+                // ate ao destino
+                let r = if fim { total - 1 } else { self.ini };
+                (Some([self.ini, 0, r, 0]), if fim { 0 } else { self.tras })
+            }
+            Some(s) => {
+                let r = if fim { total - 1 } else { s[0] };
+                let tras = if fim {
+                    0
+                } else if r < self.ini {
+                    (total.saturating_sub(self.vis)).saturating_sub(r)
+                } else {
+                    self.tras
+                };
+                (Some([s[0], s[1], r, s[3]]), tras)
+            }
+        };
+        self.sel = sel;
+        self.tras = tras;
     }
 
     /// carrega uma entrada do historico para a caixa (o texto
@@ -1311,18 +1428,18 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         }
     }
     let area = t.size()?; // o size e (w,h); o layout quer um Rect
+    // 5.13 (T4): o painel de estado lateral (F3) — em ecras
+    // estreitos desliga-se sozinho (o chat tem prioridade)
+    const PAINEL_W: u16 = 30;
+    let (rect, painel) = rect_principal(area.width, area.height, tui.painel);
     // a caixa primeiro: a sua altura muda o layout das mensagens
     let (in_linhas, cur_disp, cur_col, _mapeo) =
-        caixa_input(tui, area.width as usize, MAX_IN);
+        caixa_input(tui, rect.width as usize, MAX_IN);
     // 5.12 (P1.2): o bloco do plano (fixo, entre as mensagens e a
     // entrada; vazio = o layout de antes)
     let todo_lines = linhas_todo(&tui.todo);
     let n_todo = todo_lines.len();
-    let partes = layout_tela(
-        ratatui::layout::Rect::new(0, 0, area.width, area.height),
-        in_linhas.len(),
-        n_todo,
-    );
+    let partes = layout_tela(rect, in_linhas.len(), n_todo);
     let cab = Line::from(vec![
         Span::styled(
             "nous",
@@ -1353,6 +1470,10 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     // a pagina do scroll (pgup/pgdn no foco resposta)
     tui.vis = vis;
     let total = disp.len();
+    // 5.13 (T3): o estado do frame para as teclas (a selecao por
+    // teclado e a copia com Ctrl+C usam estes valores)
+    tui.total_disp = total;
+    tui.w_disp = w;
     let tras = tui.tras.min(total.saturating_sub(vis));
     let inicio = total.saturating_sub(vis).saturating_sub(tras);
     let fim = (inicio + vis).min(total);
@@ -1437,13 +1558,13 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     // build 5.9: a selecao ativa tem a sua dica (o que o arrastar
     // fez e como o user o confirma/limpa)
     let dica = if tui.sel.is_some() {
-        "seleção: largar o botao copia; click noutra zona limpa"
+        "selecao: shift+setas estende (e segue o scroll); ctrl+c copia; esc limpa"
     } else if tui.foco {
-        "tab: voltar ao prompt; pgup/pgdn: pagina; setas: linha; home/end: pontas"
+        "shift+setas: selecionar; pgup/pgdn: pagina; setas: linha; tab: prompt"
     } else if tui.input.len() > 1 {
         "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia"
     } else {
-        "tab: ler a resposta; roda: scroll; arrastar no texto: copiar; ajuda"
+        "tab: ler a resposta; arrastar ou shift+setas: copiar; f3: painel; ajuda"
     };
     let rodape = if let Some((rotulo, _)) = &tui.pergunta {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
@@ -1489,8 +1610,173 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         }
         frame.render_widget(Paragraph::new(entrada), partes[3]);
         frame.render_widget(Paragraph::new(rodape), partes[4]);
+        // 5.13 (T4): o painel de estado lateral — as linhas ja
+        // formatadas pelo fio do painel (daemon + mcp + projeto)
+        if painel {
+            let pl: Vec<Line<'static>> = tui
+                .info
+                .iter()
+                .map(|s| Line::from(s.clone()))
+                .collect();
+            frame.render_widget(
+                Paragraph::new(pl).block(
+                    ratatui::widgets::Block::default()
+                        .borders(ratatui::widgets::Borders::LEFT)
+                        .title(" estado (F3) "),
+                ),
+                ratatui::layout::Rect::new(
+                    area.width - PAINEL_W,
+                    0,
+                    PAINEL_W,
+                    area.height,
+                ),
+            );
+        }
     })?;
     Ok(())
+}
+
+/// 5.13 (T4): o rect principal (com/sem o painel de estado) — a
+/// MESMA conta no desenho e no rato (se divergissem, o clique
+/// errava a caixa/a mensagem). Devolve o rect e se o painel esta
+/// a caber (em ecras estreitos desliga-se sozinho)
+fn rect_principal(area_w: u16, area_h: u16, painel: bool) -> (ratatui::layout::Rect, bool) {
+    const PAINEL_W: u16 = 30;
+    if painel && area_w > PAINEL_W + 20 {
+        (
+            ratatui::layout::Rect::new(0, 0, area_w - PAINEL_W, area_h),
+            true,
+        )
+    } else {
+        (ratatui::layout::Rect::new(0, 0, area_w, area_h), false)
+    }
+}
+
+/// 5.13 (T4): as linhas do painel a partir dos dados do daemon
+/// (pura, testavel): cerebro + breaker + embed + grafo + asks +
+/// MCP + projeto/cwd. Cada seccao e fail-soft (campo ausente = a
+/// linha sai, o painel nunca panica)
+fn linhas_info_dados(
+    stats: &serde_json::Value,
+    tools: &serde_json::Value,
+    projeto: &str,
+    cwd: &str,
+) -> Vec<String> {
+    let mut l: Vec<String> = Vec::new();
+    if let Some(pref) = stats["modelos"]["preferred"].as_str() {
+        l.push(format!("cerebro: {pref}"));
+        let m = &stats["modelos"]["metricas"][pref];
+        if m.is_object() {
+            let n = m["n"].as_u64().unwrap_or(0);
+            let falhas = m["falhas"].as_u64().unwrap_or(0);
+            let media = m["media_ms_sucesso"].as_u64().unwrap_or(0);
+            l.push(format!("  {n} chamadas, {falhas} falhas, media {media}ms"));
+        }
+    }
+    let abertos = stats["breaker"]["abertos"].as_array().map(|a| a.len()).unwrap_or(0);
+    l.push(if abertos == 0 {
+        "breaker: fechado".to_string()
+    } else {
+        format!("breaker: {abertos} ABERTO(S)")
+    });
+    if let Some(mdl) = stats["embed"]["modelo"].as_str() {
+        let ok = stats["embed"]["disponivel"].as_bool().unwrap_or(false);
+        l.push(format!("embed: {mdl} {}", if ok { "ok" } else { "fora" }));
+    }
+    if let Some(c) = stats["claims_total"].as_u64() {
+        let pend = stats["pending_raw"].as_u64().unwrap_or(0);
+        l.push(format!("grafo: {c} claims ({pend} pendentes)"));
+    }
+    if stats["a_dormir"].as_bool().unwrap_or(false) {
+        l.push("sono: a dormir".to_string());
+    }
+    if let Some(a) = stats["asks"].as_u64() {
+        l.push(format!("asks: {a}"));
+    }
+    l.push(String::new());
+    match tools["mcp"].as_array() {
+        None => l.push("mcp: (sem dados)".to_string()),
+        Some(arr) if arr.is_empty() => l.push("mcp: (nao configurado)".to_string()),
+        Some(arr) => {
+            l.push(format!("mcp ({} server(s)):", arr.len()));
+            for s in arr {
+                let nome = s["nome"].as_str().unwrap_or("?");
+                let ativo = s["ativo"].as_bool().unwrap_or(false);
+                let n = s["ferramentas"].as_u64().unwrap_or(0);
+                l.push(format!(
+                    "  {nome}: {} ({n} tools)",
+                    if ativo { "ok" } else { "fora" }
+                ));
+            }
+        }
+    }
+    l.push(String::new());
+    l.push(format!("projeto: {projeto}"));
+    l.push(format!("cwd: {cwd}"));
+    l
+}
+
+/// 5.13 (T4): as linhas do painel (o daemon responde em 10s; se
+/// estiver fora, o painel diz — fail-soft, nunca panica)
+fn linhas_info(base: &str, projeto: &str, cwd: &str) -> Vec<String> {
+    match (
+        crate::get_json(base, "/v1/stats").ok(),
+        crate::get_json(base, "/v1/tools").ok(),
+    ) {
+        (Some(s), Some(t)) => linhas_info_dados(&s, &t, projeto, cwd),
+        (Some(s), None) => linhas_info_dados(&s, &serde_json::json!({}), projeto, cwd),
+        (None, _) => vec![
+            "(daemon: fora)".to_string(),
+            String::new(),
+            format!("projeto: {projeto}"),
+            format!("cwd: {cwd}"),
+        ],
+    }
+}
+
+/// 5.13 (T3): a extensao da selecao por Shift+setas (pura,
+/// testavel). `passo` +1 = para baixo, -1 = para cima (x `page`:
+/// 1 linha ou 1 pagina). Sem selecao: ancora na 1a linha visivel
+/// e comeca a estender. A ponta anda e o auto-scroll (o `tras`
+/// novo) a segue: para baixo, a ponta fica na ultima linha
+/// visivel; para cima, na 1a. Assim a selecao passa do fim da
+/// pagina e chega ate ao fim da conversa (o bug MEDIDO do user)
+fn sel_mover(
+    sel: Option<[usize; 4]>,
+    ini: usize,
+    vis: usize,
+    total: usize,
+    tras: usize,
+    passo: i32,
+    page: usize,
+) -> (Option<[usize; 4]>, usize) {
+    let vis = vis.max(1);
+    let total = total.max(1);
+    let delta = passo * page.max(1) as i32;
+    match sel {
+        None => {
+            if passo < 0 {
+                return (None, tras);
+            }
+            let r1 = (ini as i32 + 1).clamp(ini as i32, (total - 1) as i32) as usize;
+            (Some([ini, 0, r1, 0]), tras)
+        }
+        Some(s) => {
+            let r1 = (s[2] as i32 + delta).clamp(s[0] as i32, (total - 1) as i32) as usize;
+            let tras = if r1 >= ini + vis {
+                // a ponta ficou abaixo do fim visivel: descer ate
+                // ela ser a ultima linha (tras = total - vis - ini)
+                (total.saturating_sub(vis)).saturating_sub((r1 - vis + 1).min(total.saturating_sub(vis)))
+            } else if r1 < ini {
+                // a ponta ficou acima do inicio visivel: subir ate
+                // ela ser a 1a linha
+                (total.saturating_sub(vis)).saturating_sub(r1)
+            } else {
+                tras
+            };
+            (Some([s[0], s[1], r1, s[3]]), tras)
+        }
+    }
 }
 
 /// build 5.3.3: a geometria da barra de scroll (funcao pura,
@@ -1543,6 +1829,9 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
     let base_own = base.to_string();
     let cwd_own = cwd.to_string();
     let (tx, rx) = mpsc::channel::<Pedido>();
+    // 5.13 (T4): o clone do canal para o fio do painel (antes de o
+    // original ir para o fio da conversa)
+    let tx_painel = tx.clone();
     std::thread::spawn(move || {
         let mut face = Remota { tx };
         let r = crate::conversa(
@@ -1555,6 +1844,34 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
             face.linha(Tomo::Erro, &format!("erro: {e}"));
         }
         face.tx.send(Pedido::Fim).ok();
+    });
+    // 5.13 (T4): o painel de estado — o fio atualiza as linhas a
+    // cada 10s (stats + tools). O Drop guard para-o em qualquer
+    // saida da TUI (sem isto o fio vivo impedia o processo de sair)
+    let base_p = base.to_string();
+    let proj_p = projeto.to_string();
+    let cwd_p = cwd.to_string();
+    let parar = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct PararInfo(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for PararInfo {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _parar_info = PararInfo(parar.clone());
+    std::thread::spawn(move || {
+        loop {
+            let linhas = linhas_info(&base_p, &proj_p, &cwd_p);
+            let _ = tx_painel.send(Pedido::Info(linhas));
+            // 10s, acordando por segundo para ver o parar (a saida
+            // da TUI nao fica presa no sleep)
+            for _ in 0..10 {
+                if parar.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
     });
     let mut tui = Tui::novo();
     tui.base = base.to_string();
@@ -1615,10 +1932,14 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                     | MouseEventKind::Drag(MouseButton::Left)
                     | MouseEventKind::Up(MouseButton::Left) => {
                         if let Ok(area) = terminal.size() {
+                            // 5.13 (T4): o MESMO rect do desenho
+                            // (o painel ocupa a margem direita)
+                            let (rect, _p) =
+                                rect_principal(area.width, area.height, tui.painel);
                             let (in_linhas, _, _, mapeo) =
-                                caixa_input(&tui, area.width as usize, MAX_IN);
+                                caixa_input(&tui, rect.width as usize, MAX_IN);
                             let partes = layout_tela(
-                                ratatui::layout::Rect::new(0, 0, area.width, area.height),
+                                rect,
                                 in_linhas.len(),
                                 linhas_todo(&tui.todo).len(),
                             );
@@ -2335,5 +2656,98 @@ mod tests {
             .collect();
         // cabecalho + 7 + o marcador "(+3 mais)"
         assert_eq!(linhas_todo(&ts).len(), 9);
+    }
+
+    // ---------- 5.13 (T3): a selecao por Shift+setas ----------
+
+    #[test]
+    fn sel_mover_comeca_nas_primeiras_linhas_visiveis() {
+        // total 100, vis 20, janela a meio (ini=50, tras=30)
+        let (sel, tras) = sel_mover(None, 50, 20, 100, 30, 1, 1);
+        assert_eq!(sel, Some([50, 0, 51, 0]), "ancora na 1a visivel");
+        assert_eq!(tras, 30, "ainda nao ha motivo para scroll");
+        // para cima sem selecao = nada
+        let (sel, tras) = sel_mover(None, 50, 20, 100, 30, -1, 1);
+        assert_eq!(sel, None);
+        assert_eq!(tras, 30);
+    }
+
+    #[test]
+    fn sel_mover_segue_o_scroll_ate_ao_fim_da_conversa() {
+        // o MEDIDO do user: a selecao nao parava no fim da pagina
+        let mut sel = Some([50, 0, 69, 0]); // a ponta na ultima visivel
+        let mut tras = 30usize; // ini=50, vis=20, total=100
+        for _ in 0..35 {
+            (sel, tras) = sel_mover(sel, 100 - 20 - tras, 20, 100, tras, 1, 1);
+        }
+        assert_eq!(sel, Some([50, 0, 99, 0]), "a ponta chega ao fim");
+        assert_eq!(tras, 0, "o fim da conversa e a pagina do fim");
+    }
+
+    #[test]
+    fn sel_mover_subir_nao_passa_da_ancora_e_o_scroll_segue() {
+        // a ponta ja esta na ancora: nao anda
+        let (sel, _) = sel_mover(Some([10, 0, 10, 0]), 0, 20, 100, 0, -1, 5);
+        assert_eq!(sel, Some([10, 0, 10, 0]));
+        // para cima: a ponta anda dentro da janela (ini=30, vis=20)
+        let (sel, tras) = sel_mover(Some([20, 0, 41, 0]), 30, 20, 100, 0, -1, 10);
+        assert_eq!(sel, Some([20, 0, 31, 0]), "41-10; continua visivel");
+        assert_eq!(tras, 0);
+        // mais: a ponta fica acima da janela e o scroll a acompanha
+        let (sel, tras) = sel_mover(Some([20, 0, 31, 0]), 30, 20, 100, 0, -1, 5);
+        assert_eq!(sel, Some([20, 0, 26, 0]));
+        assert_eq!(tras, 54, "inicio' = 26 (100-20-54)");
+    }
+
+    // ---------- 5.13 (T4): o painel de estado ----------
+
+    #[test]
+    fn rect_principal_esconde_o_painel_em_ecras_estreitos() {
+        let (r, p) = rect_principal(120, 40, true);
+        assert!(p, "ecra largo: painel a caber");
+        assert_eq!(r.width, 90);
+        let (r, p) = rect_principal(40, 40, true);
+        assert!(!p, "ecra estreito: o chat tem prioridade");
+        assert_eq!(r.width, 40);
+        let (r, p) = rect_principal(120, 40, false);
+        assert!(!p, "desligado com F3: sem painel");
+        assert_eq!(r.width, 120);
+    }
+
+    #[test]
+    fn linhas_info_dados_montas_as_seccoes_e_e_fail_soft() {
+        let stats = serde_json::json!({
+            "modelos": {
+                "preferred": "gpt-4o-mini",
+                "metricas": {
+                    "gpt-4o-mini": {"n": 157, "falhas": 11, "media_ms_sucesso": 11953}
+                }
+            },
+            "breaker": {"abertos": []},
+            "embed": {"modelo": "bge-m3-cpu", "disponivel": true},
+            "claims_total": 12758,
+            "pending_raw": 139,
+            "a_dormir": false,
+            "asks": 56
+        });
+        let tools = serde_json::json!({
+            "mcp": [
+                {"nome": "acme", "ferramentas": 63, "ativo": true},
+                {"nome": "caido", "ferramentas": 0, "ativo": false}
+            ]
+        });
+        let l = linhas_info_dados(&stats, &tools, "projeto-a", "C:\\x");
+        let s = l.join("\n");
+        assert!(s.contains("cerebro: gpt-4o-mini"), "{s}");
+        assert!(s.contains("157 chamadas, 11 falhas"), "{s}");
+        assert!(s.contains("breaker: fechado"), "{s}");
+        assert!(s.contains("acme: ok (63 tools)"), "{s}");
+        assert!(s.contains("caido: fora (0 tools)"), "{s}");
+        assert!(s.contains("projeto: projeto-a"), "{s}");
+        // fail-soft: o JSON vazio nao panica (daemon fora de spec)
+        let l = linhas_info_dados(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
+        let s = l.join("\n");
+        assert!(s.contains("mcp: (sem dados)"), "{s}");
+        assert!(s.contains("projeto: p"), "{s}");
     }
 }
