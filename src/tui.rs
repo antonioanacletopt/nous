@@ -46,6 +46,9 @@ pub enum Pedido {
     /// 5.13 (T4): o painel de estado (o fio do painel actualiza a
     /// cada 10s; as linhas ja formatadas)
     Info(Vec<String>),
+    /// 5.13 (nova sessao): o /novo — a area de mensagens fica
+    /// vazia (o contexto novo começa aqui)
+    Limpar,
     Entrada { dev: mpsc::Sender<Option<String>> },
     Pergunta { rotulo: String, dev: mpsc::Sender<String> },
     Fim,
@@ -100,6 +103,9 @@ impl Face for Remota {
         self.tx
             .send(Pedido::Todo(tarefas.to_vec()))
             .ok();
+    }
+    fn limpar(&mut self) {
+        self.tx.send(Pedido::Limpar).ok();
     }
 }
 
@@ -278,6 +284,15 @@ impl Tui {
             Pedido::Todo(t) => self.todo = t,
             // 5.13 (T4): o painel de estado actualizou
             Pedido::Info(l) => self.info = l,
+            // 5.13 (nova sessao): o /novo — a area fica vazia e a
+            // vista volta ao fim (a confirmacao chega a seguir,
+            // como Linha)
+            Pedido::Limpar => {
+                self.msgs.clear();
+                self.ini = 0;
+                self.tras = 0;
+                self.in_stream = false;
+            }
             // o cerebro pede a palavra ao user: o foco volta ao
             // prompt (design 5.3.3)
             Pedido::Entrada { dev } => {

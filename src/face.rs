@@ -61,6 +61,10 @@ pub trait Face {
     /// 5.10 (B): o rid do ask em stream (para o Esc poder cancelar
     /// no daemon). None = o ask terminou. Default: ignorar
     fn stream_rid(&mut self, _rid: Option<&str>) {}
+    /// 5.13 (nova sessao): limpar a area da conversa (o /novo).
+    /// Default: nada (a cara de texto e um log que rola — nao ha
+    /// area para limpar; so a TUI tem)
+    fn limpar(&mut self) {}
     /// 5.12 (P1.2): o plano da conversa mudou (a tool do agente).
     /// (texto, estado) — a TUI mostra num bloco fixo; a cara de
     /// texto desenha as linhas (o default)

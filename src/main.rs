@@ -1635,7 +1635,7 @@ fn repl(base: &str) -> Result<()> {
     conversa(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
 
 /// build 5: o cerebro da conversa — a unica logica, usada pelas
 /// duas caras (o texto e a TUI). A entrada e a saida passam pela
@@ -1767,6 +1767,14 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         // a lista; none = voltar ao coding agent padrao)
         if let Some(rest) = line.strip_prefix("/agente") {
             agente_action(face, cwd, rest, &mut agente_atual);
+            continue;
+        }
+        // 5.13 (nova sessao): /novo — a conversa deste projeto
+        // recomeca (o daemon marca o inicio da sessao; as trocas
+        // anteriores saem do contexto e do restauro da TUI). A
+        // memoria (o grafo) nao e tocada
+        if line == "/novo" {
+            sessao_nova_action(base, face, cwd);
             continue;
         }
         // 5.12 (P2.3): comandos personalizados /nome [args] — o
@@ -1942,6 +1950,31 @@ projeto + %LOCALAPPDATA%\\Nous\\agents; /agente para a lista)"
                 ),
             );
         }
+    }
+}
+
+/// 5.13 (nova sessao): o comando /novo — a conversa deste projeto
+/// recomeca. O daemon grava o marcador de inicio da sessao (por
+/// CWD: so esta conversa recomeca); as trocas anteriores saem do
+/// contexto do modelo e do restauro da TUI. A memoria (o grafo)
+/// NAO e tocada — a sessao e a conversa, a memoria e o grafo. A
+/// area limpa ANTES da confirmacao (o Limpar da TUI apaga tudo o
+/// que vier antes)
+fn sessao_nova_action(base: &str, face: &mut dyn face::Face, cwd: &Path) {
+    match post_json(
+        base,
+        "/v1/sessao/nova",
+        &serde_json::json!({"cwd": cwd.display().to_string()}),
+    ) {
+        Ok(_) => {
+            face.limpar();
+            face.linha(
+                face::Tomo::Ok,
+                "nova sessao iniciada neste projeto (a conversa anterior \
+ficou na memoria; /novo de novo para recomecar outra vez)",
+            );
+        }
+        Err(e) => face.linha(face::Tomo::Erro, &format!("nova sessao falhou: {e}")),
     }
 }
 

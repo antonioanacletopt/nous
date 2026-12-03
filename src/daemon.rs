@@ -2191,6 +2191,17 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 })).collect::<Vec<_>>()
             });
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
+        } else if is_post && url == "/v1/sessao/nova" {
+            // 5.13 (nova sessao): o /novo — reinicia a conversa do
+            // projeto (o CWD). O marcador vai para o meta do grafo;
+            // as trocas anteriores saem do contexto do modelo e do
+            // restauro da TUI. A memoria (claims) nao e tocada: a
+            // sessao e a conversa, a memoria e o grafo
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_sessao_nova(&b),
+                None => (json!({"error": "corpo ilegivel"}), 400),
+            };
+            Self::respond_json(request, payload, status);
         } else if url == "/v1/conflicts" {
             // 4.4: pares CONTRADICTS abertos (scan deterministico,
             // zero LLM) — "qual manda?" para o user
@@ -4523,12 +4534,47 @@ Resposta do autor:\n{ans}",
     /// (o oraculo, o eval e os agentes externos).
     fn session_para(&self, cwd: Option<&str>) -> Vec<crate::raw::RawEntry> {
         let cursor = self.graph.meta_value("raw_cursor").unwrap_or(0) as u64;
+        let inicio = cwd.as_deref().map(|c| self.sessao_inicio(c)).unwrap_or(0);
         self.raw
             .pending(cursor)
             .unwrap_or_default()
             .into_iter()
-            .filter(|e| sessao_bate(cwd, e))
+            .filter(|e| sessao_ativa(cwd, e, inicio))
             .collect()
+    }
+
+    /// 5.13 (nova sessao): o marcador de inicio da sessao do
+    /// projeto (o /novo grava o ts no meta do grafo; 0 = sem
+    /// marcador — o historico inteiro e a sessao)
+    fn sessao_inicio(&self, cwd: &str) -> i64 {
+        self.graph
+            .meta_value(&format!("sessao_inicio_{}", cwd_norm(cwd)))
+            .unwrap_or(0)
+    }
+
+    /// 5.13 (nova sessao): o /novo — grava o marcador de inicio da
+    /// sessao do projeto (por CWD: so essa conversa recomeca; as
+    /// outras pastas ficam). Sem CWD = erro (o /novo so tem sentido
+    /// num projeto)
+    fn handle_sessao_nova(&self, body: &str) -> (J, u16) {
+        let v: J = serde_json::from_str(body).unwrap_or_default();
+        let cwd = v
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if cwd.is_empty() {
+            return (json!({"error": "uso: {\"cwd\": \"<pasta do projeto>\"}"}), 400);
+        }
+        let inicio = crate::raw::now_ts();
+        match self.graph.set_meta(&format!("sessao_inicio_{}", cwd_norm(&cwd)), inicio) {
+            Ok(()) => {
+                self.log(&format!("sessao nova (o /novo): {cwd} a partir de agora"));
+                (json!({"ok": true, "inicio": inicio}), 200)
+            }
+            Err(e) => (json!({"error": format!("grafo: {e}")}), 500),
+        }
     }
 
     /// 5.12 (P2.2): as trocas para RESTAURAR a conversa (a TUI ao
@@ -4538,12 +4584,13 @@ Resposta do autor:\n{ans}",
     /// intercambios completos (com resposta) — as perguntas
     /// pendentes de asks falhados nao sao conversa
     fn sessao_historico(&self, cwd: Option<&str>, n: usize) -> Vec<(String, String)> {
+        let inicio = cwd.as_deref().map(|c| self.sessao_inicio(c)).unwrap_or(0);
         self.raw
             .historico()
             .unwrap_or_default()
             .into_iter()
             .filter(|e| e.answer.is_some())
-            .filter(|e| sessao_bate(cwd, e))
+            .filter(|e| sessao_ativa(cwd, e, inicio))
             .rev()
             .take(n)
             .collect::<Vec<_>>()
@@ -6658,6 +6705,17 @@ fn sessao_bate(cwd: Option<&str>, e: &crate::raw::RawEntry) -> bool {
         .and_then(cwd_do_contexto)
         .map(|c2| cwd_norm(&c2) == cwd_norm(c))
         .unwrap_or(false)
+}
+
+/// 5.13 (nova sessao): a troca pertence a sessao ATIVA? O CWD
+/// (sessao_bate) E depois do marcador de inicio da sessao — o
+/// /novo (o comando do user) marca no grafo o ts do reinicio e as
+/// trocas anteriores deixam de entrar no contexto do modelo nem no
+/// restauro da TUI. Marcador 0 = sem /novo (tudo passa). Puro,
+/// testavel. A memoria (as claims) NAO e sessao: o /novo so
+/// recomeca a conversa
+fn sessao_ativa(cwd: Option<&str>, e: &crate::raw::RawEntry, inicio: i64) -> bool {
+    sessao_bate(cwd, e) && (inicio <= 0 || e.ts >= inicio)
 }
 
 /// build 5.7 (continuidade estrutural, conceito do opencode): a
@@ -13823,5 +13881,37 @@ content-length: {}\r\nconnection: close\r\n\r\n",
             ShellDecision::Pedir,
             "destructivo pede mesmo com 'sempre'"
         );
+    }
+
+    // 5.13 (nova sessao): o /novo — as trocas antes do marcador
+    // saem da sessao, as depois ficam; a memoria (claims) nao e
+    // sessao
+    #[test]
+    fn sessao_ativa_o_novo_marca_o_inicio_da_conversa() {
+        let mk = |ts: i64| crate::raw::RawEntry {
+            ts,
+            source: "TUI".into(),
+            text: "t".into(),
+            context: Some("TUI interativa. CWD: C:\\proj".into()),
+            answer: Some("a".into()),
+            status: None,
+        };
+        let antes = mk(100);
+        let depois = mk(200);
+        let cwd = Some("C:\\proj");
+        // sem /novo (marcador 0): tudo passa
+        assert!(sessao_ativa(cwd, &antes, 0));
+        assert!(sessao_ativa(cwd, &depois, 0));
+        // /novo ao 150: so as trocas a partir dele
+        assert!(!sessao_ativa(cwd, &antes, 150), "antes do marcador sai");
+        assert!(sessao_ativa(cwd, &depois, 150), "depois do marcador fica");
+        // o marcador e por projeto: outra pasta nao bate de qualquer
+        // forma (o CWD e que filtra)
+        assert!(!sessao_ativa(Some(r"C:\outro"), &antes, 0));
+        assert!(!sessao_ativa(Some(r"C:\outro"), &depois, 150));
+        // sem filtro de CWD (cauda global do oraculo): so o
+        // timestamp decide
+        assert!(!sessao_ativa(None, &antes, 150));
+        assert!(sessao_ativa(None, &depois, 150));
     }
 }
