@@ -550,7 +550,7 @@ exit 1\r\n";
             Colado::Texto if texto_por_terminal => {}
             _ => {
                 self.msg_estado = Some((
-                    "clipboard: sem imagem (F8, Ctrl+V ou clique direito colam screenshots ou um ficheiro .png/.jpg copiado)"
+                    "clipboard: sem imagem (clique direito ou F8 colam screenshots ou um ficheiro .png/.jpg copiado)"
                         .to_string(),
                     Instant::now(),
                 ));
@@ -617,7 +617,14 @@ exit 1\r\n";
             // build 5.6.1: Ctrl+V com screenshot no clipboard cola
             // a IMAGEM (o terminal so entrega texto; o bitmap o
             // TUI tira do clipboard). Com texto, fica em branco:
-            // o terminal entrega o texto como teclas (a rajada)
+            // o terminal entrega o texto como teclas (a rajada).
+            // 5.13 (fix, MEDIDO do user): o Windows Terminal por
+            // defeito RESERVA o Ctrl+V para o paste proprio — com
+            // imagem no clipboard nao ha texto para injetar e a
+            // tecla e engolida (o evento nunca chega aqui). Por
+            // isso a imagem cola pelo CLIQUE DIREITO ou F8 (as
+            // dicas dizem-no); este braco so e eficaz em
+            // terminais que entregam o Ctrl+V
             KeyCode::Char('v') if ctrl => self.colar_clipboard(true),
             // build 5.3.3: TAB alterna o foco (design do user):
             // prompt <-> resposta. No prompt as setas sao o
@@ -1611,7 +1618,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     } else if tui.input.len() > 1 {
         "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia"
     } else {
-        "tab: ler a resposta; arrastar/shift+setas: copiar; f8, ctrl+v ou clique direito: colar imagem; f3: painel"
+        "tab: ler a resposta; arrastar/shift+setas: copiar; clique direito ou f8: colar imagem; f3: painel"
     };
     let rodape = if let Some((rotulo, _)) = &tui.pergunta {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
