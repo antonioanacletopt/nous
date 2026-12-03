@@ -106,8 +106,28 @@ impl Default for ShellConfig {
 
 fn default_shell_allow() -> Vec<String> {
     // conservador: as ferramentas do coding agent diario (leitura e
-    // build, sem rede nem escrita arbitraria)
-    vec!["git".into(), "cargo".into()]
+    // build, sem rede nem escrita arbitraria). 5.13 (fix, MEDIDO do
+    // user): os programas inofensivos entram na lista por defeito —
+    // os comandos de LEITURA/Saida (builtins do cmd + os GNU do
+    // Git for Windows) deixam de pedir; executar/rede/apagar
+    // (powershell, iex, curl, rm, del, for, ...) NUNCA entra aqui
+    vec![
+        "git".into(),
+        "cargo".into(),
+        "echo".into(),
+        "type".into(),
+        "cat".into(),
+        "head".into(),
+        "tail".into(),
+        "dir".into(),
+        "ls".into(),
+        "wc".into(),
+        "grep".into(),
+        "findstr".into(),
+        "sort".into(),
+        "tree".into(),
+        "where".into(),
+    ]
 }
 
 /// fase 8: o modelo upstream do proxy (compativel OpenAI). A chave
@@ -427,5 +447,36 @@ config.example.toml para config.toml",
         }
         std::env::var(&self.llm.api_key_env)
             .with_context(|| format!("variavel de ambiente {} nao definida (ou coloca api_key no config.toml)", self.llm.api_key_env))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_shell_allow;
+
+    // 5.13 (fix, MEDIDO do user): os programas inofensivos entram na
+    // allowlist por defeito (os compostos "git log && echo ---"
+    // deixam de pedir) — mas executar/rede/apagar NUNCA entra
+    #[test]
+    fn allowlist_por_defeito_inclui_leitura_e_exclui_o_perigoso() {
+        let a = default_shell_allow();
+        for p in [
+            "git", "cargo", "echo", "type", "cat", "head", "tail", "dir",
+            "ls", "wc", "grep", "findstr", "sort", "tree", "where",
+        ] {
+            assert!(
+                a.iter().any(|x| x.eq_ignore_ascii_case(p)),
+                "falta o inofensivo {p}"
+            );
+        }
+        for p in [
+            "powershell", "iex", "curl", "wget", "rm", "del", "for",
+            "node", "python", "more", "pause",
+        ] {
+            assert!(
+                !a.iter().any(|x| x.eq_ignore_ascii_case(p)),
+                "o perigoso {p} nao pode estar no defeito"
+            );
+        }
     }
 }

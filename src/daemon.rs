@@ -584,7 +584,7 @@ const CODING_AGENT: &str = "\
 \n- Verifica com as ferramentas (reler o ficheiro, git status, git diff, build/testes) — nunca adivinhas. Se a ferramenta nao correu, dizes que nao fizeste; nunca o contrario.\
 \n- Prefere editar ficheiros existentes: nao crias ficheiros novos a nao ser que o user peça (e NUNCA documentos/README por tua iniciativa).\
 \n- O repo pode ter mudancas do user: NUNCA as desfazes (git reset --hard, git checkout -- e proibidos a nao ser que o user peça explicitamente). Antes de sobrescrever/apagar algo que nao e teu, le-o (pode ser trabalho do user). Se vires mudancas que nao fizeste nos ficheiros em que trabalhias, para e pergunta.\
-\n- Comando fora da allowlist (git, cargo) pede autorizacao ao user: nao prometes o que ele ainda nao autorizou. Prefere comandos nao interactivos (flags explicitas -m/-y: um comando que faz prompt fica bloqueado e e cortado no tempo).\
+\n- Comando fora da allowlist (git, cargo e leitura so: echo/type/cat/tail/head/ls/dir/grep/findstr/wc/sort/tree/where) pede autorizacao ao user: nao prometes o que ele ainda nao autorizou. Prefere comandos nao interactivos (flags explicitas -m/-y: um comando que faz prompt fica bloqueado e e cortado no tempo).\
 \n- O user pedir um 'review' = achar primeiro os problemas (bugs, riscos, regressees), por severidade, com ficheiro/linha; a resumo vem depois, breve.\
 \n- Tarefas com mais de 3 passos: primeiro cria o plano com a tool todo (passos curtos, todos pendente); a cada passo atualizas o plano (1 em_curso por vez; concluido SO depois de verificado com ferramenta — build/teste/reler). O user ve o plano no ecran.\
 \n- Explorar um repo grande (mapear, procurar em varios ficheiros/modulos) gasta o contexto da conversa: delega com a tool tarefa (tipo explore, pedido autonomo c/ caminhos e contexto) e trabalha com o resumo — nao leias ficheiro a ficheiro no fio principal.\
@@ -13645,5 +13645,35 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         );
         assert_eq!(d(""), ShellDecision::Pedir, "comando vazio pede");
         assert_eq!(d("cd /x && git log"), ShellDecision::Correr);
+    }
+
+    // 5.13 (fix, MEDIDO do user): a allowlist POR DEFEITO cobre os
+    // programas inofensivos (os compostos com echo/tail deixam de
+    // pedir) e continua a pedir no resto (executar/rede/apagar)
+    #[test]
+    fn allowlist_por_defeito_cobre_leitura_e_pede_no_perigoso() {
+        let allow = crate::config::ShellConfig::default().allow;
+        let vazias: &[String] = &[];
+        let d = |cmd: &str| shell_decision(&allow, vazias, vazias, vazias, cmd);
+        assert_eq!(
+            d(r#"cd "C:\proj" && git log -5 && echo ---"#),
+            ShellDecision::Correr,
+            "leitura so corre sem pedir"
+        );
+        assert_eq!(d("git log | tail -30"), ShellDecision::Correr);
+        assert_eq!(
+            d("cargo build 2>&1 && echo ok"),
+            ShellDecision::Correr
+        );
+        assert_eq!(
+            d("dir src && findstr /s TODO *.rs"),
+            ShellDecision::Correr
+        );
+        // um programa por cobrir = pedir (mesmo o resto estando)
+        assert_eq!(d("git log && curl http://x"), ShellDecision::Pedir);
+        assert_eq!(d("dir && del f.txt"), ShellDecision::Pedir);
+        assert_eq!(d("echo a && powershell -c x"), ShellDecision::Pedir);
+        assert_eq!(d("iex (iwr x)"), ShellDecision::Pedir);
+        assert_eq!(d("for %f in (*) do rm %f"), ShellDecision::Pedir);
     }
 }
