@@ -455,7 +455,12 @@ reparado; estado: {input:?}",
     /// argumento com aspas e o tipo [System.Windows.Forms.Clipboard]
     /// nao resolve; o Add-Type tambem e obrigatorio (o host nao
     /// pre-carrega WinForms). Imagem = guardar o bitmap em PNG no
-    /// destino; o resultado diz o que havia (Imagem/Texto/Nada).
+    /// destino. 5.13 (fix, MEDIDO do user: "nao me permitiu fazer
+    /// paste da imagem"): um FICHEIRO de imagem copiado (Explorer)
+    /// nao ha bitmap no clipboard (GetImage() = null) — agora e
+    /// tomado da lista de ficheiros, copiado para o destino com a
+    /// extensao original (o mime do daemon vem da extensao); o
+    /// resultado diz o que havia (Imagem/Texto/Nada).
     fn ler_clipboard(&self, destino: &std::path::Path) -> Colado {
         let script = destino.parent().unwrap().join("clip.ps1");
         let ps = "param([string]$destino)\r\n\
@@ -466,6 +471,22 @@ try {\r\n\
     $i.Save($destino, [System.Drawing.Imaging.ImageFormat]::Png)\r\n\
     'IMG'\r\n\
     exit 0\r\n\
+  }\r\n\
+} catch {}\r\n\
+try {\r\n\
+  Add-Type -AssemblyName System.Windows.Forms\r\n\
+  if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {\r\n\
+    $f = [System.Windows.Forms.Clipboard]::GetFileDropList()\r\n\
+    if ($f.Count -eq 1) {\r\n\
+      $p = $f[0]\r\n\
+      $e = [System.IO.Path]::GetExtension($p)\r\n\
+      if ($e -like '*.png' -or $e -like '*.jpg' -or $e -like '*.jpeg' -or $e -like '*.gif' -or $e -like '*.webp' -or $e -like '*.bmp') {\r\n\
+        $t = [System.IO.Path]::ChangeExtension($destino, $e)\r\n\
+        Copy-Item $p $t -Force\r\n\
+        \"ARQ $t\"\r\n\
+        exit 0\r\n\
+      }\r\n\
+    }\r\n\
   }\r\n\
 } catch {}\r\n\
 try {\r\n\
@@ -497,13 +518,7 @@ exit 1\r\n";
                     .into()
             })
             .unwrap_or_default();
-        if saida.starts_with("IMG") && destino.exists() {
-            Colado::Imagem
-        } else if saida.starts_with("TXT") {
-            Colado::Texto
-        } else {
-            Colado::Nada
-        }
+        interpretar_colado(&saida, &destino)
     }
 
     /// build 5.5/5.6.1/5.7: colar do clipboard. Se ha IMAGEM, guarda
@@ -525,8 +540,8 @@ exit 1\r\n";
         let _ = std::fs::create_dir_all(&dir);
         let destino = dir.join(format!("clip-{ts}.png"));
         match self.ler_clipboard(&destino) {
-            Colado::Imagem => {
-                self.img_anexada = Some(destino.to_string_lossy().to_string());
+            Colado::Imagem(p) => {
+                self.img_anexada = Some(p);
                 self.msg_estado = Some((
                     "imagem anexada [img] — enter envia; esc remove".to_string(),
                     Instant::now(),
@@ -535,7 +550,7 @@ exit 1\r\n";
             Colado::Texto if texto_por_terminal => {}
             _ => {
                 self.msg_estado = Some((
-                    "clipboard: sem imagem (F8 ou Ctrl+V colam screenshots)"
+                    "clipboard: sem imagem (F8, Ctrl+V ou clique direito colam screenshots ou um ficheiro .png/.jpg copiado)"
                         .to_string(),
                     Instant::now(),
                 ));
@@ -1039,12 +1054,38 @@ fn envolver(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, u
 }
 
 /// o que ha no clipboard (build 5.6.1; a resposta do PowerShell
-/// so tem ASCII — sem problema de codificacao no stdout)
+/// so tem ASCII — sem problema de codificacao no stdout). 5.13
+/// (fix): Imagem leva o caminho REAL — o bitmap e guardado no
+/// destino, mas um ficheiro colado pode manter a sua extensao
+/// (.jpg nao vira .png: o mime do daemon vem da extensao)
 #[derive(PartialEq, Debug)]
 enum Colado {
-    Imagem,
+    Imagem(String),
     Texto,
     Nada,
+}
+
+/// 5.13 (fix): a saida do PowerShell -> o que havia (pura,
+/// testavel). "IMG" = o bitmap foi guardado no destino;
+/// "ARQ <p>" = um ficheiro de imagem copiado foi guardado em
+/// <p> (a extensao original); o caminho tem de EXISTIR (o
+/// script falhou ou o ficheiro foi movido = Nada, nunca um
+/// caminho fantasma); "TXT" = so texto
+fn interpretar_colado(saida: &str, destino: &std::path::Path) -> Colado {
+    let s = saida.trim();
+    if s == "IMG" {
+        if destino.exists() {
+            return Colado::Imagem(destino.to_string_lossy().into_owned());
+        }
+    } else if let Some(p) = s.strip_prefix("ARQ ") {
+        let pb = std::path::Path::new(p.trim());
+        if !pb.as_os_str().is_empty() && pb.exists() {
+            return Colado::Imagem(pb.to_string_lossy().into_owned());
+        }
+    } else if s == "TXT" {
+        return Colado::Texto;
+    }
+    Colado::Nada
 }
 
 /// a altura maxima (em linhas) da caixa de entrada (5.3; o
@@ -1570,7 +1611,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     } else if tui.input.len() > 1 {
         "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia"
     } else {
-        "tab: ler a resposta; arrastar ou shift+setas: copiar; f3: painel; ajuda"
+        "tab: ler a resposta; arrastar/shift+setas: copiar; f8, ctrl+v ou clique direito: colar imagem; f3: painel"
     };
     let rodape = if let Some((rotulo, _)) = &tui.pergunta {
         Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
@@ -1998,6 +2039,16 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                 Ok(CEvent::Mouse(m)) => match m.kind {
                     MouseEventKind::ScrollUp => tui.tras = tui.tras.saturating_add(3),
                     MouseEventKind::ScrollDown => tui.tras = tui.tras.saturating_sub(3),
+                    // 5.13 (fix, MEDIDO do user: "nao me permitiu
+                    // fazer paste da imagem"): o clique DIREITO cola
+                    // a imagem do clipboard (o mesmo que F8/Ctrl+V).
+                    // O rato esta capturado pelo TUI, entao o
+                    // terminal ja nao faz o "colar" proprio do
+                    // clique direito — o evento chegava e nada
+                    // acontecia (o gesto natural do user)
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        tui.colar_clipboard(false)
+                    }
                     // build 5.5/5.9: o botao esquerdo — NA caixa de
                     // entrada posiciona o cursor (o "> " de 2 chars
                     // antecede o texto); NA area de mensagens
@@ -2903,5 +2954,61 @@ mod tests {
         t.enviar();
         assert!(t.pergunta.is_none(), "a pergunta foi respondida");
         assert_eq!(rx.try_recv().ok().as_deref(), Some("s"));
+    }
+
+    // ---------- 5.13 (fix): o paste da imagem ----------
+
+    #[test]
+    fn interpretar_colado_bitmap_guardado_no_destino() {
+        let dir = std::env::temp_dir().join("nous-teste-interpretar");
+        let _ = std::fs::create_dir_all(&dir);
+        let destino = dir.join("clip-x.png");
+        std::fs::write(&destino, b"x").unwrap();
+        assert_eq!(
+            interpretar_colado("IMG", &destino),
+            Colado::Imagem(destino.to_string_lossy().into_owned())
+        );
+        // "IMG" sem o ficheiro = o script falhou = Nada
+        assert_eq!(
+            interpretar_colado("IMG", &dir.join("inexistente.png")),
+            Colado::Nada
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interpretar_colado_ficheiro_copiado_mantem_a_extensao() {
+        // o MEDIDO do user: copiar um .jpg no Explorer e colar —
+        // nao ha bitmap no clipboard, ha um ficheiro (CF_HDROP)
+        let dir = std::env::temp_dir().join("nous-teste-interpretar-arq");
+        let _ = std::fs::create_dir_all(&dir);
+        let arq = dir.join("clip-x.jpg");
+        std::fs::write(&arq, b"x").unwrap();
+        let s = format!("ARQ {}", arq.to_string_lossy());
+        assert_eq!(
+            interpretar_colado(&s, &dir.join("clip-x.png")),
+            Colado::Imagem(arq.to_string_lossy().into_owned()),
+            "o caminho real (a extensao .jpg) e que conta p/ o mime"
+        );
+        // sem o ficheiro = Nada (nunca um caminho fantasma)
+        assert_eq!(
+            interpretar_colado("ARQ C:\\nao\\existe.jpg", &dir.join("clip-x.png")),
+            Colado::Nada
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interpretar_colado_texto_e_nada() {
+        assert_eq!(interpretar_colado("TXT", std::path::Path::new("x")), Colado::Texto);
+        assert_eq!(
+            interpretar_colado("NADA", std::path::Path::new("x")),
+            Colado::Nada
+        );
+        assert_eq!(
+            interpretar_colado("", std::path::Path::new("x")),
+            Colado::Nada,
+            "script que nao devolve nada = Nada"
+        );
     }
 }
