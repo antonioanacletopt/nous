@@ -76,11 +76,7 @@ impl CoreStore {
     pub fn set(&self, text: &str, ts: i64) -> Result<CoreMemory> {
         let text = text.trim().to_string();
         if text.chars().count() > CORE_MAX_CHARS {
-            anyhow::bail!(
-                "bloco cheio ({} > {} chars): consolida primeiro",
-                text.chars().count(),
-                CORE_MAX_CHARS
-            );
+            anyhow::bail!("{}", crate::lang::cf2("bloco_cheio", text.chars().count().to_string(), CORE_MAX_CHARS.to_string()));
         }
         let mut mem = self.load()?;
         if !mem.text.is_empty() {
@@ -110,27 +106,19 @@ impl CoreStore {
     ) -> Result<CoreMemory> {
         let mem = self.load()?;
         if mem.text.is_empty() {
-            anyhow::bail!("bloco vazio (usa set)");
+            anyhow::bail!("{}", crate::lang::ct("bloco_vazio"));
         }
         let count = mem.text.matches(old).count();
         if count == 0 {
-            anyhow::bail!("substring nao encontrada no bloco");
+            anyhow::bail!("{}", crate::lang::ct("substring_nao"));
         }
         if count > 1 {
-            anyhow::bail!(
-                "substring aparece {count} vezes: nao e unica (mais \
-contexto, ou set com o bloco inteiro)"
-            );
+            anyhow::bail!("{}", crate::lang::cf1("substring_ambigua", count.to_string()));
         }
         let mut mem = mem;
         let next = mem.text.replacen(old, new, 1);
         if next.chars().count() > CORE_MAX_CHARS {
-            anyhow::bail!(
-                "a substituicao deixa o bloco cheio ({} > {} chars): \
-consolida primeiro",
-                next.chars().count(),
-                CORE_MAX_CHARS
-            );
+            anyhow::bail!("{}", crate::lang::cf2("substituicao_cheia", next.chars().count().to_string(), CORE_MAX_CHARS.to_string()));
         }
         mem.history.push(CoreSnapshot {
             version: mem.version,
@@ -151,7 +139,7 @@ consolida primeiro",
     pub fn rollback(&self, ts: i64) -> Result<CoreMemory> {
         let mut mem = self.load()?;
         let Some(prev) = mem.history.pop() else {
-            anyhow::bail!("nada para reverter");
+            anyhow::bail!("{}", crate::lang::ct("nada_reverter"));
         };
         mem.history.push(CoreSnapshot {
             version: mem.version,

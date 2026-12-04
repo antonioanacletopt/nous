@@ -81,15 +81,11 @@ pub fn find_duplicate_kind(
 pub fn propose(g: &Graph, text: &str, force: bool) -> Result<Claim> {
     let text = text.trim();
     if text.is_empty() {
-        anyhow::bail!("texto da regra vazio");
+        anyhow::bail!("{}", crate::lang::ct("regra_texto"));
     }
     if !force {
         if let Some(d) = find_duplicate(g, text, None)? {
-            anyhow::bail!(
-                "duplicado do gate '{}' ({}). Registar mesmo assim: usa force",
-                d.id,
-                d.text
-            );
+            anyhow::bail!("{}", crate::lang::cf2("gate_duplicado", &d.id, &d.text));
         }
     }
     let id = g.next_claim_id()?;
@@ -105,22 +101,22 @@ pub fn propose(g: &Graph, text: &str, force: bool) -> Result<Claim> {
         event_time: now_ts(),
     };
     g.create_claim(&id, &draft)?;
-    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("gate nao ficou criada"))?)
+    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("gate_nao_criada")))?)
 }
 
 /// explicit approval: proposed -> verified (enters the prompt).
 pub fn approve(g: &Graph, id: &str) -> Result<Claim> {
-    let c = g.claim(id)?.ok_or_else(|| anyhow!("claim '{id}' nao existe"))?;
+    let c = g.claim(id)?.ok_or_else(|| anyhow!("{}", crate::lang::cf1("claim_nao_existe", id)))?;
     if c.kind != "gate" {
-        anyhow::bail!("a claim '{id}' nao e um gate (tipo: {})", c.kind);
+        anyhow::bail!("{}", crate::lang::cf2("nao_e_gate", id, c.kind));
     }
     match c.status.as_str() {
         "doxa" => {}
-        "verified" => anyhow::bail!("o gate '{id}' ja e verified"),
-        st => anyhow::bail!("o gate '{id}' ja esta em estado morto ({st})"),
+        "verified" => anyhow::bail!("{}", crate::lang::ct("gate_verified")),
+        st => anyhow::bail!("{}", crate::lang::cf2("gate_morto", id, st)),
     }
     g.update_claim(&id, Some("verified"), Some(1.0))?;
-    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("gate nao ficou atualizada"))?)
+    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("gate_nao_atualizada")))?)
 }
 
 /// correction = new version (task_rules): the old one becomes
@@ -131,17 +127,14 @@ pub fn approve(g: &Graph, id: &str) -> Result<Claim> {
 pub fn correct(g: &Graph, id: &str, new_text: &str) -> Result<Claim> {
     let new_text = new_text.trim();
     if new_text.is_empty() {
-        anyhow::bail!("texto da nova versao vazio");
+        anyhow::bail!("{}", crate::lang::ct("versao_vazia"));
     }
-    let old = g.claim(id)?.ok_or_else(|| anyhow!("claim '{id}' nao existe"))?;
+    let old = g.claim(id)?.ok_or_else(|| anyhow!("{}", crate::lang::cf1("claim_nao_existe", id)))?;
     if old.kind != "gate" {
-        anyhow::bail!("a claim '{id}' nao e um gate (tipo: {})", old.kind);
+        anyhow::bail!("{}", crate::lang::cf2("nao_e_gate", id, old.kind));
     }
     if old.status == "superseded" || old.status == "false" {
-        anyhow::bail!(
-            "o gate '{id}' ja esta em estado morto ({}); corrige uma versao viva",
-            old.status
-        );
+        anyhow::bail!("{}", crate::lang::cf2("gate_morto_corrige", id, old.status));
     }
     let version = {
         let v: serde_json::Value = serde_json::from_str(&old.attrs).unwrap_or(serde_json::json!({}));
@@ -170,7 +163,7 @@ pub fn correct(g: &Graph, id: &str, new_text: &str) -> Result<Claim> {
     g.create_claim(&nid, &draft)?;
     g.add_edge(&nid, &old.id, "SUPERSEDES", "correccao de gate (4.5: nova versao)")?;
     g.update_claim(&old.id, Some("superseded"), None)?;
-    Ok(g.claim(&nid)?.ok_or_else(|| anyhow!("nova versao nao ficou criada"))?)
+    Ok(g.claim(&nid)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("versao_nao_criada")))?)
 }
 
 /// promotion by repetition: an accepted ask where the gate was in

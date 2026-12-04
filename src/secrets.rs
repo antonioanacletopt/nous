@@ -102,7 +102,7 @@ impl SecretStore {
             let hex = std::fs::read_to_string(&key_path)
                 .map_err(|e| anyhow!("secret key: {e}"))?;
             let key = decode_hex(hex.trim())
-                .ok_or_else(|| anyhow!("secret key: chave invalida (hex esperado)"))?;
+                .ok_or_else(|| anyhow!("{}", crate::lang::ct("chave_invalida")))?;
             Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("secret key: {e}"))?
         } else {
             let mut key = [0u8; 32];
@@ -178,11 +178,7 @@ impl SecretStore {
     /// with a clear message instead of letting values through).
     fn active_enc(&self) -> Result<Aes256Gcm> {
         if self.is_locked() {
-            anyhow::bail!(
-                "cofre bloqueado (6.7): desbloquear com \
-`nous vault unlock --passphrase <pp>` (sessao de 30min; \
-fail-closed no restart)"
-            );
+            anyhow::bail!("{}", crate::lang::ct("cofre_bloqueado"));
         }
         Ok(self.enc.lock().unwrap().clone())
     }
@@ -192,11 +188,11 @@ fail-closed no restart)"
     /// a local vault (it is not an internet login with 1M attempts).
     pub fn derive_key(passphrase: &str, salt_hex: &str) -> Result<Aes256Gcm> {
         let salt = decode_hex(salt_hex)
-            .ok_or_else(|| anyhow!("salt invalido (hex esperado)"))?;
+            .ok_or_else(|| anyhow!("{}", crate::lang::ct("salt_invalido_hex")))?;
         // <8 bytes: password-hash PANICS on the invariant (instead of
         // returning an error) — the salt in the graph may be corrupted
         if salt.len() < 8 {
-            anyhow::bail!("salt invalido (minimo 8 bytes)");
+            anyhow::bail!("{}", crate::lang::ct("salt_curto"));
         }
         let salted = SaltString::encode_b64(&salt).map_err(|e| anyhow!("salt: {e}"))?;
         let ph = Argon2::default()
@@ -204,7 +200,7 @@ fail-closed no restart)"
             .map_err(|e| anyhow!("argon2id: {e}"))?;
         let out = ph
             .hash
-            .ok_or_else(|| anyhow!("argon2id: saida vazia"))?;
+            .ok_or_else(|| anyhow!("{}", crate::lang::ct("argon2_vazio")))?;
         Aes256Gcm::new_from_slice(out.as_bytes()).map_err(|e| anyhow!("chave: {e}"))
     }
 
@@ -217,10 +213,10 @@ fail-closed no restart)"
         let map = self.load_map()?;
         let check = map
             .get(CHECK_ID)
-            .ok_or_else(|| anyhow!("passphrase invalida"))?;
-        let plain = Self::decrypt_blob(&enc, &check.enc).map_err(|_| anyhow!("passphrase invalida"))?;
+            .ok_or_else(|| anyhow!("{}", crate::lang::ct("pp_invalida")))?;
+        let plain = Self::decrypt_blob(&enc, &check.enc).map_err(|_| anyhow!("{}", crate::lang::ct("pp_invalida")))?;
         if plain != CHECK_PLAINTEXT {
-            anyhow::bail!("passphrase invalida");
+            anyhow::bail!("{}", crate::lang::ct("pp_invalida"));
         }
         *self.enc.lock().unwrap() = enc;
         *self.session_until.lock().unwrap() = crate::raw::now_ts() + SESSION_TTL_SECS;
@@ -277,7 +273,7 @@ fail-closed no restart)"
             VaultMode::Passphrase => {
                 let (p, s) = match (passphrase, salt_hex) {
                     (Some(p), Some(s)) => (p, s),
-                    _ => anyhow::bail!("rotacao em modo passphrase exige passphrase + salt novo"),
+                    _ => anyhow::bail!("{}", crate::lang::ct("rotacao_exige")),
                 };
                 Self::derive_key(p, s)?
             }
@@ -445,7 +441,7 @@ fail-closed no restart)"
             .decode(b64)
             .map_err(|e| anyhow!("cofre: base64: {e}"))?;
         if blob.len() < 13 {
-            anyhow::bail!("cofre: blob demasiado curto");
+            anyhow::bail!("{}", crate::lang::ct("blob_curto"));
         }
         let plain = enc
             .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
@@ -576,10 +572,7 @@ pub fn enable_passphrase(
     passphrase: &str,
 ) -> Result<()> {
     if SecretStore::read_salt(graph).is_some() {
-        anyhow::bail!(
-            "o cofre ja tem passphrase ativa (a claim {SALT_CLAIM_ID} \
-ja existe no grafo)"
-        );
+        anyhow::bail!("{}", crate::lang::ct("cofre_ja_pp"));
     }
     let salt_hex = new_salt_hex();
     graph.create_claim(SALT_CLAIM_ID, &salt_draft(&salt_hex))?;
@@ -597,7 +590,7 @@ pub fn rotate_passphrase(
     passphrase: &str,
 ) -> Result<()> {
     let old_salt = SecretStore::read_salt(graph)
-        .ok_or_else(|| anyhow!("vault: sem salt no grafo (claim {SALT_CLAIM_ID})"))?;
+        .ok_or_else(|| anyhow!("{}", crate::lang::ct("vault_sem_salt")))?;
     store.unlock(passphrase, &old_salt)?;
     let new_salt = new_salt_hex();
     store.rotate(Some(passphrase), Some(&new_salt))?;

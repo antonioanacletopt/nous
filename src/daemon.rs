@@ -1974,7 +1974,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     .unwrap_or(serde_json::Value::Null),
                 // 6.7: the vault (state; the values NEVER)
                 "vault": {
-                    "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { "aleatorio" },
+                    "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { crate::lang::t(self.lang(), "modo_aleatorio_v") },
                     "bloqueado": self.secrets.is_locked(),
                     "sessao_expira_em": self.secrets.session_expires_in()
                 }
@@ -2026,7 +2026,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
             // 6.7: vault state (STATE ONLY — no values, no
             // secret count: zero info-leak before authenticating)
             let payload = json!({
-                "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { "aleatorio" },
+                "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { crate::lang::t(self.lang(), "modo_aleatorio_v") },
                 "bloqueado": self.secrets.is_locked(),
                 "sessao_expira_em": self.secrets.session_expires_in()
             });
@@ -2079,7 +2079,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
             let (payload, status) = match self.secrets.mode() {
                 crate::secrets::VaultMode::Random => match self.secrets.rotate(None, None) {
                     Ok(()) => (
-                        json!({"rotacionado": true, "modo": "aleatorio (chave nova em data/secret.key)"}),
+                        json!({"rotacionado": true, "modo": crate::lang::t(self.lang(), "rotacao_aleatorio")}),
                         200,
                     ),
                     Err(e) => (json!({"erro": e.to_string()}), 500),
@@ -2093,7 +2093,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     } else {
                         match crate::secrets::rotate_passphrase(&self.graph, &self.secrets, &pp) {
                             Ok(()) => (
-                                json!({"rotacionado": true, "modo": "passphrase (salt novo no grafo)"}),
+                                json!({"rotacionado": true, "modo": crate::lang::t(self.lang(), "rotacao_passphrase_v")}),
                                 200,
                             ),
                             Err(e) => (json!({"erro": e.to_string()}), 401),
@@ -2857,7 +2857,7 @@ degraded={degraded})"
                     ids,
                     status,
                     error,
-                    format!("visao: {model}"),
+                    crate::lang::tf1(self.lang(), "cerebro_visao", model),
                 )
             };
         // Trail B (h): store the exchange WITH the answer (the
@@ -2978,9 +2978,9 @@ degraded={degraded})"
         match self.procs.query(id) {
             Some((state, code, output)) => {
                 let est = match state {
-                    0 => "a correr",
-                    2 => "morto",
-                    _ => "terminado",
+                    0 => crate::lang::t(self.lang(), "proc_a_correr"),
+                    2 => crate::lang::t(self.lang(), "proc_morto"),
+                    _ => crate::lang::t(self.lang(), "proc_terminado"),
                 };
                 (
                     json!({ "id": id, "estado": est, "codigo": code, "saida": output }),
@@ -3038,7 +3038,7 @@ degraded={degraded})"
         let root = match std::fs::canonicalize(&cwd) {
             Ok(r) => r,
             Err(_) => {
-                return (json!({"vazio": true, "nota": "CWD invalido"}), 200)
+                return (json!({"vazio": true, "nota": crate::lang::t(self.lang(), "cwd_invalido")}), 200)
             }
         };
         let sdir = snap_dir(&root, &rid);
@@ -3127,7 +3127,7 @@ degraded={degraded})"
         let root = match std::fs::canonicalize(&cwd) {
             Ok(r) => r,
             Err(_) => {
-                return (json!({"vazio": true, "nota": "CWD invalido"}), 200)
+                return (json!({"vazio": true, "nota": crate::lang::t(self.lang(), "cwd_invalido")}), 200)
             }
         };
         let sdir = snap_dir(&root, &rid);
@@ -3164,7 +3164,7 @@ degraded={degraded})"
         let _ = std::fs::remove_dir_all(&sdir);
         if restored.is_empty() && deleted.is_empty() {
             (
-                json!({"vazio": true, "nota": "nada para reverter neste ask"}),
+                json!({"vazio": true, "nota": crate::lang::t(self.lang(), "nada_reverter_ask")}),
                 200,
             )
         } else {
@@ -3641,7 +3641,7 @@ new exchanges, {} covered, {} chars) via {}",
                     vec![],
                     "error".to_string(),
                     Some(msg),
-                    "desconhecido".to_string(),
+                    crate::lang::t(self.lang(), "desconhecido_w").to_string(),
                 )
             };
         let up = match &self.upstream {
@@ -4193,7 +4193,7 @@ bounded probe of the catalog (max {})",
                     );
                     // clean repo = nothing to lose: not an error
                     if saida.contains("nothing to commit") {
-                        (json!({"ok": true, "info": "repo limpo (nada por commitar) — nada a proteger"}), 200)
+                        (json!({"ok": true, "info": crate::lang::t(self.lang(), "repo_limpo")}), 200)
                     } else {
                         (json!({"ok": false, "error": format!("git: {saida}")}), 500)
                     }
@@ -7678,9 +7678,9 @@ impl ProcReg {
     fn line(&self, p: &Proc) -> String {
         let seg = p.created.elapsed().as_secs();
         let est = match p.state.load(Ordering::SeqCst) {
-            0 => "a correr".to_string(),
-            2 => "morto".to_string(),
-            _ => format!("terminado exit {}", p.code.load(Ordering::SeqCst)),
+            0 => crate::lang::ct("proc_a_correr").to_string(),
+            2 => crate::lang::ct("proc_morto").to_string(),
+            _ => crate::lang::cf1("proc_term_exit", p.code.load(Ordering::SeqCst).to_string()),
         };
         format!(
             "{id}  {est}  pid {pid}  ({seg}s)  {cmd}",

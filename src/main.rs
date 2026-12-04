@@ -50,6 +50,7 @@ mod tui;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use crate::lang::{cf1, cf2, cf3, ct, fill, wire_state, wire_tag};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::io::Read as _;
@@ -59,7 +60,7 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "nous",
     version,
-    about = "Nous - prototipo P5: memoria em grafo que classifica, contradiz e guarda o falso"
+    about = "Nous - P5 prototype: a graph memory that classifies, contradicts and keeps the false"
 )]
 struct Cli {
     #[arg(long, global = true, default_value = "config.toml")]
@@ -338,7 +339,7 @@ fn post_json_soft(
             "error": v
                 .get("error")
                 .and_then(|e| e.as_str())
-                .unwrap_or("falha no daemon")
+                .unwrap_or(ct("falha_no_daemon"))
         })
     })
 }
@@ -415,19 +416,16 @@ fn detect_project(cwd: &std::path::Path) -> (String, String) {
 /// authorized = nothing is executed (not even the daemon is consulted).
 fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
     if cmd.is_empty() {
-        face.line(face::Tone::Meta, "uso: ! <comando>");
+        face.line(face::Tone::Meta, ct("uso_cmd"));
         return Ok(());
     }
-    face.line(
-        face::Tone::Meta,
-        &format!("o Nous vai executar no shell: {cmd}"),
-    );
-    let resp = face.question("autorizar? (s/N) ")?;
+    face.line(face::Tone::Meta, &cf1("shell_vai", cmd));
+    let resp = face.question(ct("autorizar_sn"))?;
     if !matches!(
         resp.to_lowercase().as_str(),
         "s" | "sim" | "y" | "yes"
     ) {
-        face.line(face::Tone::Meta, "nao autorizado — nada foi executado.");
+        face.line(face::Tone::Meta, ct("nao_autorizado"));
         return Ok(());
     }
     let v = post_json(
@@ -443,9 +441,9 @@ fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
     } else {
         face.line(
             face::Tone::Error,
-            &format!(
-                "erro: {}",
-                v["error"].as_str().unwrap_or("falha ao executar")
+            &cf1(
+                "erro_2",
+                v["error"].as_str().unwrap_or(ct("falha_executar"))
             ),
         );
     }
@@ -479,12 +477,9 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
     let mut task = task.to_string();
     'attempt: loop {
         let mut steps: Vec<serde_json::Value> = Vec::new();
-        face.line(
-            face::Tone::Title,
-            &format!("tarefa: {task} (max {MAX_STEPS} passos)"),
-        );
+        face.line(face::Tone::Title, &cf2("tarefa_max", &task, MAX_STEPS.to_string()));
         for step in 1..=MAX_STEPS {
-        face.thinking("a pensar");
+        face.thinking(ct("a_pensar"));
         let v = post_json(
             base,
             "/v1/agent/step",
@@ -504,11 +499,8 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                 ReviewWord::Accept | ReviewWord::Abandon => return Ok(()),
                 ReviewWord::AnotherWay(doubts) => {
                     task = format!(
-                        "{task}\n\nO painel de revisao tem duvidas \
-(sao tu que dás a ultima palavra; responde as duvidas uma a uma): \
-{duvidas}",
-                        task = task,
-                        duvidas = doubts
+                        "{task}\n\n{}",
+                        cf1("painel_duvidas", doubts)
                     );
                     continue 'attempt;
                 }
@@ -519,7 +511,7 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         if kind == "memoria" {
             let q = v["pergunta"].as_str().unwrap_or("").to_string();
             let r = v["resposta"].as_str().unwrap_or("").to_string();
-            face.line(face::Tone::Memory, &format!("[memoria] {q}"));
+            face.line(face::Tone::Memory, &cf1("memoria_pref", &q));
             face.line(face::Tone::Body, &r);
             let cap = crate::daemon::AGENT_OUTPUT_CAP;
             let mut s = r;
@@ -533,13 +525,10 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         }
         let cmd = v["cmd"].as_str().unwrap_or("").to_string();
         if cmd.is_empty() {
-            face.line(face::Tone::Meta, "(o Nous devolveu uma acao vazia; a parar)");
+            face.line(face::Tone::Meta, ct("acao_vazia"));
             return Ok(());
         }
-        face.line(
-            face::Tone::Meta,
-            &format!("passo {passo}/{MAX_STEPS} — o Nous quer executar:", passo = step),
-        );
+        face.line(face::Tone::Meta, &cf2("passo_quer", step.to_string(), MAX_STEPS.to_string()));
         face.line(face::Tone::Title, &cmd);
         let policy: serde_json::Value =
             post_json(base, "/v1/policy", &serde_json::json!({"cmd": cmd, "cwd": cwd}))?;
@@ -554,13 +543,13 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         if approved {
             face.line(
                 face::Tone::Meta,
-                &format!(
-                    "(auto-aprovado pela regra {} no grafo)",
+                &cf1(
+                    "auto_aprovado",
                     policy["regra"].as_str().unwrap_or("?")
                 ),
             );
         } else {
-            let resp = face.question("autorizar? (s=uma vez, sempre, N=recusar) ")?;
+            let resp = face.question(ct("autorizar_loop"))?;
             match resp.to_lowercase().as_str() {
                 "s" | "sim" | "y" | "yes" => approved = true,
                 "sempre" | "a" | "always" => {
@@ -572,8 +561,8 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                     if r["ok"].as_bool().unwrap_or(false) {
                         face.line(
                             face::Tone::Ok,
-                            &format!(
-                                "excecao criada: {} (este comando passa a ser auto-aprovado)",
+                            &cf1(
+                                "excecao_criada",
                                 r["id"].as_str().unwrap_or("?")
                             ),
                         );
@@ -581,19 +570,16 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                     } else {
                         face.line(
                             face::Tone::Warning,
-                            &format!(
-                                "nao criei a excecao ({}); executo uma vez",
-                                r["error"].as_str().unwrap_or("duplicado")
+                            &cf1(
+                                "excecao_falhou",
+                                r["error"].as_str().unwrap_or(ct("duplicado_w"))
                             ),
                         );
                         approved = true;
                     }
                 }
                 _ => {
-                    face.line(
-                        face::Tone::Meta,
-                        "recusado — o Nous adapta-se (o passo fica no transcript)",
-                    );
+                    face.line(face::Tone::Meta, ct("recusado"));
                     steps.push(serde_json::json!({"cmd": cmd, "aprovado": false}));
                     continue;
                 }
@@ -621,10 +607,7 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
             "cmd": cmd, "aprovado": true, "exit": exit, "saida": s
         }));
         }
-        face.line(
-            face::Tone::Warning,
-            &format!("(limite de {MAX_STEPS} passos atingido; a tarefa fica em suspenso)"),
-        );
+        face.line(face::Tone::Warning, &cf1("limite_passos", MAX_STEPS.to_string()));
         return Ok(());
     }
 }
@@ -647,7 +630,7 @@ fn review_final_word(
     steps: &[serde_json::Value],
     ans: &str,
 ) -> Result<ReviewWord> {
-    face.thinking("o painel a rever");
+    face.thinking(ct("painel_a_rever"));
     let rv: serde_json::Value = post_json(
         base,
         "/v1/agent/review",
@@ -659,9 +642,9 @@ fn review_final_word(
     }
     face.line(
         face::Tone::Review,
-        &format!(
-            "[revisao] painel ({} modelos diferentes do autor):",
-            rv["revisores"].as_array().map(|a| a.len()).unwrap_or(0)
+        &cf1(
+            "revisao_painel",
+            rv["revisores"].as_array().map(|a| a.len()).unwrap_or(0).to_string()
         ),
     );
     let mut doubts: Vec<String> = Vec::new();
@@ -670,7 +653,7 @@ fn review_final_word(
             let m = r["modelo"].as_str().unwrap_or("?");
             let d = r["duvidas"].as_array().cloned().unwrap_or_default();
             if d.is_empty() {
-                face.line(face::Tone::Meta, &format!("{m}: sem duvidas"));
+                face.line(face::Tone::Meta, &cf1("sem_duvidas", m));
             } else {
                 for p in d {
                     let p = p.as_str().unwrap_or("").to_string();
@@ -681,19 +664,16 @@ fn review_final_word(
         }
     }
     if doubts.is_empty() {
-        face.line(face::Tone::Meta, "(nenhuma duvida — a resposta fica)");
+        face.line(face::Tone::Meta, ct("nenhuma_duvida"));
         return Ok(ReviewWord::Accept);
     }
     loop {
-        let r = face.question(
-            "palavra final (aceitar / outra via = reexecutar com as \
-duvidas / abandonar): ",
-        )?;
+        let r = face.question(ct("palavra_final"))?;
         match r.to_lowercase().as_str() {
             "" | "aceitar" | "a" => return Ok(ReviewWord::Accept),
             "outra via" | "v" => return Ok(ReviewWord::AnotherWay(doubts.join("; "))),
             "abandonar" | "b" | "n" => return Ok(ReviewWord::Abandon),
-            _ => face.line(face::Tone::Meta, "(usa aceitar, outra via ou abandonar)"),
+            _ => face.line(face::Tone::Meta, ct("usa_aceitar")),
         }
     }
 }
@@ -714,28 +694,20 @@ fn backup_dialog(
     match b["modo"].as_str().unwrap_or("") {
         "git" => face.line(
             face::Tone::Guard,
-            &format!(
-                "[guard] comando destrutivo. Repo git ({}): {} ficheiros por commit.",
+            &cf2(
+                "guard_git",
                 b["repo"].as_str().unwrap_or("?"),
-                b["por_commitar"].as_u64().unwrap_or(0)
+                b["por_commitar"].as_u64().unwrap_or(0).to_string()
             ),
         ),
-        _ => face.line(
-            face::Tone::Guard,
-            &format!(
-                "[guard] comando destrutivo. Este diretorio nao e git: \nposso copiar {cwd} para uma pasta temp."
-            ),
-        ),
+        _ => face.line(face::Tone::Guard, &cf1("guard_nao_git", cwd)),
     }
-    face.line(
-        face::Tone::Guard,
-        "[guard] backup antes de executar? (1=o sistema faz, 2=eu faco, 3=nao agora)",
-    );
+    face.line(face::Tone::Guard, ct("guard_backup_q"));
     loop {
         let r = face.question("[guard] ")?;
         match r.to_lowercase().as_str() {
             "1" | "s" | "sistema" => {
-                face.thinking("a proteger");
+                face.thinking(ct("a_proteger"));
                 let v = post_json(
                     base,
                     "/v1/backup",
@@ -745,35 +717,29 @@ fn backup_dialog(
                 if v["ok"].as_bool().unwrap_or(false) {
                     face.line(
                         face::Tone::Ok,
-                        &format!("[guard] {}", v["info"].as_str().unwrap_or("backup feito")),
+                        &cf1("guard_info", v["info"].as_str().unwrap_or(ct("backup_feito"))),
                     );
                 } else {
                     face.line(
                         face::Tone::Guard,
-                        &format!(
-                            "[guard] o backup falhou ({}): sigo sem ele \n(o guard sugere, nunca bloqueia).",
-                            v["error"].as_str().unwrap_or("erro desconhecido")
+                        &cf1(
+                            "guard_falhou",
+                            v["error"].as_str().unwrap_or(ct("erro_desconhecido"))
                         ),
                     );
                 }
                 return Ok(());
             }
             "2" | "e" | "eu" => {
-                face.line(
-                    face::Tone::Guard,
-                    "[guard] faz o teu backup; pressiona Enter quando estiver pronto.",
-                );
+                face.line(face::Tone::Guard, ct("guard_eu"));
                 face.question("")?;
                 return Ok(());
             }
             "3" | "n" | "nao" => {
-                face.line(
-                    face::Tone::Meta,
-                    "[guard] sem backup (a tua escolha; o comando segue se o autorizares)",
-                );
+                face.line(face::Tone::Meta, ct("guard_sem"));
                 return Ok(());
             }
-            _ => face.line(face::Tone::Meta, "[guard] usa 1, 2 ou 3"),
+            _ => face.line(face::Tone::Meta, ct("guard_usa")),
         }
     }
 }
@@ -786,11 +752,11 @@ fn backup_dialog(
 /// duplicates the house
 fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let exe_dir = exe.parent().context("caminho do exe atual desconhecido")?;
+    let exe_dir = exe.parent().context(ct("exe_caminho"))?;
 
     // 1. the exe to %LOCALAPPDATA%\Programs\nous
     let dest_dir =
-        config::installed_exe_dir().context("LOCALAPPDATA nao definido (so Windows)")?;
+        config::installed_exe_dir().context(ct("localappdata"))?;
     std::fs::create_dir_all(&dest_dir)?;
     let dest_exe = dest_dir.join("nous.exe");
     if dest_exe != exe {
@@ -800,15 +766,15 @@ fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
             std::fs::remove_file(&dest_exe).ok();
         }
         std::fs::copy(&exe, &dest_exe)
-            .with_context(|| format!("copia do exe para {}", dest_exe.display()))?;
+            .with_context(|| cf1("copia_exe", dest_exe.display().to_string()))?;
     }
-    println!("exe:    {} (instalado/actualizado)", dest_exe.display());
+    println!("{}", cf1("exe_instalado", dest_exe.display().to_string()));
 
     // 2. the default config to %LOCALAPPDATA%\Nous\config.toml
     //    (only if it does not exist yet: the installed one is the
     //    user's, never overwrite without asking)
     let home =
-        config::installed_home().context("LOCALAPPDATA nao definido (so Windows)")?;
+        config::installed_home().context(ct("localappdata"))?;
     std::fs::create_dir_all(&home)?;
     let dest_cfg = home.join("config.toml");
     if !dest_cfg.exists() {
@@ -820,18 +786,11 @@ fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
                 let p = exe_dir.join("config.example.toml");
                 p.exists().then_some(p)
             });
-        let src = src.context(
-            "sem origem para o config default: roda `nous install` \
-num diretorio com config.toml ou config.example.toml",
-        )?;
+        let src = src.context(ct("config_sem_origem"))?;
         std::fs::copy(&src, &dest_cfg)?;
-        println!(
-            "config: {} (criado a partir de {})",
-            dest_cfg.display(),
-            src.display()
-        );
+        println!("{}", cf2("config_criado", dest_cfg.display().to_string(), src.display().to_string()));
     } else {
-        println!("config: {} (ja existe — nao tocado)", dest_cfg.display());
+        println!("{}", cf1("config_ja_existe", dest_cfg.display().to_string()));
     }
 
     // 2b. the data: a JUNCTION to the real source (a single source
@@ -858,16 +817,9 @@ num diretorio com config.toml ou config.example.toml",
             ])
             .status()?;
         if st.success() {
-            println!(
-                "data:   {} -> junction para {} (fonte unica de verdade)",
-                data_link.display(),
-                data.display()
-            );
+            println!("{}", cf2("data_junction", data_link.display().to_string(), data.display().to_string()));
         } else {
-            println!(
-                "data:   falha na junction ({st}) — o daemon instalado \
-comecara com dados novos (repara a mao: mklink /J)"
-            );
+            println!("{}", cf1("data_junction_falha", format!("{st}")));
         }
     }
 
@@ -881,9 +833,9 @@ comecara com dados novos (repara a mao: mklink /J)"
         .args(["-NoProfile", "-Command", &pwsh_cmd])
         .status()?;
     if !st.success() {
-        anyhow::bail!("falha ao actualizar o PATH do user ({st})");
+        anyhow::bail!("{}", cf1("path_falhou", format!("{st}")));
     }
-    println!("path:   {dir_s} no PATH do user (terminais novos)");
+    println!("{}", cf1("path_ok", dir_s));
 
     // 4. the auto-start on logon: the .bat in the user's Startup
     //    folder (Windows' standard per-user mechanism, no
@@ -893,12 +845,12 @@ comecara com dados novos (repara a mao: mklink /J)"
     //    start never duplicates the house
     let startup = std::env::var_os("APPDATA")
         .map(|a| PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"))
-        .context("APPDATA nao definido (so Windows)")?;
+        .context(ct("appdata"))?;
     std::fs::create_dir_all(&startup)?;
     let bat = startup.join("nous-daemon.bat");
     let content = format!("@echo off\r\n\"{}\" daemon\r\n", dest_exe.to_string_lossy());
     std::fs::write(&bat, &content)?;
-    println!("arranque: {} (no logon; o daemon sai se ja ha um)", bat.display());
+    println!("{}", cf1("arranque_ok", bat.display().to_string()));
 
     // 5. start the daemon now, if the house is not inhabited
     let probe = format!("http://127.0.0.1:{}/v1/stats", cfg.api.port);
@@ -906,20 +858,16 @@ comecara com dados novos (repara a mao: mklink /J)"
         .and_then(|r| r.error_for_status())
         .is_ok()
     {
-        println!(
-            "daemon: ja a correr (porta {}) — para o novo binario \
-valer, para o antigo e roda `nous daemon`",
-            cfg.api.port
-        );
+        println!("{}", cf1("daemon_ja_corre", cfg.api.port.to_string()));
     } else {
         let mut c = std::process::Command::new(&dest_exe);
         c.arg("daemon");
         #[cfg(windows)]
         c.creation_flags(0x00000008 | 0x08000000); // DETACHED_PROCESS | CREATE_NO_WINDOW
         c.spawn()?;
-        println!("daemon: a arrancar agora (porta {})", cfg.api.port);
+        println!("{}", cf1("daemon_a_arrancar", cfg.api.port.to_string()));
     }
-    println!("pronto. Fecha este terminal e roda `nous` (sem argumentos = o chat).");
+    println!("{}", ct("install_pronto"));
     Ok(())
 }
 
@@ -928,12 +876,9 @@ valer, para o antigo e roda `nous daemon`",
 fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()> {
     let v = post_json(base, "/v1/canvas", &serde_json::json!({ "msg": msg }))?;
     if v.get("ok") == Some(&serde_json::json!(true)) {
-        face.line(face::Tone::Meta, "(canvas aberto no browser)");
+        face.line(face::Tone::Meta, ct("canvas_aberto"));
     } else {
-        face.line(
-            face::Tone::Error,
-            &format!("erro no canvas: {}", v["error"].as_str().unwrap_or("falha")),
-        );
+        face.line(face::Tone::Error, &cf1("erro_canvas", v["error"].as_str().unwrap_or(ct("falha_w"))));
     }
     Ok(())
 }
@@ -944,25 +889,15 @@ fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()>
 /// [fonte: web]. The question about the topic is answered from
 /// memory.
 fn web_action(base: &str, face: &mut dyn face::Face, url: &str) -> Result<()> {
-    face.thinking("a buscar a pagina");
+    face.thinking(ct("a_buscar"));
     let v = post_json(base, "/v1/web", &serde_json::json!({ "url": url }))?;
     face.stop_thinking();
     match v["claim_ids"].as_array() {
         Some(ids) => {
             let chars = v["chars"].as_u64().unwrap_or(0);
-            face.line(
-                face::Tone::Meta,
-                &format!(
-                    "memoria: pagina guardada ({chars} chars, {} pedaco(s)) — \
-posso responder sobre ela",
-                    ids.len()
-                ),
-            );
+            face.line(face::Tone::Meta, &cf2("pagina_guardada", chars.to_string(), ids.len().to_string()));
         }
-        None => face.line(
-            face::Tone::Error,
-            &format!("web: {}", v["error"].as_str().unwrap_or("falha na busca")),
-        ),
+        None => face.line(face::Tone::Error, &cf1("web_pref", v["error"].as_str().unwrap_or(ct("falha_busca")))),
     }
     Ok(())
 }
@@ -974,65 +909,54 @@ posso responder sobre ela",
 /// new claims, it changed = re-ingest + supersede
 fn memory_action(base: &str, face: &mut dyn face::Face, rest: &str) -> Result<()> {
     if rest.is_empty() {
-        face.thinking("a listar os ficheiros na memoria");
+        face.thinking(ct("a_listar_mem"));
         let v = get_json(base, "/v1/memoria/ficheiros")?;
         face.stop_thinking();
         match v["ficheiros"].as_array() {
             Some(fs) if !fs.is_empty() => {
                 for f in fs {
+                    let args: Vec<String> = vec![
+                        f["caminho"].as_str().unwrap_or("?").to_string(),
+                        f["hash"].as_str().unwrap_or("?").to_string(),
+                        f["claims"].as_u64().unwrap_or(0).to_string(),
+                        f["atualizado"].as_str().unwrap_or(ct("data_desconhecida")).to_string(),
+                        if f["apagado"].as_bool().unwrap_or(false) {
+                            ct("ficheiro_apagado").to_string()
+                        } else {
+                            String::new()
+                        },
+                    ];
                     face.line(
                         face::Tone::Meta,
-                        &format!(
-                            "{}  [{}]  {} pedaco(s)  {}{}",
-                            f["caminho"].as_str().unwrap_or("?"),
-                            f["hash"].as_str().unwrap_or("?"),
-                            f["claims"].as_u64().unwrap_or(0),
-                            f["atualizado"].as_str().unwrap_or("data desconhecida"),
-                            if f["apagado"].as_bool().unwrap_or(false) {
-                                "  (ficheiro apagado do disco)"
-                            } else {
-                                ""
-                            },
-                        ),
+                        &fill(ct("ficheiro_mem_linha"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
                     );
                 }
             }
-            _ => face.line(
-                face::Tone::Meta,
-                "(sem ficheiros .md na memoria; memoria <ficheiro .md> \
-para ingerir)",
-            ),
+            _ => face.line(face::Tone::Meta, ct("sem_fich_mem")),
         }
         return Ok(());
     }
     let path = rest.trim_matches('"').to_string();
-    face.thinking("a ler o ficheiro para a memoria");
+    face.thinking(ct("a_ler_mem"));
     let v =
         post_json_soft(base, "/v1/memoria/ficheiro", &serde_json::json!({"caminho": path}))?;
     face.stop_thinking();
     if let Some(e) = v["error"].as_str() {
-        face.line(face::Tone::Error, &format!("memoria: {e}"));
+        face.line(face::Tone::Error, &cf1("memoria_erro", e));
         return Ok(());
     }
     if v["mudancas"].as_bool().unwrap_or(true) {
         let n = v["claim_ids"].as_array().map(|a| a.len()).unwrap_or(0);
         face.line(
             face::Tone::Ok,
-            &format!(
-                "ficheiro guardado na memoria ({n} pedaco(s), hash {}) — \
-posso responder sobre ele",
+            &cf2(
+                "ficheiro_guardado",
+                n.to_string(),
                 v["hash"].as_str().unwrap_or("").chars().take(8).collect::<String>()
             ),
         );
     } else {
-        face.line(
-            face::Tone::Meta,
-            &format!(
-                "sem mudancas (hash igual) — o ficheiro ja esta na \
-memoria ({} pedaco(s))",
-                v["claims"].as_u64().unwrap_or(0)
-            ),
-        );
+        face.line(face::Tone::Meta, &cf1("sem_mudancas", v["claims"].as_u64().unwrap_or(0).to_string()));
     }
     Ok(())
 }
@@ -1056,28 +980,25 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
                 );
             }
         }
-        _ => face.line(face::Tone::Meta, "(sem ferramentas)"),
+        _ => face.line(face::Tone::Meta, ct("sem_ferramentas")),
     }
     // the state of the MCP servers (empty = none declared)
     if let Some(ms) = v["mcp"].as_array() {
         if ms.is_empty() {
-            face.line(
-                face::Tone::Meta,
-                "mcp: nenhum servidor declarado ([mcp] no config)",
-            );
+            face.line(face::Tone::Meta, ct("mcp_nenhum"));
         } else {
             for m in ms {
                 let state = if m["ativo"].as_bool().unwrap_or(false) {
-                    "ativo"
+                    ct("mcp_ativo")
                 } else {
-                    "caido"
+                    ct("mcp_caido")
                 };
                 face.line(
                     face::Tone::Meta,
-                    &format!(
-                        "mcp {}: {} ferramenta(s), {}",
+                    &cf3(
+                        "mcp_linha",
                         m["nome"].as_str().unwrap_or("?"),
-                        m["ferramentas"].as_u64().unwrap_or(0),
+                        m["ferramentas"].as_u64().unwrap_or(0).to_string(),
                         state
                     ),
                 );
@@ -1237,7 +1158,7 @@ fn images_from(cwd: &Path, input: &str) -> (String, Vec<String>) {
     }
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let question = if text.trim().is_empty() {
-        "analisa esta imagem".to_string()
+        ct("analisa_img").to_string()
     } else {
         text
     };
@@ -1316,9 +1237,9 @@ fn ask_stream(
                             .and_then(|a| a.as_str())
                             .unwrap_or("");
                         let s = if target.is_empty() {
-                            format!("[ferramenta: {nm}]")
+                            cf1("ferramenta", nm)
                         } else {
-                            format!("[ferramenta: {nm} {alvo}]", alvo = target)
+                            cf2("ferramenta_alvo", nm, target)
                         };
                         face.line(face::Tone::Meta, &s);
                     }
@@ -1335,14 +1256,14 @@ fn ask_stream(
                             .and_then(|c| c.as_str())
                             .unwrap_or("");
                         let s = if state == "arrancado" && !cmd.is_empty() {
-                            format!("[processo: {id} a correr: {cmd}]")
+                            cf2("proc_arrancado_l", id, cmd)
                         } else {
                             let code = ev.get("codigo").and_then(|c| c.as_i64());
-                            format!(
-                                "[processo: {id} {est} (exit {})]",
-                                code.unwrap_or(-1),
-                                id = id,
-                                est = state
+                            cf3(
+                                "proc_fim_l",
+                                id,
+                                wire_state(state),
+                                code.unwrap_or(-1).to_string()
                             )
                         };
                         face.line(face::Tone::Meta, &s);
@@ -1360,9 +1281,9 @@ fn ask_stream(
                             .and_then(|p| p.as_str())
                             .unwrap_or("");
                         let s = if state == "arrancado" && !request.is_empty() {
-                            format!("[subagente {tipo}: {ped}]", tipo = kind, ped = request)
+                            cf2("subagente_l", wire_tag(kind), request)
                         } else {
-                            format!("[subagente {tipo}: {est}]", tipo = kind, est = state)
+                            cf2("subagente_l", wire_tag(kind), wire_state(state))
                         };
                         face.line(face::Tone::Meta, &s);
                     }
@@ -1407,15 +1328,12 @@ fn ask_stream(
                         .and_then(|d| d.as_str())
                         .unwrap_or("")
                         .to_string();
-                    face.line(
-                        face::Tone::Title,
-                        &format!("[review] {ficheiro}", ficheiro = file),
-                    );
+                    face.line(face::Tone::Title, &cf1("review_pref", file));
                     for l in diff.lines() {
                         face.line(face::Tone::Diff, l);
                     }
                     let r = face
-                        .question("[review] aplicar esta mudanca? (s/N) ")
+                        .question(ct("review_aplicar"))
                         .unwrap_or_default();
                     let norm = if r.trim().to_lowercase().starts_with('s') {
                         "s"
@@ -1448,14 +1366,9 @@ fn ask_stream(
                     // backed out the command in 2s). The question
                     // also goes to the MESSAGE AREA, the same
                     // pattern as the review (P2.5)
-                    face.line(
-                        face::Tone::Title,
-                        &format!("[shell] autorizacao pedida: `{cmd}`"),
-                    );
+                    face.line(face::Tone::Title, &cf1("shell_auth", &cmd));
                     let r = face
-                        .question(&format!(
-                            "[shell] `{cmd}`? (s / sessao / projeto / global / n) "
-                        ))
+                        .question(&cf1("shell_auth_q", &cmd))
                         .unwrap_or_default();
                     let norm = match r.trim().to_lowercase().as_str() {
                         "s" | "sim" | "y" => "s",
@@ -1503,7 +1416,7 @@ fn ask_stream(
             if !acc.is_empty() {
                 face.delta_end(&acc);
             }
-            anyhow::bail!("o stream caiu (sem evento final)")
+            anyhow::bail!("{}", ct("stream_caiu"))
         }
     }
 }
@@ -1518,7 +1431,7 @@ fn repl_ask(
     rid: &str,
     agent: Option<&str>,
 ) -> Result<()> {
-    face.thinking("a pensar");
+    face.thinking(ct("a_pensar"));
     let mut body = serde_json::json!({ "pergunta": line, "ctx": ctx });
     if !images.is_empty() {
         body["imagens"] = serde_json::json!(images);
@@ -1558,7 +1471,7 @@ fn repl_ask(
             // local / upstream:modelo / visao:modelo) — the
             // transparency of the agents' proxy, now in the chat
             if let Some(cb) = v["cerebro"].as_str() {
-                face.line(face::Tone::Meta, &format!("[cerebro: {cb}]"));
+                face.line(face::Tone::Meta, &cf1("cerebro_pref", cb));
             }
             // in stream the answer already went out (the final
             // DeltaFim replaced the partial) — only buffered shows it
@@ -1566,10 +1479,7 @@ fn repl_ask(
                 face.line(face::Tone::Body, ans);
             }
         }
-        None => face.line(
-            face::Tone::Error,
-            &format!("erro: {}", v["error"].as_str().unwrap_or("falha no ask")),
-        ),
+        None => face.line(face::Tone::Error, &cf1("erro_2", v["error"].as_str().unwrap_or(ct("falha_no_ask")))),
     }
     Ok(())
 }
@@ -1584,10 +1494,7 @@ fn diff_action(
     last_rid: Option<&str>,
 ) -> Result<()> {
     let Some(rid) = last_rid else {
-        face.line(
-            face::Tone::Meta,
-            "sem ask anterior: primeiro pede ao Nous para mudar algo",
-        );
+        face.line(face::Tone::Meta, ct("sem_ask"));
         return Ok(());
     };
     let body = serde_json::json!({ "rid": rid, "cwd": cwd.display().to_string() });
@@ -1599,7 +1506,7 @@ fn diff_action(
     if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
         face.line(
             face::Tone::Meta,
-            v["nota"].as_str().unwrap_or("sem snapshots"),
+            v["nota"].as_str().unwrap_or(ct("sem_snapshots_cli")),
         );
         return Ok(());
     }
@@ -1612,15 +1519,19 @@ fn diff_action(
             // 5.11 (S6): file CREATED by the ask (revert deletes it)
             let is_new = f["novo"].as_bool().unwrap_or(false);
             total += 1;
+            let args: Vec<String> = vec![
+                path.to_string(),
+                added.to_string(),
+                removed.to_string(),
+                if is_new {
+                    ct("novo_revert").to_string()
+                } else {
+                    String::new()
+                },
+            ];
             face.line(
                 face::Tone::Title,
-                &format!(
-                    "{path}  (+{mais} -{menos}){}",
-                    if is_new { "  [novo: revert apaga]" } else { "" },
-                    path = path,
-                    mais = added,
-                    menos = removed
-                ),
+                &fill(ct("diff_linha"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
             );
             if let Some(txt) = f["texto"].as_str() {
                 for l in txt.lines() {
@@ -1630,12 +1541,9 @@ fn diff_action(
         }
     }
     if total == 0 {
-        face.line(face::Tone::Meta, "sem ficheiros para diff");
+        face.line(face::Tone::Meta, ct("sem_fich_diff"));
     } else {
-        face.line(
-            face::Tone::Meta,
-            "revert desfaz estas mudancas; diff volta a mostrar",
-        );
+        face.line(face::Tone::Meta, ct("revert_desfaz"));
     }
     Ok(())
 }
@@ -1649,10 +1557,7 @@ fn revert_action(
     last_rid: Option<&str>,
 ) -> Result<()> {
     let Some(rid) = last_rid else {
-        face.line(
-            face::Tone::Meta,
-            "sem ask anterior para reverter",
-        );
+        face.line(face::Tone::Meta, ct("sem_ask_rev"));
         return Ok(());
     };
     let body = serde_json::json!({ "rid": rid, "cwd": cwd.display().to_string() });
@@ -1664,7 +1569,7 @@ fn revert_action(
     if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
         face.line(
             face::Tone::Meta,
-            v["nota"].as_str().unwrap_or("nada para reverter"),
+            v["nota"].as_str().unwrap_or(ct("nada_reverter")),
         );
         return Ok(());
     }
@@ -1674,7 +1579,7 @@ fn revert_action(
         if !names.is_empty() {
             face.line(
                 face::Tone::Ok,
-                &format!("restaurado(s): {}", names.join(", ")),
+                &cf1("restaurados", names.join(", ")),
             );
         }
     }
@@ -1684,7 +1589,7 @@ fn revert_action(
         if !names.is_empty() {
             face.line(
                 face::Tone::Ok,
-                &format!("apagado(s) (criacoes do ask): {}", names.join(", ")),
+                &cf1("apagados_ask", names.join(", ")),
             );
         }
     }
@@ -1696,14 +1601,11 @@ fn revert_action(
 fn processes_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     let v = post_json(base, "/v1/proc", &serde_json::json!({}))?;
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-        face.line(face::Tone::Error, &format!("processos: {err}"));
+        face.line(face::Tone::Error, &cf1("processos_pref", err));
         return Ok(());
     }
     if v.get("vazio").and_then(|x| x.as_bool()) == Some(true) {
-        face.line(
-            face::Tone::Meta,
-            "sem processos em segundo plano (executar background=true os lanca)",
-        );
+        face.line(face::Tone::Meta, ct("sem_processos"));
         return Ok(());
     }
     if let Some(ps) = v.get("processos").and_then(|p| p.as_array()) {
@@ -1714,10 +1616,7 @@ fn processes_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
             );
         }
     }
-    face.line(
-        face::Tone::Meta,
-        "matar <id> para parar um; o Nous consulta-os com process_check",
-    );
+    face.line(face::Tone::Meta, ct("matar_dica"));
     Ok(())
 }
 
@@ -1741,23 +1640,30 @@ fn repl(base: &str) -> Result<()> {
             )
         }
     );
-    println!("nous — somos tu e a memoria");
-    println!("estamos em: {}", cwd.display());
+    println!("{}", ct("banner"));
+    println!("{}", cf1("estamos_em", cwd.display().to_string()));
     if project.is_empty() {
-        println!("projeto: (nenhum marcador neste diretorio)");
+        println!("{}", ct("projeto_nenhum"));
     } else {
-        println!(
-            "projeto: {projeto} (por {marker})",
-            projeto = project,
-            marker = marker
-        );
+        println!("{}", cf2("projeto_por", project, marker));
     }
-    println!("ajuda para os comandos; a conversa fica no grafo.");
+    println!("{}", ct("ajuda_dica"));
     let mut face = face::Text;
     conversation(base, &mut face, &ctx, &cwd)
 }
 
-const HELP: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const HELP_PT: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const HELP_EN: &str = "commands:\n  <question>     ask the memory (via graph)\n  <question> + path to an image (png/jpg/...)\n                 vision: the daemon reads the file and sends it to\n                 the vision model (e.g.: analyze C:\\a\\b\\error.png);\n                 drag the file or paste the path (Ctrl+V);\n                 screenshot in the clipboard: F8 or Ctrl+V (attaches\n                 [img]; esc removes it; without text I ask what to\n                 do with it)\n  ! <cmd>        run in the shell (asks for authorization)\n  @ <task>       agent loop: Nous decides the commands and asks for\n                 each one (by default everything asks; 'always' creates\n                 the exception in the graph)\n  /name [args]   custom command: the body of the .md becomes the\n                 request ($ARGUMENTOS = what comes after /name).\n                 Files in .nous\\commands (project) and\n                 %LOCALAPPDATA%\\Nous\\commands (house); the project\n                 wins\n  /agente [name] switch the conversation agent (instructions + model +\n                 tools in .md, in the same places); /agente = the\n                 list; /agente none = back to the default\n  /novo          new session in this project: the conversation\n                 starts from zero (the old context leaves); the\n                 graph's memory is not touched\n  canvas [msg]   open the canvas (visual surface)\n  abrir <url>    open in the browser\n  web <url>      fetch the page and store it in memory (then I\n                 answer about it - the internet access is this one)\n  memoria [file] the local .md file in memory:\n                 memoria <file .md> ingests (re-running updates;\n                 same hash = no changes); memoria with no args =\n                 the list (deleted from disk = warning)\n  tools          the tools I have (builtin + MCP) and the state of\n                 the MCP servers\n  diff           what the last ask changed (file by file)\n  revert         undo the last ask's changes\n  processos      the commands in the background (Nous starts long\n                 builds this way; matar <id> for one)\n  ajuda          this help\n  sair           exit";
+
+/// the REPL's help in the UI's language (the commands stay the
+/// keywords the REPL matches; only the wording follows the
+/// language)
+fn ajuda() -> &'static str {
+    match crate::lang::cli() {
+        crate::lang::Idioma::Pt => HELP_PT,
+        crate::lang::Idioma::En => HELP_EN,
+    }
+}
 
 /// build 5: the conversation's brain — the single logic, used by
 /// the two faces (text and TUI). The input and the output pass
@@ -1783,7 +1689,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
         match line.as_str() {
             "sair" | "exit" | "quit" | "q" => break,
             "ajuda" | "help" | "?" => {
-                face.line(face::Tone::Meta, HELP);
+                face.line(face::Tone::Meta, ajuda());
                 // 5.12 (P2.3): the available custom commands
                 // (project + house; the project wins)
                 for (name, path) in comandos::list(cwd) {
@@ -1814,13 +1720,13 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
         if let Some(id) = line.strip_prefix("matar ") {
             let id = id.trim();
             if id.is_empty() {
-                face.line(face::Tone::Meta, "uso: matar <id>  (processos para ver os ids)");
+                face.line(face::Tone::Meta, ct("uso_matar"));
             } else {
                 let v = post_json(base, "/v1/proc/kill", &serde_json::json!({ "id": id }))?;
                 if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                     face.line(face::Tone::Error, &format!("matar: {err}"));
                 } else {
-                    face.line(face::Tone::Ok, &format!("{id} morto"));
+                    face.line(face::Tone::Ok, &cf1("matar_ok", id));
                 }
             }
             continue;
@@ -1835,10 +1741,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
         if let Some(task) = line.strip_prefix('@') {
             let task = task.trim();
             if task.is_empty() {
-                face.line(
-                    face::Tone::Meta,
-                    "uso: @ <tarefa>  (o Nous decide os comandos e pede cada um)",
-                );
+                face.line(face::Tone::Meta, ct("uso_task"));
             } else {
                 agent_task(base, face, ctx, task)?;
             }
@@ -1849,18 +1752,18 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
             canvas_action(
                 base,
                 face,
-                if msg.is_empty() { "Em que te posso ajudar?" } else { &msg },
+                if msg.is_empty() { ct("canvas_pergunta") } else { &msg },
             )?;
             continue;
         }
         if let Some(url) = line.strip_prefix("abrir ") {
             let url = url.trim();
             if url.is_empty() {
-                face.line(face::Tone::Meta, "uso: abrir <url>");
+                face.line(face::Tone::Meta, ct("uso_abrir"));
             } else if let Err(e) = crate::daemon::open_in_browser(url) {
-                face.line(face::Tone::Error, &format!("erro: {e}"));
+                face.line(face::Tone::Error, &cf1("erro_2", format!("{e}")));
             } else {
-                face.line(face::Tone::Meta, &format!("(aberto no browser: {url})"));
+                face.line(face::Tone::Meta, &cf1("aberto_browser", url));
             }
             continue;
         }
@@ -1869,10 +1772,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
         if let Some(u) = line.strip_prefix("web ") {
             let url = u.trim();
             if url.is_empty() {
-                face.line(
-                    face::Tone::Meta,
-                    "uso: web <url>  (busca a pagina e guarda na memoria)",
-                );
+                face.line(face::Tone::Meta, ct("uso_web_cli"));
             } else {
                 web_action(base, face, url)?;
             }
@@ -1926,10 +1826,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
                     match comandos::find(cwd, &name) {
                         Some((body, path)) => {
                             let expanded = comandos::expand(&body, args);
-                            face.line(
-                                face::Tone::Meta,
-                                &format!("[comando /{nome}: {}]", path.display(), nome = name),
-                            );
+                            face.line(face::Tone::Meta, &cf2("comando_exp", name, path.display().to_string()));
                             let rid = new_rid();
                             last_rid = Some(rid.clone());
                             repl_ask(
@@ -1947,13 +1844,13 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
                             let (proj, home) = comandos::dirs(cwd);
                             face.line(
                                 face::Tone::Meta,
-                                &format!(
-                                    "comando '/{nome}' nao existe (procura em {} e {})",
-                                    proj.display(),
+                                &cf3(
+                                    "comando_nao_existe",
+                                    name,
+                                    proj.display().to_string(),
                                     home
                                         .map(|c| c.display().to_string())
-                                        .unwrap_or_else(|| "nenhum (sem dir de user)".into()),
-                                    nome = name
+                                        .unwrap_or_else(|| ct("sem_dir_user").to_string())
                                 ),
                             );
                         }
@@ -1972,7 +1869,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
         if !imgs.is_empty() {
             face.line(
                 face::Tone::Meta,
-                &format!("a enviar {} imagem(ns) ao modelo de visao", imgs.len()),
+                &cf1("a_enviar_imgs", imgs.len().to_string()),
             );
             let rid = new_rid();
             last_rid = Some(rid.clone());
@@ -1991,7 +1888,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
             let farewell = n.contains("tchau") || n.contains("adeus");
             let thanks = n.contains("obrigado") || n.contains("obrigada") || n.contains("valeu");
             if !farewell && !thanks {
-                canvas_action(base, face, "Em que te posso ajudar?")?;
+                canvas_action(base, face, ct("canvas_pergunta"))?;
             }
             continue;
         }
@@ -1999,7 +1896,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
         last_rid = Some(rid.clone());
         repl_ask(base, face, ctx, &line, &[], cwd, &rid, current_agent.as_deref())?;
     }
-    face.line(face::Tone::Meta, "ate a proxima.");
+    face.line(face::Tone::Meta, ct("ate_proxima"));
     Ok(())
 }
 
@@ -2107,13 +2004,9 @@ fn new_session_action(base: &str, face: &mut dyn face::Face, cwd: &Path) {
     ) {
         Ok(_) => {
             face.clear();
-            face.line(
-                face::Tone::Ok,
-                "nova sessao iniciada neste projeto (a conversa anterior \
-ficou na memoria; /novo de novo para recomecar outra vez)",
-            );
+            face.line(face::Tone::Ok, ct("nova_sessao_ok"));
         }
-        Err(e) => face.line(face::Tone::Error, &format!("nova sessao falhou: {e}")),
+        Err(e) => face.line(face::Tone::Error, &cf1("nova_sessao_falha", e.to_string())),
     }
 }
 
@@ -2128,6 +2021,10 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse_from(args);
     let cfg = config::Config::load(&cli.config)?;
+    // build 5.15 (phase 4c): the UI language (pt/en from the
+    // config [linguagem]); every user-visible string below
+    // reads it (the daemon keeps its own lang(): same value)
+    crate::lang::set_cli(crate::lang::Idioma::parse(&cfg.linguagem.lingua));
     // build 4: guard against a duplicated daemon start — and it
     // MUST be before opening the graph: the second opening dies on
     // the storage lock (misleading error) and, worse, MEASURED:
@@ -2149,11 +2046,7 @@ fn main() -> Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
         if occupied {
-            println!(
-                "ja ha um daemon a escutar na porta {} — a casa esta \
-habitada; a sair.",
-                cfg.api.port
-            );
+            println!("{}", cf1("daemon_ja_escuta", cfg.api.port.to_string()));
             return Ok(());
         }
     }
@@ -2216,19 +2109,19 @@ habitada; a sair.",
         Cmd::Init => {
             let m = metrics::Metrics::load(&mpath);
             m.save(&mpath)?;
-            println!("nous inicializado.");
-            println!("  grafo:   {}", data.join("nous.rl").display());
-            println!("  raw:     {}", data.join("raw.jsonl").display());
-            println!("  metricas: {}", mpath.display());
-            println!("proximo passo: nous add-source <nome> --reliability 0.8");
+            println!("{}", ct("inicializado"));
+            println!("{}", cf1("init_grafo", data.join("nous.rl").display().to_string()));
+            println!("{}", cf1("init_raw", data.join("raw.jsonl").display().to_string()));
+            println!("{}", cf1("init_metricas", mpath.display().to_string()));
+            println!("{}", ct("init_proximo"));
         }
         Cmd::AddSource { name, domain, reliability } => {
             let domain = domain.unwrap_or_else(|| "desconhecido".into());
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             g.add_source(&name, &domain, reliability)?;
-            println!("fonte '{name}' registada (dominio: {domain}, reliability {reliability}).");
+            println!("{}", cf3("fonte_registada", &name, &domain, reliability.to_string()));
         }
         Cmd::Ingest { source, text, context } => {
             let text = match text {
@@ -2240,7 +2133,7 @@ habitada; a sair.",
                 }
             };
             let n = raw.append(&source, context.as_deref(), &text)?;
-            println!("RAW #{n} no buffer (fonte: {source}). O sono processa-o com: nous sleep");
+            println!("{}", cf2("raw_buffer", n.to_string(), &source));
         }
         Cmd::Sleep => {
             if let Some(base) = daemon_base(&cfg) {
@@ -2267,10 +2160,10 @@ habitada; a sair.",
                     .error_for_status()?
                     .json()?;
                 if v["status"].as_str() == Some("nada_para_dormir") {
-                    println!("nada para dormir (o buffer esta limpo).");
+                    println!("{}", ct("nada_dormir"));
                     return Ok(());
                 }
-                println!("o bebe foi dormir; a acompanhar...");
+                println!("{}", ct("bebe_dormir"));
                 // max ~30min: 180 probes at 10s. Ends when ultimo_sono
                 // is newer than the one before the POST OR when the
                 // buffer emptied without a sleep in progress (coverage
@@ -2293,23 +2186,29 @@ habitada; a sair.",
                 }
                 let ls = match done {
                     Some(l) => l,
-                    None => anyhow::bail!("timeout: 30min a esperar pelo sono"),
+                    None => anyhow::bail!("{}", ct("timeout_sono")),
                 };
                 if let Some(err) = ls["erro"].as_str() {
-                    anyhow::bail!("o sono falhou: {erro}", erro = err);
+                    anyhow::bail!("{}", cf1("sono_falhou", err));
                 }
-                println!(
-                    "sono (via a casa): {} entradas | {} claims extraidas | {} criadas | {} consolidadas | {} suportadas | {} contradicoes | {} marcadas falsas | {} segredos | {} ligacoes | {} substituidas",
-                    ls["entries"], ls["claims_extracted"], ls["created"],
-                    ls["duplicates"], ls["supports"], ls["contradictions"],
-                    ls["marked_false"], ls["secrets"], ls["related"],
-                    ls["superseded"]
-                );
+                let args: Vec<String> = vec![
+                    ls["entries"].to_string(),
+                    ls["claims_extracted"].to_string(),
+                    ls["created"].to_string(),
+                    ls["duplicates"].to_string(),
+                    ls["supports"].to_string(),
+                    ls["contradictions"].to_string(),
+                    ls["marked_false"].to_string(),
+                    ls["secrets"].to_string(),
+                    ls["related"].to_string(),
+                    ls["superseded"].to_string(),
+                ];
+                println!("{}", fill(ct("sono_casa"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
                 return Ok(());
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let llm = llm::Llm::new(
                 &cfg.llm.base_url,
                 &cfg.llm.model,
@@ -2339,13 +2238,24 @@ habitada; a sair.",
             )?;
             m.raw_entries = raw.total()?;
             m.save(&mpath)?;
-            println!(
-                "sono: {} entradas | {} claims extraidas | {} criadas | {} consolidadas | {} suportadas | {} contradicoes | {} marcadas falsas | {} segredos | {} ligacoes | {} substituidas | {} filtradas | {} dedupadas | {} chamadas LLM | {} issues lint | {} doom-loops",
-                rep.entries, rep.claims_extracted, rep.created, rep.duplicates,
-                rep.supports, rep.contradictions, rep.marked_false, rep.secrets,
-                rep.related, rep.superseded, rep.filtered, rep.deduped,
-                rep.llm_calls, rep.lint_issues, rep.doom_loops
-            );
+            let args: Vec<String> = vec![
+                rep.entries.to_string(),
+                rep.claims_extracted.to_string(),
+                rep.created.to_string(),
+                rep.duplicates.to_string(),
+                rep.supports.to_string(),
+                rep.contradictions.to_string(),
+                rep.marked_false.to_string(),
+                rep.secrets.to_string(),
+                rep.related.to_string(),
+                rep.superseded.to_string(),
+                rep.filtered.to_string(),
+                rep.deduped.to_string(),
+                rep.llm_calls.to_string(),
+                rep.lint_issues.to_string(),
+                rep.doom_loops.to_string(),
+            ];
+            println!("{}", fill(ct("sono_local"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
         }
         Cmd::Claims { status } => {
             if let Some(base) = daemon_base(&cfg) {
@@ -2367,7 +2277,7 @@ habitada; a sair.",
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let claims = g.list_claims(10000)?;
             // detailed line (sensitivity + created/updated); only the
             // LLM prompt uses the lean version
@@ -2393,10 +2303,10 @@ habitada; a sair.",
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             match g.claim(&id)? {
                 Some(c) => println!("{}", graph::claim_line_full(&c)),
-                None => anyhow::bail!("claim '{id}' nao existe"),
+                None => anyhow::bail!("{}", cf1("claim_nao_existe", &id)),
             }
         }
         Cmd::Sources => {
@@ -2421,7 +2331,7 @@ habitada; a sair.",
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let items = g.list_sources()?;
             if items.is_empty() {
                 println!("(nenhuma fonte)");
@@ -2433,37 +2343,37 @@ habitada; a sair.",
         Cmd::Forget { id } => {
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             if g.claim(&id)?.is_none() {
-                anyhow::bail!("claim '{id}' nao existe");
+                anyhow::bail!("{}", cf1("claim_nao_existe", &id));
             }
             g.delete_claim(&id)?;
             // if it was a secret, the value does not get orphaned in the vault
             vault.delete(&id).ok();
-            println!("claim '{id}' apagada do grafo.");
+            println!("{}", cf1("claim_apagada", &id));
         }
         Cmd::SetStatus { id, status } => {
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             if g.claim(&id)?.is_none() {
-                anyhow::bail!("claim '{id}' nao existe");
+                anyhow::bail!("{}", cf1("claim_nao_existe", &id));
             }
             g.update_claim(&id, Some(&status), None)?;
-            println!("claim '{id}' agora esta '{status}'.");
+            println!("{}", cf2("claim_status", &id, &status));
         }
         Cmd::ClaimAdd { text, domain, kind, source, status, score, attrs } => {
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             if text.trim().is_empty() {
-                anyhow::bail!("texto vazio");
+                anyhow::bail!("{}", ct("texto_vazio"));
             }
             if !(0.0..=1.0).contains(&score) {
-                anyhow::bail!("score fora de 0..1: {score}");
+                anyhow::bail!("{}", cf1("score_fora", score.to_string()));
             }
             if serde_json::from_str::<serde_json::Value>(&attrs).is_err() {
-                anyhow::bail!("attrs nao e JSON valido: {attrs}");
+                anyhow::bail!("{}", cf1("attrs_invalido", &attrs));
             }
             let id = g.next_claim_id()?;
             let draft = graph::ClaimDraft {
@@ -2478,9 +2388,7 @@ habitada; a sair.",
                 event_time: 0,
             };
             g.create_claim(&id, &draft)?;
-            println!(
-                "claim {id} criada (tipo {kind}, dominio {domain}). Depois: `nous embed-warm` para o vetor da via semantica."
-            );
+            println!("{}", cf3("claim_criada", &id, &kind, &domain));
         }
         Cmd::Relates { id } => {
             if let Some(base) = daemon_base(&cfg) {
@@ -2498,7 +2406,7 @@ habitada; a sair.",
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             for (o, k, rr) in g.relations(&id)? {
                 println!("[{id} -{k}-> {o}] {rr}");
             }
@@ -2514,23 +2422,23 @@ habitada; a sair.",
                     reqwest::blocking::get(url)?.error_for_status()?.json()?;
                 let items = v["secrets"].as_array().cloned().unwrap_or_default();
                 if items.is_empty() {
-                    println!("(nenhum segredo)");
+                    println!("{}", ct("nenhum_segredo"));
                 }
                 for s in &items {
-                    println!(
-                        "[{}] [{}] [dominio: {}] {}",
-                        s["id"].as_str().unwrap_or("?"),
-                        s["estado"].as_str().unwrap_or("?"),
-                        s["dominio"].as_str().unwrap_or("?"),
-                        s["texto"].as_str().unwrap_or("")
-                    );
+                    let args: Vec<String> = vec![
+                        s["id"].as_str().unwrap_or("?").to_string(),
+                        s["estado"].as_str().unwrap_or("?").to_string(),
+                        s["dominio"].as_str().unwrap_or("?").to_string(),
+                        s["texto"].as_str().unwrap_or("").to_string(),
+                    ];
+                    println!("{}", fill(ct("segredo_linha"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
                 }
-                println!("(valores: nunca mostrados aqui - use a API/ask para o user os obter)");
+                println!("{}", ct("segredos_nunca"));
                 return Ok(());
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let items: Vec<_> = g
                 .list_claims(1000)?
                 .into_iter()
@@ -2538,22 +2446,28 @@ habitada; a sair.",
                 .filter(|c| status.as_deref().is_none_or(|s| c.status == s))
                 .collect();
             if items.is_empty() {
-                println!("(nenhum segredo)");
+                println!("{}", ct("nenhum_segredo"));
             }
             for c in &items {
-                println!("[{}] [{}] [dominio: {}] {}", c.id, c.status, c.domain, c.text);
+                let args: Vec<String> = vec![
+                    c.id.to_string(),
+                    c.status.to_string(),
+                    c.domain.to_string(),
+                    c.text.to_string(),
+                ];
+                println!("{}", fill(ct("segredo_linha"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
             }
-            println!("(valores: nunca mostrados aqui - use a API/ask para o user os obter)");
+            println!("{}", ct("segredos_nunca"));
         }
         Cmd::SecretRotate { id, new } => {
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let old = g
                 .claim(&id)?
                 .ok_or_else(|| anyhow::anyhow!("claim '{id}' nao existe"))?;
             if old.kind != "secret" {
-                anyhow::bail!("a claim '{id}' nao e um segredo (tipo: {})", old.kind);
+                anyhow::bail!("{}", cf2("nao_e_segredo", &id, &old.kind));
             }
             // deterministic rotation (no LLM): new claim with the same
             // metadata + new value + SUPERSEDES (new -> old)
@@ -2578,22 +2492,22 @@ habitada; a sair.",
             m.superseded += 1;
             m.secrets += 1;
             m.save(&mpath).ok();
-            println!("segredo rotacionado: {id} (antiga, superseded) -> {nid} (nova).");
-            println!("a antiga continua descifravel para perguntas ao passado.");
+            println!("{}", cf2("segredo_rotacionado", &id, &nid));
+            println!("{}", ct("antiga_descifravel"));
         }
         Cmd::SecretRevoke { id } => {
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let c = g
                 .claim(&id)?
                 .ok_or_else(|| anyhow::anyhow!("claim '{id}' nao existe"))?;
             if c.kind != "secret" {
-                anyhow::bail!("a claim '{id}' nao e um segredo (tipo: {})", c.kind);
+                anyhow::bail!("{}", cf2("nao_e_segredo", &id, &c.kind));
             }
             vault.delete(&id)?;
-            println!("valor do segredo '{id}' destruido no cofre.");
-            println!("a claim permanece (o bebe sabe que existe); o valor ja nao e recuperavel.");
+            println!("{}", cf1("segredo_destruido", &id));
+            println!("{}", ct("claim_permanece"));
         }
         Cmd::Vault { op, passphrase } => {
             match op.as_str() {
@@ -2603,54 +2517,51 @@ habitada; a sair.",
                             reqwest::blocking::get(format!("{base}/v1/vault"))?
                                 .error_for_status()?
                                 .json()?;
-                        println!("modo:      {}", v["modo"].as_str().unwrap_or("?"));
-                        println!("bloqueado: {}", v["bloqueado"].as_bool().unwrap_or(false));
+                        println!("{}", cf1("modo_lbl", v["modo"].as_str().unwrap_or("?")));
+                        println!("{}", cf1("bloqueado_lbl", v["bloqueado"].as_bool().unwrap_or(false).to_string()));
                         if let Some(s) = v["sessao_expira_em"].as_u64() {
                             if s > 0 {
-                                println!("sessao:    expira em {s}s");
+                                println!("{}", cf1("sessao_expira", s.to_string()));
                             }
                         }
                         return Ok(());
                     }
-                    let g = graph.as_ref().expect("grafo nao aberto?");
+                    let g = graph.as_ref().expect(ct("grafo_short"));
                     if secrets::SecretStore::read_salt(g).is_some() {
-                        println!("modo:      passphrase (salt no grafo, claim vault-salt)");
-                        println!("bloqueado: sim — o daemon arranca bloqueado");
-                        println!("desbloquear: nous vault unlock --passphrase <pp>");
+                        println!("{}", ct("modo_passphrase"));
+                        println!("{}", ct("bloqueado_sim"));
+                        println!("{}", ct("desbloquear_cmd"));
                     } else {
-                        println!("modo:      aleatorio (v8; chave em data/secret.key)");
-                        println!("bloqueado: nao");
-                        println!("proteger o cofre: nous vault enable --passphrase <pp> (com o daemon parado)");
+                        println!("{}", ct("modo_aleatorio_full"));
+                        println!("{}", ct("bloqueado_nao"));
+                        println!("{}", ct("proteger_cofre"));
                     }
                 }
                 "enable" => {
                     if daemon_base(&cfg).is_some() {
-                        anyhow::bail!(
-                            "para o daemon primeiro (o grafo tem escritor unico); \
-depois: nous vault enable --passphrase <pp>"
-                        );
+                        anyhow::bail!("{}", ct("para_daemon"));
                     }
                     let pp = passphrase
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| {
-                            anyhow::anyhow!("falta a passphrase: nous vault enable --passphrase <pp>")
+                            anyhow::anyhow!("{}", ct("falta_pp_enable"))
                         })?;
-                    let g = graph.as_ref().expect("grafo nao aberto?");
+                    let g = graph.as_ref().expect(ct("grafo_short"));
                     secrets::enable_passphrase(g, &vault, pp)?;
-                    println!("passphrase mestra ativada: tudo re-encryptado (rotacao) e o salt ficou no grafo.");
-                    println!("o proximo arranque do daemon fica BLOQUEADO (fail-closed no restart); desbloquear com:");
-                    println!("  nous vault unlock --passphrase <pp>  (sessao de 30min)");
+                    println!("{}", ct("pp_ativada"));
+                    println!("{}", ct("reboot_bloqueado"));
+                    println!("{}", ct("unlock_30min"));
                 }
                 "unlock" => {
                     let base = daemon_base(&cfg).ok_or_else(|| {
-                        anyhow::anyhow!("o daemon precisa estar a correr (a sessao de 30min vive nele)")
+                        anyhow::anyhow!("{}", ct("daemon_para_sessao"))
                     })?;
                     let pp = passphrase
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| {
-                            anyhow::anyhow!("falta a passphrase: nous vault unlock --passphrase <pp>")
+                            anyhow::anyhow!("{}", ct("falta_pp_unlock"))
                         })?;
                     let v: serde_json::Value = reqwest::blocking::Client::new()
                         .post(format!("{base}/v1/vault/unlock"))
@@ -2658,10 +2569,7 @@ depois: nous vault enable --passphrase <pp>"
                         .send()?
                         .error_for_status()?
                         .json()?;
-                    println!(
-                        "cofre desbloqueado (sessao de {}s).",
-                        v["sessao_segundos"].as_u64().unwrap_or(secrets::SESSION_TTL_SECS as u64)
-                    );
+                    println!("{}", cf1("cofre_desbloqueado", v["sessao_segundos"].as_u64().unwrap_or(secrets::SESSION_TTL_SECS as u64).to_string()));
                 }
                 "rotate" => {
                     if let Some(base) = daemon_base(&cfg) {
@@ -2674,57 +2582,51 @@ depois: nous vault enable --passphrase <pp>"
                             .send()?
                             .error_for_status()?
                             .json()?;
-                        println!(
-                            "rotacao: {}",
-                            v["modo"].as_str().unwrap_or("cofre re-encryptado")
-                        );
+                        println!("{}", cf1("rotacao_lbl", v["modo"].as_str().unwrap_or(ct("cofre_reencryptado"))));
                         return Ok(());
                     }
-                    let g = graph.as_ref().expect("grafo nao aberto?");
+                    let g = graph.as_ref().expect(ct("grafo_short"));
                     if secrets::SecretStore::read_salt(g).is_some() {
                         let pp = passphrase
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                             .ok_or_else(|| {
-                                anyhow::anyhow!("modo passphrase: falta --passphrase <pp> para a rotacao")
+                                anyhow::anyhow!("{}", ct("falta_pp_rotate"))
                             })?;
                         secrets::rotate_passphrase(g, &vault, pp)?;
-                        println!("rotacao: tudo re-encryptado; salt novo no grafo.");
+                        println!("{}", ct("rotacao_salt"));
                     } else {
                         vault.rotate(None, None)?;
-                        println!("rotacao: chave nova em data/secret.key (tudo re-encryptado).");
+                        println!("{}", ct("rotacao_chave"));
                     }
                 }
                 other => {
-                    anyhow::bail!("op desconhecida '{other}' (status | enable | unlock | rotate)")
+                    anyhow::bail!("{}", cf1("vault_op", other))
                 }
             }
         }
         Cmd::EmbedWarm => {
             let base = daemon_base(&cfg).ok_or_else(|| {
-                anyhow::anyhow!("daemon parado (o warmup corre dentro da casa)")
+                anyhow::anyhow!("{}", ct("daemon_para_warm"))
             })?;
             let v: serde_json::Value = reqwest::blocking::Client::new()
                 .post(format!("{base}/v1/embed-warm"))
                 .send()?
                 .error_for_status()?
                 .json()?;
-            match v["status"].as_str().unwrap_or("desconhecido") {
-                "started" => println!(
-                    "embed-warm iniciado (fio a fundo) — segue em /v1/stats \
-                     (warmup_em_curso, cache_entries) e no daemon.log"
-                ),
-                "em_curso" => println!("embed-warm ja esta em curso"),
-                other => println!("embed-warm: {other}"),
+            match v["status"].as_str().unwrap_or(ct("desconhecido_w")) {
+                "started" => println!("{}", ct("warm_iniciado")),
+                "em_curso" => println!("{}", ct("warm_curso")),
+                other => println!("{}", cf1("embed_warm_outro", other)),
             }
         }
         Cmd::Migrate { path } => {
             if house.is_some() {
-                anyhow::bail!("daemon a correr: para-o antes de migrar (escritor unico)");
+                anyhow::bail!("{}", ct("daemon_para_migra"));
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (o daemon esta a correr?)");
+                .expect(ct("grafo_daemon"));
             let dir = std::path::Path::new(&path);
             let nodes: Vec<migrate::ExportNode> = serde_json::from_str(
                 &std::fs::read_to_string(dir.join("neo4j_nodes.json"))
@@ -2739,46 +2641,43 @@ depois: nous vault enable --passphrase <pp>"
             let ents: Vec<migrate::EntName> =
                 serde_json::from_str(&read_opt("neo4j_entities.json")).unwrap_or_default();
             let rep = migrate::run(g, &nodes, &supers, &ents, &data)?;
-            println!(
-                "migracao: {} nos lidos | {} claims criadas | {} dedupe | \
-                 {} sem texto | {} superseded | {} entidades novas | \
-                 {} gates | {} decisoes | {} preferencias | {} factos",
-                rep.nodes, rep.created, rep.deduped, rep.skipped_no_text,
-                rep.superseded, rep.entities_added, rep.gates,
-                rep.decisions, rep.preferences, rep.facts
-            );
+            let args: Vec<String> = vec![
+                rep.nodes.to_string(),
+                rep.created.to_string(),
+                rep.deduped.to_string(),
+                rep.skipped_no_text.to_string(),
+                rep.superseded.to_string(),
+                rep.entities_added.to_string(),
+                rep.gates.to_string(),
+                rep.decisions.to_string(),
+                rep.preferences.to_string(),
+                rep.facts.to_string(),
+            ];
+            println!("{}", fill(ct("migracao"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
         }
         Cmd::Dedupe { dry_run } => {
             // the dry-run only reads (may run with the daemon up);
             // the apply writes (single writer — like the migrate)
             if !dry_run && house.is_some() {
-                anyhow::bail!(
-                    "daemon a correr: para-o antes do dedupe (escritor \
-                     unico) — ou corre primeiro com --dry-run"
-                );
+                anyhow::bail!("{}", ct("daemon_para_dedupe"));
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (o daemon esta a correr?)");
+                .expect(ct("grafo_daemon"));
             let rep = dedupe::run(g, dry_run)?;
-            println!(
-                "dedupe{}: {} claims no total | {} grupos | {} puros \
-                 ({} apagadas) | {} versoes ({} superseded) | {} grupos \
-                 com secret (ignorados)",
-                if dry_run { " [dry-run]" } else { "" },
-                rep.total,
-                rep.groups,
-                rep.pure,
-                rep.deleted,
-                rep.versioned,
-                rep.superseded,
-                rep.skipped_secret
-            );
+            let args: Vec<String> = vec![
+                if dry_run { " [dry-run]".to_string() } else { String::new() },
+                rep.total.to_string(),
+                rep.groups.to_string(),
+                rep.pure.to_string(),
+                rep.deleted.to_string(),
+                rep.versioned.to_string(),
+                rep.superseded.to_string(),
+                rep.skipped_secret.to_string(),
+            ];
+            println!("{}", fill(ct("dedupe"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
             if dry_run {
-                println!(
-                    "nada foi escrito; para aplicar, corre sem \
-                     --dry-run com o daemon parado"
-                );
+                println!("{}", ct("dry_aplicar"));
             }
         }
         Cmd::Gates => {
@@ -2787,7 +2686,7 @@ depois: nous vault enable --passphrase <pp>"
                     reqwest::blocking::get(format!("{base}/v1/gates"))?
                         .error_for_status()?
                         .json()?;
-                println!("nivel 1 (config [gates]) - obrigatorios, nunca ultrapassar:");
+                println!("{}", ct("gates_n1"));
                 for item in v["level1"].as_array().cloned().unwrap_or_default() {
                     let on = item["ativo"].as_bool().unwrap_or(false);
                     println!("  [{}] {}", if on { "ON" } else { "off" }, item["id"].as_str().unwrap_or("?"));
@@ -2796,16 +2695,16 @@ depois: nous vault enable --passphrase <pp>"
                 if v["allow_remote_llm"].as_bool().unwrap_or(false) {
                     println!("  (allow_remote_llm = true)");
                 }
-                println!("nivel 2 (grafo) - o bebe os aprende; so acrescentam, nunca relaxam o nivel 1:");
+                println!("{}", ct("gates_n2"));
                 let l2 = v["level2"].as_array().cloned().unwrap_or_default();
                 if l2.is_empty() {
-                    println!("  (nenhum) - adicionar com: nous gate-add <regra>");
+                    println!("{}", ct("gates_nenhum"));
                 }
                 for g in &l2 {
                     let st = g["estado"].as_str().unwrap_or("?");
                     let state = match st {
-                        "doxa" => "proposed (fora do prompt)",
-                        "verified" => "ATIVO (no prompt)",
+                        "doxa" => ct("gate_proposed"),
+                        "verified" => ct("gate_ativo"),
                         other => other,
                     };
                     println!("  - [{}] {} {}", g["id"].as_str().unwrap_or("?"), state, g["texto"].as_str().unwrap_or(""));
@@ -2814,9 +2713,9 @@ depois: nous vault enable --passphrase <pp>"
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let gates = gates::Gates::from_config(&cfg.gates);
-            println!("nivel 1 (config [gates]) - obrigatorios, nunca ultrapassar:");
+            println!("{}", ct("gates_n1"));
             for (id, desc, on) in gates.list_level1() {
                 println!("  [{}] {id}", if on { "ON" } else { "off" });
                 println!("      {desc}");
@@ -2824,15 +2723,15 @@ depois: nous vault enable --passphrase <pp>"
             if gates.allow_remote() {
                 println!("  (allow_remote_llm = true)");
             }
-            println!("nivel 2 (grafo) - o bebe os aprende; so acrescentam, nunca relaxam o nivel 1:");
+            println!("{}", ct("gates_n2"));
             let l2: Vec<_> = g.list_claims(400)?.into_iter().filter(|c| c.kind == "gate").collect();
             if l2.is_empty() {
-                println!("  (nenhum) - adicionar com: nous gate-add <regra>");
+                println!("{}", ct("gates_nenhum"));
             }
             for c in l2 {
                 let state = match c.status.as_str() {
-                    "doxa" => "proposed (fora do prompt)",
-                    "verified" => "ATIVO (no prompt)",
+                    "doxa" => ct("gate_proposed"),
+                    "verified" => ct("gate_ativo"),
                     other => other,
                 };
                 println!("  - [{}] {} {}", c.id, state, c.text);
@@ -2854,7 +2753,7 @@ depois: nous vault enable --passphrase <pp>"
                     .filter(|l| l.contains("[tipo: action-rule]"))
                     .collect();
                 if l.is_empty() {
-                    println!("(sem excecoes: por defeito tudo pede autorizacao)");
+                    println!("{}", ct("sem_excecoes"));
                 }
                 for line in l {
                     println!("{line}");
@@ -2863,14 +2762,14 @@ depois: nous vault enable --passphrase <pp>"
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let items: Vec<_> = g
                 .list_claims(100_000)?
                 .into_iter()
                 .filter(|c| c.kind == actionpol::KIND)
                 .collect();
             if items.is_empty() {
-                println!("(sem excecoes: por defeito tudo pede autorizacao)");
+                println!("{}", ct("sem_excecoes"));
             }
             for c in items {
                 println!("{}", graph::claim_line_full(&c));
@@ -2891,39 +2790,43 @@ depois: nous vault enable --passphrase <pp>"
             }
             let ok = v["renovacao_ok"].as_bool().unwrap_or(false);
             println!(
-                "catalogo do provider ({}): {} modelos",
-                if ok { "renovado agora" } else { "cache local — a renovacao falhou" },
-                v["catalogo"].as_array().map(|a| a.len()).unwrap_or(0)
+                "{}",
+                cf2(
+                    "catalogo",
+                    if ok { ct("renovado") } else { ct("cache_falhou") },
+                    v["catalogo"].as_array().map(|a| a.len()).unwrap_or(0).to_string()
+                )
             );
             if let Some(e) = v["erro_renovacao"].as_str() {
-                println!("  (erro: {e})");
+                println!("{}", cf1("erro_renovacao", e.to_string()));
             }
             if let Some(p) = v["preferred"].as_str() {
-                println!("preferido: {p}");
+                println!("{}", cf1("preferido", p));
             }
             let caps = v["capacidades"].clone();
             if let Some(a) = caps["visao"].as_array() {
                 if !a.is_empty() {
-                    println!("visao:    {}", a.iter().map(|x| x.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", "));
+                    println!("{}", cf1("visao_lbl", a.iter().map(|x| x.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", ")));
                 }
             }
             if let Some(a) = caps["rapido"].as_array() {
                 if !a.is_empty() {
-                    println!("rapido:   {}", a.iter().map(|x| x.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", "));
+                    println!("{}", cf1("rapido_lbl", a.iter().map(|x| x.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", ")));
                 }
             }
             if let Some(ms) = v["metricas"].as_object() {
                 if !ms.is_empty() {
-                    println!("metricas por modelo:");
+                    println!("{}", ct("metricas_modelo"));
                     for (id, s) in ms {
-                        println!(
-                            "  - {id}: {} pedidos, {} falhas, taxa {:.2}, media {}ms, breaker={}",
-                            s["n"],
-                            s["falhas"],
-                            s["taxa_falhas"].as_f64().unwrap_or(0.0),
-                            s["media_ms_sucesso"].as_u64().unwrap_or(0),
-                            s["breaker"].as_bool().unwrap_or(false)
-                        );
+                        let args: Vec<String> = vec![
+                            id.to_string(),
+                            s["n"].to_string(),
+                            s["falhas"].to_string(),
+                            format!("{:.2}", s["taxa_falhas"].as_f64().unwrap_or(0.0)),
+                            s["media_ms_sucesso"].as_u64().unwrap_or(0).to_string(),
+                            s["breaker"].as_bool().unwrap_or(false).to_string(),
+                        ];
+                        println!("{}", fill(ct("modelo_linha"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
                     }
                 }
             }
@@ -2938,18 +2841,18 @@ depois: nous vault enable --passphrase <pp>"
                 if let Some(err) = v.get("error") {
                     anyhow::bail!("{err}");
                 }
-                println!("gate nivel 2 {} proposto (PROPOSED — fora do prompt).", v["id"]);
-                println!("aprovar com: nous gate-approve {}", v["id"]);
+                println!("{}", cf1("gate_proposto", v["id"].to_string()));
+                println!("{}", cf1("gate_aprovar", v["id"].to_string()));
                 return Ok(());
             }
             // 4.5: born proposed (doxa) — only the explicit approval
             // (gate-approve) makes it active in the prompt
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let c = taskrules::propose(g, &text, force)?;
-            println!("gate nivel 2 {} proposto (PROPOSED — fora do prompt).", c.id);
-            println!("aprovar com: nous gate-approve {}", c.id);
+            println!("{}", cf1("gate_proposto", &c.id));
+            println!("{}", cf1("gate_aprovar", &c.id));
         }
         Cmd::GateApprove { id } => {
             if let Some(base) = daemon_base(&cfg) {
@@ -2961,14 +2864,14 @@ depois: nous vault enable --passphrase <pp>"
                 if let Some(err) = v.get("error") {
                     anyhow::bail!("{err}");
                 }
-                println!("gate {id} aprovado: agora e ATIVO e o bebe o segue nos asks.");
+                println!("{}", cf1("gate_aprovado", &id));
                 return Ok(());
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             taskrules::approve(g, &id)?;
-            println!("gate {id} aprovado: agora e ATIVO e o bebe o segue nos asks.");
+            println!("{}", cf1("gate_aprovado", &id));
         }
         Cmd::GateFix { id, text } => {
             if let Some(base) = daemon_base(&cfg) {
@@ -2980,14 +2883,14 @@ depois: nous vault enable --passphrase <pp>"
                 if let Some(err) = v.get("error") {
                     anyhow::bail!("{err}");
                 }
-                println!("nova versao {} criada; a {} fica superseded (nunca apagada).", v["id"], id);
+                println!("{}", cf2("gate_versao", v["id"].to_string(), id));
                 return Ok(());
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let c = taskrules::correct(g, &id, &text)?;
-            println!("nova versao {} criada; a {id} fica superseded (nunca apagada).", c.id);
+            println!("{}", cf2("gate_versao", c.id, &id));
         }
         Cmd::Feedback { ask_id, action, reason, edited } => {
             if let Some(base) = daemon_base(&cfg) {
@@ -3002,14 +2905,14 @@ depois: nous vault enable --passphrase <pp>"
                     .send()?
                     .error_for_status()?
                     .json()?;
-                println!("feedback {} guardado no ask {ask_id}.", v["action"]);
+                println!("{}", cf2("feedback_guardado", v["action"].to_string(), &ask_id));
                 return Ok(());
             }
             // without the house: the same path, locally (the files
             // of the learning loop are in the data_dir)
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let ask_log = feedback::AskLog::open(data.join("ask_log.jsonl"));
             let error_log = feedback::ErrorLog::open(data.join("error_log.jsonl"));
             let record = ask_log.lookup(&ask_id).ok_or_else(|| {
@@ -3018,10 +2921,10 @@ depois: nous vault enable --passphrase <pp>"
             let reason = reason.unwrap_or_default();
             let edited = edited.unwrap_or_default();
             if action == "edit" && edited.trim().is_empty() {
-                anyhow::bail!("action=edit sem --edited");
+                anyhow::bail!("{}", ct("action_edit"));
             }
             if !["accept", "reject", "edit"].contains(&action.as_str()) {
-                anyhow::bail!("action invalida (accept|reject|edit)");
+                anyhow::bail!("{}", ct("action_invalida"));
             }
             let ts = raw::now_ts() as i64;
             g.store_feedback(&format!("fb-{ask_id}"), &ask_id, ts, &action, &reason, &edited)?;
@@ -3069,10 +2972,10 @@ depois: nous vault enable --passphrase <pp>"
                 }).ok();
                 if let Some(s) = feedback::golden_sample(&record, correction) {
                     feedback::upsert_golden(&data.join("golden.json"), &s).ok();
-                    println!("amostra golden {} criada (4.3: o conjunto cresce com o uso).", s.id);
+                    println!("{}", cf1("golden_criada", &s.id));
                 }
             }
-            println!("feedback {action} guardado no ask {ask_id}.");
+            println!("{}", cf2("feedback_guardado", &action, &ask_id));
         }
         Cmd::Conflicts => {
             if let Some(base) = daemon_base(&cfg) {
@@ -3082,30 +2985,30 @@ depois: nous vault enable --passphrase <pp>"
                         .json()?;
                 let open = v["abertos"].as_array().cloned().unwrap_or_default();
                 if open.is_empty() {
-                    println!("sem contradicoes abertas.");
+                    println!("{}", ct("sem_contradicoes"));
                     return Ok(());
                 }
                 for p in &open {
                     println!("{}", p["pergunta"].as_str().unwrap_or(""));
                     println!("  A: [{}] {} ({}, score {})", p["a"]["id"], p["a"]["texto"], p["a"]["fonte"], p["a"]["score"]);
                     println!("  B: [{}] {} ({}, score {})", p["b"]["id"], p["b"]["texto"], p["b"]["fonte"], p["b"]["score"]);
-                    println!("resolver com: nous arbitrate <vencedor> <perdedor> [--motivo ...]");
+                    println!("{}", ct("resolver_cmd"));
                 }
                 return Ok(());
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let pairs = arbitration::open_pairs(g)?;
             if pairs.is_empty() {
-                println!("sem contradicoes abertas.");
+                println!("{}", ct("sem_contradicoes"));
                 return Ok(());
             }
             for p in &pairs {
                 println!("{}", arbitration::question(p));
                 println!("  A: [{}] {} ({}, score {})", p.a.id, p.a.text, p.a.source, p.a.score);
                 println!("  B: [{}] {} ({}, score {})", p.b.id, p.b.text, p.b.source, p.b.score);
-                println!("resolver com: nous arbitrate <vencedor> <perdedor> [--motivo ...]");
+                println!("{}", ct("resolver_cmd"));
             }
         }
         Cmd::Arbitrate { winner, loser, motivo } => {
@@ -3121,14 +3024,14 @@ depois: nous vault enable --passphrase <pp>"
                 if let Some(err) = v.get("error") {
                     anyhow::bail!("{err}");
                 }
-                println!("decisao {} registada: {winner} manda; {loser} fica superseded (nunca apagada).", v["decisao"]);
+                println!("{}", cf3("decisao_registada", v["decisao"].to_string(), &winner, &loser));
                 return Ok(());
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let c = arbitration::resolve(g, &winner, &loser, &motivo.unwrap_or_default(), "user")?;
-            println!("decisao {} registada: {winner} manda; {loser} fica superseded (nunca apagada).", c.id);
+            println!("{}", cf3("decisao_registada", c.id, &winner, &loser));
         }
         Cmd::Stats => {
             if let Some(base) = daemon_base(&cfg) {
@@ -3136,50 +3039,55 @@ depois: nous vault enable --passphrase <pp>"
                     reqwest::blocking::get(format!("{base}/v1/stats"))?
                         .error_for_status()?
                         .json()?;
-                println!("entradas RAW:       {}", v["raw_entries"]);
-                println!("sonos executados:   {}", v["sleep_runs"]);
-                println!("claims no grafo:    {}", v["claims_total"]);
+                println!("{}", cf1("st_raw", v["raw_entries"].to_string()));
+                println!("{}", cf1("st_sonos", v["sleep_runs"].to_string()));
+                println!("{}", cf1("st_claims", v["claims_total"].to_string()));
                 println!("  doxa:       {}", v["by_status"]["doxa"]);
                 println!("  verified:   {}", v["by_status"]["verified"]);
                 println!("  disputed:   {}", v["by_status"]["disputed"]);
                 println!("  false:      {}", v["by_status"]["false"]);
                 println!("  superseded: {}", v["by_status"]["superseded"]);
                 println!("  deprecated: {}", v["by_status"]["deprecated"]);
-                println!("pendentes no buffer: {}", v["pending_raw"]);
-                println!("perguntas:          {}", v["asks"]);
-                println!("  'nao sei':        {}", v["dont_know"]);
-                println!("segredos guardados: {}", v["secrets"]);
-                println!("ligacoes criadas:   {}", v["related"]);
-                println!("substituidas:       {}", v["superseded"]);
-                println!("feedback (4.1):     {} total ({} aceitos, {} rejeitados, {} editados)",
-                    v["feedback_total"], v["feedback_accept"], v["feedback_reject"], v["feedback_edit"]);
+                println!("{}", cf1("st_pendentes", v["pending_raw"].to_string()));
+                println!("{}", cf1("st_perguntas", v["asks"].to_string()));
+                println!("{}", cf1("st_naosei", v["dont_know"].to_string()));
+                println!("{}", cf1("st_segredos", v["secrets"].to_string()));
+                println!("{}", cf1("st_ligacoes", v["related"].to_string()));
+                println!("{}", cf1("st_substit", v["superseded"].to_string()));
+                let args: Vec<String> = vec![
+                    v["feedback_total"].to_string(),
+                    v["feedback_accept"].to_string(),
+                    v["feedback_reject"].to_string(),
+                    v["feedback_edit"].to_string(),
+                ];
+                println!("{}", fill(ct("st_feedback"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
                 return Ok(());
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let m = metrics::Metrics::load(&mpath);
             let total = g.total_claims()?;
             let raw_total = raw.total()?;
-            println!("entradas RAW:       {raw_total}");
-            println!("sonos executados:   {}", m.sleep_runs);
-            println!("claims no grafo:    {total}");
+            println!("{}", cf1("st_raw", raw_total.to_string()));
+            println!("{}", cf1("st_sonos", m.sleep_runs.to_string()));
+            println!("{}", cf1("st_claims", total.to_string()));
             println!("  doxa:       {}", g.count_by_status("doxa")?);
             println!("  verified:   {}", g.count_by_status("verified")?);
             println!("  disputed:   {}", g.count_by_status("disputed")?);
             println!("  false:      {}", g.count_by_status("false")?);
             println!("  superseded: {}", g.count_by_status("superseded")?);
             println!("  deprecated: {}", g.count_by_status("deprecated")?);
-            println!("criadas no sono:    {}", m.claims_new);
-            println!("duplicadas:         {}", m.duplicates);
-            println!("suportes:           {}", m.supports);
-            println!("contradicoes:       {}", m.contradictions);
-            println!("marcadas falsas:    {}", m.marked_false);
-            println!("perguntas:          {}", m.asks);
-            println!("  'nao sei':        {}", m.dont_know);
-            println!("segredos guardados: {}", m.secrets);
-            println!("ligacoes criadas:   {}", m.related);
-            println!("substituidas:       {}", m.superseded);
+            println!("{}", cf1("st_criadas", m.claims_new.to_string()));
+            println!("{}", cf1("st_dup", m.duplicates.to_string()));
+            println!("{}", cf1("st_suportes", m.supports.to_string()));
+            println!("{}", cf1("st_contra", m.contradictions.to_string()));
+            println!("{}", cf1("st_marcadas", m.marked_false.to_string()));
+            println!("{}", cf1("st_perguntas", m.asks.to_string()));
+            println!("{}", cf1("st_naosei", m.dont_know.to_string()));
+            println!("{}", cf1("st_segredos", m.secrets.to_string()));
+            println!("{}", cf1("st_ligacoes", m.related.to_string()));
+            println!("{}", cf1("st_substit", m.superseded.to_string()));
             // warning (P6): buffer waiting to sleep for too long
             let cursor = g.meta_value("raw_cursor")?;
             let pending = raw_total.saturating_sub(cursor as u64);
@@ -3187,11 +3095,11 @@ depois: nous vault enable --passphrase <pp>"
             let now = raw::now_ts();
             let stale = (cfg.idle.warn_stale_hours * 3600) as i64;
             if pending > 0 && last_sleep > 0 && (now - last_sleep) > stale {
-                println!(
-                    "AVISO: o bebe tem {pending} entradas sem dormir ha {}h \
-                     - revisa a seccao [idle] do config (log: data/daemon.log)",
-                    (now - last_sleep) / 3600
-                );
+                let args: Vec<String> = vec![
+                    pending.to_string(),
+                    ((now - last_sleep) / 3600).to_string(),
+                ];
+                println!("{}", fill(ct("st_stale"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
             }
         }
         Cmd::Lint => {
@@ -3206,7 +3114,7 @@ depois: nous vault enable --passphrase <pp>"
             }
             let g = graph
                 .as_ref()
-                .expect("grafo nao aberto (a casa esta a correr?)");
+                .expect(ct("grafo_casa"));
             let r = lint::run(g)?;
             let path = data.join("lint.jsonl");
             lint::store(&path, &r)?;
@@ -3215,7 +3123,7 @@ depois: nous vault enable --passphrase <pp>"
         }
         Cmd::Eval => {
             let Some(base) = daemon_base(&cfg) else {
-                anyhow::bail!("o eval corre dentro da casa (medicao, nao conversacao); arranca com: nous daemon");
+                anyhow::bail!("{}", ct("eval_casa"));
             };
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
@@ -3232,9 +3140,9 @@ depois: nous vault enable --passphrase <pp>"
             let resp = client.post(format!("{base}/v1/evals/run")).send()?;
             let code = resp.status().as_u16();
             if code == 409 {
-                println!("ja ha um eval a correr; a acompanhar...");
+                println!("{}", ct("eval_curso"));
             } else {
-                println!("eval arrancado (cada amostra e um ask real, ~15-25s); a acompanhar...");
+                println!("{}", ct("eval_arrancado"));
             }
             // max ~20min: 120 probes at 10s
             let mut done: Option<serde_json::Value> = None;
@@ -3254,32 +3162,36 @@ depois: nous vault enable --passphrase <pp>"
             }
             let r = match done {
                 Some(r) => r,
-                None => anyhow::bail!("timeout: 20min a esperar pelo eval"),
+                None => anyhow::bail!("{}", ct("timeout_eval")),
             };
             if let Some(err) = r["erro"].as_str() {
-                anyhow::bail!("o eval falhou: {erro}", erro = err);
+                anyhow::bail!("{}", cf1("eval_falhou", err));
             }
-            println!(
-                "eval: {}/{} amostras passaram (pass rate {:.1}%, media {:.2}, recall medio {:.2})",
-                r["passed"].as_u64().unwrap_or(0),
-                r["total"].as_u64().unwrap_or(0),
-                r["pass_rate"].as_f64().unwrap_or(0.0) * 100.0,
-                r["avg_overall"].as_f64().unwrap_or(0.0),
-                r["avg_recall"].as_f64().unwrap_or(0.0),
-            );
+            let args: Vec<String> = vec![
+                r["passed"].as_u64().unwrap_or(0).to_string(),
+                r["total"].as_u64().unwrap_or(0).to_string(),
+                format!("{:.1}%", r["pass_rate"].as_f64().unwrap_or(0.0) * 100.0),
+                format!("{:.2}", r["avg_overall"].as_f64().unwrap_or(0.0)),
+                format!("{:.2}", r["avg_recall"].as_f64().unwrap_or(0.0)),
+            ];
+            println!("{}", fill(ct("eval_resumo"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
             for s in r["samples"].as_array().cloned().unwrap_or_default() {
-                let mark = if s["passed"].as_bool().unwrap_or(false) { "OK  " } else { "FALH" };
-                println!(
-                    "  [{mark}] {} (overall {:.2}, recall {:.1}, naosei {:.1})",
-                    s["id"].as_str().unwrap_or("?"),
-                    s["overall"].as_f64().unwrap_or(0.0),
-                    s["recall"].as_f64().unwrap_or(0.0),
+                let mark = if s["passed"].as_bool().unwrap_or(false) { ct("eval_mark_ok") } else { ct("eval_mark_fail") };
+                let args: Vec<String> = vec![
+                    mark.to_string(),
+                    s["id"].as_str().unwrap_or("?").to_string(),
+                    format!("{:.2}", s["overall"].as_f64().unwrap_or(0.0)),
+                    format!("{:.1}", s["recall"].as_f64().unwrap_or(0.0)),
                     // lenient: old runs in the graph use the pt key
-                    s.get("dont_know")
-                        .or_else(|| s.get("naosei"))
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(0.0),
-                );
+                    format!(
+                        "{:.1}",
+                        s.get("dont_know")
+                            .or_else(|| s.get("naosei"))
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.0)
+                    ),
+                ];
+                println!("{}", fill(ct("eval_linha"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
             }
         }
         Cmd::Core { op, text, old, new } => {
@@ -3317,35 +3229,27 @@ depois: nous vault enable --passphrase <pp>"
                 if let Some(err) = v.get("error") {
                     anyhow::bail!("{err}");
                 }
-                println!(
-                    "bloco atualizado (v{}, {} chars)",
-                    v["versao"].as_u64().unwrap_or(0),
-                    v["texto"].as_str().unwrap_or("").chars().count()
-                );
+                println!("{}", cf2("bloco_atualizado", v["versao"].as_u64().unwrap_or(0).to_string(), v["texto"].as_str().unwrap_or("").chars().count().to_string()));
             } else {
                 let store = coremem::CoreStore::open(&data);
                 let ts = crate::raw::now_ts();
                 let m = match op.as_str() {
                     "set" => {
                         let t = text
-                            .ok_or_else(|| anyhow::anyhow!("falta --text (op=set)"))?;
+                            .ok_or_else(|| anyhow::anyhow!("{}", ct("falta_text")))?;
                         store.set(&t, ts)?
                     }
                     "replace" => {
                         let o = old
-                            .ok_or_else(|| anyhow::anyhow!("falta --old (op=replace)"))?;
+                            .ok_or_else(|| anyhow::anyhow!("{}", ct("falta_old")))?;
                         let n = new
-                            .ok_or_else(|| anyhow::anyhow!("falta --new (op=replace)"))?;
+                            .ok_or_else(|| anyhow::anyhow!("{}", ct("falta_new")))?;
                         store.replace(&o, &n, ts)?
                     }
                     "rollback" => store.rollback(ts)?,
-                    other => anyhow::bail!("op desconhecida: {other} (show|set|replace|rollback)"),
+                    other => anyhow::bail!("{}", cf1("core_op", other)),
                 };
-                println!(
-                    "bloco atualizado (v{}, {} chars)",
-                    m.version,
-                    m.text.chars().count()
-                );
+                println!("{}", cf2("bloco_atualizado", m.version.to_string(), m.text.chars().count().to_string()));
             }
         }
         Cmd::Install => {
@@ -3362,7 +3266,7 @@ depois: nous vault enable --passphrase <pp>"
             // face for the rest (pipe, ssh, log). The TUI fails to
             // start = clean fallback to text
             let base = daemon_base(&cfg).ok_or_else(|| {
-                anyhow::anyhow!("a casa nao esta a correr: arranca o `nous daemon` primeiro")
+                anyhow::anyhow!("{}", ct("casa_nao_corre"))
             })?;
             use std::io::IsTerminal;
             if std::io::stdout().is_terminal() {
@@ -3371,7 +3275,7 @@ depois: nous vault enable --passphrase <pp>"
                 if let Err(e) =
                     tui::run(&base, &cwd.display().to_string(), &project, &marker)
                 {
-                    println!("(TUI: {e} — a cair para o modo texto)");
+                    println!("{}", cf1("tui_fallback", e.to_string()));
                     repl(&base)?;
                 }
             } else {
@@ -3384,7 +3288,7 @@ depois: nous vault enable --passphrase <pp>"
             // dies on the storage lock with a misleading error;
             // MEASURED: two houses running at the same time with a
             // single probe)
-            let g = graph.expect("daemon precisa do grafo");
+            let g = graph.expect(ct("daemon_grafo"));
             let llm = llm::Llm::new(
                 &cfg.llm.base_url,
                 &cfg.llm.model,
@@ -3404,33 +3308,32 @@ depois: nous vault enable --passphrase <pp>"
 /// the same shape)
 fn print_core_view(text: &str, version: u64) {
     if text.is_empty() {
-        println!(
-            "(bloco vazio - o sono reabastece com as claims de score \
-mais alto, ou: nous core set --text <texto>)"
-        );
+        println!("{}", ct("bloco_vazio_dica"));
         return;
     }
-    println!("versao: {versao}", versao = version);
+    println!("{}", cf1("versao_lbl", version.to_string()));
     println!("{text}");
 }
 
 /// 3.5 (RAG plan): show the lint report (JSON identical to what
 /// stays in data/lint.jsonl and in the GET /v1/lint)
 fn print_lint_report(v: &serde_json::Value) {
-    println!(
-        "lint: {} claims | {} issues | {} contradicoes abertas | {} rebaixadas | {} deadline vencidas",
-        v["claims"],
+    let args: Vec<String> = vec![
+        v["claims"].to_string(),
         v["issues"]
             .as_array()
             .map(|a| a.len())
-            .unwrap_or(0),
+            .unwrap_or(0)
+            .to_string(),
         v["open_contradictions"]
             .as_array()
             .map(|a| a.len())
-            .unwrap_or(0),
-        v["demoted"],
-        v["deprecated"],
-    );
+            .unwrap_or(0)
+            .to_string(),
+        v["demoted"].to_string(),
+        v["deprecated"].to_string(),
+    ];
+    println!("{}", fill(ct("lint_linha"), &args.iter().map(|x| x.as_str()).collect::<Vec<_>>()));
     for i in v["issues"].as_array().cloned().unwrap_or_default() {
         println!(
             "  [{}] {} ({}x): {}",
@@ -3448,7 +3351,7 @@ fn print_lint_report(v: &serde_json::Value) {
         );
     }
     for q in v["open_contradictions"].as_array().cloned().unwrap_or_default() {
-        println!("  contradicao aberta: {} — qual manda?", q.as_str().unwrap_or_default());
+        println!("{}", cf1("contra_aberta", q.as_str().unwrap_or_default()));
     }
 }
 

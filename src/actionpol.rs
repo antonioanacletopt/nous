@@ -56,16 +56,11 @@ pub fn match_rule(g: &Graph, cmd: &str) -> Result<Option<Claim>> {
 pub fn remember(g: &Graph, cmd: &str, force: bool) -> Result<Claim> {
     let cmd = cmd.trim();
     if cmd.is_empty() {
-        anyhow::bail!("comando vazio");
+        anyhow::bail!("{}", crate::lang::ct("cmd_vazio"));
     }
     if !force {
         if let Some(d) = crate::taskrules::find_duplicate_kind(g, KIND, cmd, None)? {
-            anyhow::bail!(
-                "duplicado da regra '{}' ({}). Apaga-a primeiro \
-(nous forget) ou usa force",
-                d.id,
-                d.text
-            );
+            anyhow::bail!("{}", crate::lang::cf2("regra_duplicada", &d.id, &d.text));
         }
     }
     let id = g.next_claim_id()?;
@@ -81,7 +76,7 @@ pub fn remember(g: &Graph, cmd: &str, force: bool) -> Result<Claim> {
         event_time: now_ts(),
     };
     g.create_claim(&id, &draft)?;
-    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("regra nao ficou criada"))?)
+    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("regra_nao_criada")))?)
 }
 
 /// build 4: DESTRUCTIVE command (backup guard; the rule is the

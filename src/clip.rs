@@ -33,7 +33,7 @@ mod win {
 /// on failure everything that was allocated is freed.
 pub fn set_text(text: &str) -> Result<()> {
     if text.is_empty() {
-        anyhow::bail!("sem texto para copiar");
+        anyhow::bail!("{}", crate::lang::ct("clip_vazio"));
     }
     #[cfg(windows)]
     {
@@ -45,19 +45,19 @@ pub fn set_text(text: &str) -> Result<()> {
             .collect();
         unsafe {
             if win::OpenClipboard(std::ptr::null_mut()) == 0 {
-                anyhow::bail!("clipboard: nao consegui abrir");
+                anyhow::bail!("{}", crate::lang::ct("clip_abrir"));
             }
             win::EmptyClipboard();
             let h = win::GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
             if h.is_null() {
                 win::CloseClipboard();
-                anyhow::bail!("clipboard: sem memoria");
+                anyhow::bail!("{}", crate::lang::ct("clip_mem"));
             }
             let p = win::GlobalLock(h);
             if p.is_null() {
                 win::GlobalFree(h);
                 win::CloseClipboard();
-                anyhow::bail!("clipboard: nao consegui escrever");
+                anyhow::bail!("{}", crate::lang::ct("clip_escrever"));
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u16, data.len());
             win::GlobalUnlock(h);
@@ -66,7 +66,7 @@ pub fn set_text(text: &str) -> Result<()> {
             if !posted {
                 // only on failure the memory stays ours
                 win::GlobalFree(h);
-                anyhow::bail!("clipboard: o sistema rejeitou o texto");
+                anyhow::bail!("{}", crate::lang::ct("clip_rejeita"));
             }
         }
         Ok(())
@@ -74,6 +74,6 @@ pub fn set_text(text: &str) -> Result<()> {
     #[cfg(not(windows))]
     {
         let _ = text;
-        anyhow::bail!("clipboard: apenas Windows nesta versao");
+        anyhow::bail!("{}", crate::lang::ct("clip_windows"));
     }
 }

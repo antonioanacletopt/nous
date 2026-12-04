@@ -65,22 +65,22 @@ pub fn resolve(
     by: &str,
 ) -> Result<Claim> {
     let reason = reason.trim();
-    let w = g.claim(winner_id)?.ok_or_else(|| anyhow!("vencedor '{winner_id}' nao existe"))?;
-    let l = g.claim(loser_id)?.ok_or_else(|| anyhow!("perdedor '{loser_id}' nao existe"))?;
+    let w = g.claim(winner_id)?.ok_or_else(|| anyhow!("{}", crate::lang::cf1("vencedor_nao", winner_id)))?;
+    let l = g.claim(loser_id)?.ok_or_else(|| anyhow!("{}", crate::lang::cf1("perdedor_nao", loser_id)))?;
     if w.id == l.id {
-        anyhow::bail!("vencedor e perdedor nao podem ser a mesma claim");
+        anyhow::bail!("{}", crate::lang::ct("mesmo_claim"));
     }
     if DEAD.contains(&w.status.as_str()) {
-        anyhow::bail!("o vencedor '{winner_id}' ja esta em estado morto ({})", w.status);
+        anyhow::bail!("{}", crate::lang::cf2("vencedor_morto", winner_id, &w.status));
     }
     if DEAD.contains(&l.status.as_str()) {
-        anyhow::bail!("o perdedor '{loser_id}' ja esta em estado morto ({})", l.status);
+        anyhow::bail!("{}", crate::lang::cf2("perdedor_morto", loser_id, &l.status));
     }
     let ts = now_ts();
     // the edge must exist (the pair is open) — without it there is no
     // contradiction to resolve
     if !g.resolve_contradicts_edge(&w.id, &l.id, &w.id, by, reason, ts)? {
-        anyhow::bail!("sem aresta CONTRADICTS entre {winner_id} e {loser_id}");
+        anyhow::bail!("{}", crate::lang::cf2("sem_aresta", winner_id, loser_id));
     }
     // winner: source user + arbitration confidence (>= 0.9)
     let mut attrs: serde_json::Value =
@@ -123,7 +123,7 @@ pub fn resolve(
     g.create_claim(&did, &draft)?;
     g.add_edge(&did, &w.id, "RELATED_TO", "arbitragem: vencedor")?;
     g.add_edge(&did, &l.id, "RELATED_TO", "arbitragem: perdedor")?;
-    Ok(g.claim(&did)?.ok_or_else(|| anyhow!("decisao nao ficou criada"))?)
+    Ok(g.claim(&did)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("decisao_nao")))?)
 }
 
 #[cfg(test)]
