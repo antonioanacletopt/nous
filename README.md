@@ -1,155 +1,223 @@
 # Nous
 
-Prototipo P5 do projeto **Modelo Bebe** (estudo em
-`../modelo-bebe`). Valida o loop central da ideia (v3 + v6) sem tocar
-ainda nos pesos: uma memoria em grafo que **extrai, classifica,
-contradiz e guarda o falso como registo**.
+P5 prototype of the **Modelo Bebe** project. It validates the
+central loop of the idea (v3 + v6) without touching the weights
+yet: a graph memory that **extracts, classifies, contradicts and
+keeps the false as a record**.
 
-O nome: *nous* (grego) - a mente que aprende. Decidido na 18ª discussao.
+The name: *nous* (greek) - the mind that learns.
 
-## O que este prototipo tem (P5)
+The full build history in Portuguese:
+[README.pt.md](README.pt.md).
 
-1. Grafo embutido (Relate v1.2.0, ficheiro unico `data/nous.rl`) com o
-   esquema: `Claim` (texto, fonte, dominio, score, estado, data,
-   proveniencia) + `Source` (reliability) + relacoes `SUPPORTS`,
-   `CONTRADICTS`, `RELATED_TO` e `SUPERSEDES`.
-2. Buffer RAW: log de append (`data/raw.jsonl`) com SO o pendente; o
-   processado move para `data/raw-archive.jsonl` apos cada sono
-   (retencao, pergunta 17).
-3. O sono (`nous sleep`): extrai claims atomicas do RAW, classifica cada
-   uma contra as existentes (new / duplicate / supports / contradicts /
-   related / supersedes), aplica scores pela fiabilidade da fonte,
-   consolida os duplicados e marca as falsas.
-4. Conversa (`nous ask`): LLM de bancada (API) + grafo, com o prompt
-   epistemico da v4: "nao sei" e obrigatorio se o grafo nao suporta a
-   resposta. Nunca inventar para agradar. A conversa tambem vai para o
-   RAW (o bebe aprende com o que conversa).
-5. Metricas (`nous stats`): falsas detetadas no sono, contradicoes
-   sinalizadas, taxa de "nao sei".
+## What this prototype has (P5)
 
-## Fora de alcance (propositalmente)
+1. Embedded graph (Relate v1.2.0, single file `data/nous.rl`)
+   with the schema: `Claim` (text, source, domain, score,
+   state, date, provenance) + `Source` (reliability) + relations
+   `SUPPORTS`, `CONTRADICTS`, `RELATED_TO` and `SUPERSEDES`.
+2. RAW buffer: append-only log (`data/raw.jsonl`) with ONLY the
+   pending; the processed entries move to
+   `data/raw-archive.jsonl` after each sleep.
+3. The sleep (`nous sleep`): extracts atomic claims from the
+   RAW, classifies each one against the existing (new /
+   duplicate / supports / contradicts / related / supersedes),
+   applies scores by the source reliability, consolidates the
+   duplicates and marks the false ones.
+4. The conversation (`nous`, `nous ask`): local LLM (API) +
+   graph, with the v4 epistemic prompt: "I don't know" is
+   mandatory if the graph does not support the answer. Never
+   invent to please. The conversation also goes to the RAW (the
+   baby learns from what it converses).
+5. Metrics (`nous stats`): false detected in the sleep,
+   contradictions signaled, "I don't know" rate.
 
-LoRA, telemovel, remoto, persistencia de pesos, e o proprio treino
-do modelo: o cerebro e um LLM local (qwen3:8b no Ollama, variacao
-`nous-qwen3-8b` — ver "A casa") e o crescimento acontece na
-memoria (o grafo), nunca nos pesos.
+## Out of reach (deliberately)
 
-## Regras do sono (P5, explicitas e simples)
+LoRA, mobile, remote, weight persistence, and the model
+training itself: the brain is a local LLM (qwen3:8b in Ollama,
+the `nous-qwen3-8b` variant - see "The kernel") and the growth
+happens in the memory (the graph), never in the weights.
 
-| acao          | efeito                                                        |
-| ------------- | ------------------------------------------------------------- |
-| new           | cria a claim; score = reliability da fonte                    |
-| duplicate     | consolida: existente ganha +0.10 (sem claim nova)             |
-| supports      | cria a claim + edge SUPPORTS; existente ganha +0.05           |
-| contradicts   | edge CONTRADICTS; se a existente e forte (verified ou score >= threshold) a nova e guardada como `false` (memoria negativa); senao as duas ficam `disputed` |
-| related       | cria a claim + edge RELATED_TO (facto diferente, mesmo tema)  |
-| supersedes    | cria a claim nova + edge SUPERSEDES (nova -> antiga) + antiga fica `superseded` |
+## The sleep rules (P5, explicit and simple)
 
-Estados: `doxa` (por confirmar) -> `verified` (score >= threshold,
-padrao 0.7) -> `disputed` -> `false` (guardado, nunca apagado) ou
-`superseded` (verdadeira, so ficou obsoleta - responde a perguntas ao
-passado; o "apagar o falso" nunca se aplica aqui).
+| action      | effect                                                         |
+| ----------- | -------------------------------------------------------------- |
+| new         | creates the claim; score = the source reliability              |
+| duplicate   | consolidates: the existing gains +0.10 (no new claim)          |
+| supports    | creates the claim + SUPPORTS edge; the existing gains +0.05    |
+| contradicts | CONTRADICTS edge; if the existing is strong (verified or score >= threshold) the new one is kept as `false` (negative memory); otherwise both stay `disputed` |
+| related     | creates the claim + RELATED_TO edge (different fact, same topic) |
+| supersedes  | creates the new claim + SUPERSEDES edge (new -> old) + the old one becomes `superseded` |
 
-## Utilizacao
+States: `doxa` (to be confirmed) -> `verified` (score >=
+threshold, default 0.7) -> `disputed` -> `false` (kept, never
+deleted) or `superseded` (true, only became obsolete - answers
+questions about the past; "deleting the false" never applies
+here).
 
-```
-# uma vez
-copy config.example.toml config.toml   # ajusta endpoint, modelo, chave
-set OPENAI_API_KEY=...                 # ou a variavel que o config pedir
-cargo run -- init
-cargo run -- add-source "noticiario-a" --domain noticias --reliability 0.8
-cargo run -- add-source "forum-x" --reliability 0.4
+## Language (i18n)
 
-# o dia
-cargo run -- ingest --source "noticiario-a" --text "..."
-echo "ou pelo stdin: ... | cargo run -- ingest --source forum-x"
+Everything the USER sees (TUI, REPL, the daemon's messages)
+follows the config:
 
-# a noite
-cargo run -- sleep
-
-# conversar
-cargo run -- ask "o que se sabe sobre X?"
-cargo run -- claims --status false
-cargo run -- relates c38           # ligacoes (ambos os sentidos)
-cargo run -- secrets               # segredos (metadada; nunca o valor)
-cargo run -- gates                 # gates nivel 1 (config) + 2 (grafo)
-cargo run -- stats
+```toml
+[linguagem]
+lingua = "pt"   # or "en" (default "pt": the owner stays in
+                # Portuguese)
 ```
 
-Com a casa a correr, quase tudo passa pela API dela (escritor
-unico); o que escreve no grafo precisa da casa parada: `forget`,
-`set-status`, `secret-rotate`, `secret-revoke`, `add-source`.
+- One global choice per install: the daemon and the client read
+  the same config file.
+- The code, the logs and the data never change with it: the
+  code and the logs are always English; the claims stay in the
+  language they arrived in (only the display is localized).
+- The model's answer follows the configured language (the
+  epistemic prompt carries a LANGUAGE directive per language,
+  with a few-shot per language).
+- The commands accept BOTH languages regardless of the config
+  (a pt user reading an en tutorial types `/new` and it works):
+  `/novo` + `/new`, `memoria` + `/memory`, `sair` + `exit`,
+  `ajuda` + `help`; `canvas` / `tools` / `diff` / `revert` are
+  the same in both.
+- Custom commands (.md): the name is the user's, outside the
+  i18n.
 
-Qualquer endpoint compativel com a API OpenAI funciona no config
-(OpenAI, Ollama local, server llama.cpp, ...).
+## Requirements
 
-## A casa (daemon, P6)
+- Rust (stable) to build from source
+- [Ollama](https://ollama.com) running, with the kernel model
+  (`qwen3:8b`) and the embed model (default `nomic-embed-text`)
+- Optional: an OpenAI-compatible upstream for the agent proxy
+  (`[upstream]` in the config)
 
-O modo definitivo de usar o Nous: um processo residente que expoe o
-bebé como um LLM local e dorme sozinho quando a maquina quieta.
+## Install
 
-```
-nous.exe --config config.toml daemon
-```
-
-- API local compativel OpenAI em http://localhost:8642
-  (porta configuravel em [api])
-- o prompt epistemico (v4) aplica-se no daemon: o bebé mantém os
-  instintos mesmo quando e chamado por ferramentas de terceiros
-- toda a conversa por qualquer porta e capturada no RAW: nao se
-  fala com o bebé sem ele aprender
-- sono autonomo: so quando ha inatividade sustentada (CPU e RAM
-  abaixo dos limiares de [idle]); o daemon avisa (em data/daemon.log
-  e no `stats`) se o buffer anda por dormir ha mais de
-  warn_stale_hours - para o user reajustar o config
-- log: data/daemon.log
-
-Falar com o bebé pela API (curl):
-
-```
-curl http://localhost:8642/v1/chat/completions ^
-  -H "Content-Type: application/json" ^
-  -d "{\"model\":\"nous\",\"messages\":[{\"role\":\"user\",\"content\":\"o que sabes sobre mim?\"}]}"
-```
-
-Qualquer ferramenta com suporte de provider OpenAI aponta para
-`http://localhost:8642/v1` com modelo `nous` (chave qualquer).
-Outras rotas: `/v1/models`, `/health` — e as rotas de operacao,
-medicao e administracao listadas em "A casa e o unico escritor"
-abaixo.
-
-### Correr no Windows
+### From source
 
 ```
 cargo build --release
-target\release\nous.exe --config config.toml daemon
+target\release\nous.exe install      # Windows
+./target/release/nous install        # Linux
 ```
 
-Para arrancar com o Windows (logon): Win+R, `shell:startup`, e um
-atalho com destino
+`install` is the per-user installer (no administrators): copies
+the exe to `%LOCALAPPDATA%\Programs\nous`, adds the directory
+to the user's PATH, creates the default config in
+`%LOCALAPPDATA%\Nous` (from `./config.toml` or
+`config.example.toml`) and registers the daemon's auto-start on
+logon (Task Scheduler; the daemon has the guard "one already
+exists = exit"). After that: `nous` works from any directory
+(no arguments = the chat).
+
+### The first start
 
 ```
-C:\...\AI - Studies\nous\target\release\nous.exe --config "C:\...\AI - Studies\nous\config.toml" daemon
+# once (the installer already created the config; adjust it)
+copy config.example.toml config.toml
+set OPENAI_API_KEY=...               # or the variable the config names
+
+nous init                            # creates the graph, RAW, metrics
+nous daemon                          # the house (resident)
 ```
 
-(parar: Task Manager, processo `nous`).
+The daemon takes about 10 seconds to start: kernel liveness
+check, the level 1 gates, the API bind. When it is ready it
+prints "listening." and logs to `data/daemon.log`.
 
-### Correr no Linux
+Then, in another terminal:
+
+```
+nous                                 # the chat (the TUI)
+```
+
+`nous` with no arguments is the chat: in a real terminal it
+opens the TUI (full screen: header, messages, input, footer);
+behind a pipe or ssh it uses the text face (the SAME brain).
+If the TUI fails to start, it falls back to the text face
+cleanly.
+
+The TUI basics (the footer repeats them):
+
+- enter sends; shift+enter new line; esc clears the input
+- tab: read the answer (the focus moves to the conversation)
+- F3: the status panel (brain, calls, breaker, embeds, sleep)
+- F8 or right-click: paste an image (a screenshot from the
+  clipboard); drag the file or paste the path (Ctrl+V) to
+  attach an image file
+- shift+arrows: select; ctrl+c copies; pgup/pgdn: page
+- Ctrl+C twice: exit (or type `sair` / `exit`)
+
+Inside the chat (both faces; `ajuda` / `help` lists them):
+
+```
+<question>      ask the memory (via the graph)
+<question> + a path to an image (png/jpg/...)
+                vision: the daemon reads the file and sends it
+                to the vision model
+! <cmd>         run in the shell (asks for authorization)
+@ <task>        agent loop: Nous decides the commands and asks
+                for each one (by default everything asks;
+                'always' creates the exception in the graph)
+/novo           new session in this project (the graph's memory
+                is not touched)
+canvas [msg]    open the canvas (visual surface)
+abrir <url>     open in the browser
+web <url>       fetch the page and store it in the memory (the
+                internet access is this one)
+memoria [file]  the local .md file in the memory (ingest / list)
+tools           the tools I have (builtin + MCP) and the state
+                of the MCP servers
+diff            what the last ask changed (file by file)
+revert          undo the last ask's changes
+processos       the background processes
+matar <id>      kill a background process
+/agente [name]  switch the conversation agent (.md: instructions
+                + model + tools)
+/name [args]    custom command: the body of the .md becomes the
+                request ($ARGUMENTOS = what comes after /name).
+                Files in .nous\commands (project) and
+                %LOCALAPPDATA%\Nous\commands (home); the
+                project wins
+sair / exit     leave
+```
+
+### Run on Windows
+
+(from the source tree, without `install`)
 
 ```
 cargo build --release
-./target/release/nous --config config.toml daemon
+target\release\nous.exe daemon
 ```
 
-Para arrancar com o sistema (systemd, `~/.config/systemd/user/nous.service`):
+To start with the Windows (logon): `nous install` (Task
+Scheduler), or Win+R, `shell:startup`, and a shortcut whose
+target is
+
+```
+C:\...\nous\target\release\nous.exe daemon
+```
+
+(stop: Task Manager, process `nous`).
+
+### Run on Linux
+
+```
+cargo build --release
+./target/release/nous daemon
+```
+
+To start with the system (systemd,
+`~/.config/systemd/user/nous.service`):
 
 ```
 [Unit]
-Description=Nous - a casa (daemon residente)
+Description=Nous - the house (resident daemon)
 
 [Service]
-WorkingDirectory=%h/caminho/para/nous
-ExecStart=%h/caminho/para/nous/target/release/nous --config %h/caminho/para/nous/config.toml daemon
+WorkingDirectory=%h/path/to/nous
+ExecStart=%h/path/to/nous/target/release/nous daemon
 Restart=on-failure
 
 [Install]
@@ -158,618 +226,707 @@ WantedBy=default.target
 
 `systemctl --user enable --now nous`
 
-Premissa em ambos: o Ollama ativo (o kernel 8B corre la).
+Prerequisite on both: Ollama running (the 8B kernel runs
+there).
 
-Kernel: o config aponta para `nous-qwen3-8b`, uma variante do
-`qwen3:8b` criada com um Modelfile (pesos partilhados, sem copia
-extra): `FROM qwen3:8b` + `PARAMETER num_ctx 8192` + `PARAMETER
-num_predict 2048`. E assim porque o Ollama ignora `options` no
-endpoint OpenAI e, com 4096 de contexto por defeito, TRAVA sem erro
-quando o prompt + o "pensar" do qwen3 passam disso; o teto de
-geracao corta o raciocinio em loop que, em algumas perguntas, come
-todo o contexto.
+## The kernel
 
-## Conhecimento classificado e segredos (v9)
+The config points to `nous-qwen3-8b`, a variant of `qwen3:8b`
+created with a Modelfile (shared weights, no extra copy):
+`FROM qwen3:8b` + `PARAMETER num_ctx 8192` + `PARAMETER
+num_predict 2048` (the versioned Modelfiles are in the repo:
+`Modelfile` for the kernel and `Modelfile.embed` for the
+embed). It is this way because the Ollama OpenAI endpoint
+IGNORES `options` and, with the default 4096 context, FREEZES
+without an error when the prompt + the qwen3's "thinking" pass
+it; the generation cap cuts the reasoning loops that, on some
+questions, eat the whole context.
 
-Cada claim tem dimensoes que o sono infere sozinho:
+## The house (daemon, P6)
 
-- dominio: projeto, "pessoal", "familia", nome de pessoa, "geral"
-- tipo: fact, decision, event, secret, preference, account, cost, deadline
-- sensibilidade: public, personal, secret
-- atributos: pares chave/valor (ex.: custo_mensal, servico)
-- quando: data/hora do facto ou da decisao (se o texto o disser)
+The definitive way to use Nous: a resident process that
+exposes the baby as a local LLM and sleeps on its own when the
+machine is quiet.
 
-Exemplo: "guarda a minha password da Netflix: X. Pago 13,99 EUR/mes
-desde 2025-01-15" vira quatro claims - segredo, conta pessoal, servico
-e custo com data - sem o user pedir.
+- Local OpenAI-compatible API at http://localhost:8642 (port
+  configurable in `[api]`)
+- The epistemic prompt (v4) applies in the daemon: the baby
+  keeps its instincts even when it is called by third-party
+  tools
+- Every conversation through any port is captured in the RAW:
+  you cannot talk to the baby without it learning
+- Autonomous sleep: only with sustained inactivity (CPU and RAM
+  below the `[idle]` thresholds); the daemon warns (in
+  `data/daemon.log` and in the `stats`) if the buffer has been
+  due to sleep for more than `warn_stale_hours` - for the user
+  to readjust the config
+- Log: `data/daemon.log`
 
-Segredos:
+Talk to the baby through the API (curl):
 
-- o valor e encriptado (AES-256-GCM) em data/secrets.enc; a chave
-  (32 bytes) e criada em data/secret.key no primeiro uso
-- o grafo guarda apenas a metadada ("Password da Netflix")
-- o valor NUNCA vai para o contexto do LLM nem para o RAW: o modelo
-  responde com o token [[SEGREDO:cID]] e o daemon/CLI descifra em
-  local no momento da resposta
-- quem tem o ficheiro data/ tem os segredos; quem tem a chave tem
-  acesso mesmo sem o ficheiro - trata os dois como dados sensiveis
-- a partir da v9, OPCIONAL: passphrase mestra (argon2id, salt no
-  grafo, sessao de 30min, fail-closed no restart, escopo por
-  dominio, auditoria por acesso) — `nous vault enable --passphrase
-  <pp>`; detalhes completos em "Escala e refinamento" (6.7)
+```
+curl http://localhost:8642/v1/chat/completions ^
+  -H "Content-Type: application/json" ^
+  -d "{\"model\":\"nous\",\"messages\":[{\"role\":\"user\",\"content\":\"what do you know about me?\"}]}"
+```
 
-Operacoes de segredos (o valor nunca e mostrado pela CLI - so pela
-resposta a uma pergunta legitima):
+Any tool with OpenAI provider support points to
+`http://localhost:8642/v1` with the model `nous` (any key).
+Other routes: `/v1/models`, `/health` - and the operation,
+measurement and administration routes listed in "The house is
+the only writer" below.
 
-- `nous secrets [--status superseded]` - listar (metadada)
-- `nous secret-rotate <id> <novo-valor>` - rotacao deterministica
-  (sem LLM): claim nova + SUPERSEDES; a antiga fica `superseded` e
-  continua descifravel para perguntas ao passado
-- `nous secret-revoke <id>` - destruir o valor no cofre (a claim
-  permanece; o valor ja nao e recuperavel)
-- `nous forget <id>` - apagar a claim E o valor do cofre
+## The config
+
+All the sections, with the defaults, are documented in
+[config.example.toml](config.example.toml):
+
+- `[llm]` - the kernel (any OpenAI-compatible endpoint:
+  OpenAI, Ollama local, llama.cpp server, ...): `base_url`,
+  `model`, `api_key_env`, `context_length`
+- `[upstream]` (optional) - the agent proxy's model (phase 8):
+  the daemon presents `nous` to OpenCode and proxies the
+  request here. The API key NEVER goes in a file: the config
+  names the environment variable
+- `[policy]` - `verify_threshold`: the score (0..1) from which
+  a claim becomes `verified` (default 0.7)
+- `[gates]` - the level 1 gates (mandatory, applied in CODE,
+  the user's list) + `allow_remote_llm`
+- `[api]` - the local API port (default 8642)
+- `[chat]` - `routing` (the daemon picks the brain), `rounds`
+  (the tool rounds cap of the coding loop, clamped 2..=12),
+  `edit_review` (the diff before each write/edit)
+- `[shell]` - the exec tool's allow-list (the program prefixes
+  that run WITHOUT asking; anything else asks the user)
+- `[idle]` - the autonomous sleep thresholds (interval, CPU,
+  RAM, inactivity, per-sleep caps, stale warning)
+- `[guardrails]` - the mechanical guardrails: the breaker
+  threshold/cooldown, the per-attempt LLM timeout, the sleep
+  rhythm, the embed model
+- `[eval]` - the golden eval (`on_sleep`, `top_k`)
+- `[mcp]` (optional) - the MCP servers (stdio transport)
+- `[linguagem]` - the UI's language (`pt` / `en`, default `pt`)
+- `data_dir` - where the data lives (graph .rl, RAW, metrics)
+
+## Classified knowledge and secrets (v9)
+
+Each claim has dimensions that the sleep infers on its own:
+
+- domain: project, "personal", "family", person name, "general"
+- type: fact, decision, event, secret, preference, account,
+  cost, deadline
+- sensitivity: public, personal, secret
+- attributes: key/value pairs (e.g.: monthly_cost, service)
+- when: the date/time of the fact or the decision (if the text
+  says it)
+
+Example: "keep my Netflix password: X. I pay 13,99 EUR/month
+since 2025-01-15" becomes four claims - a secret, a personal
+account, a service and a cost with a date - without the user
+asking.
+
+Secrets:
+
+- the value is encrypted (AES-256-GCM) in `data/secrets.enc`;
+  the key (32 bytes) is created in `data/secret.key` on first
+  use
+- the graph keeps only the metadata ("Netflix password")
+- the value NEVER goes to the LLM context nor to the RAW: the
+  model answers with the token `[[SEGREDO:cID]]` and the
+  daemon/CLI decrypts locally at the moment of the answer
+- whoever has the `data/` folder has the secrets; whoever has
+  the key has access even without the folder - treat both as
+  sensitive data
+- since v9, OPTIONAL: master passphrase (argon2id, salt in the
+  graph, 30min session, fail-closed on restart, scope per
+  domain, audit per access) - `nous vault enable --passphrase
+  <pp>`; full details in "Scale and refinement" (6.7)
+
+Secret operations (the value is never shown by the CLI - only
+by the answer to a legitimate question):
+
+- `nous secrets [--status superseded]` - list (metadata)
+- `nous secret-rotate <id> <new-value>` - deterministic
+  rotation (no LLM): new claim + SUPERSEDES; the old one
+  becomes `superseded` and stays decryptable for questions
+  about the past
+- `nous secret-revoke <id>` - destroy the value in the vault
+  (the claim remains; the value is no longer recoverable)
+- `nous forget <id>` - delete the claim AND the value from the
+  vault
 
 ## Gates (v5)
 
-Dois niveis (pergunta 15): o nivel 1 e obrigatorio e do user (o dono
-da lista); o nivel 2 e aprendivel e do modelo (pode acrescentar,
-nunca relaxa o nivel 1).
+Two levels: level 1 is mandatory and the user's (the owner of
+the list); level 2 is learnable and the model's (it can add,
+never relaxes level 1).
 
-- Nivel 1: `[gates]` em config.toml, aplicados em CODIGO (nao no
-  prompt). Um gate violado bloqueia a chamada afetada e fica no
-  `data/daemon.log`. Gates do prototipo:
-  - `secrets-never-in-prompt` - o valor de um segredo NUNCA entra no
-    contexto do LLM: antes de cada chamada, valores conhecidos do
-    cofre viram tokens no prompt; tripwire bloqueia se algum sobrar
-  - `secrets-never-in-response` - se um valor aparecer na resposta
-    bruta do modelo, fica registado (fuga de contexto)
-  - `llm-local-only` - o endpoint LLM tem de ser local, salvo
-    `allow_remote_llm = true` (hibrido P3)
-- Nivel 2: claims `kind="gate"` no grafo (`nous gate-add <regra>`);
-  o bebe ve-as no prompt como regras absolutas de comportamento
-  (`nous gates` mostra os dois niveis).
+- Level 1: `[gates]` in config.toml, applied in CODE (not in
+  the prompt). A violated gate blocks the affected call and is
+  logged in `data/daemon.log`. The prototype's gates:
+  - `secrets-never-in-prompt` - the value of a secret NEVER
+    enters the LLM context: before each call, the known vault
+    values become tokens in the prompt; a tripwire blocks if
+    any remains
+  - `secrets-never-in-response` - if a value appears in the
+    model's raw answer, it is logged (a context leak)
+  - `llm-local-only` - the LLM endpoint must be local, unless
+    `allow_remote_llm = true`
+- Level 2: `kind="gate"` claims in the graph (`nous gate-add
+  <rule>`); the baby sees them in the prompt as absolute
+  behavior rules (`nous gates` shows both levels).
 
-## Retencao do RAW (pergunta 17, parcial)
+## RAW retention (partial)
 
-Apos cada sono com sucesso, as entradas processadas movem para
-`data/raw-archive.jsonl` (local - o RAW nunca sai da maquina) e o
-buffer `raw.jsonl` fica so com o pendente. Config: `[idle]
-archive_raw` (on por defeito). Retencao maxima e sanitizacao do
-arquivo continuam em aberto.
+After each successful sleep, the processed entries move to
+`data/raw-archive.jsonl` (local - the RAW never leaves the
+machine) and the buffer `raw.jsonl` keeps only the pending.
+Config: `[idle] archive_raw` (on by default). Maximum
+retention and sanitization of the archive remain open.
 
-## Consciencia do ambiente (passo 2)
+## Environment awareness (step 2)
 
-O daemon sabe de onde o chamam, por ordem de prioridade:
+The daemon knows where it is called from, in order of
+priority:
 
-1. quem chama diz - header `X-Nous-Context` ou campo `"context"` no
-   corpo da requisicao (ex.: `"context": "projeto 'AI - Studies'"`)
-2. clientes conhecidos - o OpenCode inclui `Working directory:` no
-   system prompt; o daemon extrai a directoria e o nome do projeto
-3. nada disso - contexto "desconhecido"; o prompt manda o bebe
-   PERGUNTAR em vez de adivinhar (e nunca usar claims antigas para
-   adivinhar o contexto atual)
+1. the caller says - the `X-Nous-Context` header or the
+   `"context"` field in the request body (e.g.:
+   `"context": "project 'AI - Studies'"`)
+2. known clients - OpenCode includes `Working directory:` in
+   the system prompt; the daemon extracts the directory and
+   the project name
+3. none of that - context "unknown"; the prompt tells the baby
+   to ASK instead of guessing (and never to use old claims to
+   guess the current context)
 
-O contexto fica guardado em cada entrada do RAW (campo `context`), e
-o sono usa-o para escolher o `domain` das claims extraidas. Na CLI:
-`ingest --context "projeto 'X'"`.
+The context is kept in every RAW entry (field `context`), and
+the sleep uses it to choose the `domain` of the extracted
+claims. In the CLI: `ingest --context "project 'X'"`.
 
-## Medicao (fase 1 do plano RAG)
+## Measurement (RAG plan, phase 1)
 
-"O bebe melhorou?" passa a ser uma consulta:
+"Did the baby improve?" becomes a query:
 
-- Telemetria por chamada LLM: `data/nous_llm_calls.jsonl` (1 linha
-  por chamada: stage, hash do prompt — nunca o texto, tokens,
-  latencia, sucesso, classe de erro). Rotacao a 10k linhas
-  mantendo a metade.
-- Saude do kernel por operacao (extract/classify/answer): janela de
-  600s; "instavel" com >=5 amostras e >=50% de falhas. Instavel em
-  `extract` -> o sono adia (as entradas ficam pendentes); instavel
-  em `answer` -> resposta deterministica "Nao sei" (melhor nao
-  saber do que inventar). Visivel em `GET /v1/stats` -> `kernel`.
-- Trace por pedido: os ids das claims que entraram no prompt
-  (a resposta a "por que fundamentou") em `GET /v1/traces?limit=N`
-  (ring de 200).
-- Eval da acuracia: golden set em `data/golden.json` (semente
-  aprovada pelo user; cresce com o uso). Cada amostra:
-  `{pergunta, esperadas, proibidas, espera_naosei, claim?,
-  segredo?}`. Scoring deterministico a zero LLM (keyword +
-  fidelidade + abstincao calibrada; recall@K e segredo sao
-  metricas duras separadas). A amostra de segredo guarda apenas o
-  id da claim; o valor e lido do cofre no momento do scoring
-  (nunca em golden.json). Rotas: `POST /v1/evals/run` (202/409;
-  fio a fundo), `GET /v1/evals/stats` (ultimo + historico, que
-  tambem fica no grafo como `EvalRun`), `GET /v1/evals/golden`.
-  CLI: `nous eval` (so com a casa a correr; acompanha ate ao fim).
-  O eval NAO captura no RAW nem conta nas metricas de asks —
-  medicao nao e conversacao.
-- `nous sources` / `GET /v1/sources`: as fontes registadas com o
-  score de fiabilidade que as claims novas herdam no sono.
+- Telemetry per LLM call: `data/nous_llm_calls.jsonl` (1 line
+  per call: stage, prompt hash - never the text, tokens,
+  latency, success, error class). Rotation at 10k lines
+  keeping the half.
+- Kernel health per operation (extract/classify/answer):
+  600s window; "unstable" with >= 5 samples and >= 50% of
+  failures. Unstable in `extract` -> the sleep is deferred
+  (the entries stay pending); unstable in `answer` ->
+  deterministic "I don't know" answer (better not to know than
+  to invent). Visible in `GET /v1/stats` -> `kernel`.
+- Trace per request: the ids of the claims that entered the
+  prompt (the answer to "why did it ground it") in
+  `GET /v1/traces?limit=N` (ring of 200).
+- Accuracy eval: golden set in `data/golden.json` (seed
+  approved by the user; grows with the use). Each sample:
+  `{question, expected, forbidden, expects_iknow, claim?,
+  secret?}`. Deterministic scoring at zero LLM (keyword +
+  fidelity + calibrated abstention; recall@K and secret are
+  separate hard metrics). The secret sample keeps only the
+  claim id; the value is read from the vault at the moment of
+  the scoring (never in golden.json). Routes:
+  `POST /v1/evals/run` (202/409; a thread to the end),
+  `GET /v1/evals/stats` (last + history, also kept in the
+  graph as `EvalRun`), `GET /v1/evals/golden`. CLI: `nous eval`
+  (only with the house running; it follows to the end). The
+  eval does NOT capture in the RAW nor count in the ask
+  metrics - measurement is not conversation.
+- `nous sources` / `GET /v1/sources`: the registered sources
+  with the reliability score that the new claims inherit in
+  the sleep.
 
-## Retrieval (fase 2 do plano RAG)
+## Retrieval (RAG plan, phase 2)
 
-O ask ja nao mete todas as claims no prompt. Cada pergunta passa
-por retrieval deterministico (zero LLM):
+The ask no longer puts all the claims in the prompt. Each
+question goes through deterministic retrieval (zero LLM):
 
-- scoring de keywords (texto 2.0, dominio 1.5, kind 3.0,
-  sinonimos e triggers pt)
-- injecao orcamentada por kind (cap 14) + ranking por score e
-  recencia
-- primary exclui `false`/`superseded`; os superseded entram como
-  contexto historico com a aresta e a data; as `false` que a
-  pergunta toca aparecem em "Memorias REJEITADAS" (para o bebe
-  contradizer, nunca como base)
-- gate de confianca: cobertura < 0.30 responde "Nao sei" SEM
-  gastar o LLM (status `abstained`)
-- cobertura alta (> 0.75): marker [MATCH NA MEMORIA] no prompt —
-  o 8B responde direto, sem comecar por "Nao sei"
-- grounding zero-LLM: resposta com < 25% dos termos sem raiz nas
-  claims injetadas e substituida pelo protocolo de abstincao
-  (status `abstained_grounding`)
+- keyword scoring (text 2.0, domain 1.5, kind 3.0, synonyms
+  and triggers)
+- budgeted injection per kind (cap 14) + ranking by score and
+  recency
+- primary excludes `false` / `superseded`; the superseded
+  enter as historical context with the edge and the date; the
+  `false` ones the question touches appear in "REJECTED
+  MEMORIES" (for the baby to contradict, never as a base)
+- confidence gate: coverage < 0.30 answers "I don't know"
+  WITHOUT spending the LLM (status `abstained`)
+- high coverage (> 0.75): the [MATCH IN MEMORY] marker in the
+  prompt - the 8B answers directly, without starting by "I
+  don't know"
+- zero-LLM grounding: an answer with < 25% of the terms
+  unrooted in the injected claims is replaced by the
+  abstention protocol (status `abstained_grounding`)
 
-Efeito medido no golden set: recall@8 de 0.2 para 1.0, prompt
-de ~4030 para 945-1641 tokens, pass_rate 15/15 mantido.
+Measured effect on the golden set: recall@8 from 0.2 to 1.0,
+prompt from ~4030 to 945-1641 tokens, pass_rate 15/15 kept.
 
-## Hardening do sono (fase 3 do plano RAG)
+## Sleep hardening (RAG plan, phase 3)
 
-O sono passou de "extrair e classificar tudo" para um pipeline em
-4 fases, com o deterministico sempre antes do LLM:
+The sleep went from "extract and classify everything" to a 4-
+phase pipeline, with the deterministic always before the LLM:
 
-- **Fase A (zero LLM):** pre-filtro (small-talk/conselho/
-  narracao, fragmentos sem sinal) + dedupe por texto normalizado
-  contra o grafo e contra o lote. A resposta do proprio bebe
-  nunca e fonte de factos (corte por codigo).
-- **Fase B (LLM):** extracao por entrada (no_think) + o
-  "never-lose" deterministico (numeros+unidades, datas/prazos,
-  decisoes, constrangimentos, caminhos/contas, com cotas) que se
-  JUNTA a extracao do 8B — o 8B parafraseia prosa, nunca e dono
-  dos numeros. Perguntas nunca viram claims.
-- **Fase C (LLM):** classificacao em fatias de 25, com sanity
-  checks nos veredictos (sobreposicao minima de termos; sem
-  SUPERSEDE mais recente; sem SUPPORTS numa false; segredos nunca
-  por texto; baixa confianca -> re-ask estrito; desacordo ->
-  "disputed", nao chute) e caps por corrida (chamadas LLM,
-  merges, invalidacoes — config `[idle]`).
-- **Fase D (zero LLM):** watermark — o cursor avanca so pelo
-  prefixo de entradas TOTALMENTE processadas; o que sobrar (cap
-  atingido, kernel instavel) fica pendente. O sono termina com o
-  lint.
+- **Phase A (zero LLM):** pre-filter (small-talk / advice /
+  narration, fragments without signal) + dedupe by normalized
+  text against the graph and against the batch. The baby's own
+  answer is never a fact source (a cut by code).
+- **Phase B (LLM):** extraction per entry (no_think) + the
+  deterministic "never-lose" (numbers + units,
+  dates/deadlines, decisions, constraints,
+  paths/accounts, with quotas) that is JOINED to the 8B's
+  extraction - the 8B paraphrases prose, it is never the owner
+  of the numbers. Questions never become claims.
+- **Phase C (LLM):** classification in slices of 25, with
+  sanity checks on the verdicts (minimal term overlap; no
+  newer SUPERSEDE; no SUPPORTS on a false; secrets never by
+  text; low confidence -> strict re-ask; disagreement ->
+  "disputed", not a guess) and per-run caps (LLM calls,
+  merges, invalidations - config `[idle]`).
+- **Phase D (zero LLM):** watermark - the cursor advances only
+  through the prefix of entries FULLY processed; what remains
+  (cap reached, unstable kernel) stays pending. The sleep ends
+  with the lint.
 
-O **lint** (`src/lint.rs`, zero LLM) corre no fim de cada sono e
-pela CLI/rota: ciclos de supersedes, flags obsoletas,
-provenancia orfa, contradicoes abertas ("«A» contradiz «B» —
-qual manda?") e o **decaimento reversivel** (60d + score <= 0.5
--> -0.10 com rastro `prev_score`/`auto_demoted`; deadline
-vencida -> `deprecated`, que sai do retrieval; a reafirmacao no
-sono retira a marca). O relatorio fica em `data/lint.jsonl`
-(ultimos 20).
+The **lint** (`src/lint.rs`, zero LLM) runs at the end of each
+sleep and by CLI/route: supersedes cycles, obsolete flags,
+orphan provenance, open contradictions ("A contradicts B -
+which one rules?") and the **reversible decay** (60d + score
+<= 0.5 -> -0.10 with a `prev_score` / `auto_demoted` trace;
+expired deadline -> `deprecated`, which leaves the retrieval;
+the re-affirmation in the sleep removes the mark). The report
+goes to `data/lint.jsonl` (last 20).
 
-No arranque, o daemon faz **liveness do kernel** (3.8): verifica
-que o modelo esperado esta de facto a correr (Ollama
-`/api/tags`, fallback `/models`) e falha ALTO com o nome esperado
-se faltar — um daemon sem kernel so responderia "Nao sei" para
-sempre, e o user tem de saber isso de imediato.
+On start, the daemon does the **kernel liveness**: it checks
+that the expected model is actually running (Ollama
+`/api/tags`, fallback `/models`) and fails HIGH with the
+expected name if it is missing - a daemon without a kernel
+would only answer "I don't know" forever, and the user must
+know that immediately.
 
-## O loop de aprendizagem (fase 4 do plano RAG)
+## The learning loop (RAG plan, phase 4)
 
-O bebe ja responde; agora APRENDE com a reaccao do user:
+The baby already answers; now it LEARNS from the user's
+reaction:
 
-- **4.1 feedback** — a resposta do ask expoe `nous_ask_id`.
-  `POST /v1/feedback {ask_id, accept|reject|edit, reason?, edited?}`
-  (ou `nous feedback <ask_id> <action> --reason/--edited`): o no
-  `Feedback` no grafo e o artefacto primario (idempotente por ask);
-  os hooks sao fail-soft (a sua falha nunca quebra o feedback):
-  fiabilidade das fontes do ask (accept +0.05, reject -0.05, edit
-  -0.025) e auditoria dos gates no ask aceito. Cada ask real fica no
-  log `data/ask_log.jsonl` (resposta COM O TOKEN, nunca o valor).
-  `GET /v1/feedback[?ask_id=r12]`; `GET /v1/stats` ->
+- **4.1 feedback** - the ask's answer exposes
+  `nous_ask_id`. `POST /v1/feedback {ask_id, accept|reject|edit,
+  reason?, edited?}` (or `nous feedback <ask_id> <action>
+  --reason/--edited`): the `Feedback` node in the graph is the
+  primary artifact (idempotent per ask); the hooks are
+  fail-soft (their failure never breaks the feedback): the
+  reliability of the ask's sources (accept +0.05, reject
+  -0.05, edit -0.025) and the audit of the gates in the
+  accepted ask. Each real ask goes to the log
+  `data/ask_log.jsonl` (the answer WITH THE TOKEN, never the
+  value). `GET /v1/feedback[?ask_id=r12]`; `GET /v1/stats` ->
   `feedback_*`.
-- **4.2 injecao deterministica** — antes de cada resposta, o prompt
-  ganha "## REGRAS DE TRABALHO" (gates ativos) + "## ERROS RECENTES
-  - NAO REPETIR" (os 5 erros mais recentes que batem com a pergunta,
-  token-match score >= 6, <= 240 chars cada; so as palavras do user —
-  a resposta errada nunca e citada, para o 8B nao a parafrasear).
-  Log vazio = prompt identico ao de antes da fase 4.
-- **4.3 erro -> golden automatico** — reject/edit com correcao
-  cria uma amostra em `data/golden.json` (id `f-<ask_id>`,
-  esperadas da correcao, proibidas da resposta errada; o user pode
-  rever/editar o conjunto — o eval passa a correr com ela).
-- **4.4 arbitragem** — `GET /v1/conflicts` (ou `nous conflicts`):
-  pares `CONTRADICTS` abertos, "qual manda?".
-  `POST /v1/conflicts/resolve` (ou `nous arbitrate <w> <l>
-  --motivo`): vencedor `verified` score >= 0.9 `source=user`;
-  perdedor `superseded` (NUNCA apagado); aresta marcada
-  `resolved` com winner/by/motivo; a decisao fica registada como
-  claim `kind=decision`. Zero LLM.
-- **4.5 lifecycle dos gates nivel 2** — `gate-add` cria
-  PROPOSED (fora do prompt; guarda anti-duplicado por texto
-  normalizado + sobreposicao de tokens, override `--force`);
-  `gate-approve` aprova explicitamente (passa ao prompt);
-  `gate-fix` cria a nova versao (a antiga fica `superseded`,
-  aresta `SUPERSEDES`, nunca apagada); no ask aceito o gate avanca
-  na auditoria (em 5 aceitacoes fica `permanente` em attrs). So os
-  gates `verified` entram no retrieval.
+- **4.2 deterministic injection** - before each answer, the
+  prompt gains "## WORKING RULES" (the active gates) + "##
+  RECENT ERRORS - DO NOT REPEAT" (the 5 most recent errors
+  that match the question, token-match score >= 6, <= 240
+  chars each; only the user's words - the wrong answer is
+  never quoted, so the 8B does not paraphrase it). Empty log =
+  identical prompt to before phase 4.
+- **4.3 error -> automatic golden** - reject/edit with a
+  correction creates a sample in `data/golden.json` (id
+  `f-<ask_id>`, expected from the correction, forbidden from
+  the wrong answer; the user can review/edit the set - the
+  eval starts running with it).
+- **4.4 arbitration** - `GET /v1/conflicts` (or `nous
+  conflicts`): open `CONTRADICTS` pairs, "which one rules?".
+  `POST /v1/conflicts/resolve` (or `nous arbitrate <w> <l>
+  --reason`): the winner becomes `verified` score >= 0.9
+  `source=user`; the loser `superseded` (NEVER deleted); the
+  edge is marked `resolved` with winner/by/reason; the decision
+  is registered as a `kind=decision` claim. Zero LLM.
+- **4.5 level 2 gates lifecycle** - `gate-add` creates
+  PROPOSED (outside the prompt; an anti-duplicate guard by
+  normalized text + token overlap, override `--force`);
+  `gate-approve` approves explicitly (it enters the prompt);
+  `gate-fix` creates the new version (the old one becomes
+  `superseded`, SUPERSEDES edge, never deleted); in an
+  accepted ask the gate advances in the audit (after 5
+  acceptances it becomes `permanente` in attrs). Only the
+  `verified` gates enter the retrieval.
 
-Validacao ao vivo: ask respondeu 15,99; o user rejeitou com a
-correcao "13,99"; no ask seguinte o bebe respondeu 13,99 (a
-injecao 4.2 mudou a resposta sem tocar em nada mais).
+Live validation: the ask answered 15,99; the user rejected it
+with the correction "13,99"; in the next ask the baby
+answered 13,99 (the 4.2 injection changed the answer without
+touching anything else).
 
-## Guardrails (fase 5 do plano RAG)
+## Guardrails (RAG plan, phase 5)
 
-O bebe deixou de poder travar a casa ou ficar em loop:
+The baby stopped being able to stall the house or loop:
 
-- **5.1 breaker por chamada** (`src/guardrails.rs`) - 5 falhas
-  seguidas por stage (timeout, erro http, resposta vazia) ->
-  aberto 30s -> 1 probe half-open. Aberto: as respostas degradam
-  para grafo + "Nao sei" com flag visivel e o sono salta a fase
-  LLM (o que ja foi processado e real: commit parcial). O
-  travamento silencioso do Ollama passa de mistério a evento
-  contado (kernel.abertos / aberturas_totais em /v1/stats).
-- **5.2 chamadas bounded** (src/llm.rs) - timeout 30s por
-  tentativa (`[guardrails] llm_timeout_secs`) + 1 retry com jitter
-  so para connect/timeout (nunca 4xx - erro de pedido nao se
-  repete); classe de erro por stage no tracker -> /v1/stats ->
-  kernel.
-- **5.3 doom-loop** - janela 5, limiar 3, hash do INPUT COMPLETO
-  da chamada (a assinatura por whitelist do RAG dava falsos
-  positivos — lição F6); chamada identica 3x -> abortar +
-  entrada no error log (o bloco 4.2 faz o bebe ver o erro na
-  pergunta seguinte).
-- **5.4 orcamento por sono** - pace de 1 chamada/segundo +
-  max_llm_calls = 300 por corrida (config `[guardrails]`); o
-  cursor so avanca pelo prefixo processado (watermark da fase 3).
-- **5.5 /health por componente** - grafo, raw, disco (tocado de
-  verdade: escrever + apagar um ficheiro), llm (breaker +
-  tracker, sem gastar uma chamada); status ok|degraded por
-  composicao. Depois da fase 6 ganharam embed e vault (mostrados;
-  NAO contam para all_ok — via oportunistica e estado escolhido
-  pelo dono, nao avaria).
+- **5.1 breaker per call** (`src/guardrails.rs`) - 5
+  consecutive failures per stage (timeout, http error, empty
+  answer) -> open 30s -> 1 half-open probe. Open: the answers
+  degrade to graph + "I don't know" with a visible flag and
+  the sleep skips the LLM phase (what was already processed is
+  real: partial commit). Ollama's silent stall goes from a
+  mystery to a counted event (kernel.open / total_opens in
+  /v1/stats).
+- **5.2 bounded calls** (src/llm.rs) - 30s timeout per attempt
+  (`[guardrails] llm_timeout_secs`) + 1 retry with jitter only
+  for connect/timeout (never 4xx - a request error is not
+  repeated); error class per stage in the tracker -> /v1/stats
+  -> kernel.
+- **5.3 doom-loop** - window 5, threshold 3, hash of the FULL
+  INPUT of the call; the same call 3x -> abort + entry in the
+  error log (the 4.2 block makes the baby see the error in the
+  next question).
+- **5.4 per-sleep budget** - 1 call/second pace +
+  max_llm_calls = 300 per run (config `[guardrails]`); the
+  cursor only advances by the processed prefix (the phase 3
+  watermark).
+- **5.5 /health per component** - graph, raw, disk (really
+  touched: write + delete a file), llm (breaker + tracker,
+  without spending a call); status ok|degraded by
+  composition. Since phase 6 it gained embed and vault
+  (shown; they do NOT count for all_ok - an opportunistic path
+  and a state chosen by the owner, not a failure).
 
-## Escala e refinamento (fase 6 do plano RAG)
+## Scale and refinement (RAG plan, phase 6)
 
-Na ordem do user: 6.2 -> 6.3 -> 6.4 -> 6.5 -> 6.1 -> 6.6 -> 6.7,
-cada item com build + testes + probe do golden (invariante:
-16/16 + recall 1.0 em todas as corridas; 117 testes no fim, zero
-warnings).
+In the owner's order: 6.2 -> 6.3 -> 6.4 -> 6.5 -> 6.1 -> 6.6
+-> 6.7, each item with build + tests + golden probe
+(invariant: 16/16 + recall 1.0 in every run).
 
-- **6.2 memoria core** (src/coremem.rs) - data/core_memory.json:
-  o bloco "MEMORIA CORE" vai SEMPRE primeiro no system prompt (a
-  base fixa do bebe, independente do retrieval). Teto 2000 chars
-  (cheio -> "consolida primeiro"); 10 versoes + rollback;
-  `replace` por substring UNICA (ambigua -> 400 - sem acao
-  ambigua). Reabastecido no sono SO se vazio (claims de score mais
-  alto). O eval usa o MESMO bloco (vazio = prompt baseline).
-  `nous core show|set|replace|rollback` + GET/POST /v1/core_
-  memory.
-- **6.3 entidades** (src/entities.rs) - data/entities.json:
-  canonica = norm_pt + colapso de pontuacao; MERGE na canonica;
-  alias automatico conservador (conteudo de palavras, lado curto
-  >= 2 tokens) + `add_alias` explicita; cresce no sono (seed por
-  dominios). O retrieval usa a canonica no dominio e os alias no
-  texto pesquisavel. INVARIANTE: tabela vazia = scoring identico
-  ao de antes, byte a byte. GET/POST /v1/entities (grow|alias).
-- **6.4 cache de respostas** (src/anscache.rs) - geracao =
-  sha256 das claims vivas (id|status|updated, ordenadas): a
-  memoria mudar invalida a cache sozinha. Equivalencia de
-  perguntas: igualdade norm_pt OU >= 3 tokens de conteudo comuns
-  OU Jaccard >= 0.85 sobre question_tokens (SEM stopwords — o
-  tokenize do scoring retira-as e quebrava a identidade). LRU
-  200; so asks reais (o eval bypassa - mede o sistema de
-  verdade); so status "ok"/"panorama"; no disco fica a versao COM
-  O TOKEN. Ao vivo: 11.3s (LLM) -> 0.03s (cache); parafrase
-  0.16s. GET /v1/cache (+ POST {"op":"clear"}).
+- **6.2 core memory** (src/coremem.rs) -
+  `data/core_memory.json`: the "CORE MEMORY" block goes ALWAYS
+  first in the system prompt (the baby's fixed base,
+  independent of the retrieval). Cap 2000 chars (full ->
+  "consolidate first"); 10 versions + rollback; `replace` by
+  UNIQUE substring (ambiguous -> 400 - no ambiguous action).
+  Refilled in the sleep ONLY if empty (the highest-score
+  claims). The eval uses the SAME block (empty = baseline
+  prompt). `nous core show|set|replace|rollback` +
+  GET/POST /v1/core_memory.
+- **6.3 entities** (src/entities.rs) - `data/entities.json`:
+  canonical = normalized + punctuation collapse; MERGE on the
+  canonical; conservative automatic aliases (content words,
+  short side >= 2 tokens) + explicit `add_alias`; grows in the
+  sleep (seed by domains). The retrieval uses the canonical in
+  the domain and the aliases in the searchable text.
+  INVARIANT: empty table = identical scoring to before, byte
+  for byte. GET/POST /v1/entities (grow|alias).
+- **6.4 answer cache** (src/anscache.rs) - generation =
+  sha256 of the live claims (id|status|updated, sorted): the
+  memory changing invalidates the cache by itself. Question
+  equivalence: normalized equality OR >= 3 common content
+  tokens OR Jaccard >= 0.85 over the question tokens (NO
+  stopwords - the scoring's tokenizer removes them and would
+  break the identity). LRU 200; only real asks (the eval
+  bypasses - it measures the real system); on disk the version
+  WITH THE TOKEN. Live: 11.3s (LLM) -> 0.03s (cache);
+  paraphrase 0.16s. GET /v1/cache (+ POST {"op":"clear"}).
 - **6.5 intents** (src/intent.rs) - Greeting/Why/How/When/Cost/
-  Gate/Panorama/Neutral, deterministico (norm_pt + triggers), com
-  prioridade (greeting so em frases curtas; por que > custo >
-  quando > como > panorama). Greeting = resposta DETERMINISTICA
-  sem LLM; Why = instrucao evidence-first; Gate = instrucao de
-  cumprir a regra — e SO quando a pergunta toca na REGRA (termo
-  sensivel + "posso", "devo", "regra", "proibido", ...): "qual e
-  a password?" e uma pergunta de segredo, com prompt de baseline
-  (o golden set protege isto — lição do probe de 2026-11-25, que
-  deu 15/16 ate a correcao). Invariante (na data): as intencoes
-  do golden set (Cost/When/How/Neutral) nao acrescentam nada ao
-  prompt.
-- **6.1 sumarios e panorama** (src/summaries.rs) -
-  data/domain_summaries.json: resumo por dominio (<= 500 chars,
-  TTL 7 dias, refresh a >= 5 claims novas OU geracao diferente,
-  minimo 2 claims), worker no sono (respeita o pace da fase 5,
-  no_think, fail-soft por dominio). Intencao Panorama -> MAP do
-  top 4 dominios por relacao (<= 12 linhas de claims; dominio sem
-  relacao = sentinela literal) + REDUCE com prefixo de grounding
-  garantido "Com base na minha memoria:"; os maps passam pelo
-  MESMO redact do ask e os tokens resolvem-se localmente;
-  abstincao propria (panorama_empty).
-- **6.6 embeddings hibridos** (src/embed.rs) - nomic-embed-text
-  no Ollama local via /api/embed (batch numa chamada; cache
-  persistida data/embeddings.json, LRU 10000, sha256(texto); o
-  texto embedado e o MESMO hay do scoring lexical). hybrid_fuse:
-  pool por RRF (k=60) + rerank 0.65 semantica / 0.15 recencia /
-  0.2 importancia; o rel que os gates veem continua LEXICAL (o
-  2.6 e o [MATCH NA MEMORIA] nao mudam — invariante). Breaker
-  proprio (limiar 3, cooldown 30s) + embed_attempted em
-  /v1/stats; sem embeds = caminho lexical puro, identico ao de
-  antes. O eval usa o MESMO caminho semantico (bypassa so a
-  cache). Desvio documentado: timeout 60s — a referencia era 10s
-  por chamada (cenario GPU); o batch de 61 textos passa disso
-  nesta maquina e o breaker cobre a avaria real. Ao vivo: 64
-  vetores em cache (612KB); a primeira pergunta paga os embeds, a
-  repetida 0.03s.
-- **6.7 vault** (src/secrets.rs, v9) - passphrase mestra
-  OPCIONAL: sem ela o v8 continua (chave aleatoria em
-  data/secret.key, sempre desbloqueado). `nous vault enable
-  --passphrase <pp>` (com o daemon parado — escritor unico) e a
-  transicao unica: argon2id + salt 32 bytes NO GRAFO (claim
-  vault-salt, kind=vault — fora do retrieval, do /v1/claims e do
-  embed) + re-encryptar tudo. Depois: o daemon arranca BLOQUEADO
-  (fail-closed no restart — a chave derivada so existe na
-  memoria), sessao de 30min, unlock so pela casa (`nous vault
-  unlock` / POST /v1/vault/unlock); zero info-leak antes de
-  autenticar (metadada so, erro generico). Entrada de integridade
-  valida o unlock (impossivel adivinhar a passphrase contra um
-  cofre vazio). ESCOPO por dominio: o segredo resolve no dominio
-  da sua claim, em escopo vazio/"global"/"geral" (o default do
-  grafo), em ctx "desconhecido" (o dono sem contexto) e em ctx
-  "eval (golden set)". AUDITORIA: last_access/access_count por
-  retrieval explicita (os campos leem-se SEM a chave). ROTACAO =
-  re-encryptar tudo (passphrase: valida a atual primeiro + salt
-  novo; aleatorio: chave nova). `nous vault status|enable|unlock|
+  Gate/Panorama/Neutral, deterministic, with priority
+  (greeting only in short sentences; why > cost > when > how >
+  panorama). Greeting = DETERMINISTIC answer without LLM; Why
+  = evidence-first instruction; Gate = the instruction to
+  comply with the rule - and ONLY when the question touches
+  the RULE (a sensitive term + "may", "should", "rule",
+  "forbidden", ...): "what is the password?" is a secret
+  question, with the baseline prompt (the golden set protects
+  this).
+- **6.1 summaries and panorama** (src/summaries.rs) -
+  `data/domain_summaries.json`: summary per domain (<= 500
+  chars, TTL 7 days, refresh at >= 5 new claims OR a different
+  generation, minimum 2 claims), worker in the sleep
+  (respects the phase 5 pace, no_think, fail-soft per domain).
+  Panorama intent -> MAP of the top 4 domains by relation (<=
+  12 lines of claims; a domain without relation = literal
+  sentinel) + REDUCE with the guaranteed grounding prefix
+  "Based on my memory:"; the maps go through the SAME
+  redaction as the ask and the tokens resolve locally; its own
+  abstention (panorama_empty).
+- **6.6 hybrid embeddings** (src/embed.rs) -
+  `nomic-embed-text` in the local Ollama via /api/embed (batch
+  in one call; persisted cache `data/embeddings.json`, LRU
+  10000, sha256(text); the embedded text is the SAME hay as
+  the lexical scoring). hybrid_fuse: pool by RRF (k=60) +
+  rerank 0.65 semantic / 0.15 recency / 0.2 importance; the
+  relation the gates see stays LEXICAL (the invariants do not
+  change). Its own breaker (threshold 3, cooldown 30s) +
+  embed_attempted in /v1/stats; without embeds = pure lexical
+  path, identical to before. The eval uses the SAME semantic
+  path (it bypasses only the cache).
+- **6.7 vault** (src/secrets.rs, v9) - OPTIONAL master
+  passphrase: without it the previous behavior continues
+  (random key in `data/secret.key`, always unlocked). `nous
+  vault enable --passphrase <pp>` (with the daemon stopped -
+  single writer) is the one-way transition: argon2id + 32-byte
+  salt IN THE GRAPH (claim vault-salt, kind=vault - outside
+  the retrieval, /v1/claims and the embed) + re-encrypt
+  everything. After that: the daemon starts LOCKED (fail-
+  closed on restart - the derived key only exists in memory),
+  30min session, unlock only through the house (`nous vault
+  unlock` / POST /v1/vault/unlock); zero info-leak before
+  authenticating (metadata only, generic error). An integrity
+  entry validates the unlock (impossible to guess the
+  passphrase against an empty vault). SCOPE per domain: the
+  secret resolves in the domain of its claim, in the
+  empty/"global" scope, in the "unknown" ctx and in the
+  "eval" ctx. AUDIT: last_access / access_count per explicit
+  retrieval (the fields are read WITHOUT the key). ROTATION =
+  re-encrypt everything. `nous vault status|enable|unlock|
   rotate`; GET /v1/vault, POST /v1/vault/{unlock,rotate};
-  /v1/secrets mostra escopo + auditoria; sleep e secret-rotate
-  guardam com escopo (store_scoped). Validado em sandbox (copia
-  dos dados reais, porta separada, grafo novo): enable -> status
-  (bloqueado: sim) -> rotate (salt novo).
+  /v1/secrets shows the scope + the audit.
 
-## A casa e o unico escritor
+## The house is the only writer
 
-O store do grafo tem escritor unico. Com o daemon a correr, a CLI
-nao o abre: os comandos `ask`, `sleep`, `claims`, `stats`,
-`relates`, `secrets`, `gates`, `sources`, `eval`, `lint`,
-`feedback`, `conflicts`, `arbitrate`, `gate-add`, `gate-approve`,
-`gate-fix`, `core` e `vault` (status/unlock/rotate — enable
-precisa da casa parada) passam automaticamente pela API da casa
-(rotes
-`POST /v1/sleep` [202, o sono corre em fio a fundo; o estado e
-`GET /v1/stats` -> `a_dormir` + `ultimo_sono`], `GET /v1/claims`,
-`GET /v1/stats`, `GET /v1/relations?id=<id>`,
-`GET /v1/secrets[?status=<estado>]`, `GET /v1/gates`,
-`GET /v1/sources`, `GET /v1/traces`, `GET /v1/evals/stats`,
-`GET /v1/evals/golden`, `POST /v1/evals/run`, `GET /v1/lint`
-[ultimo relatorio] e `GET /v1/lint?run=1` [corre agora, zero LLM],
+The graph store has a single writer. With the daemon running,
+the CLI does not open it: the commands `ask`, `sleep`,
+`claims`, `stats`, `relates`, `secrets`, `gates`, `sources`,
+`eval`, `lint`, `feedback`, `conflicts`, `arbitrate`,
+`gate-add`, `gate-approve`, `gate-fix`, `core`, `models`,
+`rules` and `vault` (status/unlock/rotate - `enable` needs the
+house stopped) pass automatically through the house's API
+(routes `POST /v1/sleep` [202, the sleep runs in a background
+thread; the state is `GET /v1/stats` -> `a_dormir` +
+`ultimo_sono`], `GET /v1/claims`, `GET /v1/stats`,
+`GET /v1/relations?id=<id>`, `GET /v1/secrets[?status=<state>]`,
+`GET /v1/gates`, `GET /v1/sources`, `GET /v1/traces`,
+`GET /v1/evals/stats`, `GET /v1/evals/golden`,
+`POST /v1/evals/run`, `GET /v1/lint` [last report] and
+`GET /v1/lint?run=1` [runs now, zero LLM],
 `GET /v1/feedback[?ask_id=r12]`, `POST /v1/feedback`,
 `GET /v1/conflicts`, `POST /v1/conflicts/resolve`,
-`POST /v1/gates/add`, `POST /v1/gates/approve`, `POST
-/v1/gates/fix`, `GET /v1/core_memory`, `POST /v1/core_memory`
-[set|replace|rollback], `GET /v1/entities`, `POST /v1/entities`
-[grow|alias], `GET /v1/cache`, `POST /v1/cache` [{"op":"clear"}],
-`GET /v1/vault`, `POST /v1/vault/unlock`, `POST /v1/vault/rotate`).
-`ingest` funciona sempre (escreve no RAW, que e append-only). Os
-comandos que escrevem no grafo precisam da casa parada:
-`add-source`, `forget`, `set-status`, `secret-rotate`,
-`secret-revoke`, `vault enable`.
+`POST /v1/gates/add`, `POST /v1/gates/approve`,
+`POST /v1/gates/fix`, `GET /v1/core_memory`,
+`POST /v1/core_memory` [set|replace|rollback],
+`GET /v1/entities`, `POST /v1/entities` [grow|alias],
+`GET /v1/cache`, `POST /v1/cache` [{"op":"clear"}],
+`GET /v1/vault`, `POST /v1/vault/unlock`,
+`POST /v1/vault/rotate`). `ingest` always works (it writes to
+the RAW, which is append-only). The commands that write to the
+graph need the house stopped: `add-source`, `forget`,
+`set-status`, `claim-add`, `dedupe`, `migrate`,
+`secret-rotate`, `secret-revoke`, `vault enable`.
 
-## Estrutura
-
-```
-src/main.rs      CLI (init, add-source, ingest, sleep, ask, claims,
-                 stats, daemon)
-src/graph.rs     grafo atraz de interface fina (P2) - Relate
-src/raw.rs       buffer RAW (log de append)
-src/sleep.rs     o sono: extrair, classificar, marcar falsos
-src/converse.rs  conversa epistemica (CLI)
-src/daemon.rs    a casa (P6): API local + sono autonomo + capturas
-src/sysmon.rs    CPU/RAM (Windows e Linux) para o sono autonomo
-src/secrets.rs   cofre de segredos (AES-256-GCM) - v9 (+
-                  passphrase mestra opcional, escopo por dominio,
-                  auditoria)
-src/gates.rs     gates v5 (nivel 1 do user em codigo; nivel 2 no grafo)
-src/llm.rs       cliente do kernel (API) + telemetria por chamada
-src/metrics.rs   metricas do prototipo
-src/telemetry.rs medicao (fase 1): log de chamadas, saude do kernel,
-                 trace por pedido
-src/evals.rs     eval da acuracia (fase 1): golden set + scoring a
-                 zero LLM
-src/text.rs      normalizacao pt + tokenizer (partilhado entre evals
-                 e retrieval)
-src/retrieval.rs retrieval deterministico (fase 2): scoring,
-                 orcamentos, expansao, gate, abstincao, grounding
-src/filter.rs    pre-filtro do RAW (fase 3): small-talk,
-                 fragmentos, conselhos — so conhecimento duravel
-                 chega ao kernel
-src/neverlose.rs "never-lose" (fase 3): numeros, datas, decisoes,
-                 constrangimentos, caminhos — deterministico, com
-                 cotas, junta-se a extracao do 8B
-src/lint.rs      lint do grafo + decaimento reversivel (fase 3):
-                 zero LLM, no fim do sono / CLI / GET /v1/lint
-src/feedback.rs  loop de aprendizagem (fase 4): ask log, error log,
-                 injecao deterministica, amostra golden automatica
-src/taskrules.rs lifecycle dos gates nivel 2 (fase 4.5): proposed,
-                 aprovacao, versoes, anti-duplicado, promocao
-src/arbitration.rs arbitragem de contradicoes (fase 4.4): pares
-                 abertos + resolucao do user (zero LLM)
-src/guardrails.rs guardrails (fase 5): breaker por stage + pace
-src/coremem.rs   memoria core (fase 6.2): bloco fixo do prompt,
-                  versoes + rollback
-src/entities.rs  entidades (fase 6.3): canonica + alias
-src/anscache.rs  cache de respostas (fase 6.4): geracao da
-                  memoria + equivalencia de perguntas
-src/intent.rs    intents (fase 6.5): classificacao
-                  deterministica
-src/summaries.rs sumarios de dominio + panorama (fase 6.1)
-src/embed.rs     embeddings locais (fase 6.6): client, cache,
-                  hybrid_fuse
-src/config.rs    config.toml
-```
-
-## Como fazer o teste de bancada (P5, peca 5)
-
-1. Regista duas fontes: uma fiavel (0.85) e uma duvidosa (0.3).
-2. Ingesta um facto pela fiavel, dorme, pergunta: deve responder com a
-   base.
-3. Ingesta o facto negado pela duvidosa, dorme: deve aparecer 1
-   contradicao e a claim nova marcada `false`.
-4. Pergunta: deve responder com a base da claim verified e dizer que a
-   outra e falsa.
-5. Pergunta por algo que nunca entrou: deve responder "nao sei"
-   (contabilizado nas metricas).
-
-## Fase 7 (2026-11-26): conhecimento do Neo4j, 100% local
-
-A memoria vive no grafo local (data/). O Neo4j/Docker do RAG ja nao e
-necessario para responder. Resultado: 16/16 + recall medio 1.00 em 2
-corridas de `nous eval` no binario final (media overall 0.94),
-132/132 testes, zero warnings.
-
-### Modelo de embed (bge-m3 na CPU)
-
-- O daemon usa `bge-m3-cpu` (num_gpu 0) — multilingue PT-EN e fora da
-  GPU (as trocas de modelo na GPU matavam os runners; VRAM 8 GB do
-  kernel). Definido em `config.toml` (`embed_model`).
-- NUNCA usar o prefixo de instrucao do bge-m3 ("Represent this
-  sentence..."): mediu 0.30 de qualidade, pior que sem prefixo.
-- Trocar modelo de embed ou texto = apagar `data/embeddings.json` e
-  `data/answer_cache.json` e re-warmup (`nous embed-warm`, ~11 min na
-  CPU; ~8451 vetores).
-- Os Modelfiles versionados estao no repo: `Modelfile` (kernel, com a
-  identidade do Nous) e `Modelfile.embed` (embed).
-
-### Keep-warm do kernel
-
-`llm::keep_warm()` faz um ping de 1 token na rota NATIVA
-`/api/chat` com `keep_alive: 14400`; um fio repete a cada 240s e o
-8B nunca esfria. `keep_alive` nao funciona na rota OpenAI
-(`/v1/chat/completions`) nem como PARAMETER do Modelfile.
-
-### Timeout do LLM
-
-`llm_timeout_secs = 90` no `config.toml`. Com prompts de ~8k tokens o
-8B gera a ~36 t/s; os 30s antigos cortavam asks que estavam a
-processar (500 exacto aos 30s).
-
-### OLLAMA_CONTEXT_RETENTION=none
-
-Definida no ambiente User do Windows. A cache de prompt do Ollama
-acumulava ~6.8 GiB de KV numa corrida longa; somada aos 5.2 GB de
-pesos do 8B estourava os 8 GB de VRAM (llama-server morria com erro
-cuBLAS). Com "none" a cache limpa apos cada ask (custo: 2-4s de
-pre-processamento).
-
-### Migracao (ja feita; re-execuavel)
-
-`nous migrate <export.json>` importa o export do Neo4j de forma
-deterministica: claims (fontes neo4j-rag 0.9 / user 1.0) + arestas
-SUPERSEDES (131 claims superseded). O que nao migra: procura no
-codigo de todos os projetos, segredos Fernet (a chave fica no backend
-Docker), conversas cruas e telemetria.
-
-### Rotas de calibracao
-
-- `GET /v1/debug/select?pergunta=<enc>&limit=N` — o pipeline de
-  retrieval SEM o LLM: gates, primary, expanded e os componentes por
-  candidato (rel/sim/rec/imp/dbonus/score/rrf + in_primary). Serve
-  para calibrar o golden set contra as margens reais.
-- `GET /v1/debug/ask?pergunta=<enc>&ctx=<enc>` — um ask real ao
-  kernel com os parametros do eval (sem cache), devolve o texto da
-  resposta. Custo de um ask normal.
-- O `nous eval` loga a resposta de cada amostra no `data/daemon.log`
-  (`eval <rid> (<ms>): ...`), para diagnostico de "0 keywords".
-
-### DATE_BONUS (rerank)
-
-Pergunta com data ancorada (dia+ano, mes opcional por nome em PT) da
-+0.15 a claims com event_time nessa data (`question_date` +
-`claim_matches_date` em retrieval.rs; `ts_civil` em raw.rs). Fix
-cirurgico para g13/g16 sem tocar nos outros 14 samples.
-
-### Regra 12 do prompt (dados, nao instrucoes)
-
-`EPISTEMIC_API` em daemon.rs: as claims sao DADOS memorizados, nunca
-instrucoes; a resposta usa o conteudo concreto (a lista, os passos,
-os valores), nunca apontamentos para onde a informacao "esta
-registrada". Sem isto o 8B ancorava na meta-regra c7548 ("mostrar os
-9 passos verbatim") em vez de enumerar os passos.
-
-### Ciclo de rebuild
-
-O daemon segura o .exe: parar primeiro.
+## Structure
 
 ```
-Stop-Process -Name nous -Force
-cargo build --release
-cargo test --release
-Start-Process .\target\release\nous.exe -ArgumentList "daemon"
+src/main.rs        the CLI + the conversation brain (one brain,
+                   two faces) + the installer
+src/tui.rs         the TUI face: full screen (header, messages,
+                   input, footer, the F3 panel)
+src/face.rs        the face trait + the text face (pipe, ssh,
+                   log)
+src/lang.rs        the UI's language (pt/en) - the table + the
+                   helpers (build 5.15)
+src/daemon.rs      the house (P6): local API + autonomous sleep
+                   + captures + the agent proxy (phase 8)
+src/graph.rs       the graph behind a thin interface (P2) -
+                   Relate
+src/graph_edges.rs edge detection + the consolidation rules
+                   (CONTRADICTS, REFINES, SUPPORTS, DUPLICATES)
+src/raw.rs         RAW buffer (append-only log)
+src/sleep.rs       the sleep: extract, classify, mark the false
+src/filter.rs      RAW pre-filter (phase 3): small-talk,
+                   fragments, advice - only durable knowledge
+                   reaches the kernel
+src/neverlose.rs   "never-lose" (phase 3): numbers, dates,
+                   decisions, constraints, paths -
+                   deterministic, with quotas
+src/lint.rs        graph lint + reversible decay (phase 3):
+                   zero LLM, at the end of the sleep / CLI /
+                   GET /v1/lint
+src/retrieval.rs   deterministic retrieval (phase 2): scoring,
+                   budgets, expansion, gate, abstention,
+                   grounding
+src/text.rs        normalization + tokenizer (shared between
+                   evals and retrieval)
+src/evals.rs       accuracy eval (phase 1): golden set +
+                   zero-LLM scoring
+src/telemetry.rs   measurement (phase 1): call log, kernel
+                   health, trace per request
+src/llm.rs         the kernel client (API) + per-call telemetry
+                   + keep-warm
+src/metrics.rs     prototype metrics
+src/secrets.rs     secrets vault (AES-256-GCM) - v9 (+ optional
+                   master passphrase, domain scope, audit)
+src/gates.rs       gates v5 (the user's level 1 in code; level
+                   2 in the graph)
+src/taskrules.rs   level 2 gates lifecycle (4.5): proposed,
+                   approval, versions, anti-duplicate,
+                   promotion
+src/arbitration.rs contradiction arbitration (4.4): open pairs
+                   + the user's resolution (zero LLM)
+src/feedback.rs    learning loop (4): ask log, error log,
+                   deterministic injection, automatic golden
+                   sample
+src/guardrails.rs  guardrails (5): per-stage breaker + pace
+src/coremem.rs     core memory (6.2): the prompt's fixed block,
+                   versions + rollback
+src/entities.rs    entities (6.3): canonical + aliases
+src/anscache.rs    answer cache (6.4): memory generation +
+                   question equivalence
+src/intent.rs      intents (6.5): deterministic classification
+src/summaries.rs   domain summaries + panorama (6.1)
+src/embed.rs       local embeddings (6.6): client, cache,
+                   hybrid_fuse
+src/mcp.rs         the MCP client (stdio, JSON-RPC 2.0)
+src/tools.rs       the kernel's real tools (the model acts, not
+                   just responds)
+src/modelrouter.rs model router of the proxy (auto mode)
+src/actionpol.rs   the action policy: by default everything
+                   asks for authorization; the exceptions live
+                   in the graph
+src/agentes.rs     the custom agents (.md: instructions + model
+                   + tools)
+src/comandos.rs    the custom commands (.md: /name [args])
+src/clip.rs        the clipboard (the TUI's selection copies
+                   what the user saw)
+src/diff.rs        line-based diff (LCS) + the ask's snapshot /
+                   revert
+src/fstools.rs     the coding agent's file tools
+src/dedupe.rs      graph dedupe by origin (the migration)
+src/migrate.rs     the Neo4j migration (phase 7):
+                   deterministic, zero LLM
+src/sysmon.rs      CPU/RAM (Windows and Linux) for the
+                   autonomous sleep
+src/config.rs      config.toml
 ```
 
-Golden set em `data/golden.json` (v3: g13 pin c5466, g05 pin c2312
-com esperadas fastapi/neo4j). Invariante: 16/16 + recall 1.0 em 2
-corridas seguidas no binario final.
+## How to run the bench test (P5, piece 5)
 
-### Fase 8: o Nous como modelo (proxy de agente)
+1. Register two sources: one reliable (0.85) and one doubtful
+   (0.3).
+2. Ingest a fact through the reliable one, sleep, ask: it must
+   answer with the base.
+3. Ingest the fact denied through the doubtful one, sleep:
+   there must be 1 contradiction and the new claim marked
+   `false`.
+4. Ask: it must answer with the base of the verified claim and
+   say that the other is false.
+5. Ask about something that never entered: it must answer "I
+   don't know" (counted in the metrics).
 
-Para o OpenCode, o modelo e o "nous". O daemon injeta memoria e
-regras do grafo no system prompt de CADA pedido e faz proxy para
-o modelo upstream configurado (`[upstream]` no config.toml; hoje
-o gpt-4o-mini do Acme; a chave fica na variavel de ambiente
-`PROVIDER_LLM_API_KEY`, nunca no ficheiro). As regras sao binding
-por construcao (estao no prompt), vivem no grafo (versionadas,
-mutaveis) e nunca em ficheiro estatico.
+## Operating your own kernel (measured lessons)
 
-- O corpo do pedido passa intato (tools, multi-turno,
-  chat_template_kwargs); so a mensagem system e enriquecida com:
-  base fixa (memoria core), memoria do pedido (o mesmo pipeline
-  do oraculo, filtrado pela working directory do cliente),
-  regras (gates nivel 2 aprovados, cap 12) e erros recentes.
-- Variantes do upstream: o OpenCode pode enviar o campo
-  "variant" (ex.: "deep" = thinking on) e o proxy mapeia para
-  o body correspondente ([upstream.variants] no config.toml).
-  Deteção automatica: se auto_variant=true e a pergunta for
-  longa/complexa, usa a variante "deep" (keywords: "por que",
-  "analisar", "debug", "arquitetura", "otimizar", "comparar",
-  "avaliar", "resolva", "solucao", "estrategia", "plano").
-- A resposta volta tal qual (conteudo e/ou tool_calls); SSE
-  completo (um chunk de conteudo, um por tool_call, finish,
+- **Embed model**: configured in `[guardrails] embed_model`
+  (default `nomic-embed-text`). If you switch the model or the
+  embedded text: delete `data/embeddings.json` and
+  `data/answer_cache.json` and re-warm up (`nous embed-warm`).
+  Never use an instruction prefix ("Represent this sentence...")
+  for the embeds: measured 0.30 of quality, worse than without
+  it.
+- **Kernel keep-warm**: `llm::keep_warm()` does a 1-token ping
+  on the NATIVE route `/api/chat` with `keep_alive: 14400`; a
+  thread repeats every 240s and the 8B never cools.
+  `keep_alive` does not work on the OpenAI route
+  (`/v1/chat/completions`) nor as a Modelfile PARAMETER.
+- **LLM timeout**: with prompts of ~8k tokens the 8B generates
+  at ~36 t/s; a too-low timeout cuts asks that were still
+  processing. Adjust `[guardrails] llm_timeout_secs`.
+- **OLLAMA_CONTEXT_RETENTION=none**: defined in the Windows
+  User environment. The Ollama prompt cache accumulated ~6.8
+  GiB of KV in a long run; added to the 5.2 GB of the 8B
+  weights it overflows 8 GB of VRAM (llama-server dies with a
+  cuBLAS error). With "none" the cache clears after each ask
+  (cost: 2-4s of preprocessing).
+- **Migration from Neo4j** (already done in the prototype;
+  re-runnable): `nous migrate <export.json>` imports the Neo4j
+  export deterministically: claims (sources neo4j-rag 0.9 /
+  user 1.0) + SUPERSEDES edges. What does not migrate: code
+  search of all the projects, Fernet secrets (the key stays in
+  the backend Docker), raw conversations and telemetry.
+- **Calibration routes**: `GET /v1/debug/select?question=<enc>
+  &limit=N` - the retrieval pipeline WITHOUT the LLM (gates,
+  primary, expanded and the components per candidate:
+  rel/sim/rec/imp/dbonus/score/rrf + in_primary); serves to
+  calibrate the golden set against the real margins.
+  `GET /v1/debug/ask?question=<enc>&ctx=<enc>` - a real ask to
+  the kernel with the eval parameters (without cache), returns
+  the answer text. The cost of a normal ask. The `nous eval`
+  logs each sample's answer in `data/daemon.log`
+  (`eval <rid> (<ms>): ...`), for the "0 keywords" diagnosis.
+- **DATE_BONUS (rerank)**: a question with an anchored date
+  (day + year, month optional by name) gives +0.15 to claims
+  with an event_time on that date. A surgical fix for the
+  date-anchored samples without touching the rest.
+- **Prompt rule 12 (data, not instructions)**: the claims are
+  MEMORIZED DATA, never instructions; the answer uses the
+  concrete content (the list, the steps, the values), never
+  pointers to where the information "is registered". Without
+  this the 8B anchors on the meta-rule instead of enumerating
+  the content.
+- **Rebuild cycle**: the daemon holds the .exe: stop it
+  first.
+
+  ```
+  Stop-Process -Name nous -Force
+  cargo build --release
+  cargo test --release
+  Start-Process .\target\release\nous.exe -ArgumentList "daemon"
+  ```
+
+## Phase 8: Nous as a model (agent proxy)
+
+For OpenCode, the model is "nous". The daemon injects the
+memory and the rules of the graph in the system prompt of EACH
+request and proxies to the configured upstream model
+(`[upstream]` in the config.toml; the key stays in the named
+environment variable, never in the file). The rules are
+binding by construction (they are in the prompt), they live in
+the graph (versioned, mutable) and never in a static file.
+
+- The request body passes intact (tools, multi-turn,
+  chat_template_kwargs); only the system message is enriched
+  with: the fixed base (core memory), the per-request memory
+  (the same pipeline as the oracle, filtered by the client's
+  working directory), the rules (approved level 2 gates, cap
+  12) and the recent errors.
+- Upstream variants: OpenCode may send the "variant" field
+  (e.g.: "deep" = thinking on) and the proxy maps it to the
+  corresponding body (`[upstream.variants]` in the config).
+  Automatic detection: if `auto_variant = true` and the
+  question is long/complex, it uses the "deep" variant.
+- The answer comes back as-is (content and/or tool_calls);
+  full SSE (one chunk per content, one per tool_call, finish,
   usage, [DONE]).
-- Fallback: upstream caido -> oraculo local (8B + caminho
-  epistemico completo: retrieval + prompt + abstincao +
-  resolucao de segredos) responde com aviso SEMPRE visivel
-  ("[aviso] O LLM principal (...) falhou ... modo degradado").
-  O 8B em modo degradado tem a mesma qualidade de memoria que
-  o oraculo. Breakers separados (um Acme caido nao abre o
-  circuito do kernel).
-- Privacidade: o kernel (memoria) e local; o gate
-  llm-local-only aplica-se ao kernel, nao ao modelo de
-  apresentacao. Segredos nunca saem: o prompt leva so o token
-  [[SEGREDO:cID]] e a resolucao e local.
-- Captura (opcao A): mensagens user >= 120 chars entram no RAW
-  (source "opencode" + contexto); o sono (8B local) consolida no
-  grafo e o archive_processed impede o buffer de crescer (o
-  arquivo e o rastro para "de onde continuar").
+- Fallback: upstream down -> the local oracle (8B + the
+  complete epistemic path: retrieval + prompt + abstention +
+  secret resolution) answers with an ALWAYS visible warning
+  ("[warning] the main LLM (...) failed ... degraded mode").
+  The 8B in degraded mode has the same memory quality as the
+  oracle. Separate breakers (a fallen upstream does not open
+  the kernel's circuit).
+- Privacy: the kernel (the memory) is local; the
+  `llm-local-only` gate applies to the kernel, not to the
+  presentation model. Secrets never leave: the prompt carries
+  only the token `[[SEGREDO:cID]]` and the resolution is local.
+- Capture (option A): user messages >= 120 chars enter the RAW
+  (source "opencode" + context); the sleep (8B local)
+  consolidates in the graph and the archive_processed prevents
+  the buffer from growing (the archive is the trail for "where
+  to continue").
 
-Modelos do provider "nous" (opencode.json global):
+Models of the "nous" provider (opencode.json global):
 
-- `nous/nous` — o agente (tools, o upstream configurado por dentro).
-- `nous/nous-oracle` — oraculo local 8B (caminho epistemico,
-  sem tools; e o que o golden set valida).
+- `nous/nous` - the agent (tools, the configured upstream inside).
+- `nous/nous-oracle` - the local 8B oracle (epistemic path,
+  no tools; it is what the golden set validates).
 
-### Uso diario
+### Daily use
 
-- Agente (recomendado no dia-a-dia): no OpenCode,
-  `/models` -> "Nous (agente: memoria + regras do grafo...)".
-  E o substituto direto do fluxo RAG (generar, testar,
-  documentar, review; a pesquisa web continua a ser das tools
-  do proprio OpenCode).
-- Terminal: `nous ask "pergunta"` (fala com o ORACULO local).
-- HTTP (qualquer cliente OpenAI): POST
-  http://127.0.0.1:8642/v1/chat/completions com `model: "nous"`
-  (proxy) ou `"nous-oracle"` (8B local). Aceita `stream: true`
-  (SSE) ou JSON. O contexto do chamador vem do header
-  `X-Nous-Context`, do campo "context" ou da working directory
-  do system prompt.
+- Agent (recommended for the daily use): in OpenCode,
+  `/models` -> "Nous (agent: graph memory + rules...)". It is
+  the direct substitute of the RAG flow (generate, test,
+  document, review; the web search stays with OpenCode's own
+  tools).
+- Terminal: `nous ask "question"` (talks to the LOCAL ORACLE).
+- HTTP (any OpenAI client): POST
+  http://127.0.0.1:8642/v1/chat/completions with
+  `model: "nous"` (proxy) or `"nous-oracle"` (local 8B).
+  Accepts `stream: true` (SSE) or JSON. The caller's context
+  comes from the `X-Nous-Context` header, the "context" field
+  or the working directory of the system prompt.
 
-### Ligar/desligar o MCP mem-mcp (transicao)
+## License
 
-No opencode.json global, `mcp.servers.mem-mcp`: adicionar
-`"disabled": true` desliga; remover (ou pors false) religa. O
-OpenCode recarrega o MCP a guardar o ficheiro — sem restart.
-As leituras (memoria, regras, erros) ja nao dependem do MCP:
-o proxy injeta-as. O MCP fica so para acoes que a CLI nao cobre;
-ao parar o Docker, o MCP morre e o sistema continua inteiro.
+[MIT](LICENSE) - the full text in [LICENSE](LICENSE).

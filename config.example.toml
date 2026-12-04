@@ -1,72 +1,121 @@
-# Nous - configuracao
-# Copia este ficheiro para config.toml e ajusta.
-# O config.toml nunca vai para o VCS (tem dados de acesso).
+# Nous - configuration
+# Copy this file to config.toml and adjust it.
+# config.toml never goes to the VCS (it holds access data).
 
 [llm]
-# Qualquer endpoint compativel com a API OpenAI
+# The kernel: any OpenAI-compatible endpoint
 # (OpenAI, Ollama local, llama.cpp server, ...)
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
-# nome da variavel de ambiente com a chave
+# name of the environment variable holding the key
 api_key_env = "OPENAI_API_KEY"
-# contexto pedido por requisicao (num_ctx). O Ollama com o qwen3:8b
-# por defeito so da 4096 e TRAVA (sem erro) quando o prompt + o
-# "pensar" do modelo passam disso; 8192 e um bom valor.
+# context requested per call (num_ctx). Ollama with the default
+# qwen3:8b only gives 4096 and FREEZES (without an error) when
+# the prompt + the model's "thinking" pass it; 8192 is a good
+# value.
 context_length = 8192
 
+# The agent proxy (phase 8): the daemon presents "nous" to
+# OpenCode (or any OpenAI client) and proxies the request to
+# this model. Absent = no proxy: the daemon stays with only the
+# local oracle. The API key NEVER goes in a file: the config
+# names the environment variable.
+# [upstream]
+# base_url = "https://api.example.com/v1"
+# model = "your-model"
+# api_key_env = "YOUR_PROVIDER_API_KEY"
+# timeout_secs = 300
+# auto_variant = false   # long/complex question -> the "deep"
+#                        # variant (only if variants is defined)
+# auto_model = false     # route by the declared capabilities,
+#                        # with fallback to the next healthy model
+# variants = { deep = { "chat_template_kwargs": { "enable_thinking": true } } }
+# capabilities = { vision = ["model-that-sees"], fast = ["small-model"], tools = ["model-with-tools"] }
+
 [policy]
-# score (0..1) a partir do qual uma claim passa a "verified"
+# score (0..1) from which a claim becomes "verified"
 verify_threshold = 0.7
 
 [gates]
-# v5: gates do NIVEL 1 - obrigatorios, definidos pelo USER (o dono
-# desta lista), aplicados em CODIGO (nao no prompt): uma violacao
-# bloqueia a chamada afetada e fica no daemon.log. A lista pode
-# crescer; o modelo propoe, o user aprova.
+# level 1 gates - mandatory, defined by the USER (the owner of
+# this list), applied in CODE (not in the prompt): a violation
+# blocks the affected call and is logged in daemon.log. The list
+# may grow; the model proposes, the user approves.
 level1 = ["secrets-never-in-prompt", "secrets-never-in-response", "llm-local-only"]
-# permite um endpoint LLM remoto (hibrido P3) - os valores dos
-# segredos nunca saem da maquina, em qualquer caso
+# allows a REMOTE LLM endpoint (hybrid) - the secret values
+# never leave the machine, in any case
 allow_remote_llm = false
 
 [api]
-# porta da API local (compativel OpenAI) - qualquer uma serve
+# port of the local API (OpenAI-compatible) - any one works
 port = 8642
 
 [chat]
-# o loop de coding agent (o chat do TUI): routing ON = o daemon
-# escolhe o cerebro; rodadas = o teto de chamadas de ferramentas
-# por tarefa (5.12: configuravel, clampado 2..=12 no daemon)
+# the coding agent loop (the TUI chat): routing ON = the daemon
+# picks the brain; rounds = the cap of tool calls per task
+# (configurable, clamped 2..=12 in the daemon)
 routing = true
-rodadas = 8
-# review de edicoes (5.12 P2.5): true = a TUI mostra o diff ANTES
-# de cada escrever/editar e pergunta s/n (desligado por defeito: o
-# padrao continua rapido; o diff/revert por ask ja da o safety net)
-revisao_edicoes = false
+rounds = 8
+# edit review: true = the TUI shows the diff BEFORE each
+# write/edit and asks y/n (off by default: the default stays
+# fast; the diff/revert per ask already gives the safety net)
+edit_review = false
+
+[shell]
+# the exec tool runs in the user's CWD. allow = the program
+# prefixes (1st token) that run WITHOUT asking; any other
+# program ASKS the user first (once, always, no). "always"
+# persists in data/shell-always.json (outside the config: it is
+# a usage state, not configuration)
+allow = ["git", "cargo", "echo", "type", "cat", "head", "tail", "dir", "ls", "wc", "grep", "findstr", "sort", "tree", "where"]
 
 [idle]
-# limiares do sono autonomo (P6). O daemon avisa (daemon.log e stats)
-# se o buffer anda por dormir ha mais tempo que warn_stale_hours
-# com estes limiares - e para o user os reajustar.
-check_interval_secs = 60    # intervalo entre verificacoes
-cpu_max_percent = 25        # CPU abaixo disto = inativa
-ram_free_min_percent = 60   # RAM livre acima disto = disponivel
-idle_for_minutes = 10       # inatividade sustentada para dormir
-sleep_max_entries = 50      # maximo de entradas por sono
-warn_stale_hours = 12       # horas por dormir antes de avisar
-archive_raw = true          # mover o processado para raw-archive.jsonl (Q17)
-# 3.1 (plano RAG): caps por sono — o que sobrar fica pendente
-max_llm_calls = 300         # teto de chamadas LLM por sono
-max_merges = 50             # teto de consolidacoes (duplicates) por sono
-max_invalidations = 25      # teto de supersedes/contradicts por sono
+# the thresholds of the autonomous sleep. The daemon warns
+# (daemon.log and stats) if the buffer has been due to sleep
+# for more than warn_stale_hours with these thresholds - for
+# the user to readjust them.
+check_interval_secs = 60    # interval between checks
+cpu_max_percent = 25        # CPU below this = inactive
+ram_free_min_percent = 60   # free RAM above this = available
+idle_for_minutes = 10       # sustained inactivity to sleep
+sleep_max_entries = 50      # max of entries per sleep
+warn_stale_hours = 12       # hours due to sleep before warning
+archive_raw = true          # move the processed to raw-archive.jsonl
+# caps per sleep - what remains stays pending for the next:
+max_llm_calls = 300         # cap of LLM calls per sleep
+max_merges = 50             # cap of consolidations (duplicates) per sleep
+max_invalidations = 25      # cap of supersedes/contradicts per sleep
 
 [guardrails]
-# fase 5 (plano RAG): guardrails mecanicos (zero LLM). O
-# travamento silencioso do Ollama passa a ser evento contado.
-breaker_threshold = 5       # 5.1: falhas seguidas que abrem o breaker
-breaker_cooldown_secs = 30  # 5.1: cooldown antes da probe (half-open)
-llm_timeout_secs = 30       # 5.2: timeout por tentativa (1 retry p/ connect/timeout)
-sleep_llm_min_interval_secs = 1.0  # 5.4: ritmo minimo entre chamadas do sono
-embed_model = "nomic-embed-text"   # 6.6: embeds locais (Ollama)
+# mechanical guardrails (zero LLM). The silent stall of Ollama
+# becomes a counted event.
+breaker_threshold = 5       # consecutive failures that open the breaker
+breaker_cooldown_secs = 30  # cooldown before the probe (half-open)
+llm_timeout_secs = 30       # timeout per attempt (1 retry for connect/timeout)
+sleep_llm_min_interval_secs = 1.0  # minimum rhythm between the sleep's calls
+embed_model = "nomic-embed-text"   # local embed model (Ollama)
 
-# onde ficam os dados (grafo .rl, RAW, metricas)
+[eval]
+# the golden set lives in data/golden.json; the eval is
+# deterministic at zero LLM, but each sample is a REAL ask to
+# the kernel (that is why running it on each sleep is off by
+# default - it takes minutes)
+on_sleep = false
+top_k = 8
+
+# MCP servers (stdio transport: the daemon launches the
+# processes and exposes the tools to the kernel). Empty = no
+# MCP (the daemon continues with only the builtin tools).
+# [[mcp.server]]
+# name = "mem-mcp"
+# command = "npx"
+# args = ["-y", "some-mcp-server"]
+
+[linguagem]
+# the UI's language - what the USER sees (TUI, REPL, the
+# daemon's messages). "pt" (default) or "en". The code, the
+# logs and the data never change with it.
+lingua = "pt"
+
+# where the data lives (graph .rl, RAW, metrics)
 data_dir = "data"
