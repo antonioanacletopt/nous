@@ -198,7 +198,7 @@ pub fn run(g: &Graph) -> Result<LintReport> {
         // SUPERSEDES edge handles it, not the decay)
         if c.kind == "deadline" && c.event_time > 0 && c.event_time < now {
             if let Err(e) = g.update_claim(&c.id, Some("deprecated"), None) {
-                eprintln!("decaimento: falha em {}: {e}", c.id);
+                eprintln!("decay: failed on {}: {e}", c.id);
                 continue;
             }
             deprecated += 1;
@@ -222,7 +222,7 @@ pub fn run(g: &Graph) -> Result<LintReport> {
                 a["prev_score"] = serde_json::json!(c.score);
                 a["auto_demoted"] = serde_json::json!(true);
                 if let Err(e) = g.set_claim_attrs(&c.id, &a.to_string()) {
-                    eprintln!("decaimento: falha nos attrs de {}: {e}", c.id);
+                    eprintln!("decay: failed setting attrs for {}: {e}", c.id);
                 }
                 demoted += 1;
             }

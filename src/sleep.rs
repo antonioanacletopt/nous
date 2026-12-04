@@ -193,8 +193,8 @@ pub fn run(
     // next sleep retries.
     if ops.is_unhealthy("extract") {
         eprintln!(
-            "sono adiado: kernel instavel em 'extract' (janela 600s); \
-as {} entradas ficam pendentes",
+            "sleep deferred: kernel unstable on 'extract' (600s window); \
+{} entries stay pending",
             entries.len()
         );
         return Ok(rep);
@@ -205,8 +205,8 @@ as {} entradas ficam pendentes",
     // for a probe that ask will do anyway
     if llm.breaker().is_open("extract") {
         eprintln!(
-            "sono adiado: circuit breaker aberto em 'extract' (5.1); \
-as {} entradas ficam pendentes",
+            "sleep deferred: circuit breaker open on 'extract' (5.1); \
+{} entries stay pending",
             entries.len()
         );
         return Ok(rep);
@@ -353,7 +353,7 @@ Se nao ha claims no texto, responde [].";
         let sig = call_signature("extract", &system, &user);
         if llm.doom().record(&sig) {
             rep.doom_loops += 1;
-            eprintln!("extract {rid}: doom-loop (3 chamadas identicas em 5) - aborta");
+            eprintln!("extract {rid}: doom-loop (3 identical calls in 5) - abort");
             doom_error_log(&err_log, &sig, "extract");
             extract_out[i] = Some(Vec::new());
             continue;
@@ -372,7 +372,7 @@ Se nao ha claims no texto, responde [].";
                     // is best-effort - the entry goes through without
                     // claims. Sleep must NOT stay blocked forever on
                     // a problematic entry.
-                    eprintln!("extracao falhou nesta entrada (segue sem claims): {msg}");
+                    eprintln!("extraction failed on this entry (proceeds without claims): {msg}");
                     extract_out[i] = Some(Vec::new());
                     continue;
                 }
@@ -533,8 +533,8 @@ Se nao ha claims no texto, responde [].";
     }
     if advanced == 0 {
         eprintln!(
-            "sono adiado: caps atingidos antes de processar qualquer \
-entrada completa; {} entradas ficam pendentes",
+            "sleep deferred: caps hit before processing any \
+complete entry; {} entries stay pending",
             entries.len()
         );
         rep.llm_calls = llm_calls;
@@ -549,8 +549,8 @@ entrada completa; {} entradas ficam pendentes",
             rep.caps.push("invalidacoes");
         }
         eprintln!(
-            "sono parou por caps: {} ({} de {} entradas completadas); \
-o resto fica pendente",
+            "sleep stopped by caps: {} ({} of {} entries completed); \
+the rest stays pending",
             rep.caps.join(", "),
             advanced,
             entries.len()
@@ -584,13 +584,13 @@ o resto fica pendente",
             rep.open_contradictions = lr.open_contradictions.len() as u64;
             rep.demoted = lr.demoted;
             if let Err(e) = crate::lint::store(lint_path, &lr) {
-                eprintln!("lint: falha ao guardar o relatorio: {e}");
+                eprintln!("lint: failed to save the report: {e}");
             }
             for q in &lr.open_contradictions {
-                eprintln!("contradicao aberta: {q} — qual manda?");
+                eprintln!("open contradiction: {q} — which wins?");
             }
         }
-        Err(e) => eprintln!("lint do sono falhou (segue): {e}"),
+        Err(e) => eprintln!("sleep lint failed (continues): {e}"),
     }
 
     // 6.2: refilling the core memory block — only when EMPTY
@@ -608,7 +608,7 @@ o resto fica pendente",
         Ok(all) => {
             if let Ok(Some(m)) = core.replenish_from_claims(&all, now_ts()) {
                 eprintln!(
-                    "core memory: reabastecida ({} chars, v{})",
+                    "core memory: replenished ({} chars, v{})",
                     m.text.chars().count(),
                     m.version
                 );
@@ -623,12 +623,12 @@ o resto fica pendente",
                 if n > 0 {
                     match ents_table.save(&ents) {
                         Ok(()) => eprintln!(
-                            "entities: +{} entidades novas ({})",
+                            "entities: +{} new entities ({})",
                             n,
                             ents.len()
                         ),
                         Err(e) => eprintln!(
-                            "entities: falha ao guardar: {e}"
+                            "entities: failed to save: {e}"
                         ),
                     }
                 }
@@ -651,12 +651,12 @@ o resto fica pendente",
                 &mut pace,
                 &|m| eprintln!("{m}"),
             ) {
-                Ok(n) if n > 0 => eprintln!("resumos de dominio: {n} actualizados"),
+                Ok(n) if n > 0 => eprintln!("domain summaries: {n} updated"),
                 Ok(_) => {}
-                Err(e) => eprintln!("resumos de dominio: falha (segue): {e}"),
+                Err(e) => eprintln!("domain summaries: failed (continues): {e}"),
             }
         }
-        Err(e) => eprintln!("core memory: listar claims falhou: {e}"),
+        Err(e) => eprintln!("core memory: listing claims failed: {e}"),
     }
     Ok(rep)
 }
@@ -755,8 +755,8 @@ fn classify(
         let sig = call_signature("classify", &new.text, &chunk_sig);
         if llm.doom().record(&sig) {
             eprintln!(
-                "classify {rid}: doom-loop (mesmo chunk re-classificado \
-3x em 5) - para; o veredicto cai em 'new'"
+                "classify {rid}: doom-loop (same chunk re-classified \
+3x in 5) - stop; the verdict falls to 'new'"
             );
             doom_error_log(err_log, &sig, "classify");
             return Ok(Verdict {
@@ -809,7 +809,7 @@ fn sanity(
         .clone()
         .and_then(|r| g.claim(&r).ok().flatten())
     else {
-        eprintln!("sanity: ref_id inventado ({:?}) — veredicto cai em new", v.ref_id);
+        eprintln!("sanity: ref_id invented ({:?}) — verdict falls to new", v.ref_id);
         return Ok(Verdict {
             action: "new".to_string(),
             ref_id: None,
@@ -840,7 +840,7 @@ fn sanity(
                 _ => false,
             };
             if !same_domain && !same_service {
-                eprintln!("sanity: segredo sem dominio/servico comum — cai em new");
+                eprintln!("sanity: secret with no common domain/service — falls to new");
                 out.action = "new".to_string();
                 out.ref_id = None;
                 out.reason = "segredo sem dominio/servico comum (sanity)".to_string();
@@ -857,7 +857,7 @@ fn sanity(
             let shared = nt.intersection(&tt).count();
             if shared < need {
                 eprintln!(
-                    "sanity: {} sem sobreposicao minima com {} (0<{}) — cai em new",
+                    "sanity: {} with no minimum overlap with {} (0<{}) — falls to new",
                     out.action, target.id, need
                 );
                 out.action = "new".to_string();
@@ -876,7 +876,7 @@ fn sanity(
                 .unwrap_or(0);
             if new_et > 0 && target.event_time > 0 && target.event_time > new_et {
                 eprintln!(
-                    "sanity: supersedes de facto mais antigo ({} > {}) — cai em new",
+                    "sanity: supersedes of an older fact ({} > {}) — falls to new",
                     target.event_time, new_et
                 );
                 out.action = "new".to_string();
@@ -889,7 +889,7 @@ fn sanity(
         // is not reinforced; the link stays (related), without a bump
         if (out.action == "supports" || out.action == "duplicate") && target.status == "false" {
             eprintln!(
-                "sanity: {} sobre uma claim false ({}) — vira related",
+                "sanity: {} on a false claim ({}) — becomes related",
                 out.action, target.id
             );
             out.action = "related".to_string();
@@ -906,7 +906,7 @@ fn sanity(
             Err(e) => {
                 // the re-ask failed (LLM): keep the original verdict
                 // — best-effort, sleep does not block
-                eprintln!("sanity: re-ask estrito falhou (segue o original): {e}");
+                eprintln!("sanity: strict re-ask failed (original kept): {e}");
                 return Ok(out);
             }
         };
@@ -914,7 +914,7 @@ fn sanity(
             out.reason = format!("{} (confirmado no re-ask)", out.reason);
         } else if strict.action == "new" {
             // the classifier gave up on the link: respect it
-            eprintln!("sanity: re-ask desfez a ligacao ({} -> new)", out.action);
+            eprintln!("sanity: re-ask undid the link ({} -> new)", out.action);
             out = Verdict {
                 action: "new".to_string(),
                 ref_id: None,
@@ -926,7 +926,7 @@ fn sanity(
             // the claim is born "disputed" linked, with the
             // RELATED_TO edge
             eprintln!(
-                "sanity: desacordo do classificador ({} vs {}) — disputed",
+                "sanity: classifier disagreement ({} vs {}) — disputed",
                 out.action, strict.action
             );
             out.action = "related".to_string();
@@ -1065,7 +1065,7 @@ fn parse_verdict(
                 // without a link) - classification is best-effort and
                 // sleep cannot block on one capricious call. The
                 // other chunks can still find links.
-                eprintln!("classificacao sem resposta valida nesta fatia (default: new): {msg}");
+                eprintln!("classification without a valid answer in this chunk (default: new): {msg}");
                 return Ok(Verdict {
                     action: "new".to_string(),
                     ref_id: None,
@@ -1322,7 +1322,7 @@ ou o contexto antes de tentar de novo"
                 .to_string(),
     };
     if let Err(e) = err_log.append(&e) {
-        eprintln!("doom-loop: error log falhou: {e}");
+        eprintln!("doom-loop: error log failed: {e}");
     }
 }
 

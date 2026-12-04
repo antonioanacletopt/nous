@@ -338,8 +338,8 @@ impl Tui {
         }
         if self.cur_line >= self.input.len() {
             eprintln!(
-                "tui: cursor dessincronizado (linha {} com {} linhas) — \
-reparado; estado: {input:?}",
+                "tui: cursor desynced (line {} of {} lines) — \
+repaired; state: {input:?}",
                 self.cur_line,
                 self.input.len(),
                 input = self.input
@@ -349,8 +349,8 @@ reparado; estado: {input:?}",
         let max = self.input[self.cur_line].len();
         if self.cur_col > max {
             eprintln!(
-                "tui: cursor dessincronizado (coluna {} em linha de \
-{} bytes) — reparado; estado: {input:?}",
+                "tui: cursor desynced (column {} in line of \
+{} bytes) — repaired; state: {input:?}",
                 self.cur_col,
                 max,
                 input = self.input

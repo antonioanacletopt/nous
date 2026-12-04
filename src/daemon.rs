@@ -155,7 +155,7 @@ fn kernel_check_until(
                     anyhow::bail!("kernel indisponivel apos {teto_s}s: {e}");
                 }
                 log(&format!(
-                    "kernel: a aguardar ({}s/{teto_s}s): {e}",
+                    "kernel: waiting ({}s/{teto_s}s): {e}",
                     elapsed - interval_s
                 ));
                 wait(interval_s);
@@ -1260,11 +1260,11 @@ impl Daemon {
             });
         }
         self.log(&format!(
-            "kernel ok: {} a responder em {}",
+            "kernel ok: {} answering at {}",
             self.cfg.llm.model, self.cfg.llm.base_url
         ));
         self.log(&format!(
-            "gates nivel 1 ativos: {}",
+            "level 1 gates active: {}",
             self.gates
                 .list_level1()
                 .into_iter()
@@ -1289,18 +1289,18 @@ impl Daemon {
                     Ok(()) => {
                         self.graph.set_meta("raw_cursor", 0).ok();
                         self.log(&format!(
-                            "RAW: {total} entradas processadas movidas para \
-raw-archive.jsonl (buffer fica so com o pendente)"
+                            "RAW: {total} processed entries moved to \
+raw-archive.jsonl (buffer keeps only the pending)"
                         ));
                     }
-                    Err(e) => self.log(&format!("RAW: migracao do arquivo falhou: {e}")),
+                    Err(e) => self.log(&format!("RAW: archive migration failed: {e}")),
                 }
             }
         }
         let idle = &self.cfg.idle;
         self.log(&format!(
-            "daemon iniciado: api localhost:{}, modelo {}, sono: cpu<{}% e ram livre>{}% \
-             por {}min (verificacao cada {}s)",
+            "daemon started: api localhost:{}, model {}, sleep: cpu<{}% and free ram>{}% \
+             for {}min (check every {}s)",
             port, self.cfg.llm.model, idle.cpu_max_percent, idle.ram_free_min_percent,
             idle.idle_for_minutes, idle.check_interval_secs
         ));
@@ -1360,7 +1360,7 @@ raw-archive.jsonl (buffer fica so com o pendente)"
             let server = match tiny_http::Server::http(("127.0.0.1", port)) {
                 Ok(s) => s,
                 Err(e) => {
-                    daemon.log(&format!("api: nao liguei a porta {port}: {e}; retry em 5s"));
+                    daemon.log(&format!("api: could not bind port {port}: {e}; retry in 5s"));
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 }
@@ -1378,10 +1378,10 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                     .name("nous-req".into())
                     .spawn(move || d.handle(request))
                 {
-                    daemon.log(&format!("api: nao consegui dar thread ao pedido: {e}"));
+                    daemon.log(&format!("api: could not spawn thread for the request: {e}"));
                 }
             }
-            daemon.log("api: o server terminou inesperadamente (erro de ligacao); a voltar a escutar em 3s");
+            daemon.log("api: server ended unexpectedly (connection error); listening again in 3s");
             std::thread::sleep(Duration::from_secs(3));
         }
     }
@@ -1764,7 +1764,7 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                 Some(r) => {
                     let rres = r.refresh();
                     if let Err(e) = &rres {
-                        self.log(&format!("modelos: renovacao falhou: {e}"));
+                        self.log(&format!("models: refresh failed: {e}"));
                     }
                     let mut v = r.json();
                     v["renovacao_ok"] = json!(rres.is_ok());
@@ -2377,7 +2377,7 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                     }
                     (Err(e), _) => {
                         llm_c = "degraded".to_string();
-                        self.log(&format!("health probe: sem chave de api: {e}"));
+                        self.log(&format!("health probe: no api key: {e}"));
                     }
                 }
             }
@@ -2611,7 +2611,7 @@ raw-archive.jsonl (buffer fica so com o pendente)"
                                 .fetch_add(1, Ordering::SeqCst);
                         }
                         self.log(&format!(
-                            "{rid}: roteio: upstream ({model}, \
+                            "{rid}: routing: upstream ({model}, \
 degraded={degraded})"
                         ));
                         if content.trim().is_empty() {
@@ -3242,7 +3242,7 @@ degraded={degraded})"
                     st.summary.clear();
                     st.covered.clear();
                     compact_save(&self.compact_path, &st, &|m| self.log(m));
-                    self.log("compaction: conversa dentro da janela — estado limpo");
+                    self.log("compaction: conversation within window — state clean");
                 }
                 return None;
             }
@@ -3281,8 +3281,8 @@ degraded={degraded})"
                         used += cost;
                     }
                     _ => {
-                        self.log("compaction: entrada com segredo — compaction \
-pulada (estado anterior mantem)");
+                        self.log("compaction: entry with secret — compaction \
+skipped (previous state kept)");
                         return if st.summary.is_empty() {
                             None
                         } else {
@@ -3320,14 +3320,14 @@ pulada (estado anterior mantem)");
                     d.compact_update(previous, &pairs, &included, &entries)
                 }));
                 if r.is_err() {
-                    d.log("compaction: panico na thread de fundo — estado \
-anterior mantem");
+                    d.log("compaction: panic in background thread — previous \
+state kept");
                 }
             })
             .is_err()
         {
-            self.log("compaction: nao consegui dar thread ao batch — \
-pulada (estado anterior mantem)");
+            self.log("compaction: could not spawn thread for the batch — \
+skipped (previous state kept)");
         }
         current
     }
@@ -3382,8 +3382,8 @@ pulada (estado anterior mantem)");
                         // nudge fails, the 1st version stays (better than
                         // nothing)
                         if !txt.contains("OBJETIVO:") {
-                            self.log("compaction: upstream sem a \
-seccao OBJETIVO — nudge 1x");
+                            self.log("compaction: upstream without the \
+OBJETIVO section — nudge 1x");
                             if let Some(ms) = b["messages"].as_array_mut() {
                                 ms.push(json!({"role": "assistant", "content": txt}));
                                 ms.push(json!({
@@ -3407,15 +3407,15 @@ seccao OBJETIVO — nudge 1x");
                         }
                         return (txt, up.model.clone());
                     }
-                    self.log("compaction: upstream devolveu vazio — \
-rede local 8B");
+                    self.log("compaction: upstream returned empty — \
+local 8B");
                 }
                 Err(e) => {
                     if let Some(m) = &self.models {
                         m.on_failure(&up.model, &e.to_string());
                     }
                     self.log(&format!(
-                        "compaction: upstream falhou ({e}) — rede \
+                        "compaction: upstream failed ({e}) — \
 local 8B"
                     ));
                 }
@@ -3425,8 +3425,8 @@ local 8B"
             Ok(o) => (o.text, "local 8B".to_string()),
             Err(e) => {
                 self.log(&format!(
-                    "compaction: o local tambem falhou ({e}) — estado \
-anterior mantem"
+                    "compaction: the local also failed ({e}) — previous \
+state kept"
                 ));
                 (String::new(), String::new())
             }
@@ -3479,8 +3479,8 @@ anterior mantem"
         let summary = match self.secrets.redact(&truncate_chars(out.trim(), 1200)) {
             Ok(s) if !s.trim().is_empty() => s,
             _ => {
-                self.log("compaction: saida vazia ou com segredo — estado \
-anterior mantem");
+                self.log("compaction: output empty or with secret — previous \
+state kept");
                 return;
             }
         };
@@ -3491,8 +3491,8 @@ anterior mantem");
         st.summary = summary.clone();
         compact_save(&self.compact_path, &st, &|m| self.log(m));
         self.log(&format!(
-            "compaction: resumo rolante actualizado em fundo ({} \
-trocas novas, {} cobertas, {} chars) via {}",
+            "compaction: rolling summary updated in background ({} \
+new exchanges, {} covered, {} chars) via {}",
             still.len(),
             st.covered.len(),
             summary.chars().count(),
@@ -3574,7 +3574,7 @@ valores {} na pergunta",
                     let (t, was) = cut_repetition(&txt);
                     if was {
                         self.log(&format!(
-                            "{rid}: loop de repeticao cortado (visao {m})"
+                            "{rid}: repetition loop cut (vision {m})"
                         ));
                     }
                     Some(t)
@@ -3588,7 +3588,7 @@ valores {} na pergunta",
         for m in &cands {
             if let Some(txt) = attempt(m) {
                 self.log(&format!(
-                    "ask {rid} (visao {m}, {}ms): {}",
+                    "ask {rid} (vision {m}, {}ms): {}",
                     t0.elapsed().as_millis(),
                     txt.lines().next().unwrap_or("").chars().take(120).collect::<String>()
                 ));
@@ -3606,21 +3606,21 @@ valores {} na pergunta",
         if let Some(r) = &self.models {
             if crate::modelrouter::needs_discovery(now_ts(), &r.vision_cache()) {
                 self.log(&format!(
-                    "{rid}: visao: nenhum modelo conhecido aceitou — \
-sonda bounded do catalogo (max {})",
+                    "{rid}: vision: no known model accepted — \
+bounded probe of the catalog (max {})",
                     crate::modelrouter::PROBE_LIMIT
                 ));
                 let (visao, _ran) = r.discover_vision();
                 self.log(&format!(
-                    "{rid}: visao: descoberta concluida — modelos medidos: {}",
+                    "{rid}: vision: discovery done — models measured: {}",
                     if visao.is_empty() { "nenhum".to_string() } else { visao.join(", ") }
                 ));
                 // the measured fact reaches the graph (telemetry; the home
                 // learns on its own, by the user's decision)
                 match upsert_vision_claim(&self.graph, r) {
-                    Ok(Some(id)) => self.log(&format!("visao: claim {id} criada no grafo")),
+                    Ok(Some(id)) => self.log(&format!("vision: claim {id} created in the graph")),
                     Ok(None) => {}
-                    Err(e) => self.log(&format!("visao: sync da claim falhou: {e}")),
+                    Err(e) => self.log(&format!("vision: claim sync failed: {e}")),
                 }
                 for m in visao.iter() {
                     if cands.iter().any(|c| c == m) {
@@ -3628,7 +3628,7 @@ sonda bounded do catalogo (max {})",
                     }
                     if let Some(txt) = attempt(m) {
                         self.log(&format!(
-                            "ask {rid} (visao {m}, {}ms): {}",
+                            "ask {rid} (vision {m}, {}ms): {}",
                             t0.elapsed().as_millis(),
                             txt.lines().next().unwrap_or("").chars().take(120).collect::<String>()
                         ));
@@ -3784,7 +3784,7 @@ sonda bounded do catalogo (max {})",
             let _ = self.graph.update_claim(v, Some("superseded"), None);
         }
         self.log(&format!(
-            "web: {url} -> {} pedaco(s), {} chars (host: {host})",
+            "web: {url} -> {} chunk(s), {} chars (host: {host})",
             ids.len(),
             text.chars().count()
         ));
@@ -3811,7 +3811,7 @@ sonda bounded do catalogo (max {})",
             .trim()
             .to_string();
         let fail = |msg: String, code: u16| -> (J, u16) {
-            self.log(&format!("memoria/ficheiro: {msg}"));
+            self.log(&format!("memory/file: {msg}"));
             (json!({"error": msg}), code)
         };
         if raw_path.is_empty() || !raw_path.to_lowercase().ends_with(".md") {
@@ -3861,7 +3861,7 @@ sonda bounded do catalogo (max {})",
             old.first().and_then(|c| crate::graph::claim_attr(c, "hash"));
         if file_equal(&hash_prev, &hash) {
             self.log(&format!(
-                "memoria/ficheiro: sem mudancas ({cam_s}, hash {}...)",
+                "memory/file: no changes ({cam_s}, hash {}...)",
                 &hash[..8]
             ));
             return (
@@ -3915,7 +3915,7 @@ sonda bounded do catalogo (max {})",
             let _ = self.graph.update_claim(&c.id, Some("superseded"), None);
         }
         self.log(&format!(
-            "memoria/ficheiro: {cam_s} -> {} pedaco(s), hash {}...{}",
+            "memory/file: {cam_s} -> {} chunk(s), hash {}...{}",
             ids.len(),
             &hash[..8],
             if old.is_empty() {
@@ -4072,7 +4072,7 @@ sonda bounded do catalogo (max {})",
             let st = run_shell(&format!("git add -A && git commit -m \"{msg}\""), &dir);
             match st {
                 Ok(o) if o.status.success() => {
-                    self.log(&format!("guard: checkpoint git antes de: {short}"));
+                    self.log(&format!("guard: git checkpoint before: {short}"));
                     (
                         json!({"ok": true, "info": format!("checkpoint commit no repo {} (o trabalho pendente fica protegido)", info["repo"])}),
                         200,
@@ -4106,7 +4106,7 @@ sonda bounded do catalogo (max {})",
                 &mut n,
             ) {
                 Ok(()) => {
-                    self.log(&format!("guard: backup copia ({n} ficheiros) para {}", target.display()));
+                    self.log(&format!("guard: backup copy ({n} files) to {}", target.display()));
                     (
                         json!({"ok": true, "info": format!("{n} ficheiros copiados para {}", target.display())}),
                         200,
@@ -4135,7 +4135,7 @@ sonda bounded do catalogo (max {})",
         match crate::actionpol::remember(&self.graph, &cmd, force) {
             Ok(c) => {
                 self.log(&format!(
-                    "politica de acao: excecao {} criada ({})",
+                    "action policy: exception {} created ({})",
                     c.id,
                     c.text
                 ));
@@ -4188,7 +4188,7 @@ fica em suspenso ate o user autorizar algo."
         match parse_agent_reply(&text) {
             AgentDecision::Action(cmd) => {
                 self.log(&format!(
-                    "{rid}: agente: acao proposta ({} chars) — passa pela politica",
+                    "{rid}: agent: action proposed ({} chars) — goes through the policy",
                     cmd.chars().count()
                 ));
                 (json!({"tipo": "acao", "cmd": cmd}), 200)
@@ -4204,7 +4204,7 @@ fica em suspenso ate o user autorizar algo."
                     self.answer_internal(&q, &ctx, None, AskMode::Memory);
                 let ans = plainify(&ans);
                 self.log(&format!(
-                    "{rid}: agente: memoria ({} chars) ok={}",
+                    "{rid}: agent: memory ({} chars) ok={}",
                     q.chars().count(),
                     ok
                 ));
@@ -4334,7 +4334,7 @@ Resposta do autor:\n{ans}",
             }
             for h in handles {
                 if let Ok((m, r)) = h.join() {
-                    self.log(&format!("review: revisor {m} respondeu"));
+                    self.log(&format!("review: reviewer {m} responded"));
                     results.push(r);
                 }
             }
@@ -4343,7 +4343,7 @@ Resposta do autor:\n{ans}",
             .iter()
             .any(|d| d["duvidas"].as_array().is_some_and(|a| !a.is_empty()));
         self.log(&format!(
-            "review: {task} — {} revisores, duvidas={tem_duvidas} ({:?}ms)",
+            "review: {task} — {} reviewers, doubts={tem_duvidas} ({:?}ms)",
             results.len(),
             t0.elapsed().as_millis()
         ));
@@ -4426,7 +4426,7 @@ Resposta do autor:\n{ans}",
             .graph
             .store_feedback(&fid, ask_id, ts, action, &reason, &edited)
         {
-            self.log(&format!("feedback {ask_id}: falha no grafo: {e}"));
+            self.log(&format!("feedback {ask_id}: graph failure: {e}"));
             return (json!({"error": format!("grafo: {e}")}), 500);
         }
         {
@@ -4453,7 +4453,7 @@ Resposta do autor:\n{ans}",
                 if c.source != "user" {
                     let cur = self.graph.source_reliability(&c.source).unwrap_or(0.5);
                     if let Err(e) = self.graph.set_source_reliability(&c.source, cur + delta) {
-                        self.log(&format!("feedback {ask_id}: fonte {}: {e}", c.source));
+                        self.log(&format!("feedback {ask_id}: source {}: {e}", c.source));
                     }
                 }
             }
@@ -4471,7 +4471,7 @@ Resposta do autor:\n{ans}",
             }
             if !gids.is_empty() {
                 if let Err(e) = taskrules::on_accept(&self.graph, &gids) {
-                    self.log(&format!("feedback {ask_id}: auditoria de gates: {e}"));
+                    self.log(&format!("feedback {ask_id}: gates audit: {e}"));
                 }
             }
         }
@@ -4649,7 +4649,7 @@ Resposta do autor:\n{ans}",
             if self.upstream.is_some() {
                 return self.agent_proxy(hdr_context, body, false, None);
             }
-            self.log("proxy (fase 8): upstream nao configurado — a usar o oraculo local");
+            self.log("proxy (phase 8): upstream not configured — using the local oracle");
         }
         let messages = body
             .get("messages")
@@ -4761,7 +4761,7 @@ Resposta do autor:\n{ans}",
         let start = crate::raw::now_ts();
         match self.graph.set_meta(&format!("sessao_inicio_{}", cwd_norm(&cwd)), start) {
             Ok(()) => {
-                self.log(&format!("sessao nova (o /novo): {cwd} a partir de agora"));
+                self.log(&format!("new session (/novo): {cwd} from now on"));
                 (json!({"ok": true, "inicio": start}), 200)
             }
             Err(e) => (json!({"error": format!("grafo: {e}")}), 500),
@@ -4932,7 +4932,7 @@ Resposta do autor:\n{ans}",
                         a.tools.join(",")
                     };
                     self.log(&format!(
-                        "{rid}: proxy: agente={} (origem={}, modelo={}, \
+                        "{rid}: proxy: agent={} (origin={}, model={}, \
 tools={tools_s})",
                         a.name,
                         a.origin,
@@ -5091,8 +5091,8 @@ envia sempre a lista completa):\n");
             .unwrap_or((up.model.clone(), None));
         if auto {
             self.log(&format!(
-                "{rid}: proxy: auto: modelo={model} (imagem={has_image} \
-complexo={complex} fallback={})",
+                "{rid}: proxy: auto: model={model} (image={has_image} \
+complex={complex} fallback={})",
                 fb.as_deref().unwrap_or("nenhum")
             ));
         }
@@ -5111,8 +5111,8 @@ complexo={complex} fallback={})",
             if let Some(r) = self.models.as_ref() {
                 if let Some(m) = r.first_tools_healthy().filter(|m| m != &model) {
                     self.log(&format!(
-                        "{rid}: proxy: auto: URL na pergunta — {model} \
-nao tem tools; a rota passa a {m}"
+                        "{rid}: proxy: auto: URL in the question — {model} \
+has no tools; the route passes to {m}"
                     ));
                     model = m;
                 }
@@ -5133,8 +5133,8 @@ nao tem tools; a rota passa a {m}"
             if let Some(r) = self.models.as_ref() {
                 if let Some(m) = r.first_tools_healthy().filter(|m| m != &model) {
                     self.log(&format!(
-                        "{rid}: proxy: auto: desenho na pergunta — {model} \
-nao tem tools; a rota passa a {m}"
+                        "{rid}: proxy: auto: drawing in the question — {model} \
+has no tools; the route passes to {m}"
                     ));
                     model = m;
                 }
@@ -5148,8 +5148,8 @@ nao tem tools; a rota passa a {m}"
             if let Some(m) = &ag.model {
                 if !m.trim().is_empty() && *m != model {
                     self.log(&format!(
-                        "{rid}: proxy: agente '{}': modelo fixo \
-{m} (o router tinha escolvido {model})",
+                        "{rid}: proxy: agent '{}': fixed model \
+{m} (the router had chosen {model})",
                         ag.name
                     ));
                     model = m.clone();
@@ -5171,8 +5171,8 @@ nao tem tools; a rota passa a {m}"
                 if !r.tools_capable(&model) {
                     if let Some(m) = r.first_tools_healthy().filter(|m| m != &model) {
                         self.log(&format!(
-                            "{rid}: proxy: auto: chat sem tools — {model} \
-nao tem tools; a rota passa a {m} (coding agent)"
+                            "{rid}: proxy: auto: chat without tools — {model} \
+has no tools; the route passes to {m} (coding agent)"
                         ));
                         model = m;
                     }
@@ -5296,12 +5296,12 @@ nao tem tools; a rota passa a {m} (coding agent)"
                 };
                 if let Some((r, fb_m)) = fb_hit {
                     self.log(&format!(
-                        "{rid}: proxy: auto: {model} falhou ({e}) — fallback {fb_m} respondeu"
+                        "{rid}: proxy: auto: {model} failed ({e}) — fallback {fb_m} responded"
                     ));
                     (r, false, Some(format!("{model}: {e}")), fb_m)
                 } else {
                 self.log(&format!(
-                    "{rid}: proxy: upstream falhou ({e}) — fallback oraculo local"
+                    "{rid}: proxy: upstream failed ({e}) — fallback local oracle"
                 ));
                 // 8: the fallback uses the COMPLETE path of the oracle
                 // (retrieval + epistemic prompt + abstinence +
@@ -5462,7 +5462,7 @@ modelo {} (fallback automatico).\n\n",
                 if let Err(e) =
                     self.raw.append_answer("opencode", Some(&ctx.label), q, ans, Some(status))
                 {
-                    self.log(&format!("{rid}: proxy: captura no RAW falhou: {e}"));
+                    self.log(&format!("{rid}: proxy: RAW capture failed: {e}"));
                 }
             }
         }
@@ -5570,7 +5570,7 @@ modelo {} (fallback automatico).\n\n",
                 &format!("sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s)")
             };
             self.log(&format!(
-                "revisao: {por_que} — tratada como recusa"
+                "review: {por_que} — treated as refusal"
             ));
             false
         } else {
@@ -5677,7 +5677,7 @@ modelo {} (fallback automatico).\n\n",
                     s.cancel.is_some_and(|c| c.load(Ordering::SeqCst))
                 })
             {
-                self.log(&format!("{rid}: chat tools: cancelado pelo user"));
+                self.log(&format!("{rid}: chat tools: cancelled by the user"));
                 break;
             }
             round += 1;
@@ -5707,7 +5707,7 @@ modelo {} (fallback automatico).\n\n",
                         .unwrap_or("");
                     if c.trim().is_empty() {
                         self.log(&format!(
-                            "{rid}: chat tools: resposta vazia do \
+                            "{rid}: chat tools: empty response from \
 upstream - retry 1x"
                         ));
                         match upstream_call(
@@ -5718,8 +5718,8 @@ upstream - retry 1x"
                             Ok(r) => *resp = r,
                             Err(e) => {
                                 self.log(&format!(
-                                    "{rid}: chat tools: o retry do \
-vazio falhou ({e})"
+                                    "{rid}: chat tools: the empty \
+retry failed ({e})"
                                 ))
                             }
                         }
@@ -5774,8 +5774,8 @@ vazio falhou ({e})"
                 // same call until the cap): force the final
                 // answer with the material already obtained
                 self.log(&format!(
-                    "{rid}: chat tools: repeticao 3x/teto (rodada {round}/\
-{max_rounds}) — resposta final forcada"
+                    "{rid}: chat tools: repetition 3x/cap (round {round}/\
+{max_rounds}) — final answer forced"
                 ));
                 if let Some(o) = b2.as_object_mut() {
                     o.remove("tools");
@@ -5792,7 +5792,7 @@ vazio falhou ({e})"
                 match upstream_call(up, b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
                     Ok(r) => *resp = r,
                     Err(e) => {
-                        self.log(&format!("{rid}: chat tools: a chamada final falhou ({e})"))
+                        self.log(&format!("{rid}: chat tools: the final call failed ({e})"))
                     }
                 }
                 break;
@@ -5838,8 +5838,8 @@ vazio falhou ({e})"
                 // one result per tool_call_id)
                 if *n == 2 {
                     self.log(&format!(
-                        "{rid}: tool {name}: chamada repetida — nudge \
-(nao executada)"
+                        "{rid}: tool {name}: repeated call — nudge \
+(not executed)"
                     ));
                     if let Some(sc) = stream {
                         let _ = sc.sink.event(json!({
@@ -5902,7 +5902,7 @@ vazio falhou ({e})"
                     let preview = crate::diff::review_preview(&d);
                     if !self.ask_review(p, &preview, stream.as_deref().map(|sc| sc.sink.as_ref())) {
                         self.log(&format!(
-                            "{rid}: tool {name}: recusa do user em review"
+                            "{rid}: tool {name}: user refusal in review"
                         ));
                         results[i] = Some(
                             "review: o user RECUSOU esta mudanca no ficheiro. \
@@ -5976,7 +5976,7 @@ proceder."
             match upstream_call(up, b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
                 Ok(r) => *resp = r,
                 Err(e) => {
-                    self.log(&format!("{rid}: chat tools: re-chamada falhou ({e}) — loop fechado"));
+                    self.log(&format!("{rid}: chat tools: re-call failed ({e}) — loop closed"));
                     break;
                 }
             }
@@ -6012,8 +6012,8 @@ proceder."
                 );
                 let tag = t.map(sub_type_tag).unwrap_or("?");
                 self.log(&format!(
-                    "{rid}: tool tarefa: chamada repetida — nudge \
-(nao executada)"
+                    "{rid}: tool tarefa: repeated call — nudge \
+(not executed)"
                 ));
                 if let Some(sc) = stream {
                     let _ = sc.sink.event(json!({
@@ -6094,7 +6094,7 @@ proceder."
         }
         let tag = sub_type_tag(kind);
         self.log(&format!(
-            "{rid}: sub-agente {tag}: arrancado (pedido {} chars)",
+            "{rid}: sub-agent {tag}: started (request {} chars)",
             request.chars().count()
         ));
         if let Some(sc) = stream {
@@ -6111,7 +6111,7 @@ proceder."
         let t0 = Instant::now();
         let summary = self.subagent_loop(up, model, cwd, kind, &request, rid, stream);
         self.log(&format!(
-            "{rid}: sub-agente {tag}: {}ms, {} chars no resumo",
+            "{rid}: sub-agent {tag}: {}ms, {} chars in the summary",
             t0.elapsed().as_millis(),
             summary.chars().count()
         ));
@@ -6300,7 +6300,7 @@ parente as aplicar.",
                     Some(&raw),
                     Some(&status),
                 ) {
-                    self.log(&format!("captura no RAW falhou: {e}"));
+                    self.log(&format!("RAW capture failed: {e}"));
                 }
             }
             // 4.1: persistent log of asks — the feedback's key.
@@ -6313,7 +6313,7 @@ parente as aplicar.",
                 status: status.clone(),
                 claim_ids: claim_ids.clone(),
             }) {
-                self.log(&format!("ask {rid}: ask log falhou: {e}"));
+                self.log(&format!("ask {rid}: ask log failed: {e}"));
             }
             let dont_know = answer.trim_start().starts_with("Nao sei");
             {
@@ -6327,7 +6327,7 @@ parente as aplicar.",
             let first: String = answer.lines().next().unwrap_or("").chars().take(120).collect();
             self.log(&format!("ask {rid} ({total_ms}ms): {first}"));
         } else {
-            self.log(&format!("ask {rid} falhou: {answer}"));
+            self.log(&format!("ask {rid} failed: {answer}"));
         }
         // phase 1.2: trace per request — the ids of the claims that
         // entered the prompt are the answer to "why it grounded (or not)"
@@ -6444,8 +6444,8 @@ fn eval_thread(
     let samples = evals::load_golden(&golden);
     if samples.is_empty() {
         let msg = format!(
-            "eval: sem golden set em {} — cria-o primeiro \
-(fase 1.3; a semente e gerada do grafo e aprovada pelo user)",
+            "eval: no golden set at {} — create it first \
+(phase 1.3; the seed is generated from the graph and approved by the user)",
             golden.display()
         );
         eprintln!("{msg}");
@@ -6527,7 +6527,7 @@ fn eval_thread(
     };
     let res = evals::run(&answer, &samples, top_k, &secrets);
     if let Err(e) = evals::store(&graph, &res) {
-        eprintln!("eval: falha ao guardar a corrida no grafo: {e}");
+        eprintln!("eval: failed to store the run in the graph: {e}");
         append_log(&log_path, &format!("eval: guardar corrida falhou: {e}"));
     }
     append_log(
@@ -7123,10 +7123,10 @@ fn compact_save(path: &Path, s: &CompactState, log: &dyn Fn(&str)) {
     match serde_json::to_string(s) {
         Ok(t) => {
             if let Err(e) = std::fs::write(path, t) {
-                log(&format!("compaction: falha ao gravar o estado: {e}"));
+                log(&format!("compaction: failed to save the state: {e}"));
             }
         }
-        Err(e) => log(&format!("compaction: serializacao do estado falhou: {e}")),
+        Err(e) => log(&format!("compaction: state serialization failed: {e}")),
     }
 }
 
@@ -7544,7 +7544,7 @@ impl ProcReg {
         }
         self.map.lock().unwrap().insert(id.clone(), p);
         self.adjust_cap(log);
-        log(&format!("processo {id} em segundo plano: {cmd} (pid {pid})"));
+        log(&format!("process {id} in background: {cmd} (pid {pid})"));
         if let Some(s) = sink {
             let _ = s.event(json!({
                 "t": "proc",
@@ -7568,7 +7568,7 @@ impl ProcReg {
                 .map(|(k, _)| k.clone());
             let Some(k) = victim else { break };
             if let Some(p) = m.remove(&k) {
-                log(&format!("processo {} fora da tabela (teto)", p.id));
+                log(&format!("process {} out of the table (cap)", p.id));
             }
         }
     }
@@ -8098,7 +8098,7 @@ golden e do cache do oraculo.'";
     let user_r = match secrets.redact(&user) {
         Ok(r) => r,
         Err(e) => {
-            log(&format!("{rid}: conversa (h): redact falhou (pipeline normal): {e}"));
+            log(&format!("{rid}: conversation (h): redact failed (normal pipeline): {e}"));
             return None;
         }
     };
@@ -8115,17 +8115,17 @@ golden e do cache do oraculo.'";
             // normal pipeline (that of the memory, with the nearby claims)
             if transcript_marker(&t) {
                 log(&format!(
-                    "{rid}: conversa (h): o transcrito nao cobre o pedido (marker)"
+                    "{rid}: conversation (h): the transcript does not cover the request (marker)"
                 ));
                 return None;
             }
             log(&format!(
-                "{rid}: conversa (h): meta-pergunta respondida pelo transcrito"
+                "{rid}: conversation (h): meta-question answered by the transcript"
             ));
             Some((t, pc, "conversa".to_string()))
         }
         Err(e) => {
-            log(&format!("{rid}: conversa (h): chamada falhou (pipeline normal): {e}"));
+            log(&format!("{rid}: conversation (h): call failed (normal pipeline): {e}"));
             None
         }
     }
@@ -8665,7 +8665,7 @@ fn ask_once(
     }
     if intent == crate::intent::Intent::Greeting {
         let msg = crate::intent::greeting_reply(user_text);
-        log(&format!("{rid}: greeting 6.5: resposta deterministica"));
+        log(&format!("{rid}: greeting 6.5: deterministic response"));
         return (
             msg.clone(),
             msg,
@@ -8718,7 +8718,7 @@ fn ask_once(
         if let Some(hit) = cache.get(user_text, &gen) {
             let resolved = secrets::resolve_tokens(secrets, &hit.answer, ctx_label);
             log(&format!(
-                "{rid}: cache 6.4: hit (hits {} no total) - sem LLM",
+                "{rid}: cache 6.4: hit (hits {} in total) - no LLM",
                 hit.hits
             ));
             return (
@@ -8791,7 +8791,7 @@ fn ask_once(
         // main ask (the value never went to the kernel)
         let resolved = secrets::resolve_tokens(secrets, &raw, ctx_label);
         log(&format!(
-            "{rid}: panorama 6.1: {} claims nas notas, status {status}",
+            "{rid}: panorama 6.1: {} claims in the notes, status {status}",
             ids.len()
         ));
         return (resolved, raw, true, ids, pc, status, None);
@@ -8834,8 +8834,8 @@ fn ask_once(
     if !session_active && !retrieval::coverage_ok(sel.coverage, sel.max_sim) {
         let msg = retrieval::abstention_message(user_text, sel.max_sim, &sel.ranked);
         log(&format!(
-            "{rid}: gate 10: sem cobertura do tema (cov {:.2} < {:.2}, \
-sim {:.3} < {:.2}) - abstincao sem LLM",
+            "{rid}: gate 10: no theme coverage (cov {:.2} < {:.2}, \
+sim {:.3} < {:.2}) - abstention without LLM",
             sel.coverage, retrieval::GATE_COV, sel.max_sim, retrieval::GATE_SEMANTIC
         ));
         return (
@@ -8857,8 +8857,8 @@ sim {:.3} < {:.2}) - abstincao sem LLM",
     if !session_active && sel.top_rel < retrieval::GATE_LOW {
         let msg = retrieval::abstention_message(user_text, sel.top_rel, &sel.ranked);
         log(&format!(
-            "{rid}: gate 2.6: cobertura {:.2} abaixo de {:.2} - \
-abstincao sem LLM",
+            "{rid}: gate 2.6: coverage {:.2} below {:.2} - \
+abstention without LLM",
             sel.top_rel, retrieval::GATE_LOW
         ));
         return (
@@ -9074,7 +9074,7 @@ valores {} no prompt (bug de codigo)",
     // failures in the window of 600s) -> don't spend the kernel: "Nao sei"
     // deterministic (honest: better not to know than to invent).
     if ops.is_unhealthy("answer") {
-        log(&format!("{rid}: kernel instavel em 'answer' - resposta deterministica 'Nao sei'"));
+        log(&format!("{rid}: kernel unstable in 'answer' - deterministic response 'Nao sei'"));
         return (
             "Nao sei.".to_string(),
             "Nao sei.".to_string(),
@@ -9103,7 +9103,7 @@ valores {} no prompt (bug de codigo)",
         let mut out = llm.chat("answer", rid, &system_r, &user_r, true);
         if let Ok(o) = &out {
             if empty_policy(0, &o.text) == "retry" {
-                log(&format!("{rid}: resposta vazia do kernel - retry 1x"));
+                log(&format!("{rid}: empty response from the kernel - retry 1x"));
                 let rid2 = format!("{rid}-r1");
                 out = llm.chat("answer", &rid2, &system_r, &user_r, true);
             }
@@ -9136,13 +9136,13 @@ valores {} no prompt (bug de codigo)",
             // keeps the first block; without a loop, byte for byte equal
             let (cut, was_loop) = cut_repetition(&answer);
             if was_loop {
-                log(&format!("{rid}: loop de repeticao cortado (kernel)"));
+                log(&format!("{rid}: repetition loop cut (kernel)"));
                 answer = cut;
             }
             let empty = empty_policy(1, &answer) == "abstain";
             if empty {
                 log(&format!(
-                    "{rid}: retry tambem vazio - abstincao deterministica"
+                    "{rid}: retry also empty - deterministic abstention"
                 ));
                 answer =
                     retrieval::abstention_message(user_text, sel.top_rel, &sel.ranked);
@@ -9153,8 +9153,8 @@ valores {} no prompt (bug de codigo)",
                 let hit = secrets.value_ids_in(&answer);
                 if !hit.is_empty() {
                     log(&format!(
-                        "{rid}: gate nivel 1 'secrets-never-in-response' \
-VIOLADO: valores {} na resposta do modelo (fuga de contexto?)",
+                        "{rid}: gate level 1 'secrets-never-in-response' \
+VIOLATED: values {} in the model response (context leak?)",
                         hit.join(", ")
                     ));
                 }
@@ -9180,8 +9180,8 @@ VIOLADO: valores {} na resposta do modelo (fuga de contexto?)",
                 && !retrieval::grounded(&answer, user_text, &sel.primary, &conv_hay);
             if no_base {
                 log(&format!(
-                    "{rid}: grounding 2.8: resposta sem raiz nas \
-claims - forcar abstincao"
+                    "{rid}: grounding 2.8: response without root in the \
+claims - force abstention"
                 ));
                 answer =
                     retrieval::abstention_message(user_text, sel.top_rel, &sel.ranked);
@@ -9235,8 +9235,8 @@ claims - forcar abstincao"
                 // to graph + "Nao sei" with the VISIBLE flag — the user
                 // sees the reason, not an empty error.
                 log(&format!(
-                    "{rid}: circuit breaker aberto em 'answer' - \
-degrada para grafo + 'Nao sei'"
+                    "{rid}: circuit breaker open in 'answer' - \
+degrade to graph + 'Nao sei'"
                 ));
                 let base =
                     retrieval::abstention_message(user_text, sel.top_rel, &sel.ranked);
@@ -9256,7 +9256,7 @@ breaker aberto; as memorias mais proximas seguem).\n{base}"
             } else {
                 let msg = format!("cerebro: {msg}");
                 let detail: String = msg.chars().take(200).collect();
-                log(&format!("{rid}: ask falhou: {msg}"));
+                log(&format!("{rid}: ask failed: {msg}"));
                 (
                     msg.clone(),
                     msg,
@@ -9321,7 +9321,7 @@ fn tool_loop(
                 // 10d: the same policy as the no-tools path —
                 // empty -> retry 1x; empty again -> the caller does the
                 // deterministic abstention
-                log(&format!("{rid}: tools: resposta vazia do kernel - retry 1x"));
+                log(&format!("{rid}: tools: empty response from the kernel - retry 1x"));
                 let rid2 = format!("{rid}-r1");
                 let o2 = llm
                     .chat_tools("answer", &rid2, &messages, tools_defs)
@@ -9341,8 +9341,8 @@ fn tool_loop(
             .collect();
         if last_calls.as_ref() == Some(&signature) {
             log(&format!(
-                "{rid}: tools: o modelo repete a mesma chamada - \
-forcar resposta final com o material ja obtido"
+                "{rid}: tools: the model repeats the same call - \
+force final answer with the material already obtained"
             ));
             return Ok((forced_final_answer(llm, rid, &mut messages, log), tools_ok));
         }
@@ -9350,8 +9350,8 @@ forcar resposta final com o material ja obtido"
         used += 1;
         if used > tools::MAX_TOOL_ROUNDS {
             log(&format!(
-                "{rid}: tools: teto de {} rondas atingido - \
-forcar resposta final com o material ja obtido",
+                "{rid}: tools: cap of {} rounds reached - \
+force final answer with the material already obtained",
                 tools::MAX_TOOL_ROUNDS
             ));
             return Ok((forced_final_answer(llm, rid, &mut messages, log), tools_ok));
@@ -9411,7 +9411,7 @@ forcar resposta final com o material ja obtido",
                 Ok(r) => r,
                 Err(e) => {
                     log(&format!(
-                        "{rid}: tools: resultado de {} bloqueado (cofre: {e})",
+                        "{rid}: tools: result of {} blocked (vault: {e})",
                         tc.name
                     ));
                     "erro: o resultado da ferramenta foi bloqueado (segredos)"
@@ -9451,7 +9451,7 @@ o que falta, se houver.",
     match llm.chat_tools("answer", &rid2, messages, &[]) {
         Ok(o) => o.text,
         Err(e) => {
-            log(&format!("{rid}: tools: forcar resposta final falhou: {e}"));
+            log(&format!("{rid}: tools: forcing the final answer failed: {e}"));
             String::new()
         }
     }
@@ -9832,7 +9832,7 @@ impl AskAuth for Daemon {
                 &format!("sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s)")
             };
             self.log(&format!(
-                "shell: autorizacao {por_que} — tratada como recusa"
+                "shell: authorization {por_que} — treated as refusal"
             ));
             "n".to_string()
         } else {
@@ -10323,7 +10323,7 @@ fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> Too
         // No channel (non-interactive path) = fail-soft: does not run
         match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
-                log(&format!("shell: {cmd} fora da allowlist — a perguntar ao user"));
+                log(&format!("shell: {cmd} outside the allowlist — asking the user"));
                 let resp = auth.ask(&cmd, Some(sink));
                 // 5.13 (T2): the user chooses the SCOPE of the authorization —
                 // s (just this time) / sessao (until the daemon restarts)
@@ -10340,7 +10340,7 @@ fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> Too
                                 s.push(p.clone());
                             }
                         }
-                        log(&format!("shell: {progs:?} autorizados para a sessao"));
+                        log(&format!("shell: {progs:?} authorized for the session"));
                         authorized = true;
                     }
                     "projeto" => {
@@ -10350,7 +10350,7 @@ fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> Too
                             }
                         }
                         log(&format!(
-                            "shell: {progs:?} autorizados para o projeto"
+                            "shell: {progs:?} authorized for the project"
                         ));
                         authorized = true;
                     }
@@ -10360,7 +10360,7 @@ fn tool_executar(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> Too
                                 shell_always_add(p, prog, log);
                             }
                         }
-                        log(&format!("shell: {progs:?} autorizados para sempre (global)"));
+                        log(&format!("shell: {progs:?} authorized forever (global)"));
                         authorized = true;
                     }
                     _ => {}
@@ -10375,8 +10375,8 @@ executar com ! <cmd>".to_string(),
             }
             _ => {
                 log(&format!(
-                    "shell: {cmd} fora da allowlist e sem canal para \
-perguntar — nao executado"
+                    "shell: {cmd} outside the allowlist and no channel to \
+ask — not executed"
                 ));
                 return ToolResult::Error(
                     "comando nao autorizado (fora da allowlist e sem como \
@@ -10427,7 +10427,7 @@ para o matares, matar_processo (id: \"{id}\").",
             let output = format_output(&o);
             let exit = o.status.code().unwrap_or(-1);
             log(&format!(
-                "shell: executado {cmd} (exit {exit}, {} chars)",
+                "shell: executed {cmd} (exit {exit}, {} chars)",
                 output.chars().count()
             ));
             if o.status.success() {
@@ -10546,7 +10546,7 @@ fn tool_todo(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolRes
         .filter(|t| t.state == "concluido")
         .count();
     log(&format!(
-        "plano {}: {} tarefa(s) ({}/{} concluido) em {key}",
+        "plan {}: {} task(s) ({}/{} done) in {key}",
         if cleared { "limpo" } else { "atualizado" },
         tasks.len(),
         done,
@@ -10632,9 +10632,9 @@ fn shell_always_add(path: &Path, prog: &str, log: &dyn Fn(&str)) {
     if !v.iter().any(|p| p.eq_ignore_ascii_case(prog)) {
         v.push(prog.to_string());
         if let Err(e) = std::fs::write(path, &serde_json::to_string(&v).unwrap_or_default()) {
-            log(&format!("shell: falha ao gravar as excecoes (sempre): {e}"));
+            log(&format!("shell: failed to save the exceptions (sempre): {e}"));
         } else {
-            log(&format!("shell: {prog} adicionado as excecoes (sempre)"));
+            log(&format!("shell: {prog} added to the exceptions (sempre)"));
         }
     }
 }
@@ -10935,10 +10935,10 @@ impl SleepWatcher {
                 if (now - last_warn) > 3600 {
                     let idle = &self.cfg.idle;
                     let msg = format!(
-                        "AVISO: o bebe tem {pending} entradas no buffer sem dormir ha \
-                         {}h (limiares atuais: cpu<{}%, ram livre>{}%, inatividade \
-                         {}min). Se o bebe nao deve dormir, ajusta a seccao [idle] \
-                         do config.",
+                        "warning: the baby has {pending} entries in the buffer without \
+                         sleeping for {}h (current thresholds: cpu<{}%, free ram>{}%, \
+                         inactivity {}min). If the baby should not sleep, adjust the \
+                         [idle] section of the config.",
                         (now - last_sleep) / 3600,
                         idle.cpu_max_percent,
                         idle.ram_free_min_percent,
@@ -10965,7 +10965,7 @@ impl SleepWatcher {
         let key = match self.cfg.api_key() {
             Ok(k) => k,
             Err(e) => {
-                let msg = format!("sono falhou: sem chave de api: {e}");
+                let msg = format!("sleep failed: no api key: {e}");
                 eprintln!("{msg}");
                 append_log(&self.log_path, &msg);
                 return;
@@ -10986,7 +10986,7 @@ impl SleepWatcher {
                 l
             }
             Err(e) => {
-                let msg = format!("sono falhou: nao consegui o cerebro: {e}");
+                let msg = format!("sleep failed: could not get the brain: {e}");
                 eprintln!("{msg}");
                 append_log(&self.log_path, &msg);
                 return;
@@ -11068,7 +11068,7 @@ impl SleepWatcher {
             Err(e) => {
                 m.save(&self.mpath).ok();
                 *self.metrics.lock().unwrap() = m;
-                let msg = format!("sono falhou: {e}");
+                let msg = format!("sleep failed: {e}");
                 eprintln!("{msg}");
                 append_log(&self.log_path, &msg);
                 *self.last_sleep.lock().unwrap() = Some(json!({
@@ -11509,7 +11509,7 @@ fn try_vision(
             }
             let msg = e.to_string();
             log(&format!(
-                "visao: {m} rejeitou: {}",
+                "vision: {m} rejected: {}",
                 msg.chars().take(160).collect::<String>()
             ));
             Err(anyhow::anyhow!("{msg}"))

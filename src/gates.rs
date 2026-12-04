@@ -154,8 +154,8 @@ pub fn response_gated(gates: &Gates, secrets: &SecretStore, who: &str, response:
         let hit = secrets.value_ids_in(response);
         if !hit.is_empty() {
             eprintln!(
-                "gate nivel 1 'secrets-never-in-response' VIOLADO ({who}): \
-valores {} na resposta do modelo (fuga de contexto?)",
+                "gate level 1 'secrets-never-in-response' VIOLATED ({who}): \
+values {} in the model response (context leak?)",
                 hit.join(", ")
             );
         }
