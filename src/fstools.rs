@@ -82,18 +82,18 @@ fn read_error_path(path: &Path) -> String {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         if name.is_empty() {
-            format!("ficheiro nao existe: {}", path.display())
+            format!("file does not exist: {}", path.display())
         } else {
             format!(
-                "ficheiro nao existe: {}. Confere o caminho (usa \
-ficheiro_glob, ex.: '**/{name}')",
+                "file does not exist: {}. Check the path (use \
+file_glob, ex.: '**/{name}')",
                 path.display()
             )
         }
     } else if path.is_dir() {
         format!(
-            "{} e um diretorio, nao um ficheiro: usa ficheiro_glob \
-para lista-lo",
+            "{} is a directory, not a file: use file_glob \
+to list it",
             path.display()
         )
     } else if std::fs::metadata(path)
@@ -101,15 +101,15 @@ para lista-lo",
         .unwrap_or(false)
     {
         format!(
-            "{} e acima do teto ({} KB): usa ficheiro_procurar para \
-localizar o conteudo e le janelas com offset/limit",
+            "{} is over the cap ({} KB): use file_search to \
+locate the content and read windows with offset/limit",
             path.display(),
             READ_MAX_BYTES / 1024
         )
     } else {
         format!(
-            "{} e binario (nao e texto leivel): nao e lavel por \
-esta tool",
+            "{} is binary (not readable text): not readable by \
+this tool",
             path.display()
         )
     }
@@ -128,11 +128,11 @@ pub fn read_file(base: &Path, p: &str, offset: usize, limit: usize) -> Result<St
     let total = lines.len();
     let off = offset.saturating_sub(1); // 1-based
     if total == 0 {
-        return Ok(format!("(ficheiro vazio: {})\n", path.display()));
+        return Ok(format!("(empty file: {})\n", path.display()));
     }
     if off >= total {
         return Err(format!(
-            "offset {} alem do fim do ficheiro ({} linhas)",
+            "offset {} beyond the end of the file ({} lines)",
             offset,
             total
         ));
@@ -143,7 +143,7 @@ pub fn read_file(base: &Path, p: &str, offset: usize, limit: usize) -> Result<St
     for (i, l) in lines[off..end].iter().enumerate() {
         out.push_str(&format!("{}: {}\n", off + i + 1, l));
     }
-    out.push_str(&format!("(linhas {}-{} de {})\n", off + 1, end, total));
+    out.push_str(&format!("(lines {}-{} of {})\n", off + 1, end, total));
     Ok(out)
 }
 
@@ -154,13 +154,13 @@ pub fn write_file(base: &Path, p: &str, content: &str) -> Result<String, String>
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("nao consigo criar os diretores de {e}: {}", path.display()))?;
+                .map_err(|e| format!("cannot create the parent directories ({e}): {}", path.display()))?;
         }
     }
     std::fs::write(&path, content)
-        .map_err(|e| format!("nao consigo gravar {} ({e})", path.display()))?;
+        .map_err(|e| format!("cannot write {} ({e})", path.display()))?;
     Ok(format!(
-        "gravado {} ({} chars, {} linhas)",
+        "wrote {} ({} chars, {} lines)",
         path.display(),
         content.chars().count(),
         content.lines().count()
@@ -182,8 +182,8 @@ pub fn edit_file(
     let path = resolve_path(base, p);
     if !path.is_file() {
         return Err(format!(
-            "ficheiro nao existe: {}. Confere o caminho (usa \
-ficheiro_glob, ex.: '**/{}')",
+            "file does not exist: {}. Check the path (use \
+file_glob, ex.: '**/{}')",
             path.display(),
             path.file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -194,20 +194,20 @@ ficheiro_glob, ex.: '**/{}')",
         Some(t) => t,
         None => {
             return Err(format!(
-                "{} e binario ou acima do teto ({} KB) — usa escrever para reescrever",
+                "{} is binary or over the cap ({} KB) — use file_write to rewrite",
                 path.display(),
                 READ_MAX_BYTES / 1024
             ))
         }
     };
     if old.trim().is_empty() {
-        return Err("oldString vazio (nada para localizar)".to_string());
+        return Err("old_string is empty (nothing to locate)".to_string());
     }
     let crlf = text.contains("\r\n");
     let old_norm = if crlf { old.replace('\n', "\r\n") } else { old.to_string() };
     let new_norm = if crlf { new.replace('\n', "\r\n") } else { new.to_string() };
     if old_norm == new_norm {
-        return Err("oldString e newString sao identicos (nada a mudar)".to_string());
+        return Err("old_string and new_string are identical (nothing to change)".to_string());
     }
     let count = text.matches(&old_norm).count();
     if count == 0 {
@@ -215,8 +215,8 @@ ficheiro_glob, ex.: '**/{}')",
     }
     if count > 1 && !replace_all {
         return Err(format!(
-            "oldString aparece {} vezes; torna-o unico (mais contexto nas \
-linhas de volta) ou usa replaceAll=true",
+            "old_string appears {} times; make it unique (more context in \
+the surrounding lines) or use replace_all=true",
             count
         ));
     }
@@ -226,9 +226,9 @@ linhas de volta) ou usa replaceAll=true",
         text.replacen(&old_norm, &new_norm, 1)
     };
     std::fs::write(&path, new_text)
-        .map_err(|e| format!("nao consigo gravar {} ({e})", path.display()))?;
+        .map_err(|e| format!("cannot write {} ({e})", path.display()))?;
     Ok(format!(
-        "editado {} ({} ocorrencia(s))",
+        "edited {} ({} occurrence(s))",
         path.display(),
         if replace_all { count } else { 1 }
     ))
@@ -239,8 +239,8 @@ linhas de volta) ou usa replaceAll=true",
 /// file = "closer: line N") and, if even that misses, tells the
 /// model to read the file to copy the exact text. Pure, testable
 fn edit_error_not_found(text: &str, old: &str) -> String {
-    let base_msg = "oldString nao encontrado no ficheiro (confirma o texto \
-EXATO, com a indentacao e as linhas certas)";
+    let base_msg = "old_string not found in the file (confirm the EXACT \
+text, with the right indentation and lines)";
     // the first non-empty line of the oldString (the most
     // likely fragment to hit a line of the file)
     let first_line = old
@@ -259,20 +259,20 @@ EXATO, com a indentacao e as linhas certas)";
                         text.lines().nth(n).unwrap_or("").chars().take(160).collect();
                     // 1-based (the user counts lines as read shows them)
                     format!(
-                        "{base_msg} — mais perto: a linha {} tem \
-'{context}' (bate com a 1a linha do oldString). Confere o contexto \
-a volta, a indentacao e as quebras; se continuar sem bater, le o \
-ficheiro (ficheiro_ler) para copiar o texto exato",
+                        "{base_msg} — closer: line {} has \
+'{context}' (matches the 1st line of old_string). Check the \
+surrounding context, the indentation and the line breaks; if it still \
+does not match, read the file (file_read) to copy the exact text",
                         n + 1
                     )
                 }
                 None => format!(
-                    "{base_msg} — nenhuma linha do oldString aparece no \
-ficheiro: le o ficheiro (ficheiro_ler) para copiar o texto exato"
+                    "{base_msg} — no line of old_string appears in the \
+file: read the file (file_read) to copy the exact text"
                 ),
             }
         }
-        None => format!("{base_msg} — le o ficheiro (ficheiro_ler) para o ver"),
+        None => format!("{base_msg} — read the file (file_read) to see it"),
     }
 }
 
@@ -338,7 +338,7 @@ fn walk(d: &Path, limit: &mut usize, f: &mut impl FnMut(&Path)) {
 /// user's CWD)
 pub fn search_text(base: &Path, pattern: &str, path: Option<&str>) -> Result<String, String> {
     if pattern.trim().is_empty() {
-        return Err("padrao de procura vazio".to_string());
+        return Err("empty search pattern".to_string());
     }
     let target = match path {
         Some(c) if !c.trim().is_empty() => resolve_path(base, c),
@@ -346,8 +346,8 @@ pub fn search_text(base: &Path, pattern: &str, path: Option<&str>) -> Result<Str
     };
     if !target.exists() {
         return Err(format!(
-            "caminho nao existe: {}. Confere o caminho (usa \
-ficheiro_glob, ex.: '**/{}')",
+            "path does not exist: {}. Check the path (use \
+file_glob, ex.: '**/{}')",
             target.display(),
             target.file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -368,8 +368,8 @@ ficheiro_glob, ex.: '**/{}')",
         // 5.12 (P2.6): no results are also guidance (the
         // model refines instead of repeating the same search)
         Ok(format!(
-            "nenhum resultado para {pattern:?} em {}. A procura e sem \
-distincao de caixa; tenta um trecho mais curto ou confere a grafia",
+            "no results for {pattern:?} in {}. The search is case-insensitive; \
+try a shorter fragment or check the spelling",
             target.display()
         ))
     } else {
@@ -381,7 +381,7 @@ distincao de caixa; tenta um trecho mais curto ou confere a grafia",
 /// the relative paths, one per line, up to GLOB_MAX_MATCHES
 pub fn glob_search(base: &Path, pattern: &str) -> Result<String, String> {
     if pattern.trim().is_empty() {
-        return Err("padrao glob vazio".to_string());
+        return Err("empty glob pattern".to_string());
     }
     let pats: Vec<String> = pattern
         .split(['/', '\\'])
@@ -407,8 +407,8 @@ pub fn glob_search(base: &Path, pattern: &str) -> Result<String, String> {
         // 5.12 (P2.6): no matches is also guidance (the pattern is the
         // classic variable: the folder may not exist)
         Ok(format!(
-            "nenhum caminho para {pattern:?} em {}. Confere o padrao \
-(ex.: 'src/**/*.rs') e que a pasta existe",
+            "no paths for {pattern:?} in {}. Check the pattern \
+(ex.: 'src/**/*.rs') and that the folder exists",
             base.display()
         ))
     } else {
@@ -496,13 +496,13 @@ mod tests {
         let out = read_file(&d, "a.txt", 1, 0).unwrap();
         assert!(out.contains("1: alpha"));
         assert!(out.contains("4: delta"));
-        assert!(out.contains("(linhas 1-4 de 4)"));
+        assert!(out.contains("(lines 1-4 of 4)"));
         // offset 2, limit 2 = only the middle
         let out = read_file(&d, "a.txt", 2, 2).unwrap();
         assert!(out.contains("2: bravo"));
         assert!(out.contains("3: carola"));
         assert!(!out.contains("alpha"));
-        assert!(out.contains("(linhas 2-3 de 4)"));
+        assert!(out.contains("(lines 2-3 of 4)"));
     }
 
     #[test]
@@ -517,7 +517,7 @@ mod tests {
     fn write_creates_parents_and_saves() {
         let d = dir();
         let out = write_file(&d, "sub\\novo\\c.txt", "ola\n").unwrap();
-        assert!(out.contains("gravado"));
+        assert!(out.contains("wrote"));
         assert_eq!(std::fs::read_to_string(d.join("sub\\novo\\c.txt")).unwrap(), "ola\n");
     }
 
@@ -570,7 +570,7 @@ mod tests {
         assert!(out.contains("y.rs"));
         // no results
         let out = search_text(&d, "zzz-nao-ha", None).unwrap();
-        assert!(out.contains("nenhum resultado"));
+        assert!(out.contains("no results"));
     }
 
     #[test]
@@ -612,7 +612,7 @@ mod tests {
         // root only; c.txt is in src = no match (the
         // "none" message echoes the pattern — the marker is the proof)
         let out = glob_search(&d, "*.txt").unwrap();
-        assert!(out.contains("nenhum caminho"));
+        assert!(out.contains("no paths"));
         assert!(glob_search(&d, "src/c.txt").unwrap().contains("c.txt"));
     }
 
@@ -623,18 +623,18 @@ mod tests {
         let d = dir();
         // missing: the glob hint with the file name
         let e = read_file(&d, "nao-ha.txt", 1, 0).unwrap_err();
-        assert!(e.contains("ficheiro nao existe"), "{e}");
-        assert!(e.contains("ficheiro_glob"), "{e}");
+        assert!(e.contains("file does not exist"), "{e}");
+        assert!(e.contains("file_glob"), "{e}");
         assert!(e.contains("**/nao-ha.txt"), "{e}");
         // directory: sends to the glob
         std::fs::create_dir_all(d.join("sub")).unwrap();
         let e = read_file(&d, "sub", 1, 0).unwrap_err();
-        assert!(e.contains("e um diretorio"), "{e}");
-        assert!(e.contains("ficheiro_glob"), "{e}");
+        assert!(e.contains("is a directory"), "{e}");
+        assert!(e.contains("file_glob"), "{e}");
         // binary (NUL in the first bytes)
         std::fs::write(d.join("b.bin"), [0u8, 1, 2, 3]).unwrap();
         let e = read_file(&d, "b.bin", 1, 0).unwrap_err();
-        assert!(e.contains("binario"), "{e}");
+        assert!(e.contains("binary"), "{e}");
         // above the cap (4MB): sends to search + windows
         std::fs::write(
             d.join("grande.txt"),
@@ -642,8 +642,8 @@ mod tests {
         )
         .unwrap();
         let e = read_file(&d, "grande.txt", 1, 0).unwrap_err();
-        assert!(e.contains("acima do teto"), "{e}");
-        assert!(e.contains("ficheiro_procurar"), "{e}");
+        assert!(e.contains("over the cap"), "{e}");
+        assert!(e.contains("file_search"), "{e}");
     }
 
     #[test]
@@ -652,8 +652,8 @@ mod tests {
         let p = d.join("e.rs");
         // missing: the glob hint
         let e = edit_file(&d, "nao-ha.rs", "a", "b", false).unwrap_err();
-        assert!(e.contains("ficheiro nao existe"), "{e}");
-        assert!(e.contains("ficheiro_glob"), "{e}");
+        assert!(e.contains("file does not exist"), "{e}");
+        assert!(e.contains("file_glob"), "{e}");
         // oldString does not match, but the 1st line hits a line =
         // "closer: line N"
         std::fs::write(
@@ -671,18 +671,18 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(e.contains("nao encontrado"), "{e}");
-        assert!(e.contains("mais perto"), "{e}");
-        assert!(e.contains("linha 2"), "{e}");
+        assert!(e.contains("not found"), "{e}");
+        assert!(e.contains("closer"), "{e}");
+        assert!(e.contains("line 2"), "{e}");
         // not even the 1st line hits = tells to read the file
         let e = edit_file(&d, "e.rs", "let z = 999;", "y", false).unwrap_err();
-        assert!(e.contains("nenhuma linha do oldString"), "{e}");
-        assert!(e.contains("ficheiro_ler"), "{e}");
+        assert!(e.contains("no line of old_string"), "{e}");
+        assert!(e.contains("file_read"), "{e}");
         // ambiguous: the guidance already existed (more context / replaceAll)
         std::fs::write(&p, "let a = 1;\nlet a = 2;\n").unwrap();
         let e = edit_file(&d, "e.rs", "let a", "let b", false).unwrap_err();
-        assert!(e.contains("2 vezes"), "{e}");
-        assert!(e.contains("replaceAll"), "{e}");
+        assert!(e.contains("2 times"), "{e}");
+        assert!(e.contains("replace_all"), "{e}");
     }
 
     #[test]
@@ -690,17 +690,17 @@ mod tests {
         let d = dir();
         // search: missing path = glob hint
         let e = search_text(&d, "x", Some("pasta-nao-ha")).unwrap_err();
-        assert!(e.contains("caminho nao existe"), "{e}");
-        assert!(e.contains("ficheiro_glob"), "{e}");
+        assert!(e.contains("path does not exist"), "{e}");
+        assert!(e.contains("file_glob"), "{e}");
         // search: no results = refine (shorter fragment)
         std::fs::write(d.join("a.rs"), "fn main() {}\n").unwrap();
         let out = search_text(&d, "zzz-nao-ha", None).unwrap();
-        assert!(out.contains("nenhum resultado"), "{out}");
-        assert!(out.contains("tenta um trecho mais curto"), "{out}");
+        assert!(out.contains("no results"), "{out}");
+        assert!(out.contains("try a shorter fragment"), "{out}");
         // glob: no matches = check the pattern
         let out = glob_search(&d, "*.nao-ha").unwrap();
-        assert!(out.contains("nenhum caminho"), "{out}");
-        assert!(out.contains("Confere o padrao"), "{out}");
+        assert!(out.contains("no paths"), "{out}");
+        assert!(out.contains("Check the pattern"), "{out}");
     }
 
     #[test]

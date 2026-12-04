@@ -15,7 +15,7 @@
 /// Panoramic answer (ask with panorama intent, 6.5):
 /// - MAP: top 4 domains by relevance against the question; each one
 ///   in its own call (stage "panorama"), max 150 words,
-///   literal sentinel "sem relacao"
+///   literal sentinel "no relation"
 /// - REDUCE: 1 call, max 400 words, grounding prefix
 ///   "Com base na minha memoria:"
 /// - total bounded: <=5 kernel calls
@@ -43,7 +43,7 @@ pub const SUMMARY_MIN_CLAIMS: usize = 2;
 /// 6.1: max domains per panoramic answer (the reference uses 4).
 pub const PANORAMA_MAX_DOMAINS: usize = 4;
 /// 6.1: literal sentinel of the map — the reduce never sees it.
-pub const PANORAMA_SENTINEL: &str = "sem relacao";
+pub const PANORAMA_SENTINEL: &str = "no relation";
 /// 6.1: claim lines per map (the 8B context is 4096 tokens;
 /// the map must fit with room to spare to think + answer).
 pub const PANORAMA_CLAIM_LINES: usize = 12;
@@ -146,11 +146,9 @@ fn summarize_one(
     lines: &[String],
     rid: &str,
 ) -> Result<String> {
-    let system = "Tu es o bebe do user. Escreve em portugues (pt-PT), \
-uma unica frase ou duas, sem listas, sem introducao.";
+    let system = "You are the user's baby. Write in Portuguese (pt-PT), one or two sentences, no lists, no introduction.";
     let user = format!(
-        "Resumir em maximo {} caracteres, a partir APENAS destas \
-claims, o que se sabe sobre o dominio '{}':\n{}",
+        "Summarize in at most {} characters, from ONLY these claims, what is known about the domain '{}':\n{}",
         SUMMARY_MAX_CHARS,
         domain,
         lines.join("\n")
@@ -217,7 +215,7 @@ the old one): {e}"
 /// 6.1: panoramic answer (panorama intent, 6.5).
 ///
 /// MAP (<=4 domains): the question against each domain's claims;
-/// what has no relation answers the sentinel "sem relacao" and is
+/// what has no relation answers the sentinel "no relation" and is
 /// discarded. REDUCE (1 call): the related notes become the
 /// answer, with the grounding prefix. Returns (answer,
 /// claim_ids, prompt_chars, status).
@@ -253,10 +251,7 @@ pub fn panorama(
             "panorama_empty".to_string(),
         );
     }
-    let map_system = "Tu es o bebe do user. Responde em portugues \
-(pt-PT), de forma concisa (maximo 150 palavras), a partir APENAS \
-das claims fornecidas. Se a memoria deste dominio NAO tiver \
-relacao com a pergunta, responde exactamente: sem relacao";
+    let map_system = "You are the user's baby. Respond in Portuguese (pt-PT), concisely (max 150 words), from ONLY the provided claims. If this domain's memory has no relation to the question, answer exactly: no relation";
     let mut notes: Vec<(String, String)> = Vec::new();
     let mut claim_ids: Vec<String> = Vec::new();
     let mut prompt_chars: u64 = 0;
@@ -267,7 +262,7 @@ relacao com a pergunta, responde exactamente: sem relacao";
             .map(|c| claim_line(c))
             .collect();
         let user = format!(
-            "Pergunta: {user_text}\nDominio: {domain}\nClaims:\n{}",
+            "Question: {user_text}\nDomain: {domain}\nClaims:\n{}",
             lines.join("\n")
         );
         // secrets invariant: the map has the same redact as the
@@ -311,12 +306,9 @@ relacao com a pergunta).".to_string(),
         );
     }
     // REDUCE: the notes become the answer (1 call, <=400 words)
-    let reduce_system = "Tu es o bebe do user. Responde em \
-portugues (pt-PT), de forma concisa (maximo 400 palavras), a \
-partir APENAS das notas fornecidas. Comeca a resposta por: Com \
-base na minha memoria:";
+    let reduce_system = "You are the user's baby. Respond in Portuguese (pt-PT), concisely (max 400 words), from ONLY the provided notes. Start the answer with: Com base na minha memoria:";
     let reduce_user = format!(
-        "Pergunta: {user_text}\nNotas:\n{}",
+        "Question: {user_text}\nNotes:\n{}",
         notes
             .iter()
             .map(|(d, n)| format!("[{d}] {n}"))

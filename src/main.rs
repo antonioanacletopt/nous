@@ -1371,14 +1371,14 @@ fn ask_stream(
                 // face draws the lines)
                 Some("todo") => {
                     let tasks: Vec<(String, String)> = ev
-                        .get("tarefas")
+                        .get("tasks")
                         .and_then(|t| t.as_array())
                         .map(|arr| {
                             arr.iter()
                                 .filter_map(|t| {
                                     Some((
-                                        t["texto"].as_str()?.to_string(),
-                                        t["estado"].as_str()?.to_string(),
+                                        t["text"].as_str()?.to_string(),
+                                        t["state"].as_str()?.to_string(),
                                     ))
                                 })
                                 .collect()
@@ -1715,7 +1715,7 @@ fn processes_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     }
     face.line(
         face::Tone::Meta,
-        "matar <id> para parar um; o Nous consulta-os com consultar_processo",
+        "matar <id> para parar um; o Nous consulta-os com process_check",
     );
     Ok(())
 }

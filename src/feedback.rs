@@ -5,7 +5,7 @@
 /// - 4.1: feedback is the primary artifact (node in the graph, idempotent
 ///   per ask); the error log and the automatic golden are fail-soft
 ///   hooks (their failure never breaks the primary feedback)
-/// - 4.2: "## REGRAS DE TRABALHO" + "## ERROS RECENTES - NAO REPETIR"
+/// - 4.2: "## WORK RULES" + "## RECENT ERRORS - DO NOT REPEAT"
 ///   (the 5 most recent errors, selection by token-match score >= 6,
 ///   each <= 240 chars) — the injection is deterministic and only grows
 ///   with real rejections: with an empty log the prompt stays identical
@@ -200,8 +200,7 @@ pub fn working_block(question: &str, rules: &[String], errors: &[ErrorEntry]) ->
     let mut out = String::new();
     if !rules.is_empty() {
         out.push_str(
-            "## REGRAS DE TRABALHO (gates de comportamento, nivel 2 — \
-aprendidos pelo bebe; segue-os como absolutos):\n",
+            "## WORK RULES (behavior gates, level 2 - learned by the baby; follow them as absolutes):\n",
         );
         for r in rules {
             out.push_str("- ");
@@ -221,13 +220,11 @@ aprendidos pelo bebe; segue-os como absolutos):\n",
     }
     if !matched.is_empty() {
         out.push_str(
-            "## ERROS RECENTES - NAO REPETIR (respostas rejeitadas pelo \
-user; a correcao do user manda):\n",
+            "## RECENT ERRORS - DO NOT REPEAT (answers rejected by the user; the user's correction decides):\n",
         );
         for e in matched {
             let line = format!(
-                "- Pergunta anterior: \"{}\". A tua resposta foi \
-REJEITADA. Correcao do user: \"{}\". Responde de acordo com a correcao.",
+                "- Previous question: \"{}\". Your answer was REJECTED. User's correction: \"{}\". Answer according to the correction.",
                 e.question, e.correction
             );
             let truncated: String = line.chars().take(ERROR_LINE_MAX).collect();
@@ -526,8 +523,8 @@ mod tests {
     #[test]
     fn working_block_empty_without_errors() {
         let b = working_block("qual e o custo da netflix?", &["responde curto".to_string()], &[]);
-        assert!(b.contains("## REGRAS DE TRABALHO"));
-        assert!(!b.contains("ERROS RECENTES"), "sem erros nao ha seccao de erros");
+        assert!(b.contains("## WORK RULES"));
+        assert!(!b.contains("RECENT ERRORS"), "sem erros nao ha seccao de erros");
         assert_eq!(working_block("q", &[], &[]), "", "nada = prompt identico");
     }
 
@@ -538,7 +535,7 @@ mod tests {
             ErrorEntry { key: "r2".into(), ts: 2, question: "quem e o fundadod da microsoft".into(), correction: "bill".into() },
         ];
         let b = working_block("Qual e o custo da Netflix?", &[], &errs);
-        assert!(b.contains("ERROS RECENTES"));
+        assert!(b.contains("RECENT ERRORS"));
         assert!(b.contains("netflix"), "o erro que bate entra");
         assert!(!b.contains("microsoft"), "o erro de outro tema nao entra");
     }

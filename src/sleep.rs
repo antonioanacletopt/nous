@@ -215,7 +215,7 @@ pub fn run(
     // token bucket — minimum interval; only wakes on abnormal bursts)
     let mut pace = Pace::new(cfg.guardrails.sleep_llm_min_interval_secs);
     // 5.3: the error log is where the doom loop leaves its trace
-    // ("NAO REPETIR" — the same mechanism as phase 4.2)
+    // ("DO NOT REPEAT" - the same mechanism as phase 4.2)
     let err_log = feedback::ErrorLog::open(
         lint_path
             .parent()
@@ -280,45 +280,44 @@ pub fn run(
     // ===== PHASE B: extraction (1 LLM call per entry) + never-lose =====
     let mut extract_out: Vec<Option<Vec<Extracted>>> = vec![None; n];
     let sleep_ts = now_ts();
-    let system = "Extrai claims atomicas do texto fornecido. \
-Responde APENAS um array JSON: \
-[{\"text\": \"...\", \"kind\": \"...\", \"domain\": \"...\", \
-\"sensitivity\": \"...\", \"attributes\": {}, \
-\"event_time\": \"YYYY-MM-DD HH:MM\" ou null, \
-\"secret_value\": \"apenas se kind=secret\"}].\n\
-Regras:
-- \"text\": proposicao curta, concreta e testavel. Se kind=secret, o \
-text APENAS descreve o segredo (ex.: \"Password da Netflix\") e NUNCA \
-inclui o valor; o valor vai em \"secret_value\".
+    let system = "Extract atomic claims from the provided text. Respond with ONLY a JSON \
+array: [{\"text\": \"...\", \"kind\": \"...\", \"domain\": \"...\", \
+\"sensitivity\": \"...\", \"attributes\": {}, \"event_time\": \
+\"YYYY-MM-DD HH:MM\" or null, \"secret_value\": \"only if \
+kind=secret\"}].\n\
+Rules:\n\
+- \"text\": short, concrete, testable proposition. If kind=secret, the \
+text ONLY describes the secret (ex.: \"Password da Netflix\") and NEVER \
+includes the value; the value goes in \"secret_value\".\n\
 - \"kind\": fact | decision | event | secret | preference | account | \
-cost | deadline
-- \"domain\": o contexto — nome do projeto, ou \"pessoal\", \"familia\", \
-\"trabalho\", ou o nome de uma pessoa, ou \"geral\". Se a entrada tiver \
-[Contexto do chamador] e a claim se referir a esse contexto, usa-o.
-- \"sensitivity\": public | personal | secret
-- \"attributes\": pares chave/valor concretos (ex.: \
-{\"servico\": \"Netflix\", \"custo_mensal\": \"13,99 EUR\"}); {} se nao ha
-- \"event_time\": quando o facto aconteceu ou a decisao foi tomada, \
-se o texto o disser; null se nao se sabe
-- Se o texto for uma conversa (tem \"Pergunta:\" e \"Resposta:\"), \
-a Resposta e de OUTRO modelo (fonte externa, nao do proprio bebe): \
-extrai das DUAS partes, so FACTOS sobre o estado do mundo — o que o \
-user disse, decidiu, pediu; o que foi feito, criado, descoberto. \
-NAO extrai o que o modelo diz SOBRE a conversa em si (exemplos que \
-NUNCA vira claim: \"Registei a decisao: ...\", \"Nota uma coisinha \
-para alinhar: ...\", \"fica registado como decisao de user\", \
-\"aplico-a a partir de ja\", \"Nada mais a fazer sem pedido\"): isso \
-e fala sobre a conversa, nao facto. O texto da claim NUNCA inclui os \
-marcadores \"Pergunta:\"/\"Resposta:\" nem a linha \"[Contexto do \
-chamador: ...]\".
-- Uma pergunta NAO e um facto: uma pergunta sim/nao (ex.: \"O fabrico \
-foi cancelado?\") NUNCA vira claim. De uma pergunta, so extrai a parte \
-declarativa, se houver (ex.: de \"Qual era o preco da Netflix em 2025?\" \
--> \"O user pagava a Netflix a partir de 2025\"); de \"Quem e o \
-fundador da Microsoft?\" -> nada.
-- Nao extraias claims que apenas confirmam o contexto do chamador \
-(ex.: \"Estamos no projeto X\"): o contexto ja fica guardado na entrada.
-Se nao ha claims no texto, responde [].";
+cost | deadline\n\
+- \"domain\": the context - project name, or \"pessoal\", \"familia\", \
+\"trabalho\", or a person's name, or \"geral\". If the entry has \
+[Contexto do chamador] and the claim refers to that context, use it.\n\
+- \"sensitivity\": public | personal | secret\n\
+- \"attributes\": concrete key/value pairs (ex.: {\"servico\": \
+\"Netflix\", \"custo_mensal\": \"13,99 EUR\"}); {} if there are none\n\
+- \"event_time\": when the fact happened or the decision was made, if \
+the text says so; null if unknown\n\
+- If the text is a conversation (it has \"Pergunta:\" and \
+\"Resposta:\"), the Resposta is from ANOTHER model (external source, not \
+the baby itself): extract from BOTH parts, only FACTS about the state of \
+the world - what the user said, decided, asked; what was done, created, \
+discovered. Do NOT extract what the model says ABOUT the conversation\
+itself (examples that NEVER become claims: \"Registei a decisao: ...\", \
+\"Nota uma coisinha para alinhar: ...\", \"fica registado como decisao \
+de user\", \"aplico-a a partir de ja\", \"Nada mais a fazer sem \
+pedido\"): that is talk about the conversation, not a fact. The claim \
+text NEVER includes the markers \"Pergunta:\"/\"Resposta:\" nor the line \
+\"[Contexto do chamador: ...]\".\n\
+- A question is NOT a fact: a yes/no question (ex.: \"O fabrico foi \
+cancelado?\") NEVER becomes a claim. From a question, only extract the \
+declarative part, if any (ex.: from \"Qual era o preco da Netflix em \
+2025?\" -> \"O user pagava a Netflix a partir de 2025\"); from \"Quem e \
+o fundador da Microsoft?\" -> nothing.\n\
+- Do not extract claims that merely confirm the caller's context (ex.: \
+\"Estamos no projeto X\"): the context is already saved in the entry.\n\
+If there are no claims in the text, respond [].";
     for (i, e) in entries.iter().enumerate() {
         let Some(base) = base_text[i].as_deref() else { continue; };
         // 3.1: call cap — the rest stays pending (the cursor
@@ -966,45 +965,50 @@ fn classify_one(
             c.id, c.status, c.score, c.domain, c.kind, c.text
         ));
     }
-    let system = "Es um classificador de claims de um sistema de memoria pessoal. \
-Só liga claims que de facto falem do mesmo facto ou do mesmo entidade/tema. \
-Quando em duvida, escolhe \"new\".";
+    let system = "You are a claim classifier of a personal memory system. Only link claims that really talk about the same fact or the same entity/theme. When in doubt, choose \"new\".";
     let body = format!(
-        "Novo facto (fonte: {new_source}): {new_text}\n\n\
-Claims existentes (id | estado | score | dominio | tipo | texto):\n\
+        "Novo facto (fonte: {new_source}): {new_text}\n\
+\n\
+Existing claims (id | status | score | domain | kind | text):\n\
 {list}\n\
-Decide UMA acao para o novo facto:
-- \"new\": nada nas existentes e equivalente nem relacionado
-- \"duplicate\": repete o facto de uma existente (mesma informacao, \
-mesmas palavras ou nao) - dai o ref_id
-- \"supports\": confirma ou reforca uma existente (dai o ref_id)
-- \"contradicts\": contradiz uma existente (dai o ref_id)
-- \"related\": e um facto DIFERENTE mas claramente sobre o mesmo \
-entidade/tema de uma existente (ex.: o cartao de pagamento de um \
-servico ja registado, ou outro facto sobre a mesma pessoa) - dai o \
-ref_id; cria uma ligacao, nao reforga
-- \"supersedes\": o novo facto SUBSTITUI ou ATUALIZA uma existente \
-(porque o valor/estado mudou: password nova, preco novo, mudou de \
-trabalho, ja nao paga o servico) - dai o ref_id; a existente fica \
-marcada como versao antiga (superseded); NAO e contradicao: a antiga \
-era verdadeira, so ficou desatualizada
-- NOTA: se o novo facto fala de um credential (password, pin, chave, \
-cartao) e ja ha uma existente [tipo: secret] do mesmo servico, o novo \
-valor SUBSTITUI o antigo: supersedes, NUNCA duplicate (o texto pode \
-ser igual, mas o valor mudou)
-Exemplos:
-- novo \"A password da Netflix agora e X\" + existente \"Password da Netflix\" => \
-{{\"action\": \"supersedes\", \"ref_id\": \"cX\", \"reason\": \"password mudou\"}}
-- novo \"O custo mensal da Netflix e 15,99 EUR\" + existente \"Custo mensal de 13,99 EUR\" => \
-{{\"action\": \"supersedes\", \"ref_id\": \"cX\", \"reason\": \"preco novo substitui o antigo\"}}
-- novo \"O user trabalha na Acme\" + existente \"O usuário trabalha na Acme.\" => \
-{{\"action\": \"duplicate\", \"ref_id\": \"cX\", \"reason\": \"mesmo facto\"}}
-- novo \"O cartao da Netflix e a Visa terminada em 4242\" + existente \"Password da Netflix\" => \
-{{\"action\": \"related\", \"ref_id\": \"cX\", \"reason\": \"mesmo servico: Netflix\"}}
-- novo \"O user vive no Porto\" + existentes sem mencao => \
-{{\"action\": \"new\", \"ref_id\": null, \"reason\": \"sem equivalente\"}}
-responde APENAS um objeto JSON: \
-{{\"action\": \"...\", \"ref_id\": \"cX\" ou null, \"reason\": \"...\"}}",
+Decide ONE action for the new fact:\n\
+- \"new\": none of the existing is equivalent nor related\n\
+- \"duplicate\": repeats the fact of an existing one (same information, \
+same words or not) - hence the ref_id\n\
+- \"supports\": confirms or reinforces an existing one (hence the \
+ref_id)\n\
+- \"contradicts\": contradicts an existing one (hence the ref_id)\n\
+- \"related\": it is a DIFFERENT fact but clearly about the same \
+entity/theme of an existing one (ex.: the payment card of an already \
+registered service, or another fact about the same person) - hence the \
+ref_id; creates a link, does not reinforce\n\
+- \"supersedes\": the new fact REPLACES or UPDATES an existing one \
+(because the value/state changed: new password, new price, changed job, \
+no longer pays the service) - hence the ref_id; the existing one is \
+marked as the old version (superseded); it is NOT a contradiction: the \
+old one was true, it just became outdated\n\
+- NOTE: if the new fact talks about a credential (password, pin, key, \
+card) and there is already an existing [tipo: secret] of the same \
+service, the new value REPLACES the old one: supersedes, NEVER duplicate \
+(the text may be equal, but the value changed)\n\
+Examples:\n\
+- new \"A password da Netflix agora e X\" + existing \"Password da \
+Netflix\" => {{\"action\": \"supersedes\", \"ref_id\": \"cX\", \
+\"reason\": \"password mudou\"}}\n\
+- new \"O custo mensal da Netflix e 15,99 EUR\" + existing \"Custo \
+mensal de 13,99 EUR\" => {{\"action\": \"supersedes\", \"ref_id\": \
+\"cX\", \"reason\": \"preco novo substitui o antigo\"}}\n\
+- new \"O user trabalha na Acme\" + existing \"O usuário trabalha na \
+Acme.\" => {{\"action\": \"duplicate\", \"ref_id\": \"cX\", \
+\"reason\": \"mesmo facto\"}}\n\
+- new \"O cartao da Netflix e a Visa terminada em 4242\" + existing \
+\"Password da Netflix\" => {{\"action\": \"related\", \"ref_id\": \
+\"cX\", \"reason\": \"mesmo servico: Netflix\"}}\n\
+- new \"O user vive no Porto\" + existing without mention => \
+{{\"action\": \"new\", \"ref_id\": null, \"reason\": \"sem \
+equivalente\"}}\n\
+respond with ONLY a JSON object: {{\"action\": \"...\", \"ref_id\": \
+\"cX\" or null, \"reason\": \"...\"}}",
     );
     parse_verdict(gates, secrets, llm, system, &body, rid)
 }
@@ -1028,14 +1032,15 @@ fn classify_one_strict(
             c.id, c.status, c.score, c.domain, c.kind, c.text
         ));
     }
-    let system = "Es um auditor de claims. A outra leitura propoe: \
-\"{action}\" para ref_id {ref}. Confirma APENAS se tiveres certeza \
-absoluta; caso contrario responde \"new\". Responde em pt, curto.";
+    let system = "You are a claims auditor. The other reading proposes: \"{action}\" for ref_id {ref}. Confirm ONLY if you are absolutely certain; otherwise answer \"new\". Respond in pt, short.";
     let system = system.replace("{action}", &v.action).replace("{ref}", v.ref_id.as_deref().unwrap_or("?"));
     let body = format!(
-        "Novo facto: {new_text}\n\nClaims existentes:\n{list}\n\
-responde APENAS um objeto JSON: \
-{{\"action\": \"...\", \"ref_id\": \"cX\" ou null, \"reason\": \"...\"}}"
+        "Novo facto: {new_text}\n\
+\n\
+Existing claims:\n\
+{list}\n\
+respond with ONLY a JSON object: {{\"action\": \"...\", \"ref_id\": \
+\"cX\" or null, \"reason\": \"...\"}}"
     );
     parse_verdict(gates, secrets, llm, &system, &body, tag)
 }

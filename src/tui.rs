@@ -1461,7 +1461,7 @@ fn todo_lines(tasks: &[(String, String)]) -> Vec<Line<'static>> {
     }
     let done = tasks
         .iter()
-        .filter(|(_, e)| e == "concluido")
+        .filter(|(_, e)| e == "done")
         .count();
     let mut out = vec![Line::from(vec![
         Span::styled(
@@ -1477,8 +1477,8 @@ fn todo_lines(tasks: &[(String, String)]) -> Vec<Line<'static>> {
     ])];
     for (t, e) in tasks.iter().take(7) {
         let (m, color) = match e.as_str() {
-            "concluido" => ("[x]", Color::Green),
-            "em_curso" => ("[>]", Color::Yellow),
+            "done" => ("[x]", Color::Green),
+            "in_progress" => ("[>]", Color::Yellow),
             _ => ("[ ]", Color::DarkGray),
         };
         out.push(Line::from(Span::styled(
@@ -2773,7 +2773,7 @@ mod tests {
         assert_eq!(t.msgs.last().unwrap().text, "vou ler o ficheiro");
         // the tool runs: meta line (before the fix, the 2nd
         // round's deltas appended HERE)
-        t.request(Request::Line(Tone::Meta, "[ferramenta: ficheiro_ler a.txt]".into()));
+        t.request(Request::Line(Tone::Meta, "[ferramenta: file_read a.txt]".into()));
         assert!(!t.in_stream, "a linha meta encerra o stream");
         // 2nd round: new message, without touching the meta
         t.request(Request::Delta("mudei a linha".into()));
@@ -2811,14 +2811,14 @@ mod tests {
         assert!(t.todo.is_empty());
         assert!(todo_lines(&t.todo).is_empty());
         t.request(Request::Todo(vec![
-            ("ler o ficheiro".into(), "em_curso".into()),
-            ("editar".into(), "pendente".into()),
+            ("ler o ficheiro".into(), "in_progress".into()),
+            ("editar".into(), "pending".into()),
         ]));
         assert_eq!(t.todo.len(), 2);
         // header + the 2 tasks
         assert_eq!(todo_lines(&t.todo).len(), 3);
         // the 2nd call REPLACES (the tool sends the full list)
-        t.request(Request::Todo(vec![("editar".into(), "concluido".into())]));
+        t.request(Request::Todo(vec![("editar".into(), "done".into())]));
         assert_eq!(t.todo.len(), 1);
         // empty list = the block disappears
         t.request(Request::Todo(vec![]));
@@ -2829,7 +2829,7 @@ mod tests {
     #[test]
     fn the_plan_block_caps_at_seven_tasks() {
         let ts: Vec<(String, String)> = (0..10)
-            .map(|i| (format!("tarefa {i}"), "pendente".to_string()))
+            .map(|i| (format!("tarefa {i}"), "pending".to_string()))
             .collect();
         // header + 7 + the "(+3 mais)" marker
         assert_eq!(todo_lines(&ts).len(), 9);

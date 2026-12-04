@@ -889,11 +889,11 @@ mod tests {
         // arguments as a JSON string (the 8B does this sometimes)
         let v2 = serde_json::json!({
             "tool_calls": [
-                {"id": "c2", "function": {"name": "memoria_procurar", "arguments": "{\"consulta\": \"oi\"}"}}
+                {"id": "c2", "function": {"name": "memory_search", "arguments": "{\"query\": \"oi\"}"}}
             ]
         });
         let ts2 = parse_tool_calls(&v2);
-        assert_eq!(ts2[0].arguments["consulta"], "oi");
+        assert_eq!(ts2[0].arguments["query"], "oi");
     }
 
     #[test]

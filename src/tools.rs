@@ -69,58 +69,58 @@ pub fn builtin_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "web_fetch".to_string(),
-            description: "Busca o conteudo de uma pagina web e devolve \
-o texto extraido (sem HTML). Usa quando a memoria nao tem o \
-facto pedido e ha uma URL (ou sabes qual URL pode ter o facto)."
+            description: "Fetches the content of a web page and returns \
+the extracted text (no HTML). Use when memory does not have \
+the requested fact and a URL is available (or you know which URL might have it)."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "a URL completa (https://...)"
+                        "description": "the full URL (https://...)"
                     }
                 },
                 "required": ["url"]
             }),
         },
         ToolDef {
-            name: "memoria_procurar".to_string(),
-            description: "Procura a memoria do user (o grafo) com uma \
-consulta livre e devolve as memorias mais relevantes. Usa quando \
-as claims do prompt nao chegam e a pergunta toca a memoria."
+            name: "memory_search".to_string(),
+            description: "Searches the user's memory (the graph) with a \
+free-text query and returns the most relevant memories. Use \
+when the claims in the prompt are not enough and the question touches memory."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "consulta": {
+                    "query": {
                         "type": "string",
-                        "description": "a consulta em texto livre"
+                        "description": "the query in free text"
                     }
                 },
-                "required": ["consulta"]
+                "required": ["query"]
             }),
         },
         ToolDef {
-            name: "canvas_desenhar".to_string(),
-            description: "Abre o canvas do Nous no browser do user com um \
-desenho SVG (a superficie visual do agente). Usa quando o user \
-pede para VER algo: um desenho, uma imagem, uma figura, uma flor, \
-um diagrama. Escreve o elemento <svg> completo no parametro 'svg' \
-(somente formas: circle, rect, line, path, polygon, polyline, \
-text; sem scripts, sem fontes, sem links externos). NUNCA coloques \
-HTML ou SVG na resposta em texto: o browser abre por esta \
-ferramenta, e a tua resposta so e 1 frase a confirmar.".to_string(),
+            name: "canvas_draw".to_string(),
+            description: "Opens the Nous canvas in the user's browser with an \
+SVG drawing (the agent's visual surface). Use when the user \
+asks to SEE something: a drawing, an image, a figure, a flower, \
+a diagram. Write the complete <svg> element in the 'svg' parameter \
+(shapes only: circle, rect, line, path, polygon, polyline, \
+text; no scripts, no fonts, no external links). NEVER put \
+HTML or SVG in the text response: the browser opens via this \
+tool, and your response is just 1 confirming sentence.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "svg": {
                         "type": "string",
-                        "description": "o elemento <svg> completo com o desenho"
+                        "description": "the complete <svg> element with the drawing"
                     },
                     "msg": {
                         "type": "string",
-                        "description": "legenda curta por baixo do desenho (opcional)"
+                        "description": "a short caption under the drawing (optional)"
                     }
                 },
                 "required": ["svg"]
@@ -130,124 +130,124 @@ ferramenta, e a tua resposta so e 1 frase a confirmar.".to_string(),
         // the agent must see and change their files. Relative
         // paths resolve against the user's CWD (the daemon knows it)
         ToolDef {
-            name: "ficheiro_ler".to_string(),
-            description: "Le um ficheiro de texto e devolve as linhas \
-com numero ('N: '). Usa ANTES de editar ou quando nao sabes o conteudo \
-exato. 'offset' e a linha inicial (1-based), 'limit' quantas linhas \
-(0 = ate o teto). Ficheiros grandes: usa ficheiro_procurar para \
-localizar o conteudo e le janelas amplas (evita fatias pequenas). O \
-prefixo 'N: ' nao faz parte do conteudo: nunca o incluas em \
-ficheiro_editar."
+            name: "file_read".to_string(),
+            description: "Reads a text file and returns the lines \
+numbered ('N: '). Use BEFORE editing or when you do not know the exact \
+content. 'offset' is the first line (1-based), 'limit' how many lines \
+(0 = up to the cap). Large files: use file_search to \
+locate the content and read wide windows (avoid small slices). The \
+'N: ' prefix is not part of the content: never include it in \
+file_edit."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "o caminho do ficheiro (relativo ao CWD do user ou absoluto; absoluto le fora do projeto, sem autorizacao)"
+                        "description": "the file path (relative to the user's CWD or absolute; absolute reads outside the project, without authorization)"
                     },
                     "offset": {
                         "type": "integer",
-                        "description": "a linha inicial (1-based; defeito 1)"
+                        "description": "the first line (1-based; default 1)"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "quantas linhas (0 = ate o teto; defeito 0)"
+                        "description": "how many lines (0 = up to the cap; default 0)"
                     }
                 },
                 "required": ["path"]
             }),
         },
         ToolDef {
-            name: "ficheiro_escrever".to_string(),
-            description: "Cria ou REESCREVE um ficheiro de texto por \
-inteiro (cria os diretores que faltarem). So para ficheiros novos que \
-o user pediu (NUNCA documentos/README por iniciativa propria) ou \
-reescrever um ficheiro existente (le-o antes com ficheiro_ler). Para \
-mudar um pedaco, prefere ficheiro_editar."
+            name: "file_write".to_string(),
+            description: "Creates or REWRITES a text file in \
+full (creates any missing directories). Only for new files the \
+user asked for (NEVER documents/README on your own initiative) or \
+to rewrite an existing file (read it first with file_read). To \
+change a piece, prefer file_edit."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "o caminho do ficheiro"
+                        "description": "the file path"
                     },
                     "content": {
                         "type": "string",
-                        "description": "o conteudo completo do ficheiro"
+                        "description": "the complete content of the file"
                     }
                 },
                 "required": ["path", "content"]
             }),
         },
         ToolDef {
-            name: "ficheiro_editar".to_string(),
-            description: "Troca um trecho EXATO de um ficheiro (old_string \
--> new_string). old_string tem de bater 1 vez no ficheiro (com a \
-indentacao certa); se aparecer varias vezes, da mais contexto nas linhas \
-de volta ou usa replace_all=true. Le o ficheiro antes (ficheiro_ler) \
-para ter o texto exato. Nunca incluas o prefixo de linha 'N: ' do \
-ficheiro_ler no old_string/new_string."
+            name: "file_edit".to_string(),
+            description: "Replaces an EXACT snippet of a file (old_string \
+-> new_string). old_string must match exactly once in the file (with \
+the right indentation); if it appears several times, add more context to the \
+surrounding lines or use replace_all=true. Read the file first (file_read) \
+to have the exact text. Never include the 'N: ' line prefix from \
+file_read in old_string/new_string."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "o caminho do ficheiro"
+                        "description": "the file path"
                     },
                     "old_string": {
                         "type": "string",
-                        "description": "o texto exato a substituir"
+                        "description": "the exact text to replace"
                     },
                     "new_string": {
                         "type": "string",
-                        "description": "o texto que entra no lugar"
+                        "description": "the text that goes in its place"
                     },
                     "replace_all": {
                         "type": "boolean",
-                        "description": "true = trocar TODAS as ocorrencias (defeito false)"
+                        "description": "true = replace ALL occurrences (default false)"
                     }
                 },
                 "required": ["path", "old_string", "new_string"]
             }),
         },
         ToolDef {
-            name: "ficheiro_procurar".to_string(),
-            description: "Procura um texto (substring, sem distincao de \
-caixa) num ficheiro ou em todos os de um diretorio e devolve \
-'caminho:linha: texto'. 'path' vazio = o CWD do user. Usa para achar \
-onde algo esta definido/usado."
+            name: "file_search".to_string(),
+            description: "Searches for a text (substring, case-insensitive) in a file or in \
+all the files of a directory and returns \
+'path:line: text'. Empty 'path' = the user's CWD. Use to find \
+where something is defined/used."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "pattern": {
                         "type": "string",
-                        "description": "o texto a procurar"
+                        "description": "the text to search for"
                     },
                     "path": {
                         "type": "string",
-                        "description": "o ficheiro ou diretorio (vazio = CWD do user)"
+                        "description": "the file or directory (empty = user's CWD)"
                     }
                 },
                 "required": ["pattern"]
             }),
         },
         ToolDef {
-            name: "ficheiro_glob".to_string(),
-            description: "Lista os caminhos que batem com um padrao \
-glob (* = qualquer sequecia, ** = qualquer diretorio, ? = um char) \
-relativo ao CWD do user. Ex.: 'src/**/*.rs'. Usa para descobrir quais \
-ficheiros existem antes de ler."
+            name: "file_glob".to_string(),
+            description: "Lists the paths that match a \
+glob pattern (* = any sequence, ** = any directory, ? = one char) \
+relative to the user's CWD. Ex.: 'src/**/*.rs'. Use to discover which \
+files exist before reading."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "pattern": {
                         "type": "string",
-                        "description": "o padrao glob (ex.: 'src/**/*.rs')"
+                        "description": "the glob pattern (ex.: 'src/**/*.rs')"
                     }
                 },
                 "required": ["pattern"]
@@ -258,73 +258,73 @@ ficheiros existem antes de ler."
         // is the policy: allowlisted commands run; the rest ASKS
         // the user (yes/no/always) before running
         ToolDef {
-            name: "executar".to_string(),
-            description: "Executa um comando no shell do user (no CWD \
-dele) e devolve a saida (head+tail). Usa para git, cargo, builds, \
-testes, e qualquer comando de terminal. Comandos fora da allowlist \
-pedem autorizacao ao user antes de correr; se o user recusar, adapta a \
-estrategia (nao insistes no mesmo comando). Usa comandos NAO \
-interactivos (flags explicitas como -m ou -y): um comando que pede \
-confirmacao fica bloqueado e e cortado aos 120s. git: evita comandos \
-que rebaseiam/abrem editor; o user pode ter mudancas nao commitadas \
-— nunca faças git reset --hard / git checkout -- sem pedido \
-explicito. background=true para comandos longos (builds, testes \
-completos): o comando fica a correr em segundo plano e tu podes \
-continuar; consulta com consultar_processo e para com \
-matar_processo."
+            name: "run".to_string(),
+            description: "Executes a command in the user's shell (in their \
+CWD) and returns the output (head+tail). Use for git, cargo, builds, \
+tests, and any terminal command. Commands outside the allowlist \
+ask the user for authorization before running; if the user refuses, adapt the \
+strategy (do not insist on the same command). Use NON-interactive \
+commands (explicit flags like -m or -y): a command that asks \
+for confirmation gets blocked and is cut at 120s. git: avoid commands \
+that rebase/open an editor; the user may have uncommitted changes \
+— never run git reset --hard / git checkout -- without an explicit \
+request. background=true for long commands (builds, full \
+tests): the command keeps running in the background and you can \
+continue; check with process_check and stop with \
+process_kill."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "cmd": {
                         "type": "string",
-                        "description": "a linha de comando completa"
+                        "description": "the full command line"
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "true = lancar em segundo plano \
-(comandos longos: builds, testes) e continuar; sem id de retorno, \
-consulta depois com consultar_processo (defeito false)"
+                        "description": "true = launch in the background \
+(long commands: builds, tests) and continue; no id is returned, \
+check later with process_check (default false)"
                     }
                 },
                 "required": ["cmd"]
             }),
         },
         // 5.12 (P1.1): background processes (launched by
-        // executar with background=true) — query the state/output
+        // run with background=true) - query the state/output
         // and kill
         ToolDef {
-            name: "consultar_processo".to_string(),
-            description: "Consulta os processos que lancastes em \
-segundo plano (executar com background=true). Sem 'id' devolve a \
-tabela (id, estado, pid, comando); com 'id' devolve o estado e a \
-saida retida (vai chegando ao vivo: um build a meio ja mostra o que \
-ja produziu). Usa para acompanhar builds/testes longos sem \
-bloqueares."
+            name: "process_check".to_string(),
+            description: "Checks the processes you launched in \
+the background (run with background=true). Without 'id' returns the \
+table (id, state, pid, command); with 'id' returns the state and the \
+captured output (it arrives live: a build in progress already shows what it \
+has already produced). Use to follow long builds/tests without \
+blocking."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
-                        "description": "o id do processo (ex.: 'proc-1'); \
-omitir = a tabela de todos"
+                        "description": "the process id (ex.: 'proc-1'); \
+omit = the table of all"
                     }
                 }
             }),
         },
         ToolDef {
-            name: "matar_processo".to_string(),
-            description: "Mata um processo em segundo plano pelo id \
-(consultar_processo sem id para ver os ids). Usa quando o build/teste \
-travou ou o user pediu para parar."
+            name: "process_kill".to_string(),
+            description: "Kills a background process by id \
+(process_check without id to see the ids). Use when the build/test \
+stalled or the user asked to stop."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
-                        "description": "o id do processo (ex.: 'proc-1')"
+                        "description": "the process id (ex.: 'proc-1')"
                     }
                 },
                 "required": ["id"]
@@ -334,70 +334,70 @@ travou ou o user pediu para parar."
         // a block on screen; the model creates/updates it)
         ToolDef {
             name: "todo".to_string(),
-            description: "O plano de trabalho da conversa (o user ve \
-num bloco no ecran). Tarefas com mais de 3 passos: cria o plano \
-ANTES de comecar (todos 'pendente') e vais atualizando: 1 passo \
-'em_curso' por vez; 'concluido' so depois de verificado com \
-ferramenta (build/teste/reler). Envia sempre a lista COMPLETA (a \
-chamada substitui a anterior); lista vazia = limpar o plano."
+            description: "The conversation's work plan (the user sees \
+it in a block on the screen). Tasks with more than 3 steps: create the plan \
+BEFORE starting (all 'pending') and keep updating: 1 step \
+'in_progress' at a time; 'done' only after verified with a \
+tool (build/test/re-read). Always send the COMPLETE list (the \
+call replaces the previous one); empty list = clear the plan."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "tarefas": {
+                    "tasks": {
                         "type": "array",
-                        "description": "a lista COMPLETA do plano (substitui a anterior); vazia = limpar",
+                        "description": "the COMPLETE list of the plan (replaces the previous one); empty = clear",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "texto": {
+                                "text": {
                                     "type": "string",
-                                    "description": "o passo (curto: o que fazer)"
+                                    "description": "the step (short: what to do)"
                                 },
-                                "estado": {
+                                "state": {
                                     "type": "string",
-                                    "enum": ["pendente", "em_curso", "concluido"],
-                                    "description": "o estado do passo"
+                                    "enum": ["pending", "in_progress", "done"],
+                                    "description": "the state of the step"
                                 }
                             },
-                            "required": ["texto", "estado"]
+                            "required": ["text", "state"]
                         }
                     }
                 },
-                "required": ["tarefas"]
+                "required": ["tasks"]
             }),
         },
         // 5.12 (P1.4): the sub-agent (opencode's task tool) —
         // the isolated work comes back as a small summary; the main
         // conversation's context stays clean
         ToolDef {
-            name: "tarefa".to_string(),
-            description: "Lanca um sub-agente: uma conversa FILHA, \
-isolada da conversa principal, que executa o pedido e devolve \
-um resumo conciso. Usa quando a tarefa gastaria muito contexto \
-(explorar um repo grande, mapear/procurar em varios \
-ficheiros/modulos) ou quando a sub-tarefa e isolada (testar uma \
-coisa, resumir um modulo). Tipos: 'explore' (so leitura: \
-ficheiro_ler, ficheiro_procurar, ficheiro_glob, web_fetch; \
-rapido) e 'geral' (coding: ler, escrever, editar, executar so \
-os comandos permitidos, web, memoria). Ate 2 em paralelo. O \
-pedido tem de ser AUTONOMO: o sub-agente NAO ve a conversa \
-principal — da-lhe tudo o que precisa (caminhos, contexto, o que \
-devolver).".to_string(),
+            name: "task".to_string(),
+            description: "Launches a sub-agent: a CHILD conversation, \
+isolated from the main conversation, that executes the request and returns \
+a concise summary. Use when the task would spend a lot of context \
+(exploring a large repo, mapping/searching across various \
+files/modules) or when the sub-task is isolated (testing \
+something, summarizing a module). Types: 'explore' (read-only: \
+file_read, file_search, file_glob, web_fetch; \
+fast) and 'general' (coding: read, write, edit, run only \
+the allowed commands, web, memory). Up to 2 in parallel. The \
+request must be AUTONOMOUS: the sub-agent does NOT see the \
+main conversation — give it everything it needs (paths, context, what to \
+return).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "pedido": {
+                    "request": {
                         "type": "string",
-                        "description": "o pedido completo e autonomo (o sub-agente nao ve a conversa)"
+                        "description": "the complete and autonomous request (the sub-agent does not see the conversation)"
                     },
-                    "tipo": {
+                    "type": {
                         "type": "string",
-                        "enum": ["explore", "geral"],
-                        "description": "explore = so leitura (busca/mapear); geral = coding (ler/editar/executar o permitido)"
+                        "enum": ["explore", "general"],
+                        "description": "explore = read-only (search/map); general = coding (read/edit/run the allowed)"
                     }
                 },
-                "required": ["pedido", "tipo"]
+                "required": ["request", "type"]
             }),
         },
     ]
@@ -412,11 +412,11 @@ devolver).".to_string(),
 pub fn sanitize_svg(svg: &str) -> Result<String, String> {
     let s = svg.trim();
     if s.is_empty() {
-        return Err("svg vazio: escreve o elemento <svg> completo".to_string());
+        return Err("empty svg: write the complete <svg> element".to_string());
     }
     if s.chars().count() > CANVAS_SVG_MAX {
         return Err(format!(
-            "svg acima do teto ({CANVAS_SVG_MAX} chars) — simplifica o desenho"
+            "svg over the cap ({CANVAS_SVG_MAX} chars) — simplify the drawing"
         ));
     }
     let low = s.to_lowercase();
@@ -436,11 +436,11 @@ pub fn sanitize_svg(svg: &str) -> Result<String, String> {
     ];
     for b in BANNED {
         if low.contains(b) {
-            return Err(format!("conteudo nao permitido no svg: {b}"));
+            return Err(format!("content not allowed in the svg: {b}"));
         }
     }
     if has_on_handler(&low) {
-        return Err("event handler (on*=) nao permitido no svg".to_string());
+        return Err("event handler (on*=) not allowed in the svg".to_string());
     }
     Ok(s.to_string())
 }
@@ -541,7 +541,7 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
     let url = url.trim();
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(format!(
-            "url invalida (tem de comecar por http:// ou https://): {url}"
+            "invalid url (it must start with http:// or https://): {url}"
         ));
     }
     let resp = http()
@@ -549,7 +549,7 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
         .send()
         .map_err(|e| format!("fetch: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("http: status {} no servidor", resp.status().as_u16()));
+        return Err(format!("http: status {} on the server", resp.status().as_u16()));
     }
     if let Some(cl) = resp
         .headers()
@@ -558,12 +558,12 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
         .and_then(|s| s.parse::<usize>().ok())
     {
         if cl > WEB_FETCH_MAX_BYTES {
-            return Err("pagina acima do teto (5 MB)".to_string());
+            return Err("page over the cap (5 MB)".to_string());
         }
     }
     let bytes = resp.bytes().map_err(|e| format!("fetch: {e}"))?;
     if bytes.len() > WEB_FETCH_MAX_BYTES {
-        return Err("pagina acima do teto (5 MB)".to_string());
+        return Err("page over the cap (5 MB)".to_string());
     }
     let text = crate::daemon::extract_html_text(&String::from_utf8_lossy(&bytes));
     let text: String = text.chars().take(WEB_FETCH_CAP).collect();
@@ -571,8 +571,8 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
         // 5.12 (P2.6): no text = orientation (the next step, not
         // the end of the line)
         return Err(
-            "sem texto extraiivel na pagina (so JS?). Tenta outra URL \
-(ou a versao www) ou procura o facto na memoria (memoria_procurar)"
+            "no extractable text on the page (JS only?). Try another URL \
+(or the www version) or search the fact in memory (memory_search)"
                 .to_string(),
         );
     }
@@ -586,9 +586,9 @@ mod tests {
     #[test]
     fn builtin_defs_has_all_and_valid_shape() {
         let defs = builtin_defs();
-        // web_fetch + memoria_procurar + canvas_desenhar + the 5
-        // file tools (ler/escrever/editar/procurar/glob) + executar +
-        // consultar_processo + matar_processo + todo + tarefa
+        // web_fetch + memory_search + canvas_draw + the 5
+        // file tools (read/write/edit/search/glob) + run +
+        // process_check + process_kill + todo + task
         assert_eq!(defs.len(), 13);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
@@ -596,18 +596,18 @@ mod tests {
         assert!(v["function"]["parameters"].is_object());
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for n in [
-            "memoria_procurar",
-            "canvas_desenhar",
-            "ficheiro_ler",
-            "ficheiro_escrever",
-            "ficheiro_editar",
-            "ficheiro_procurar",
-            "ficheiro_glob",
-            "executar",
-            "consultar_processo",
-            "matar_processo",
+            "memory_search",
+            "canvas_draw",
+            "file_read",
+            "file_write",
+            "file_edit",
+            "file_search",
+            "file_glob",
+            "run",
+            "process_check",
+            "process_kill",
             "todo",
-            "tarefa",
+            "task",
         ] {
             assert!(names.contains(&n), "falta a tool {n}");
         }

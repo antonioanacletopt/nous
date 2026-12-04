@@ -71,7 +71,7 @@ pub trait Face {
     fn todo(&mut self, tasks: &[(String, String)]) {
         let done = tasks
             .iter()
-            .filter(|(_, e)| e == "concluido")
+            .filter(|(_, e)| e == "done")
             .count();
         if tasks.is_empty() {
             self.line(Tone::Meta, "plano limpo");
@@ -83,8 +83,8 @@ pub trait Face {
         );
         for (t, e) in tasks {
             let m = match e.as_str() {
-                "concluido" => "[x]",
-                "em_curso" => "[>]",
+                "done" => "[x]",
+                "in_progress" => "[>]",
                 _ => "[ ]",
             };
             self.line(Tone::Meta, &format!("{m} {t}"));

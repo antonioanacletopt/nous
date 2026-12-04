@@ -8,7 +8,7 @@
 /// File format:
 ///   ---
 ///   modelo: gpt-4o-mini
-///   tools: ficheiro_ler, ficheiro_procurar, ficheiro_glob
+///   tools: file_read, file_search, file_glob
 ///   ---
 ///   Agent instructions (the body goes in the system in place of
 ///   CODING_AGENT; the rest of the system is unchanged)
@@ -200,10 +200,10 @@ mod tests {
 
     #[test]
     fn parse_frontmatter_and_body() {
-        let txt = "---\nmodelo: gpt-4o-mini\ntools: ficheiro_ler, ficheiro_glob\noutra: x\n---\nSeja um revisor: so leitura, sem mudar nada.\n";
+        let txt = "---\nmodelo: gpt-4o-mini\ntools: file_read, file_glob\noutra: x\n---\nSeja um revisor: so leitura, sem mudar nada.\n";
         let a = parse("revisor", txt, "casa").unwrap();
         assert_eq!(a.model.as_deref(), Some("gpt-4o-mini"));
-        assert_eq!(a.tools, vec!["ficheiro_ler", "ficheiro_glob"]);
+        assert_eq!(a.tools, vec!["file_read", "file_glob"]);
         assert_eq!(a.instructions, "Seja um revisor: so leitura, sem mudar nada.");
         assert_eq!(a.origin, "casa");
         // unknown key ignored (fail-soft)
@@ -255,12 +255,12 @@ mod tests {
         assert_eq!(a.origin, "casa");
         std::fs::write(
             proj.join(".nous").join("agents").join("revisor.md"),
-            "---\ntools: ficheiro_ler\n---\ndo PROJETO\n",
+            "---\ntools: file_read\n---\ndo PROJETO\n",
         )
         .unwrap();
         let a = find_in(&proj, Some(&home), "revisor").unwrap();
         assert_eq!(a.origin, "projeto");
-        assert_eq!(a.tools, vec!["ficheiro_ler"]);
+        assert_eq!(a.tools, vec!["file_read"]);
         assert_eq!(a.instructions, "do PROJETO");
         // nonexistent
         assert!(find_in(&proj, Some(&home), "nada").is_none());
