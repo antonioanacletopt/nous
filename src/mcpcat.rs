@@ -42,14 +42,20 @@ pub struct Entry {
     /// the token file name (empty = no token): the daemon re-reads
     /// <tokens dir>/<name> on every request (OAuth tokens expire)
     token_name: &'static str,
+    /// 5.16c: the server uses the OAuth auto-refresh (the daemon
+    /// mints the access token from the refresh token; the add
+    /// needs the client id)
+    oauth: bool,
     /// (pt, en) the setup hint (what the user still does)
     setup: (&'static str, &'static str),
 }
 
-const GOOGLE_SETUP_PT: &str =
-    "gere o token OAuth no seu projecto google cloud (gcloud) e cole-o no ficheiro de token";
-const GOOGLE_SETUP_EN: &str =
-    "generate the OAuth token in your google cloud project (gcloud) and put it in the token file";
+const GOOGLE_SETUP_PT: &str = "falta o login no google (uma vez): pede ao nous \
+'fazer o login google' (abre o browser, tu autorizas, e o daemon \
+renova o token sozinho para sempre)";
+const GOOGLE_SETUP_EN: &str = "the google login is missing (once): ask nous \
+'do the google login' (it opens the browser, you authorize, and \
+the daemon refreshes the token on its own forever)";
 
 /// the curated catalog (deliberately small: every entry has to
 /// earn its place — the model prompt pays for every tool)
@@ -67,6 +73,7 @@ pub const CATALOG: &[Entry] = &[
         args: &[],
         env: &[],
         token_name: "github.txt",
+        oauth: false,
         setup: (
             "crie um PAT de leitura no github (Settings > Developer settings > Tokens) e cole-o no ficheiro de token",
             "create a read PAT on github (Settings > Developer settings > Tokens) and put it in the token file",
@@ -84,6 +91,7 @@ pub const CATALOG: &[Entry] = &[
         args: &[],
         env: &[],
         token_name: "",
+        oauth: false,
         setup: ("", ""),
     },
     Entry {
@@ -98,6 +106,7 @@ pub const CATALOG: &[Entry] = &[
         args: &["-y", "@playwright/mcp@latest"],
         env: &[],
         token_name: "",
+        oauth: false,
         setup: ("", ""),
     },
     Entry {
@@ -112,6 +121,7 @@ pub const CATALOG: &[Entry] = &[
         args: &["mcp-server-git"],
         env: &[],
         token_name: "",
+        oauth: false,
         setup: (
             "requer uv (pip install uv)",
             "needs uv (pip install uv)",
@@ -130,6 +140,7 @@ pub const CATALOG: &[Entry] = &[
         args: &[],
         env: &[],
         token_name: "gmail.txt",
+        oauth: true,
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -144,6 +155,7 @@ pub const CATALOG: &[Entry] = &[
         args: &[],
         env: &[],
         token_name: "calendar.txt",
+        oauth: true,
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -158,6 +170,7 @@ pub const CATALOG: &[Entry] = &[
         args: &[],
         env: &[],
         token_name: "tasks.txt",
+        oauth: true,
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -172,6 +185,7 @@ pub const CATALOG: &[Entry] = &[
         args: &[],
         env: &[],
         token_name: "drive.txt",
+        oauth: true,
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -186,6 +200,7 @@ pub const CATALOG: &[Entry] = &[
         args: &["-y", "@notionhq/notion-mcp-server"],
         env: &[("NOTION_TOKEN", "ntn_SUA_CHAVE")],
         token_name: "",
+        oauth: false,
         setup: (
             "crie a integracao em notion.so/my-integrations e edite o valor NOTION_TOKEN no config",
             "create the integration at notion.so/my-integrations and edit the NOTION_TOKEN value in the config",
@@ -264,9 +279,11 @@ fn tstr(s: &str) -> String {
         .to_string()
 }
 
-/// /mcps add <key>: appends the [[mcp.server]] section to the
-/// config. The steps, in order (each safe on its own):
-/// 1. the key exists in the catalog
+/// /mcps add <key> [client_id]: appends the [[mcp.server]]
+/// section to the config. The steps, in order (each safe on its
+/// own):
+/// 1. the key exists in the catalog (the OAuth entries also need
+///    the client id — 5.16c)
 /// 2. the config is valid and does NOT already have the server
 /// 3. the generated section is valid TOML (verified before writing)
 /// 4. the backup (config.toml.bak-mcp-<ts>)
@@ -278,9 +295,13 @@ pub fn add(
     key: &str,
     lang: Idioma,
     tokens_dir: Option<&Path>,
+    client_id: &str,
 ) -> Result<Vec<String>, String> {
     let e = find(key)
         .ok_or_else(|| cf1("mcps_chave_nao", key))?;
+    if e.oauth && client_id.trim().is_empty() {
+        return Err(cf1("mcps_client_id_obrig", e.key));
+    }
     let path = Path::new(cfg_file);
     let text = std::fs::read_to_string(path)
         .map_err(|err| cf1("mcps_config_erro", &format!("ilegivel: {err}")))?;
@@ -301,6 +322,13 @@ pub fn add(
         return Err(cf1("mcps_ja_ligado", e.key));
     }
     let token = entry_token_path(e, tokens_dir);
+    // 5.16c: the refresh token file (same dir as the token file:
+    // <tokens dir>/<key>.refresh)
+    let refresh = (e.oauth && token.is_some()).then(|| {
+        tokens_dir
+            .unwrap()
+            .join(format!("{}.refresh", e.key))
+    });
     // the section to append (the toml escapes the strings: the
     // Windows paths have backslashes)
     let mut sec = format!("\n# /mcps add {}\n[[mcp.server]]\nname = {}\n", e.key, tstr(e.key));
@@ -308,6 +336,10 @@ pub fn add(
         sec += &format!("url = {}\n", tstr(e.url));
         if let Some(t) = &token {
             sec += &format!("token_file = {}\n", tstr(&t.display().to_string()));
+        }
+        if let Some(r) = &refresh {
+            sec += &format!("client_id = {}\n", tstr(client_id.trim()));
+            sec += &format!("refresh_file = {}\n", tstr(&r.display().to_string()));
         }
     } else {
         sec += &format!("command = {}\n", tstr(e.command));
@@ -332,15 +364,16 @@ pub fn add(
     // verify BEFORE writing (a failure leaves the config untouched)
     toml::from_str::<toml::Value>(&novo)
         .map_err(|err| cf1("mcps_config_erro", &format!("seccao gerada invalida: {err}")))?;
-    // the token file (created empty when missing; an EXISTING one
-    // is never touched — it may already hold a live token)
-    if let Some(t) = &token {
-        if !t.exists() {
-            if let Some(parent) = t.parent() {
+    // the token/refresh files (created empty when missing; an
+    // EXISTING one is never touched — it may already hold a live
+    // token)
+    for f in token.iter().chain(refresh.iter()) {
+        if !f.exists() {
+            if let Some(parent) = f.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|err| cf1("mcps_config_erro", &format!("pasta de tokens: {err}")))?;
             }
-            std::fs::File::create(t)
+            std::fs::File::create(f)
                 .map_err(|err| cf1("mcps_config_erro", &format!("ficheiro de token: {err}")))?;
         }
     }
@@ -366,6 +399,9 @@ pub fn add(
     out.push(cf1("mcps_backup", &bak));
     if let Some(t) = &token {
         out.push(cf1("mcps_token_para", &t.display().to_string()));
+    }
+    if let Some(r) = &refresh {
+        out.push(cf1("mcps_refresh_para", &r.display().to_string()));
     }
     let setup = pick(lang, e.setup);
     if !setup.is_empty() {
@@ -428,6 +464,7 @@ mod tests {
             "gmail",
             Idioma::Pt,
             Some(tokens.as_path()),
+            "123-cid.apps.googleusercontent.com",
         )
         .unwrap();
         let text = std::fs::read_to_string(&cfg).unwrap();
@@ -441,6 +478,22 @@ mod tests {
         let tok = tokens.join("gmail.txt");
         assert!(tok.is_file());
         assert_eq!(std::fs::read_to_string(&tok).unwrap().len(), 0);
+        // 5.16c: the OAuth section (the client id in the config —
+        // it is public — and the refresh file alongside the
+        // token file)
+        assert!(
+            text.contains("client_id = \"123-cid.apps.googleusercontent.com\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("refresh_file = ") && text.contains("gmail.refresh"),
+            "{text}"
+        );
+        let rtf = tokens.join("gmail.refresh");
+        assert!(rtf.is_file());
+        assert_eq!(std::fs::read_to_string(&rtf).unwrap().len(), 0);
+        // the instructions name the refresh file
+        assert!(out.iter().any(|l| l.contains("refresh")));
         // the backup holds the OLD content
         let baks: Vec<_> = std::fs::read_dir(&dir_s)
             .unwrap()
@@ -456,8 +509,14 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("gmail.txt")));
         assert!(out.iter().any(|l| l.contains("nous daemon")));
         // idempotence: a second add is a clean error
-        let e = add(&cfg.display().to_string(), "gmail", Idioma::Pt, Some(tokens.as_path()))
-            .unwrap_err();
+        let e = add(
+            &cfg.display().to_string(),
+            "gmail",
+            Idioma::Pt,
+            Some(tokens.as_path()),
+            "123-cid.apps.googleusercontent.com",
+        )
+        .unwrap_err();
         assert!(e.contains("ja esta no config"), "{e}");
         // cleanup
         let _ = std::fs::remove_dir_all(&dir_s);
@@ -472,6 +531,7 @@ mod tests {
             "notion",
             Idioma::En,
             Some(tokens.as_path()),
+            "",
         )
         .unwrap();
         let text = std::fs::read_to_string(&cfg).unwrap();
@@ -487,10 +547,30 @@ mod tests {
     }
 
     #[test]
+    fn add_oauth_entry_requires_the_client_id() {
+        let (dir_s, cfg, tokens) = temp_cfg("clientid");
+        std::fs::write(&cfg, "a = 1\n").unwrap();
+        // the google entries are the OAuth ones: without the
+        // client id the add is refused (before touching anything)
+        let e = add(
+            &cfg.display().to_string(),
+            "tasks",
+            Idioma::Pt,
+            Some(tokens.as_path()),
+            "",
+        )
+        .unwrap_err();
+        assert!(e.contains("client id"), "{e}");
+        // the config is untouched
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "a = 1\n");
+        let _ = std::fs::remove_dir_all(&dir_s);
+    }
+
+    #[test]
     fn add_unknown_key_is_a_clean_error() {
         let (dir_s, cfg, _tokens) = temp_cfg("erro");
         std::fs::write(&cfg, "a = 1\n").unwrap();
-        let e = add(&cfg.display().to_string(), "zap", Idioma::Pt, None).unwrap_err();
+        let e = add(&cfg.display().to_string(), "zap", Idioma::Pt, None, "").unwrap_err();
         assert!(e.contains("zap"), "{e}");
         // the config is untouched
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "a = 1\n");

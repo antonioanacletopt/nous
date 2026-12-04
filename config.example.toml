@@ -120,9 +120,22 @@ top_k = 8
 # streamable HTTP (the bearer token goes in a FILE - re-read on
 # every request, the value never in the config):
 # [[mcp.server]]
-# name = "gmail"
-# url = "https://gmailmcp.googleapis.com/mcp/v1"
-# token_file = "C:\Users\voce\AppData\Local\Nous\tokens\gmail.txt"
+# name = "context7"
+# url = "https://mcp.context7.com/mcp"
+#
+# streamable HTTP with OAuth AUTO-REFRESH (5.16c, the google
+# servers): the daemon exchanges the refresh token for a fresh
+# access token on its own (cached, re-fetched near expiry, a 401
+# forces one retry). The login happens once (a browser click);
+# client_id is public; the tokens are FILES (never the config).
+# token_url = "" means the google token endpoint:
+# [[mcp.server]]
+# name = "tasks"
+# url = "https://tasksmcp.googleapis.com/mcp/v1"
+# token_file = "C:\Users\voce\AppData\Local\Nous\tokens\tasks.txt"
+# client_id = "1234567890-abcdef.apps.googleusercontent.com"
+# refresh_file = "C:\Users\voce\AppData\Local\Nous\tokens\tasks.refresh"
+# token_url = ""
 
 [linguagem]
 # the UI's language - what the USER sees (TUI, REPL, the

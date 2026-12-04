@@ -4,7 +4,12 @@
 /// (spec 2025-03-26): JSON-RPC over POST, the response is
 /// application/json or text/event-stream, the bearer token
 /// comes from a FILE (token_file, re-read per request — OAuth
-/// tokens expire; the value never goes in the config).
+/// tokens expire; the value never goes in the config). BUILD
+/// 5.16c: the daemon can mint the access token ITSELF (OAuth
+/// refresh grant: client_id + refresh_file; the refresh token
+/// lasts indefinitely, the access token is re-fetched when the
+/// cached one is near expiry, and a 401 forces one refresh +
+/// retry).
 ///
 /// The user connects their own MCP servers in the config
 /// ([[mcp.server]]): a server with a url speaks streamable
@@ -68,6 +73,25 @@ pub struct McpServerCfg {
     /// secret-refreshed like the HTTP token_file
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// the OAuth client id (5.16c, HTTP transport): identifies
+    /// the app in the token exchange; it is NOT a secret, so it
+    /// may live in the config. Empty = no auto-refresh (the
+    /// plain token_file behavior of 5.16)
+    #[serde(default)]
+    pub client_id: String,
+    /// path of the FILE with the REFRESH token (5.16c, HTTP
+    /// transport): the daemon exchanges it for a fresh access
+    /// token (cached, re-fetched near expiry) and mirrors the
+    /// live access token into the token_file. The value never
+    /// goes in the config, like the token_file
+    #[serde(default)]
+    pub refresh_file: String,
+    /// the token endpoint of the OAuth provider (5.16c). Empty =
+    /// the google one (the catalog's OAuth servers); the field
+    /// exists so the refresh works for any provider (and the
+    /// tests point it at a local mock)
+    #[serde(default)]
+    pub token_url: String,
 }
 
 /// the protocol version we announce (the oldest stable one and
@@ -80,6 +104,15 @@ const HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
 /// per-request timeout (seconds): a hanging server does not
 /// block the ask forever
 const REQUEST_TIMEOUT_SECS: u64 = 60;
+/// 5.16c: the google token endpoint (the catalog's OAuth
+/// servers are the official google ones; the grant is the
+/// standard refresh_token one)
+const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+/// 5.16c: the cached access token stops being used this many
+/// seconds BEFORE the expiry google announced (the margin
+/// avoids a 401 in the middle of a call; the 401 retry covers
+/// the rest)
+const OAUTH_REFRESH_MARGIN_SECS: u64 = 60;
 
 /// the result of tools/list (pure function, testable): the
 /// JSON-RPC result -> the list of ToolDef (the schema goes in
@@ -134,15 +167,41 @@ pub fn join_content(result: &J) -> Result<String, String> {
 struct HttpTransport {
     url: String,
     token_file: Option<std::path::PathBuf>,
+    /// 5.16c: OAuth auto-refresh (empty refresh_file = off)
+    client_id: String,
+    refresh_file: Option<std::path::PathBuf>,
+    token_url: String,
+    /// 5.16c: the access token minted by the refresh grant
+    token_cache: Mutex<Option<CachedToken>>,
     /// the Mcp-Session-Id (set by the server on initialize)
     session: Mutex<Option<String>>,
 }
 
+/// 5.16c: the cached result of an OAuth refresh grant
+#[derive(Clone)]
+struct CachedToken {
+    access: String,
+    /// the moment the token stops being used (the expiry minus
+    /// the margin)
+    valid_until: std::time::SystemTime,
+}
+
+/// 5.16c: the answer of a POST before the status/transport
+/// handling: the status + body, or a transport-level failure
+/// (the 401 retry needs the STATUS, not the formatted error)
+enum Raw {
+    /// status + body (any status)
+    Http(u16, String),
+    /// transport-level failure (dns, connect, timeout, ...)
+    Fail(String),
+}
+
 impl HttpTransport {
-    /// the bearer token: re-read from the file on EVERY request
-    /// (OAuth tokens expire in ~1h; a refresh script can update
-    /// the file without restarting the daemon). No token_file =
-    /// no auth header (some hosted servers need no token)
+    /// the bearer token without auto-refresh (5.16): re-read from
+    /// the file on EVERY request (OAuth tokens expire in ~1h; a
+    /// refresh script can update the file without restarting the
+    /// daemon). No token_file = no auth header (some hosted
+    /// servers need no token)
     fn read_token(&self, name: &str) -> Result<Option<String>, String> {
         match &self.token_file {
             None => Ok(None),
@@ -158,12 +217,108 @@ impl HttpTransport {
         }
     }
 
+    /// 5.16c: the bearer for the request. With auto-refresh the
+    /// daemon mints the access token from the refresh grant
+    /// (cached until near expiry); without, the 5.16 behavior
+    /// (the token_file, re-read per request)
+    fn bearer(&self, name: &str) -> Result<Option<String>, String> {
+        let Some(rf) = &self.refresh_file else {
+            return self.read_token(name);
+        };
+        let now = std::time::SystemTime::now();
+        if let Some(c) = self.token_cache.lock().ok().and_then(|g| (*g).clone()) {
+            if now < c.valid_until {
+                return Ok(Some(c.access));
+            }
+        }
+        let rt = std::fs::read_to_string(rf)
+            .map_err(|_| format!("mcp {name}: refresh token file not readable ({})", rf.display()))?;
+        let rt = rt.trim().to_string();
+        if rt.is_empty() {
+            return Err(format!("mcp {name}: refresh token file is empty ({})", rf.display()));
+        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .build()
+            .map_err(|e| format!("mcp {name}: http client: {e}"))?;
+        let resp = client
+            .post(&self.token_url)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt.as_str()),
+                ("client_id", self.client_id.as_str()),
+            ])
+            .send()
+            .map_err(|e| format!("mcp {name}: oauth refresh: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            let short: String = body.chars().take(200).collect();
+            return Err(format!("mcp {name}: oauth refresh: http {status}: {short}"));
+        }
+        let v: J = serde_json::from_str(&body)
+            .map_err(|e| format!("mcp {name}: oauth refresh: json: {e}"))?;
+        let access = v
+            .get("access_token")
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| format!("mcp {name}: oauth refresh: no access_token in the answer"))?
+            .to_string();
+        let expires_in = v.get("expires_in").and_then(|t| t.as_u64()).unwrap_or(3600);
+        let secs = expires_in.saturating_sub(OAUTH_REFRESH_MARGIN_SECS.min(expires_in));
+        let valid_until = std::time::SystemTime::now() + Duration::from_secs(secs);
+        if let Ok(mut g) = self.token_cache.lock() {
+            *g = Some(CachedToken {
+                access: access.clone(),
+                valid_until,
+            });
+        }
+        // the token_file mirrors the live token (the file the
+        // user sees always holds a working token; best effort)
+        if let Some(tf) = &self.token_file {
+            let _ = std::fs::write(tf, access.as_bytes());
+        }
+        Ok(Some(access))
+    }
+
     /// a JSON-RPC request over POST. id=None = notification
-    /// (the server answers 202 with no body). The response is a
-    /// single JSON document or an SSE stream (the data: lines
-    /// carry the messages; the one with the matching id wins)
+    /// (the server answers 202 with no body). 5.16c: a 401 with
+    /// auto-refresh forces one fresh token + one retry
     fn request(&self, name: &str, method: &str, params: J, id: Option<u64>) -> Result<J, String> {
-        let token = self.read_token(name)?;
+        let mut retried = false;
+        loop {
+            let token = self.bearer(name)?;
+            match self.send(name, method, params.clone(), id, token.as_deref()) {
+                Ok(r) => return Ok(r),
+                Err(Raw::Fail(e)) => return Err(e),
+                Err(Raw::Http(401, _))
+                    if !retried && self.refresh_file.is_some() =>
+                {
+                    // the token died in flight (google revoked
+                    // it, or the clock slipped): one fresh token,
+                    // one retry
+                    if let Ok(mut g) = self.token_cache.lock() {
+                        *g = None;
+                    }
+                    retried = true;
+                }
+                Err(Raw::Http(code, body)) => {
+                    let short: String = body.chars().take(200).collect();
+                    return Err(format!("mcp {name}: {method}: http {code}: {short}"));
+                }
+            }
+        }
+    }
+
+    /// the one attempt: POST the message, apply the status and
+    /// transport (json or SSE) rules, extract the result
+    fn send(
+        &self,
+        name: &str,
+        method: &str,
+        params: J,
+        id: Option<u64>,
+        token: Option<&str>,
+    ) -> Result<J, Raw> {
         let mut msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
         if let Some(i) = id {
             msg["id"] = json!(i);
@@ -171,12 +326,12 @@ impl HttpTransport {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()
-            .map_err(|e| format!("mcp {name}: http client: {e}"))?;
+            .map_err(|e| Raw::Fail(format!("mcp {name}: http client: {e}")))?;
         let mut req = client
             .post(&self.url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream");
-        if let Some(t) = &token {
+        if let Some(t) = token {
             req = req.header("Authorization", format!("Bearer {t}"));
         }
         if let Some(s) = self.session.lock().map(|g| g.clone()).unwrap_or_default() {
@@ -185,7 +340,7 @@ impl HttpTransport {
         let resp = req
             .body(msg.to_string())
             .send()
-            .map_err(|e| format!("mcp {name}: {method}: {e}"))?;
+            .map_err(|e| Raw::Fail(format!("mcp {name}: {method}: {e}")))?;
         let status = resp.status().as_u16();
         // the server may set the session on initialize: keep it
         if let Some(s) = resp.headers().get("Mcp-Session-Id").and_then(|v| v.to_str().ok()) {
@@ -200,8 +355,7 @@ impl HttpTransport {
         }
         if !(200..300).contains(&status) {
             let body = resp.text().unwrap_or_default();
-            let short: String = body.chars().take(200).collect();
-            return Err(format!("mcp {name}: {method}: http {status}: {short}"));
+            return Err(Raw::Http(status, body));
         }
         let ct = resp
             .headers()
@@ -211,27 +365,28 @@ impl HttpTransport {
             .unwrap_or_default();
         let body = resp
             .text()
-            .map_err(|e| format!("mcp {name}: {method}: body: {e}"))?;
+            .map_err(|e| Raw::Fail(format!("mcp {name}: {method}: body: {e}")))?;
         if ct.contains("text/event-stream") {
             let v = match id {
                 Some(i) => parse_sse(&body, i),
                 None => {
-                    return Err(format!(
+                    return Err(Raw::Fail(format!(
                         "mcp {name}: {method}: SSE answer to a notification"
-                    ))
+                    )))
                 }
-            }?;
+            }
+            .map_err(Raw::Fail)?;
             // same extraction as the JSON path: the SSE frame carries
             // the full JSON-RPC message, we return only its result
             return match v.get("error") {
-                Some(err) => Err(format!("mcp {name}: {method}: {err}")),
+                Some(err) => Err(Raw::Fail(format!("mcp {name}: {method}: {err}"))),
                 None => Ok(v.get("result").cloned().unwrap_or(J::Null)),
             };
         }
-        let v: J =
-            serde_json::from_str(&body).map_err(|e| format!("mcp {name}: {method}: json: {e}"))?;
+        let v: J = serde_json::from_str(&body)
+            .map_err(|e| Raw::Fail(format!("mcp {name}: {method}: json: {e}")))?;
         match v.get("error") {
-            Some(err) => Err(format!("mcp {name}: {method}: {err}")),
+            Some(err) => Err(Raw::Fail(format!("mcp {name}: {method}: {err}"))),
             None => Ok(v.get("result").cloned().unwrap_or(J::Null)),
         }
     }
@@ -297,9 +452,22 @@ impl McpServer {
             } else {
                 Some(std::path::PathBuf::from(&cfg.token_file))
             };
+            let refresh_file = if cfg.refresh_file.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(&cfg.refresh_file))
+            };
             Transport::Http(HttpTransport {
                 url: cfg.url.clone(),
                 token_file,
+                client_id: cfg.client_id.clone(),
+                refresh_file,
+                token_url: if cfg.token_url.is_empty() {
+                    OAUTH_TOKEN_URL.to_string()
+                } else {
+                    cfg.token_url.clone()
+                },
+                token_cache: Mutex::new(None),
                 session: Mutex::new(None),
             })
         } else {
@@ -763,6 +931,9 @@ mod tests {
             url: format!("http://127.0.0.1:{port}/mcp"),
             token_file: token_file.into(),
             env: std::collections::BTreeMap::new(),
+            client_id: String::new(),
+            refresh_file: String::new(),
+            token_url: String::new(),
         }
     }
 
@@ -913,6 +1084,229 @@ mod tests {
         assert!(e.contains("token file"), "the error names the cause: {e}");
     }
 
+    /// 5.16c: a config with the OAuth auto-refresh on (the token
+    /// endpoint points at the local mock)
+    fn oauth_cfg(
+        name: &str,
+        port: u16,
+        token_port: u16,
+        token_file: &str,
+        refresh: &str,
+    ) -> McpServerCfg {
+        let mut c = http_cfg(name, port, token_file);
+        c.client_id = "cid-1".into();
+        c.refresh_file = refresh.into();
+        c.token_url = format!("http://127.0.0.1:{token_port}/token");
+        c
+    }
+
+    #[test]
+    fn oauth_refresh_mints_caches_and_mirrors() {
+        let dir = std::env::temp_dir().join(format!("nous-mcp-oauth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tok.txt");
+        let rtf_path = dir.join("refresh.txt");
+        std::fs::write(&rtf_path, " rt-1 \n").unwrap();
+        let token_seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut tport = 0u16;
+        {
+            let tokens = Arc::new(Mutex::new(vec!["AT1".to_string()]));
+            start_mock(
+                &mut tport,
+                3,
+                token_seen.clone(),
+                Box::new(move |method, _id| {
+                    assert!(method.is_empty());
+                    let t = tokens.lock().unwrap().first().cloned().unwrap_or_default();
+                    tiny_http::Response::from_string(
+                        json!({"access_token": t, "expires_in": 3600}).to_string(),
+                    )
+                }),
+            );
+        }
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 4, seen.clone(), Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            ),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(
+                &id,
+                json!({"tools": [{"name": "t1", "description": "d"}]}),
+            ),
+            "tools/call" => json_resp(
+                &id,
+                json!({"content": [{"type": "text", "text": "ok"}]}),
+            ),
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let s = McpServer::start(oauth_cfg(
+            "mock-oauth",
+            port,
+            tport,
+            &tok_path.to_string_lossy(),
+            &rtf_path.to_string_lossy(),
+        ))
+        .unwrap();
+        let tools = s.handshake().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(s.call("t1", &json!({})).unwrap(), "ok");
+        // the 4 mcp requests all carry the minted bearer
+        let rec = seen.lock().unwrap().clone();
+        assert_eq!(rec.len(), 4, "requests: {rec:?}");
+        for (i, _) in rec.iter().enumerate() {
+            assert_eq!(
+                hdr(&rec, i, "Authorization"),
+                Some("Bearer AT1".into()),
+                "request {i}: {rec:?}"
+            );
+        }
+        // the refresh happened ONCE (the cache covered the 4
+        // requests) and the token_file mirrors the live token
+        let tseen = token_seen.lock().unwrap().clone();
+        assert_eq!(tseen.len(), 1, "token requests: {tseen:?}");
+        assert_eq!(std::fs::read_to_string(&tok_path).unwrap(), "AT1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_401_forces_a_fresh_token_and_one_retry() {
+        let dir = std::env::temp_dir().join(format!("nous-mcp-oauth401-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tok.txt");
+        let rtf_path = dir.join("refresh.txt");
+        std::fs::write(&rtf_path, "rt-1").unwrap();
+        // the token endpoint: AT1 first, AT2 on the second grant
+        let mut tport = 0u16;
+        let token_calls: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        {
+            let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            start_mock(
+                &mut tport,
+                2,
+                token_calls.clone(),
+                Box::new(move |_method, _id| {
+                    let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let t = if i == 0 { "AT1" } else { "AT2" }.to_string();
+                    tiny_http::Response::from_string(
+                        json!({"access_token": t, "expires_in": 3600}).to_string(),
+                    )
+                }),
+            );
+        }
+        // the mcp server: refuses AT1 (401), accepts AT2; it
+        // records the bearer of EVERY request (the handler sees
+        // the current request's headers directly)
+        let rec2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        {
+            let rec2 = rec2.clone();
+            std::thread::spawn(move || {
+                for _ in 0..5 {
+                    let Ok(mut req) = server.recv() else {
+                        break;
+                    };
+                    let mut body = String::new();
+                    req.as_reader().read_to_string(&mut body).unwrap();
+                    let bearer = req
+                        .headers()
+                        .iter()
+                        .find(|h| {
+                            h.field
+                                .as_str()
+                                .to_string()
+                                .eq_ignore_ascii_case("authorization")
+                        })
+                        .map(|h| h.value.as_str().to_string())
+                        .unwrap_or_default();
+                    rec2.lock().unwrap().push(bearer.clone());
+                    let msg: J = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    let id = msg.get("id").cloned().unwrap_or(J::Null);
+                    let resp = if bearer == "Bearer AT1" && method == "initialize" {
+                        tiny_http::Response::from_string("expired")
+                            .with_status_code(401)
+                    } else {
+                        match method.as_str() {
+                            "initialize" => json_resp(
+                                &id,
+                                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+                            ),
+                            "notifications/initialized" => {
+                                tiny_http::Response::from_string("").with_status_code(202)
+                            }
+                            "tools/list" => json_resp(
+                                &id,
+                                json!({"tools": [{"name": "t1", "description": "d"}]}),
+                            ),
+                            "tools/call" => json_resp(
+                                &id,
+                                json!({"content": [{"type": "text", "text": "ok"}]}),
+                            ),
+                            _ => tiny_http::Response::from_string("").with_status_code(500),
+                        }
+                    };
+                    req.respond(resp).ok();
+                }
+            });
+        }
+        let s = McpServer::start(oauth_cfg(
+            "mock-oauth401",
+            port,
+            tport,
+            &tok_path.to_string_lossy(),
+            &rtf_path.to_string_lossy(),
+        ))
+        .unwrap();
+        let tools = s.handshake().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(s.call("t1", &json!({})).unwrap(), "ok");
+        // the sequence: the 1st initialize went out with AT1 and
+        // got the 401; the RETRY used the fresh AT2; the rest of
+        // the session rides on AT2
+        let b = rec2.lock().unwrap().clone();
+        let expected: Vec<String> = vec![
+            "Bearer AT1".into(),
+            "Bearer AT2".into(),
+            "Bearer AT2".into(),
+            "Bearer AT2".into(),
+            "Bearer AT2".into(),
+        ];
+        assert_eq!(b, expected, "bearers: {b:?}");
+        // the token_file mirrors the LATEST token
+        assert_eq!(std::fs::read_to_string(&tok_path).unwrap(), "AT2");
+        // exactly two refresh grants (the mint + the forced one)
+        let tcalls = token_calls.lock().unwrap().clone();
+        assert_eq!(tcalls.len(), 2, "token grants: {tcalls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_refresh_file_missing_is_a_clean_error() {
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        // n=0: the failure is local (no request is sent anywhere)
+        start_mock(&mut port, 0, seen, Box::new(|_, _| tiny_http::Response::from_string("")));
+        let cfg = oauth_cfg(
+            "mock-oauth-missing",
+            port,
+            port,
+            "",
+            "C:/definitely/missing/refresh",
+        );
+        let s = McpServer::start(cfg).unwrap();
+        let e = s.handshake().unwrap_err();
+        assert!(
+            e.contains("refresh token file"),
+            "the error names the cause: {e}"
+        );
+    }
+
     #[test]
     fn registry_mixed_http_and_dead_stdio_is_fail_soft() {
         let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
@@ -939,6 +1333,9 @@ mod tests {
             url: String::new(),
             token_file: String::new(),
             env: std::collections::BTreeMap::new(),
+            client_id: String::new(),
+            refresh_file: String::new(),
+            token_url: String::new(),
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reg =
