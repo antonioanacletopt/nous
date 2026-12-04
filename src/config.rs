@@ -426,28 +426,36 @@ pub fn installed_exe_dir() -> Option<PathBuf> {
 }
 
 impl Config {
+    /// the config file that WOULD be used, by the same rule of
+    /// load (the CWD wins, then the installed home). 5.16: /mcps
+    /// add writes the [[mcp.server]] section there
+    pub fn resolve(cli_path: &str) -> Option<PathBuf> {
+        let p = PathBuf::from(cli_path);
+        if p.exists() {
+            return Some(p);
+        }
+        installed_home()
+            .map(|h| h.join("config.toml"))
+            .filter(|inst| inst.exists())
+    }
+
     pub fn load(path: &str) -> Result<Self> {
         // build 4: two modes — dev (./config.toml in the CWD, as
         // before) and installed (%LOCALAPPDATA%\Nous\config.toml,
         // valid from any directory). The CWD has priority:
         // who works in the repo does not change behavior
-        let p = PathBuf::from(path);
-        let used = if p.exists() {
-            p
-        } else if let Some(inst) = installed_home().map(|h| h.join("config.toml")) {
-            if inst.exists() {
-                inst
-            } else {
-                anyhow::bail!(
+        let used = Self::resolve(path).ok_or_else(|| {
+            if let Some(inst) = installed_home().map(|h| h.join("config.toml")) {
+                anyhow::anyhow!(
                     "config nao encontrado: nem {path} no diretorio actual \
 nem {} no modo instalado — roda `nous install` ou copia \
 config.example.toml para config.toml",
                     inst.display()
-                );
+                )
+            } else {
+                anyhow::anyhow!("config nao encontrado: {path} (copia config.example.toml para config.toml)")
             }
-        } else {
-            anyhow::bail!("config nao encontrado: {path} (copia config.example.toml para config.toml)");
-        };
+        })?;
         let text = std::fs::read_to_string(&used)
             .with_context(|| format!("config ilegivel: {}", used.display()))?;
         let mut cfg: Config = toml::from_str(&text).context("config.toml invalido")?;

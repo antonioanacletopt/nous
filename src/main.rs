@@ -34,6 +34,7 @@ mod llm;
 mod metrics;
 mod migrate;
 mod mcp;
+mod mcpcat;
 mod modelrouter;
 mod neverlose;
 mod raw;
@@ -1008,6 +1009,56 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     Ok(())
 }
 
+/// build 5.16: /mcps — the connected servers (the state + the last
+/// reason when one is down) + the curated catalog; /mcps add <key>
+/// writes the [[mcp.server]] section to the config (a backup first,
+/// a restart after). The catalog shows even when the daemon is not
+/// answering (the list is the point).
+fn mcps_action(base: &str, face: &mut dyn face::Face, cfg_file: &str, line: &str) -> Result<()> {
+    let lang = crate::lang::cli();
+    // "mcps", "/mcps", "mcps add <key>", "/mcps add <key>"
+    let rest = line
+        .strip_prefix('/')
+        .unwrap_or(line)
+        .strip_prefix("mcps")
+        .unwrap_or_default()
+        .trim();
+    if rest.is_empty() {
+        let state = get_json(base, "/v1/tools")
+            .ok()
+            .and_then(|v| v["mcp"].as_array().cloned());
+        for l in crate::mcpcat::list_lines(state.as_ref(), lang) {
+            face.line(face::Tone::Meta, &l);
+        }
+        return Ok(());
+    }
+    match rest.strip_prefix("add") {
+        Some(key) => {
+            let key = key.trim_start();
+            if key.is_empty() {
+                face.line(face::Tone::Meta, ct("mcps_uso"));
+                return Ok(());
+            }
+            // the tokens dir: %LOCALAPPDATA%\Nous\tokens (the
+            // daemon re-reads the file per request)
+            let tokens = config::installed_home().map(|h| h.join("tokens"));
+            match crate::mcpcat::add(cfg_file, key, lang, tokens.as_deref()) {
+                Ok(lines) => {
+                    for l in lines {
+                        face.line(face::Tone::Ok, &l);
+                    }
+                }
+                Err(e) => face.line(face::Tone::Error, &e),
+            }
+            Ok(())
+        }
+        None => {
+            face.line(face::Tone::Meta, ct("mcps_uso"));
+            Ok(())
+        }
+    }
+}
+
 /// track B: REPL question — native ask (status + answer). The
 /// conversation stays in the RAW (sleep consolidates it later).
 /// build 5.4: detection of image paths in the input (pure
@@ -1624,7 +1675,7 @@ fn processes_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
 /// log and as a fallback when the TUI does not run. The logic does
 /// not live here: it lives in conversation() (the brain), shared
 /// with the TUI.
-fn repl(base: &str) -> Result<()> {
+fn repl(base: &str, cfg_file: &str) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let (project, marker) = detect_project(&cwd);
     let ctx = format!(
@@ -1649,11 +1700,11 @@ fn repl(base: &str) -> Result<()> {
     }
     println!("{}", ct("ajuda_dica"));
     let mut face = face::Text;
-    conversation(base, &mut face, &ctx, &cwd)
+    conversation(base, &mut face, &ctx, &cwd, cfg_file)
 }
 
-const HELP_PT: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
-const HELP_EN: &str = "commands:\n  <question>     ask the memory (via graph)\n  <question> + path to an image (png/jpg/...)\n                 vision: the daemon reads the file and sends it to\n                 the vision model (e.g.: analyze C:\\a\\b\\error.png);\n                 drag the file or paste the path (Ctrl+V);\n                 screenshot in the clipboard: F8 or Ctrl+V (attaches\n                 [img]; esc removes it; without text I ask what to\n                 do with it)\n  ! <cmd>        run in the shell (asks for authorization)\n  @ <task>       agent loop: Nous decides the commands and asks for\n                 each one (by default everything asks; 'always' creates\n                 the exception in the graph)\n  /name [args]   custom command: the body of the .md becomes the\n                 request ($ARGUMENTOS = what comes after /name).\n                 Files in .nous\\commands (project) and\n                 %LOCALAPPDATA%\\Nous\\commands (house); the project\n                 wins\n  /agente [name] switch the conversation agent (instructions + model +\n                 tools in .md, in the same places); /agente = the\n                 list; /agente none = back to the default\n  /novo          new session in this project: the conversation\n                 starts from zero (the old context leaves); the\n                 graph's memory is not touched\n  canvas [msg]   open the canvas (visual surface)\n  abrir <url>    open in the browser\n  web <url>      fetch the page and store it in memory (then I\n                 answer about it - the internet access is this one)\n  memoria [file] the local .md file in memory:\n                 memoria <file .md> ingests (re-running updates;\n                 same hash = no changes); memoria with no args =\n                 the list (deleted from disk = warning)\n  tools          the tools I have (builtin + MCP) and the state of\n                 the MCP servers\n  diff           what the last ask changed (file by file)\n  revert         undo the last ask's changes\n  processos      the commands in the background (Nous starts long\n                 builds this way; matar <id> for one)\n  ajuda          this help\n  sair           exit";
+const HELP_PT: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  mcps           os servidores MCP ligados (estado + motivo se\n                 caido) + o catalogo de servidores uteis; mcps add\n                 <chave> liga um novo (backup do config; reinicia\n                 o daemon)\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const HELP_EN: &str = "commands:\n  <question>     ask the memory (via graph)\n  <question> + path to an image (png/jpg/...)\n                 vision: the daemon reads the file and sends it to\n                 the vision model (e.g.: analyze C:\\a\\b\\error.png);\n                 drag the file or paste the path (Ctrl+V);\n                 screenshot in the clipboard: F8 or Ctrl+V (attaches\n                 [img]; esc removes it; without text I ask what to\n                 do with it)\n  ! <cmd>        run in the shell (asks for authorization)\n  @ <task>       agent loop: Nous decides the commands and asks for\n                 each one (by default everything asks; 'always' creates\n                 the exception in the graph)\n  /name [args]   custom command: the body of the .md becomes the\n                 request ($ARGUMENTOS = what comes after /name).\n                 Files in .nous\\commands (project) and\n                 %LOCALAPPDATA%\\Nous\\commands (house); the project\n                 wins\n  /agente [name] switch the conversation agent (instructions + model +\n                 tools in .md, in the same places); /agente = the\n                 list; /agente none = back to the default\n  /novo          new session in this project: the conversation\n                 starts from zero (the old context leaves); the\n                 graph's memory is not touched\n  canvas [msg]   open the canvas (visual surface)\n  abrir <url>    open in the browser\n  web <url>      fetch the page and store it in memory (then I\n                 answer about it - the internet access is this one)\n  memoria [file] the local .md file in memory:\n                 memoria <file .md> ingests (re-running updates;\n                 same hash = no changes); memoria with no args =\n                 the list (deleted from disk = warning)\n  tools          the tools I have (builtin + MCP) and the state of\n                 the MCP servers\n  mcps           the connected MCP servers (state + the reason\n                 when down) + the catalog of useful ones; mcps add\n                 <key> connects a new one (config backup; daemon\n                 restart)\n  diff           what the last ask changed (file by file)\n  revert         undo the last ask's changes\n  processos      the commands in the background (Nous starts long\n                 builds this way; matar <id> for one)\n  ajuda          this help\n  sair           exit";
 
 /// the REPL's help in the UI's language (the commands stay the
 /// keywords the REPL matches; only the wording follows the
@@ -1671,7 +1722,13 @@ fn ajuda() -> &'static str {
 /// everything.
 /// build 5.4: cwd comes in to resolve relative image paths
 /// (the user is here; the daemon may be in any CWD)
-fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Result<()> {
+fn conversation(
+    base: &str,
+    face: &mut dyn face::Face,
+    ctx: &str,
+    cwd: &Path,
+    cfg_file: &str,
+) -> Result<()> {
     // 5.10 (A4): the rid of the last ask (the diff/revert commands
     // point to it; the user sees what the Nous changed and undoes)
     let mut last_rid: Option<String> = None;
@@ -1796,6 +1853,17 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
         // is measurable)
         if line == "tools" {
             tools_action(base, face)?;
+            continue;
+        }
+        // build 5.16: /mcps — the connected MCP servers (state +
+        // the last reason) + the curated catalog; /mcps add <key>
+        // connects a new one (config backup; daemon restart)
+        if line == "mcps"
+            || line.starts_with("mcps ")
+            || line == "/mcps"
+            || line.starts_with("/mcps ")
+        {
+            mcps_action(base, face, cfg_file, &line)?;
             continue;
         }
         // 5.12 (P2.4): /agente — the conversation's agent (no name =
@@ -3268,18 +3336,28 @@ fn main() -> Result<()> {
             let base = daemon_base(&cfg).ok_or_else(|| {
                 anyhow::anyhow!("{}", ct("casa_nao_corre"))
             })?;
+            // 5.16: the config file the /mcps add writes (the same
+            // resolution load used: CWD wins, then the installed
+            // home)
+            let cfg_file = config::Config::resolve(&cli.config)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             use std::io::IsTerminal;
             if std::io::stdout().is_terminal() {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let (project, marker) = detect_project(&cwd);
-                if let Err(e) =
-                    tui::run(&base, &cwd.display().to_string(), &project, &marker)
-                {
+                if let Err(e) = tui::run(
+                    &base,
+                    &cwd.display().to_string(),
+                    &project,
+                    &marker,
+                    &cfg_file,
+                ) {
                     println!("{}", cf1("tui_fallback", e.to_string()));
-                    repl(&base)?;
+                    repl(&base, &cfg_file)?;
                 }
             } else {
-                repl(&base)?;
+                repl(&base, &cfg_file)?;
             }
         }
         Cmd::Daemon => {

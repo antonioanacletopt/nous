@@ -103,13 +103,26 @@ embed_model = "nomic-embed-text"   # local embed model (Ollama)
 on_sleep = false
 top_k = 8
 
-# MCP servers (stdio transport: the daemon launches the
-# processes and exposes the tools to the kernel). Empty = no
-# MCP (the daemon continues with only the builtin tools).
+# MCP servers. Two transports (5.16): url = streamable HTTP
+# (the official hosted servers - Google Workspace, GitHub, ...)
+# or command = stdio (the daemon launches the process). In the
+# chat the command `mcps` shows the connected servers and the
+# catalog of useful ones; `mcps add <key>` appends one section
+# here (with a config backup). Empty = no MCP (the daemon
+# continues with only the builtin tools).
+#
+# stdio (the daemon launches the process):
 # [[mcp.server]]
-# name = "mem-mcp"
+# name = "playwright"
 # command = "npx"
-# args = ["-y", "some-mcp-server"]
+# args = ["-y", "@playwright/mcp@latest"]
+#
+# streamable HTTP (the bearer token goes in a FILE - re-read on
+# every request, the value never in the config):
+# [[mcp.server]]
+# name = "gmail"
+# url = "https://gmailmcp.googleapis.com/mcp/v1"
+# token_file = "C:\Users\voce\AppData\Local\Nous\tokens\gmail.txt"
 
 [linguagem]
 # the UI's language - what the USER sees (TUI, REPL, the

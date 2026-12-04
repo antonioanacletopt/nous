@@ -62,6 +62,12 @@ pub struct McpServerCfg {
     /// restart). The token itself NEVER goes in the config
     #[serde(default)]
     pub token_file: String,
+    /// environment of the process (stdio transport): how the
+    /// local servers receive a STATIC token (e.g.: the notion
+    /// integration key in NOTION_TOKEN). The value is not
+    /// secret-refreshed like the HTTP token_file
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// the protocol version we announce (the oldest stable one and
@@ -274,6 +280,9 @@ struct McpServer {
     next_id: AtomicU64,
     /// one in-flight request per server
     call_lock: Mutex<()>,
+    /// 5.16: the last request error (the /mcps state shows WHY a
+    /// server is down — e.g.: the token expired; empty = none)
+    last_err: Mutex<Option<String>>,
 }
 
 impl McpServer {
@@ -303,6 +312,7 @@ impl McpServer {
             dead: Arc::new(AtomicBool::new(false)),
             next_id: AtomicU64::new(1),
             call_lock: Mutex::new(()),
+            last_err: Mutex::new(None),
         })
     }
 
@@ -310,6 +320,7 @@ impl McpServer {
     fn start_stdio(cfg: &McpServerCfg) -> Result<Transport, String> {
         let mut child = Command::new(&cfg.command)
             .args(&cfg.args)
+            .envs(&cfg.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -418,7 +429,19 @@ impl McpServer {
     /// server: try_lock (busy = clean error for the model).
     /// 5.16: stdio waits on the reading thread's channel; HTTP
     /// does the POST (the reqwest timeout plays the deadline).
+    /// The outcome is kept in last_err (the /mcps state).
     fn request(&self, method: &str, params: J) -> Result<J, String> {
+        let r = self.request_inner(method, params);
+        if let Ok(mut g) = self.last_err.lock() {
+            match &r {
+                Ok(_) => *g = None,
+                Err(e) => *g = Some(e.clone()),
+            }
+        }
+        r
+    }
+
+    fn request_inner(&self, method: &str, params: J) -> Result<J, String> {
         if self.dead.load(Ordering::Relaxed) {
             return Err(format!("mcp {}: servidor inativo", self.cfg.name));
         }
@@ -499,6 +522,13 @@ impl McpServer {
     /// 5.16: the state of this server (the registry maps it for
     /// /v1/tools and the user logs)
     pub(crate) fn status(&self, tools: usize) -> J {
+        let err = self
+            .last_err
+            .lock()
+            .map(|g| g.clone())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         json!({
             "nome": self.cfg.name,
             "transporte": match &self.transport {
@@ -507,6 +537,7 @@ impl McpServer {
             },
             "ferramentas": tools,
             "ativo": !self.dead(),
+            "erro": err,
         })
     }
 }
@@ -530,6 +561,10 @@ impl Drop for McpServer {
 /// daemon creates it at start; Drop kills the processes)
 pub struct McpRegistry {
     servers: Vec<(McpServer, Vec<ToolDef>)>,
+    /// 5.16: the servers that FAILED at start (the /mcps state
+    /// shows them with the reason — the user sees the missing
+    /// token, the 401; the house never falls and never hides)
+    failed: Vec<J>,
 }
 
 impl McpRegistry {
@@ -537,6 +572,7 @@ impl McpRegistry {
     /// server is logged and left without tools; the daemon continues)
     pub fn start(cfgs: &[McpServerCfg], log: &dyn Fn(&str)) -> Self {
         let mut servers = Vec::new();
+        let mut failed = Vec::new();
         for c in cfgs {
             let res: Result<(McpServer, Vec<ToolDef>), String> =
                 McpServer::start(c.clone()).and_then(|s| {
@@ -552,10 +588,19 @@ impl McpRegistry {
                     ));
                     servers.push((s, tools));
                 }
-                Err(e) => log(&format!("mcp: {e} (no tools from this server)")),
+                Err(e) => {
+                    log(&format!("mcp: {e} (no tools from this server)"));
+                    failed.push(json!({
+                        "nome": c.name,
+                        "transporte": if c.url.is_empty() { "stdio" } else { "http" },
+                        "ferramentas": 0,
+                        "ativo": false,
+                        "erro": e,
+                    }));
+                }
             }
         }
-        Self { servers }
+        Self { servers, failed }
     }
 
     /// the tools of the live servers (unique names: the first
@@ -584,10 +629,15 @@ impl McpRegistry {
     /// 5.16: the transport is part of the state (the user sees
     /// which servers are local processes and which are hosted)
     pub fn server_status(&self) -> Vec<J> {
-        self.servers
+        let mut out: Vec<J> = self
+            .servers
             .iter()
             .map(|(s, ts)| s.status(ts.len()))
-            .collect()
+            .collect();
+        // the failed ones come after (the user sees them WITH the
+        // reason; before 5.16 they were only in the daemon log)
+        out.extend(self.failed.iter().cloned());
+        out
     }
 }
 
@@ -712,6 +762,7 @@ mod tests {
             args: vec![],
             url: format!("http://127.0.0.1:{port}/mcp"),
             token_file: token_file.into(),
+            env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -887,6 +938,7 @@ mod tests {
             args: vec![],
             url: String::new(),
             token_file: String::new(),
+            env: std::collections::BTreeMap::new(),
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reg =
@@ -897,8 +949,17 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "h1");
         let st = reg.server_status();
-        assert_eq!(st.len(), 1);
+        // the dead one is in the state too (the /mcps shows it
+        // WITH the reason; before 5.16 it was only in the log)
+        assert_eq!(st.len(), 2);
         assert_eq!(st[0]["transporte"], "http");
+        assert_eq!(st[0]["ativo"], true);
+        assert_eq!(st[1]["nome"], "dead");
+        assert_eq!(st[1]["ativo"], false);
+        assert!(
+            !st[1]["erro"].as_str().unwrap_or("").is_empty(),
+            "the reason is kept: {st:?}"
+        );
         assert!(logs
             .lock()
             .unwrap()

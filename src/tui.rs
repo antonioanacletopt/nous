@@ -1960,15 +1960,27 @@ fn scrollbar(total: usize, vis: usize, start: usize) -> Option<(usize, usize)> {
 /// build 5: the TUI's gate. Fails if there is no terminal (the
 /// caller falls back to the text face). On any exit (normal,
 /// error, Ctrl+C) the terminal returns to its previous state.
-pub fn run(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
-    let res = run_inner(base, cwd, project, marker);
+pub fn run(
+    base: &str,
+    cwd: &str,
+    project: &str,
+    marker: &str,
+    cfg_file: &str,
+) -> Result<()> {
+    let res = run_inner(base, cwd, project, marker, cfg_file);
     let mut out = std::io::stdout();
     execute!(out, LeaveAlternateScreen, DisableMouseCapture).ok();
     disable_raw_mode().ok();
     res
 }
 
-fn run_inner(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
+fn run_inner(
+    base: &str,
+    cwd: &str,
+    project: &str,
+    marker: &str,
+    cfg_file: &str,
+) -> Result<()> {
     enable_raw_mode()?;
     let mut out = std::io::stdout();
     // build 5.3.3: mouse capture by the user (the wheel scrolls
@@ -1991,6 +2003,7 @@ fn run_inner(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
     );
     let base_own = base.to_string();
     let cwd_own = cwd.to_string();
+    let cfg_own = cfg_file.to_string();
     let (tx, rx) = mpsc::channel::<Request>();
     // 5.13 (T4): the channel's clone for the panel thread (before
     // the original goes to the conversation thread)
@@ -2002,6 +2015,7 @@ fn run_inner(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
             &mut face,
             &ctx,
             std::path::Path::new(&cwd_own),
+            &cfg_own,
         );
         if let Err(e) = r {
             face.line(Tone::Error, &crate::lang::cf1("erro_2", e.to_string()));
