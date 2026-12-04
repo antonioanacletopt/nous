@@ -28,6 +28,7 @@ mod graph;
 mod graph_edges;
 mod guardrails;
 mod intent;
+mod lang;
 mod lint;
 mod llm;
 mod metrics;

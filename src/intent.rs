@@ -51,6 +51,12 @@ const GREETINGS: &[&str] = &[
     "bom dia", "boa tarde", "boa noite", "obrigado", "obrigada",
     "tchau", "adeus", "hey", "ola", "oi",
 ];
+/// build 5.15 (phase 4): the EN greetings (the reply is in the config
+/// language; the classification accepts both)
+const GREETINGS_EN: &[&str] = &[
+    "hi", "hello", "good morning", "good afternoon", "good evening",
+    "thanks", "thank you", "bye", "goodbye", "see you",
+];
 /// 6.5: "por que" → evidence-first (the reference uses
 /// r"\bporqu(e|ê)\b|\bpor\s+que\b")
 const WHY: &[&str] = &["por que", "porque", "porquê", "por que motivo", "qual o motivo"];
@@ -87,10 +93,12 @@ pub fn classify(text: &str) -> Intent {
     // greeting: short phrase (<=2 content tokens) with a greeting
     // word. "bom dia, qual e o custo da netflix" has content > 2
     // and falls into Cost — the baby greets and answers.
+    let is_greet = |w: &str| {
+        n == *w || n.ends_with(&format!(" {w}")) || n.starts_with(&format!("{w} "))
+    };
     if content.len() <= 2
-        && GREETINGS
-            .iter()
-            .any(|g| n == *g || n.ends_with(&format!(" {g}")) || n.starts_with(&format!("{g} ")))
+        && (GREETINGS.iter().any(|g| is_greet(*g))
+            || GREETINGS_EN.iter().any(|g| is_greet(*g)))
     {
         return Intent::Greeting;
     }
@@ -122,14 +130,35 @@ pub fn classify(text: &str) -> Intent {
 
 /// 6.5: the deterministic greeting reply (the minimal layer doesn't
 /// even reach the LLM: greeting doesn't spend the kernel).
-pub fn greeting_reply(text: &str) -> String {
+pub fn greeting_reply(text: &str, lang: crate::lang::Idioma) -> String {
     let n = norm_pt(text);
-    if n.contains("obrigado") || n.contains("obrigada") || n.contains("valeu") {
-        "De nada. Em que mais te posso ajudar?".to_string()
-    } else if n.contains("tchau") || n.contains("adeus") {
-        "Ate logo!".to_string()
-    } else {
-        "Ola! Em que te posso ajudar?".to_string()
+    let thanks = n.contains("obrigado")
+        || n.contains("obrigada")
+        || n.contains("valeu")
+        || n.contains("thank");
+    let bye = n.contains("tchau")
+        || n.contains("adeus")
+        || n.contains("bye")
+        || n.contains("see you");
+    match lang {
+        crate::lang::Idioma::Pt => {
+            if thanks {
+                "De nada. Em que mais te posso ajudar?".to_string()
+            } else if bye {
+                "Ate logo!".to_string()
+            } else {
+                "Ola! Em que te posso ajudar?".to_string()
+            }
+        }
+        crate::lang::Idioma::En => {
+            if thanks {
+                "You're welcome. What else can I help you with?".to_string()
+            } else if bye {
+                "See you soon!".to_string()
+            } else {
+                "Hi! How can I help you?".to_string()
+            }
+        }
     }
 }
 
@@ -143,6 +172,9 @@ mod tests {
         assert_eq!(classify("Olá"), Intent::Greeting);
         assert_eq!(classify("obrigado"), Intent::Greeting);
         assert_eq!(classify("tchau"), Intent::Greeting);
+        // phase 4: the EN greetings are classified too
+        assert_eq!(classify("hello"), Intent::Greeting);
+        assert_eq!(classify("good morning"), Intent::Greeting);
         // with content > 2 tokens it's not a greeting
         assert_eq!(
             classify("bom dia, qual e o custo da netflix"),
@@ -196,8 +228,13 @@ mod tests {
 
     #[test]
     fn greeting_replies() {
-        assert!(greeting_reply("bom dia").starts_with("Ola"));
-        assert!(greeting_reply("obrigado").starts_with("De nada"));
-        assert!(greeting_reply("tchau").starts_with("Ate"));
+        use crate::lang::Idioma;
+        assert!(greeting_reply("bom dia", Idioma::Pt).starts_with("Ola"));
+        assert!(greeting_reply("obrigado", Idioma::Pt).starts_with("De nada"));
+        assert!(greeting_reply("tchau", Idioma::Pt).starts_with("Ate"));
+        // phase 4: the EN variant
+        assert!(greeting_reply("hello", Idioma::En).starts_with("Hi"));
+        assert!(greeting_reply("thank you", Idioma::En).starts_with("You're"));
+        assert!(greeting_reply("bye", Idioma::En).starts_with("See you"));
     }
 }
