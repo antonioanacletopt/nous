@@ -548,16 +548,16 @@ ficheiro e do shell resolvem aqui)",
         parts.push(format!("repositorio git: {}", root.display()));
     }
     parts.push(format!(
-        "sistema operacional: {} ({})",
+        "operating system: {} ({})",
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
     parts.push(format!(
-        "data de hoje: {}",
+        "today's date: {}",
         chrono::Local::now().format("%Y-%m-%d")
     ));
     if let Some(ag) = agents_md(c) {
-        parts.push(format!("REGRAS DO PROJETO (AGENTS.md — segues-as):\n{ag}"));
+        parts.push(format!("PROJECT RULES (AGENTS.md — follow them):\n{ag}"));
     }
     format!("\n\n<env>\n{}\n</env>", parts.join("\n"))
 }
@@ -763,7 +763,7 @@ pub struct Daemon {
     /// Key = the ask's rid; the sink and the loop read the flag to
     /// stop early
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    /// 5.12 (P1.1): background processes (executar with
+    /// 5.12 (P1.1): background processes (run with
     /// background=true) — they outlive the ask that launched them
     procs: Arc<ProcReg>,
     /// 5.12 (P1.2): the plans per user CWD (the agent's tool; the
@@ -5051,8 +5051,8 @@ do projeto + %LOCALAPPDATA%\\Nous\\agents)"
         let sys_text = if from_chat {
             let mut s = match &agent {
                 Some(a) => format!(
-                    "{sys_text}\n\nAGENTE PERSONALIZADO (instrucoes \
-do user para esta conversa):\n{}",
+                    "{sys_text}\n\nPERSONALIZED AGENT (the user's \
+instructions for this conversation):\n{}",
                     a.instructions
                 ),
                 None => format!("{sys_text}{CODING_AGENT}"),
@@ -5072,8 +5072,8 @@ do user para esta conversa):\n{}",
                 if let Some(cwd) = body.get("cwd").and_then(|c| c.as_str()) {
                     if let Some(list) = self.todos.lock().unwrap().get(cwd) {
                         if !list.is_empty() {
-                            s.push_str("\n\nPLANO ATUAL (atualiza-o com a tool todo; \
-envia sempre a lista completa):\n");
+                            s.push_str("\n\nCURRENT PLAN (update it with the todo \
+tool; always send the complete list):\n");
                             s.push_str(&todo_render(list));
                         }
                     }
@@ -5814,7 +5814,7 @@ retry failed ({e})"
                 if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
                     ms.push(json!({
                         "role": "user",
-                        "content": "MAXIMO DE RODAS DE FERRAMENTAS ALCANCADO. Responde agora ao user em texto simples, sem chamar mais ferramentas: o que ja fizeste e o que falta, se houver."
+                        "content": "MAXIMUM NUMBER OF TOOL ROUNDS REACHED. Answer the user now in plain text, without calling more tools: what you already did and what is missing, if anything."
                     }));
                 }
                 match upstream_call(up, b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
@@ -6078,7 +6078,7 @@ proceder."
                     for (i, h) in idxs.iter().zip(handles) {
                         results[*i] = Some(
                             h.join()
-                                .unwrap_or_else(|_| "erro: a thread do sub-agente falhou".to_string()),
+                                .unwrap_or_else(|_| "error: the sub-agent thread failed".to_string()),
                         );
                     }
                 });
@@ -6218,7 +6218,7 @@ proceder."
         let mut resp = match upstream_call(up, &b2, None) {
             Ok(r) => r,
             Err(e) => {
-                return format!("erro: o sub-agente nao conseguiu ligar ao modelo ({e})");
+                return format!("error: the sub-agent could not reach the model ({e})");
             }
         };
         self.chat_tool_loop(
@@ -6624,7 +6624,7 @@ fn machine_username() -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-/// trail B: the "Contexto do sistema" block — facts about "now"
+/// trail B: the "SYSTEM CONTEXT" block — facts about "now"
 /// (local date/time, OS, machine, who the user is) that memory
 /// cannot know. Deterministic and fail-soft: without the identity
 /// record in the graph the block shows only the machine's username. The
@@ -6650,7 +6650,7 @@ fn system_context_block(graph: &Graph) -> String {
 /// trail B: the identity record — the verified claim marked with the
 /// "identidade" attribute whose username matches the machine's (the
 /// alias only counts on that machine). The single validation, used by
-/// the "Contexto do sistema" block, the display name and the end of the
+/// the "SYSTEM CONTEXT" block, the display name and the end of the
 /// prompt. Fail-soft: error in the graph = no record.
 fn identity_record(graph: &Graph) -> Option<crate::graph::Claim> {
     let c = graph.identity_claim().ok()??;
@@ -6673,7 +6673,7 @@ fn identity_user_name(graph: &Graph) -> Option<String> {
 
 /// trail B: the "now" facts at the END of the system (identity +
 /// caller's context). Pure (testable). Measured: with 16 claims in
-/// the prompt the 8B loses the "Contexto do sistema" block from the top (in
+/// the prompt the 8B loses the "SYSTEM CONTEXT" block from the top (in
 /// the combined question the identity claim doesn't enter the
 /// top-10 of candidates and the model answered with the username instead
 /// of the name, and guessed the project instead of using the context) — the
@@ -6757,10 +6757,10 @@ FAZES: 'Os componentes sao o daemon e o grafo; o daemon garante o \
 estado e a persistencia.'\n";
 
 // build 5.7: the header holds for BOTH paths — on the no-tools path
-// the turns go on in the SESSAO ATUAL block (below); on the tools path
+// the turns go on in the CURRENT SESSION block (below); on the tools path
 // they are REAL MESSAGES of the conversation (the loop). So the
 // reference is the "conversa" in general, not "these turns".
-const SESSION_HEADER: &str = "\nSESSAO ATUAL (the ongoing conversation, not yet consolidated by sleep). What was said in the conversation is a fact ABOUT THE CONVERSATION: if the question is about what was said or asked in this session, or a short answer to a question you asked, the conversation is your material — do not abstain because of low memory coverage.\n";
+const SESSION_HEADER: &str = "\nCURRENT SESSION (the ongoing conversation, not yet consolidated by sleep). What was said in the conversation is a fact ABOUT THE CONVERSATION: if the question is about what was said or asked in this session, or a short answer to a question you asked, the conversation is your material — do not abstain because of low memory coverage.\n";
 
 /// build 5.6.1: the capability bridge — the system HAS access to
 /// the internet (the daemon fetches pages; the kernel answers from memory).
@@ -6929,7 +6929,7 @@ fn session_active(cwd: Option<&str>, e: &crate::raw::RawEntry, start: i64) -> bo
 /// The drafting is fail-soft: if ANY part leaks a secret, the
 /// whole history is discarded (the ask goes on without the conversation — the
 /// conservative path, one-shot; the secret never enters the prompt,
-/// level 1 gate). The same window as the SESSAO ATUAL block
+/// level 1 gate). The same window as the CURRENT SESSION block
 /// (SESSION_RECENT_LIMIT; the prompt doesn't grow without limit) and the same
 /// truncation (400 chars per part).
 fn session_messages(
@@ -7020,7 +7020,7 @@ fn compact_key(e: &crate::raw::RawEntry) -> CompactCovered {
 /// build 5.7: which OLD turns are NEW for the rolling
 /// summary. Pure (testable). `entries` = turns WITH an answer,
 /// chronological order; `recent_k` = the verbatim window (the SAME cap
-/// of the SESSAO ATUAL block: the prompt doesn't grow without limit). Returns
+/// of the CURRENT SESSION block: the prompt doesn't grow without limit). Returns
 /// the indices (in `entries`) of the old ones that `covered` still hasn't
 /// summarized — the compaction only runs when there is some (lazy)
 fn compact_select(
@@ -7487,7 +7487,7 @@ impl ProcReg {
         log: &dyn Fn(&str),
     ) -> Result<(String, u32), String> {
         let (child, bat) =
-            spawn_shell(cmd, cwd).map_err(|e| format!("erro ao lancar: {e}"))?;
+            spawn_shell(cmd, cwd).map_err(|e| format!("error launching: {e}"))?;
         let id = format!("proc-{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1);
         let pid = child.id();
         let p = Arc::new(Proc {
@@ -7625,16 +7625,16 @@ impl ProcReg {
         let m = self.map.lock().unwrap();
         let p = m
             .get(id)
-            .ok_or_else(|| format!("processo nao encontrado: {id}"))?;
+            .ok_or_else(|| format!("process not found: {id}"))?;
         if p.state.load(Ordering::SeqCst) != 0 {
             return Err(format!(
-                "{id} ja nao esta a correr ({})",
+                "{id} is no longer running ({})",
                 self.line(p)
             ));
         }
         p.state.store(2, Ordering::SeqCst);
         match p.child.lock().unwrap().as_mut() {
-            Some(ch) => ch.kill().map_err(|e| format!("erro ao matar: {e}"))?,
+            Some(ch) => ch.kill().map_err(|e| format!("error killing: {e}"))?,
             None => {}
         }
         Ok(())
@@ -8034,7 +8034,7 @@ fn is_conversation_ref(q_norm: &str) -> bool {
 /// trail B (h): the meta-question of the conversation in a DEDICATED pipeline (the
 /// family of the panorama 6.1). MEASURED: the normal pipeline fails on the
 /// family — the 8B abstains "low coverage" even with the conversation
-/// in the prompt (the SESSAO ATUAL block) and the instruction at the end, because the
+/// in the prompt (the CURRENT SESSION block) and the instruction at the end, because the
 /// epistemic discipline "the only things you know are in the
 /// claims" wins. Here the material is the transcript: focused call,
 /// without claims, without gates, with its own abstention (transcript
@@ -8053,7 +8053,7 @@ fn conversation_answer(
         return None;
     }
     // the most recent ones, in chronological order (the same limit as the
-    // SESSAO ATUAL block: the prompt doesn't grow without a limit)
+    // CURRENT SESSION block: the prompt doesn't grow without a limit)
     let mut recent: Vec<&crate::raw::RawEntry> = with_answer
         .iter()
         .rev()
@@ -8869,7 +8869,7 @@ abstention without LLM",
         system.push_str("\n");
         system.push_str(&working);
     }
-    // trail B: "Contexto do sistema" — facts about "now" (the
+    // trail B: "SYSTEM CONTEXT" — facts about "now" (the
     // memory cannot know them): local date/time, OS, machine,
     // who the user is. The username -> name alias comes from the claim of
     // identity (knowledge in the graph); without it, only the username.
@@ -8957,9 +8957,9 @@ abstention without LLM",
         if session_active {
             if let Some(s) = conv_summary {
                 system.push_str(
-                    "\nRESUMO DA CONVERSA (a parte mais antiga, ja \
-resumida; os intercambios recentes seguem depois, como mensagens \
-da conversa):\n",
+                    "\nCONVERSATION SUMMARY (the oldest part, already \
+summarized; the recent exchanges follow after, as conversation \
+messages):\n",
                 );
                 system.push_str(s);
                 system.push('\n');
@@ -9402,9 +9402,9 @@ fn forced_final_answer(
     // summarizes the done + the pending instead of cutting without a word
     messages.push(json!({
         "role": "user",
-        "content": "Ja tens o material nas mensagens. Responde agora \
-em texto simples, sem chamar mais ferramentas: o que ja fizeste e \
-o que falta, se houver.",
+        "content": "You already have the material in the messages. \
+Answer now in plain text, without calling more tools: what you \
+already did and what is missing, if anything.",
     }));
     let rid2 = format!("{rid}-final");
     match llm.chat_tools("answer", &rid2, messages, &[]) {
@@ -10222,7 +10222,7 @@ fn tool_file_edit(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     }
 }
 
-/// 5.10 (A2): procurar (grep) — case-insensitive substring
+/// 5.10 (A2): file_search (grep) — case-insensitive substring
 fn tool_file_search(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
@@ -10255,7 +10255,7 @@ fn tool_file_glob(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
     }
 }
 
-/// 5.10 (A3): executar — the shell as a tool. The policy holds:
+/// 5.10 (A3): run — the shell as a tool. The policy holds:
 /// allowlist/"sempre" run; the rest ASKS the user (via stream)
 /// first. The output comes back truncated in the middle (head+tail, like codex)
 fn tool_run(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
@@ -11848,7 +11848,7 @@ mod tests {
         let on = crate::raw::parse_date("2026-10-23").unwrap();
         let primary = vec![hint_claim("c1", on), hint_claim("c2", on)];
         let h = integration_hints("na sessao de 23 de outubro de 2026", &primary);
-        assert!(!h.contains("[DATA]"), "nao deve dar dica de data: {h}");
+        assert!(!h.contains("[DATA]"), "must not give a date hint: {h}");
     }
 
     #[test]
@@ -11857,7 +11857,7 @@ mod tests {
         let off = crate::raw::parse_date("2026-11-19").unwrap();
         let primary = vec![hint_claim("c1", on), hint_claim("c2", off)];
         let h = integration_hints("qual e a arquitetura do backend?", &primary);
-        assert!(!h.contains("[DATA]"), "sem data na pergunta, sem dica: {h}");
+        assert!(!h.contains("[DATA]"), "no date in the question, no hint: {h}");
     }
 
     #[test]
@@ -11867,8 +11867,8 @@ mod tests {
         primary[0].rel = 1.94;
         primary[1].rel = 1.06;
         let h = integration_hints("qual e a causa do erro 520?", &primary);
-        assert!(h.contains("[DOMINANCIA]"), "deve dar a dica: {h}");
-        assert!(h.contains("c1"), "nomeia a claim dominante: {h}");
+        assert!(h.contains("[DOMINANCIA]"), "must give the hint: {h}");
+        assert!(h.contains("c1"), "names the dominant claim: {h}");
     }
 
     #[test]
@@ -11887,10 +11887,10 @@ mod tests {
             "Qual e a causa do erro 520 na pagina de overview do CAMP?",
             &primary,
         );
-        assert!(h.contains("[DOMINANCIA]"), "deve dar a dica: {h}");
-        assert!(h.contains("'camp'"), "deve nomear o termo unico: {h}");
-        assert!(h.contains("'overview'"), "deve nomear 'overview': {h}");
-        assert!(!h.contains("'erro'"), "'erro' aparece nas duas: nao e unico: {h}");
+        assert!(h.contains("[DOMINANCIA]"), "must give the hint: {h}");
+        assert!(h.contains("'camp'"), "must name the unique term: {h}");
+        assert!(h.contains("'overview'"), "must name 'overview': {h}");
+        assert!(!h.contains("'erro'"), "'erro' appears in both: not unique: {h}");
     }
 
     #[test]
@@ -11949,10 +11949,10 @@ mod tests {
         let b = system_context_block(&g);
         assert!(
             b.contains("## SYSTEM CONTEXT"),
-            "falta o cabecalho do bloco: {b}"
+            "missing the block header: {b}"
         );
-        assert!(b.contains(&user), "falta o username da maquina: {b}");
-        assert!(b.contains("Anacleto"), "falta o registo de identidade: {b}");
+        assert!(b.contains(&user), "missing the machine username: {b}");
+        assert!(b.contains("Anacleto"), "missing the identity record: {b}");
     }
 
     #[test]
@@ -11963,10 +11963,10 @@ mod tests {
         let b = system_context_block(&g);
         assert!(
             b.contains("## SYSTEM CONTEXT"),
-            "falta o cabecalho do bloco: {b}"
+            "missing the block header: {b}"
         );
-        assert!(b.contains(&machine_username()), "falta o username: {b}");
-        assert!(!b.contains("Anacleto"), "nao deve haver registo: {b}");
+        assert!(b.contains(&machine_username()), "missing the username: {b}");
+        assert!(!b.contains("Anacleto"), "there must be no record: {b}");
     }
 
     #[test]
@@ -11978,26 +11978,26 @@ mod tests {
         let g = crate::graph::Graph::open(":memory:").unwrap();
         make_identity_record(&g, &machine_username());
         let b = now_tail_block(&g, "CLI interativa. Projeto: nous", "qual e a arquitetura?");
-        assert!(b.contains("The user's name is Anacleto"), "falta a identidade: {b}");
+        assert!(b.contains("The user's name is Anacleto"), "missing the identity: {b}");
         // the user measured in the TUI: the article of the previous phrase
         // ("o user e o Anacleto") made the model address the user
         // as "O Anacleto" — the form with article cannot appear
-        assert!(!b.contains("the Anacleto"), "artigo no nome: {b}");
+        assert!(!b.contains("the Anacleto"), "article on the name: {b}");
         assert!(
             b.contains("Current context of the user: CLI interativa. Projeto: nous"),
-            "falta o contexto: {b}"
+            "missing the context: {b}"
         );
         // no record + unknown context: only the
         // unconditional bridge of 5.6.1 (the rest is fail-soft)
         let g2 = crate::graph::Graph::open(":memory:").unwrap();
         let b1 = now_tail_block(&g2, "desconhecido", "qual e a arquitetura?");
-        assert!(b1.contains("HAS internet access"), "falta a ponte: {b1}");
-        assert!(!b1.contains("Current context"), "nao deve haver ctx: {b1}");
+        assert!(b1.contains("HAS internet access"), "missing the bridge: {b1}");
+        assert!(!b1.contains("Current context"), "there must be no ctx: {b1}");
         // known context without a record: context + bridge
         let b2 = now_tail_block(&g2, "projeto X", "qual e a arquitetura?");
         assert!(b2.contains("Current context of the user: projeto X"));
-        assert!(b2.contains("HAS internet access"), "falta a ponte: {b2}");
-        assert!(!b2.contains("Anacleto"), "nao deve haver identidade: {b2}");
+        assert!(b2.contains("HAS internet access"), "missing the bridge: {b2}");
+        assert!(!b2.contains("Anacleto"), "there must be no identity: {b2}");
     }
 
     #[test]
@@ -12016,11 +12016,11 @@ mod tests {
         let b = now_tail_block(&g, ctx, "Como me chamo e em que projeto estamos?");
         assert!(
             b.contains("The user's name is Anacleto. Address the user as Anacleto (the name exactly as it is: no article"),
-            "falta a ponte: {b}"
+            "missing the bridge: {b}"
         );
-        assert!(b.contains(bridge), "falta a ponte: {b}");
+        assert!(b.contains(bridge), "missing the bridge: {b}");
         let b2 = now_tail_block(&g, ctx, "qual e o meu nome?");
-        assert!(b2.contains(bridge), "falta a ponte: {b2}");
+        assert!(b2.contains(bridge), "missing the bridge: {b2}");
         // question that doesn't touch the name: no bridge (prompt identical to
         // the previous one — which protects the golden set)
         let b3 = now_tail_block(&g, ctx, "qual e o padrao de qualidade de codigo?");
@@ -12054,14 +12054,14 @@ mod tests {
         let es: Vec<RawEntry> =
             (0..10).map(|i| par(i, format!("pergunta {i}"), Some(format!("resposta {i}")))).collect();
         let b = session_recent_block(&es, SESSION_RECENT_LIMIT);
-        assert!(b.contains("SESSAO ATUAL"), "{b}");
-        assert!(!b.contains("pergunta 0"), "o mais antigo deve cair: {b}");
-        assert!(!b.contains("pergunta 1"), "o 2o mais antigo deve cair: {b}");
+        assert!(b.contains("CURRENT SESSION"), "{b}");
+        assert!(!b.contains("pergunta 0"), "the oldest must fall: {b}");
+        assert!(!b.contains("pergunta 1"), "the 2nd oldest must fall: {b}");
         assert!(b.contains("pergunta 2"), "{b}");
         assert!(b.contains("resposta 9"), "{b}");
         assert!(
             b.find("pergunta 2").unwrap() < b.find("pergunta 9").unwrap(),
-            "ordem cronologica: {b}"
+            "chronological order: {b}"
         );
         // long parts truncate (400 chars + marker)
         let long = par(5, "x".repeat(1000), Some("y".repeat(1000)));
@@ -12323,7 +12323,7 @@ considera que e mais confiavel.";
             .unwrap();
         assert_eq!(id, "proc-1");
         // the reap closes the cycle: state 1 + code 0 + output
-        assert!(proc_wait_state(&reg, &id, 1, 15), "nao terminou");
+        assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
         let (est, cod, output) = reg.query(&id).unwrap();
         assert_eq!((est, cod), (1, 0));
         assert!(output.contains("saida-bg-teste"), "{output}");
@@ -12346,10 +12346,10 @@ considera que e mais confiavel.";
         let (id, _pid) = reg.launch(cmd, "", None, &|_| {}).unwrap();
         // running until the kill (give the spawn some time)
         std::thread::sleep(Duration::from_millis(300));
-        assert!(reg.query(&id).is_some_and(|(e, _, _)| e == 0), "nao esta a correr");
+        assert!(reg.query(&id).is_some_and(|(e, _, _)| e == 0), "not running");
         reg.kill(&id).unwrap();
         // the kill fixes the state ALREADY (the reap only confirms)
-        assert!(reg.query(&id).is_some_and(|(e, _, _)| e == 2), "nao morreu");
+        assert!(reg.query(&id).is_some_and(|(e, _, _)| e == 2), "did not die");
         // killing again = clear error (it's no longer running)
         assert!(reg.kill(&id).is_err());
         // and the one that never launched = clear error
@@ -12374,7 +12374,7 @@ considera que e mais confiavel.";
         let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
         let reg = ProcReg::new();
         let (id, _) = reg.launch("echo bg-eventos", "", Some(&sink), &|_| {}).unwrap();
-        assert!(proc_wait_state(&reg, &id, 1, 15), "nao terminou");
+        assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
         let evs = evs.lock().unwrap();
         let ts: Vec<&str> = evs.iter().filter_map(|e| e["t"].as_str()).collect();
         assert_eq!(ts, vec!["proc", "proc"], "{evs:?}");
@@ -12432,10 +12432,10 @@ considera que e mais confiavel.";
                 assert!(s.contains("proc-1"), "{s}");
                 assert!(s.contains("process_check"), "{s}");
             }
-            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+            other => panic!("expected material, got: {}", toolres_str(&other)),
         }
         // the process finished and the consult tool returns the output
-        assert!(proc_wait_state(&reg, "proc-1", 1, 15), "nao terminou");
+        assert!(proc_wait_state(&reg, "proc-1", 1, 15), "did not finish");
         let mut env2 = test_toolenv(&reg, &todos);
         let r = tool_process_check(Some(&mut env2), &json!({}));
         match r {
@@ -12453,14 +12453,14 @@ considera que e mais confiavel.";
         let r = tool_process_check(Some(&mut env4), &json!({"id": "proc-99"}));
         match r {
             ToolResult::Error(e) => assert!(e.contains("proc-99"), "{e}"),
-            other => panic!("esperava erro, veio: {}", toolres_str(&other)),
+            other => panic!("expected error, got: {}", toolres_str(&other)),
         }
         // process_kill without id = clear error
         let mut env5 = test_toolenv(&reg, &todos);
         let r = tool_process_kill(Some(&mut env5), &json!({}));
         match r {
             ToolResult::Error(e) => assert!(e.contains("id"), "{e}"),
-            other => panic!("esperava erro, veio: {}", toolres_str(&other)),
+            other => panic!("expected error, got: {}", toolres_str(&other)),
         }
     }
 
@@ -12735,7 +12735,7 @@ considera que e mais confiavel.";
                 assert!(s.contains("(0/3 done)"), "{s}");
                 assert!(s.contains("[>] ler"), "{s}");
             }
-            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+            other => panic!("expected material, got: {}", toolres_str(&other)),
         }
         // saved under the CWD's key (the next ask's prompt reads here)
         assert!(todos.lock().unwrap().get("c:\\projeto-a").is_some());
@@ -12755,7 +12755,7 @@ considera que e mais confiavel.";
         );
         match r {
             ToolResult::Material(s) => assert!(s.contains("(1/2 done)"), "{s}"),
-            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+            other => panic!("expected material, got: {}", toolres_str(&other)),
         }
         assert_eq!(
             todos.lock().unwrap().get("c:\\projeto-a").unwrap().len(),
@@ -12765,7 +12765,7 @@ considera que e mais confiavel.";
         let r = tool_todo(Some(&mut env), &json!({"tasks": []}), &|_| {});
         match r {
             ToolResult::Material(s) => assert!(s == "plan cleared", "{s}"),
-            other => panic!("esperava material, veio: {}", toolres_str(&other)),
+            other => panic!("expected material, got: {}", toolres_str(&other)),
         }
         assert!(todos.lock().unwrap().get("c:\\projeto-a").unwrap().is_empty());
         // another CWD = independent plan (the multi-project)
@@ -12841,12 +12841,12 @@ considera que e mais confiavel.";
         // pure memory
         match parse_agent_reply("[MEMORIA: Que modelo e o kernel local do Nous?]") {
             AgentDecision::Memory(q) => assert_eq!(q, "Que modelo e o kernel local do Nous?"),
-            other => panic!("esperava memoria, veio: {other:?}"),
+            other => panic!("expected memory, got: {other:?}"),
         }
         // memory in lowercase + spaces (the 8B varies)
         match parse_agent_reply("  [memoria:   qual o daemon?   ]  ") {
             AgentDecision::Memory(q) => assert_eq!(q, "qual o daemon?"),
-            other => panic!("esperava memoria, veio: {other:?}"),
+            other => panic!("expected memory, got: {other:?}"),
         }
         // priority: action > memory > final
         match parse_agent_reply("[ACAO: dir] [MEMORIA: x] [FIM: y]") {
@@ -12855,12 +12855,12 @@ considera que e mais confiavel.";
         }
         match parse_agent_reply("[MEMORIA: x] [FIM: y]") {
             AgentDecision::Memory(_) => {}
-            other => panic!("esperava memoria, veio: {other:?}"),
+            other => panic!("expected memory, got: {other:?}"),
         }
         // empty memory = fail-safe (not a valid read)
         match parse_agent_reply("[MEMORIA: ]") {
             AgentDecision::Final(_) => {}
-            other => panic!("esperava fim (memoria vazia), veio: {other:?}"),
+            other => panic!("expected end (empty memory), got: {other:?}"),
         }
         // a too-long "question" (narrative with a marker): fail-safe
         let long = format!("[MEMORIA: {}]", "x".repeat(AGENT_CMD_CAP + 1));
@@ -12874,7 +12874,7 @@ considera que e mais confiavel.";
                 );
                 assert!(f.starts_with("x"), "{f}");
             }
-            other => panic!("esperava fim (pergunta longa), veio: {other:?}"),
+            other => panic!("expected end (long question), got: {other:?}"),
         }
         // marker at the start with text after: the marker goes, the
         // rest stays
@@ -12919,7 +12919,7 @@ considera que e mais confiavel.";
         assert!(t.contains("- [refused by the user] del x"), "{t}");
         // a memory (read) + a refusal don't block the agent
         // (only two CONSECUTIVE refusals of action block)
-        assert!(!refusal_blocked(&steps), "memoria nao conta como recusa");
+        assert!(!refusal_blocked(&steps), "memory does not count as a refusal");
     }
 
     #[test]
@@ -13102,15 +13102,15 @@ considera que e mais confiavel.";
         // trail B: the canvas is the greeting's surface (the user's
         // acceptance scenario: "ola" -> canvas with a smile)
         let h = canvas_html("Anacleto", "Em que te posso ajudar?");
-        assert!(h.contains("<svg"), "falta o sorriso (svg): {h}");
-        assert!(h.contains("Ola, Anacleto!"), "falta o nome: {h}");
-        assert!(h.contains("Em que te posso ajudar?"), "falta a mensagem: {h}");
+        assert!(h.contains("<svg"), "missing the smile (svg): {h}");
+        assert!(h.contains("Ola, Anacleto!"), "missing the name: {h}");
+        assert!(h.contains("Em que te posso ajudar?"), "missing the message: {h}");
         // the name and the message are interpolated escaped (injection
         // of HTML in the surface is not allowed)
         let h2 = canvas_html("<script>alert(1)</script>", "x < y");
-        assert!(!h2.contains("<script>"), "nome nao escapado: {h2}");
-        assert!(h2.contains("&lt;script&gt;"), "nome nao escapado: {h2}");
-        assert!(h2.contains("x &lt; y"), "mensagem nao escapada: {h2}");
+        assert!(!h2.contains("<script>"), "name not escaped: {h2}");
+        assert!(h2.contains("&lt;script&gt;"), "name not escaped: {h2}");
+        assert!(h2.contains("x &lt; y"), "message not escaped: {h2}");
     }
 
     #[test]
@@ -13136,10 +13136,10 @@ considera que e mais confiavel.";
         let other = "alguma_outra_maquina";
         make_identity_record(&g, other);
         let b = system_context_block(&g);
-        assert!(b.contains(&machine_username()), "falta o username local: {b}");
+        assert!(b.contains(&machine_username()), "missing the local username: {b}");
         assert!(
             !b.contains("Anacleto"),
-            "o registo de outra maquina nao deve entrar: {b}"
+            "another machine record must not enter: {b}"
         );
     }
 
@@ -13638,7 +13638,7 @@ considera que e mais confiavel.";
         let found = std::fs::read_dir(snap_dir(&root, rid))
             .map(|d| d.flatten().count())
             .unwrap_or(0);
-        assert_eq!(found, 1, "so o a.txt entra no snapshot");
+        assert_eq!(found, 1, "only a.txt enters the snapshot");
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -13798,7 +13798,7 @@ content-length: {}\r\nconnection: close\r\n\r\n",
             .pointer("/choices/0/message/content")
             .and_then(|c| c.as_str())
             .unwrap_or("");
-        assert_eq!(content, "olá mundo", "o conteudo monta inteiro");
+        assert_eq!(content, "olá mundo", "the content mounts whole");
         assert!(
             deltas.len() >= 2,
             "os deltas vao a caminho (incrementais): {deltas:?}"
@@ -13835,9 +13835,9 @@ content-length: {}\r\nconnection: close\r\n\r\n",
             10,
             180,
         );
-        assert!(r.is_ok(), "sobe quando o kernel fica pronto: {r:?}");
-        assert_eq!(attempts, 3, "2 falhas + 1 sucesso");
-        assert_eq!(waits, vec![10, 10], "esperou os 2 intervalos");
+        assert!(r.is_ok(), "goes up when the kernel is ready: {r:?}");
+        assert_eq!(attempts, 3, "2 failures + 1 success");
+        assert_eq!(waits, vec![10, 10], "waited the 2 intervals");
     }
 
     #[test]
@@ -13857,12 +13857,12 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         let msg = r.unwrap_err().to_string();
         assert!(
             msg.contains("kernel indisponivel apos 30s"),
-            "falha ALTO com o teto: {msg}"
+            "HIGH failure with the cap: {msg}"
         );
-        assert!(msg.contains("Ollama nao responde"), "mantem o erro real: {msg}");
+        assert!(msg.contains("Ollama nao responde"), "keeps the real error: {msg}");
         // 3 failures (10s, 20s, 30s = cap); the 3rd doesn't wait more
-        assert_eq!(attempts, 3, "tentou ate ao teto");
-        assert_eq!(waits, 20, "nao espera depois da ultima tentativa");
+        assert_eq!(attempts, 3, "tried up to the cap");
+        assert_eq!(waits, 20, "does not wait after the last attempt");
     }
 
     // ---------- 5.13 (T1): the chunked framing of the stream ----------
@@ -13919,9 +13919,9 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         assert_eq!(
             d("git log && wc -l x"),
             ShellDecision::Ask,
-            "wc nao esta em nenhum escopo"
+            "wc is in no scope"
         );
-        assert_eq!(d(""), ShellDecision::Ask, "comando vazio pede");
+        assert_eq!(d(""), ShellDecision::Ask, "empty command asks");
         assert_eq!(d("cd /x && git log"), ShellDecision::Run);
     }
 
@@ -13936,7 +13936,7 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         assert_eq!(
             d(r#"cd "C:\proj" && git log -5 && echo ---"#),
             ShellDecision::Run,
-            "leitura so corre sem pedir"
+            "a read runs without asking"
         );
         assert_eq!(d("git log | tail -30"), ShellDecision::Run);
         assert_eq!(
@@ -14067,8 +14067,8 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         assert!(session_active(cwd, &before, 0));
         assert!(session_active(cwd, &after, 0));
         // /novo at 150: only the exchanges from it on
-        assert!(!session_active(cwd, &before, 150), "antes do marcador sai");
-        assert!(session_active(cwd, &after, 150), "depois do marcador fica");
+        assert!(!session_active(cwd, &before, 150), "before the marker leaves");
+        assert!(session_active(cwd, &after, 150), "after the marker stays");
         // the marker is per project: another folder doesn't match in any
         // form (the CWD is what filters)
         assert!(!session_active(Some(r"C:\outro"), &before, 0));

@@ -609,7 +609,7 @@ mod tests {
             "todo",
             "task",
         ] {
-            assert!(names.contains(&n), "falta a tool {n}");
+            assert!(names.contains(&n), "missing tool {n}");
         }
     }
 

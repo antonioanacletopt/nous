@@ -487,7 +487,7 @@ mod tests {
         upsert_golden(&p, &s).unwrap();
         upsert_golden(&p, &s).unwrap();
         let v: Vec<Sample> = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert_eq!(v.len(), 2, "1 original + 1 nova (o upsert nao duplica)");
+        assert_eq!(v.len(), 2, "1 original + 1 new (the upsert does not duplicate)");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -501,7 +501,7 @@ mod tests {
             log.append(&r).unwrap();
         }
         assert!(log.lookup(&format!("r{}", ASK_KEEP + 4)).is_some());
-        assert!(log.lookup("r0").is_none(), "rotacionado fora");
+        assert!(log.lookup("r0").is_none(), "rotated out");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -512,11 +512,11 @@ mod tests {
         let e1 = ErrorEntry { key: "r1".into(), ts: 1, question: "p1".into(), correction: "c1".into() };
         let e2 = ErrorEntry { key: "r2".into(), ts: 2, question: "p2".into(), correction: "c2".into() };
         assert!(log.append(&e1).unwrap());
-        assert!(!log.append(&e1).unwrap(), "o mesmo ask nao loga duas vezes");
+        assert!(!log.append(&e1).unwrap(), "the same ask does not log twice");
         assert!(log.append(&e2).unwrap());
         let rec = log.recent(5);
         assert_eq!(rec.len(), 2);
-        assert_eq!(rec[0].key, "r2", "mais recente primeiro");
+        assert_eq!(rec[0].key, "r2", "most recent first");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -524,8 +524,8 @@ mod tests {
     fn working_block_empty_without_errors() {
         let b = working_block("qual e o custo da netflix?", &["responde curto".to_string()], &[]);
         assert!(b.contains("## WORK RULES"));
-        assert!(!b.contains("RECENT ERRORS"), "sem erros nao ha seccao de erros");
-        assert_eq!(working_block("q", &[], &[]), "", "nada = prompt identico");
+        assert!(!b.contains("RECENT ERRORS"), "no errors, no errors section");
+        assert_eq!(working_block("q", &[], &[]), "", "nothing = identical prompt");
     }
 
     #[test]
@@ -536,7 +536,7 @@ mod tests {
         ];
         let b = working_block("Qual e o custo da Netflix?", &[], &errs);
         assert!(b.contains("RECENT ERRORS"));
-        assert!(b.contains("netflix"), "o erro que bate entra");
-        assert!(!b.contains("microsoft"), "o erro de outro tema nao entra");
+        assert!(b.contains("netflix"), "the matching error enters");
+        assert!(!b.contains("microsoft"), "the error from another topic does not enter");
     }
 }

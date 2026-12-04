@@ -1467,7 +1467,7 @@ mod tests {
             &existing,
             "a cache de respostas usa o template do prompt no fingerprint",
         );
-        assert_eq!(ranked.len(), 1, "so a fatia com sobreposicao");
+        assert_eq!(ranked.len(), 1, "only the overlapping slice");
         let chunk = &existing[ranked[0] * CLASSIFY_CHUNK..];
         assert!(chunk.iter().any(|c| c.id == "cach"));
     }
