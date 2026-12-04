@@ -316,13 +316,13 @@ impl McpRegistry {
             match res {
                 Ok((s, tools)) => {
                     log(&format!(
-                        "mcp {}: {} ferramenta(s) pronta(s)",
+                        "mcp {}: {} tool(s) ready",
                         c.name,
                         tools.len()
                     ));
                     servers.push((s, tools));
                 }
-                Err(e) => log(&format!("mcp: {e} (sem ferramentas deste servidor)")),
+                Err(e) => log(&format!("mcp: {e} (no tools from this server)")),
             }
         }
         Self { servers }

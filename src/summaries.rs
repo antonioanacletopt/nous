@@ -203,8 +203,8 @@ pub fn refresh_summaries(
                 updated += 1;
             }
             Err(e) => log(&format!(
-                "{rid}: resumo do dominio '{domain}' falhou (guarda \
-o antigo): {e}"
+                "{rid}: domain summary '{domain}' failed (keeping \
+the old one): {e}"
             )),
         }
     }
@@ -276,7 +276,7 @@ relacao com a pergunta, responde exactamente: sem relacao";
             Ok(r) => r,
             Err(e) => {
                 log(&format!(
-                    "{rid}: panorama: redact falhou no dominio '{domain}' (omito): {e}"
+                    "{rid}: panorama: redact failed in domain '{domain}' (omitting): {e}"
                 ));
                 continue;
             }
@@ -296,8 +296,8 @@ relacao com a pergunta, responde exactamente: sem relacao";
                 }
             }
             Err(e) => log(&format!(
-                "{rid}: panorama: map do dominio '{domain}' falhou \
-(omito): {e}"
+                "{rid}: panorama: map of domain '{domain}' failed \
+(omitting): {e}"
             )),
         }
     }
@@ -345,7 +345,7 @@ base na minha memoria:";
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            log(&format!("{rid}: panorama: reduce falhou (notas crua): {e}"));
+            log(&format!("{rid}: panorama: reduce failed (raw notes): {e}"));
             (text, claim_ids, prompt_chars, "panorama".to_string())
         }
     }

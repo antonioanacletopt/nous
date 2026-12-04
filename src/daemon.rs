@@ -784,7 +784,7 @@ impl Daemon {
                 Err(e) => {
                     append_log(
                         &data_dir.join("daemon.log"),
-                        &format!("upstream (fase 8) indisponivel no arranque: {e}"),
+                        &format!("upstream (phase 8) unavailable at startup: {e}"),
                     );
                     None
                 }
@@ -944,8 +944,8 @@ impl Daemon {
                     append_log(
                         &log_path,
                         &format!(
-                            "sleep sob demanda: {} entradas, {} claims, {} segredos, \
-                             {} ligacoes",
+                            "on-demand sleep: {} entries, {} claims, {} secrets, \
+                             {} links",
                             rep.entries, rep.claims_extracted, rep.secrets, rep.related
                         ),
                     );
@@ -985,7 +985,7 @@ impl Daemon {
                     // partial commit: what was already processed is real
                     m.save(&mpath).ok();
                     *metrics.lock().unwrap() = m;
-                    append_log(&log_path, &format!("sleep sob demanda FALHOU: {e}"));
+                    append_log(&log_path, &format!("on-demand sleep FAILED: {e}"));
                     *last.lock().unwrap() = Some(json!({
                         "ts": started,
                         "erro": format!("{e}"),
@@ -1043,8 +1043,8 @@ impl Daemon {
             append_log(
                 &log_path,
                 &format!(
-                    "embed-warm: {done} embutidos, {left} pendentes, {secs}s \
-                     ({} textos no total)",
+                    "embed-warm: {done} embedded, {left} pending, {secs}s \
+                     ({} texts in total)",
                     texts.len()
                 ),
             );
@@ -6528,12 +6528,12 @@ fn eval_thread(
     let res = evals::run(&answer, &samples, top_k, &secrets);
     if let Err(e) = evals::store(&graph, &res) {
         eprintln!("eval: failed to store the run in the graph: {e}");
-        append_log(&log_path, &format!("eval: guardar corrida falhou: {e}"));
+        append_log(&log_path, &format!("eval: failed to store the run: {e}"));
     }
     append_log(
         &log_path,
         &format!(
-            "eval: {}/{} amostras passaram (pass rate {:.1}%, recall medio {})",
+            "eval: {}/{} samples passed (pass rate {:.1}%, average recall {})",
             res.passed,
             res.total,
             res.pass_rate * 100.0,
@@ -10901,12 +10901,12 @@ impl SleepWatcher {
                     match upsert_model_telemetry_claim(&self.graph, r) {
                         Ok(Some(id)) => append_log(
                             &self.log_path,
-                            &format!("telemetria-modelos: claim {id} criada no grafo"),
+                            &format!("telemetry-models: claim {id} created in the graph"),
                         ),
                         Ok(None) => {}
                         Err(e) => append_log(
                             &self.log_path,
-                            &format!("telemetria-modelos: sync falhou: {e}"),
+                            &format!("telemetry-models: sync failed: {e}"),
                         ),
                     }
                     // build 5.4: the measured vision (the discovery and the
@@ -10915,12 +10915,12 @@ impl SleepWatcher {
                         match upsert_vision_claim(&self.graph, r) {
                             Ok(Some(id)) => append_log(
                                 &self.log_path,
-                                &format!("telemetria-visao: claim {id} criada no grafo"),
+                                &format!("telemetry-vision: claim {id} created in the graph"),
                             ),
                             Ok(None) => {}
                             Err(e) => append_log(
                                 &self.log_path,
-                                &format!("telemetria-visao: sync falhou: {e}"),
+                                &format!("telemetry-vision: sync failed: {e}"),
                             ),
                         }
                     }
@@ -10960,7 +10960,7 @@ impl SleepWatcher {
         };
         append_log(
             &self.log_path,
-            &format!("sono a comecar ({pending} entradas pendentes)"),
+            &format!("sleep starting ({pending} pending entries)"),
         );
         let key = match self.cfg.api_key() {
             Ok(k) => k,
@@ -11016,9 +11016,9 @@ impl SleepWatcher {
                 append_log(
                     &self.log_path,
                     &format!(
-                        "sono terminado: {} entradas, {} claims, {} contradicoes, \
-                         {} falsas, {} segredos, {} ligacoes, {} filtradas, \
-                         {} dedupadas, {} chamadas LLM, {} issues lint",
+                        "sleep finished: {} entries, {} claims, {} contradictions, \
+                         {} false, {} secrets, {} links, {} filtered, \
+                         {} deduped, {} LLM calls, {} lint issues",
                         rep.entries, rep.claims_extracted, rep.contradictions,
                         rep.marked_false, rep.secrets, rep.related,
                         rep.filtered, rep.deduped, rep.llm_calls, rep.lint_issues
