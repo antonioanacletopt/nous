@@ -1,55 +1,55 @@
-/// BUILD 5.7: ferramentas reais do kernel — o modelo age, nao so
-/// responde.
+/// BUILD 5.7: real kernel tools — the model acts, not just
+/// responds.
 ///
-/// MEDIDO (chamada direta ao Ollama, nous-qwen3-8b): o endpoint
-/// nativo /api/chat devolve `tool_calls` quando o pedido tem
-/// `tools` (JSON Schema). O loop da resposta (ask_once) executa as
-/// chamadas e devolve o resultado ao modelo, bounded a
+/// MEASURED (direct call to Ollama, nous-qwen3-8b): the native
+/// /api/chat endpoint returns `tool_calls` when the request has
+/// `tools` (JSON Schema). The response loop (ask_once) runs the
+/// calls and returns the result to the model, bounded by
 /// MAX_TOOL_ROUNDS.
 ///
-/// Design (simples e robusto):
-/// - as ferramentas builtin sao functions puras no possivel
-///   (o fetch tem HTTP, mas o contrato e testado no smoke ao vivo;
-///   as partes puras ficam no unit)
-/// - o resultado e capped (TOOL_RESULT_CAP): a saida da ferramenta
-///   entra no prompt da ronda seguinte e o prompt nao e um dump
-/// - ferramenta desconhecida = erro em TEXTO para o modelo (o loop
-///   continua; o modelo pode corrigir a chamada)
+/// Design (simple and robust):
+/// - builtin tools are pure functions where possible
+///   (the fetch has HTTP, but the contract is tested in the live smoke;
+///   the pure parts stay in the unit test)
+/// - the result is capped (TOOL_RESULT_CAP): the tool output
+///   enters the next round's prompt and the prompt is not a dump
+/// - unknown tool = error in TEXT for the model (the loop
+///   continues; the model can fix the call)
 use serde_json::{json, Value as J};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// 5.7: rondas de ferramentas maximo por pergunta (o loop e
-/// bounded: o modelo pode idar e voltar, mas o kernel nao e um
-/// while).
+/// 5.7: maximum tool rounds per question (the loop is
+/// bounded: the model can go back and forth, but the kernel is not
+/// a while).
 pub const MAX_TOOL_ROUNDS: usize = 3;
-/// 5.7: teto de chars de um resultado de ferramenta (entra no
-/// prompt da ronda seguinte).
+/// 5.7: character cap of a tool result (enters the
+/// next round's prompt).
 pub const TOOL_RESULT_CAP: usize = 4000;
-/// 5.7: teto de chars do texto de uma pagina no web_fetch (a
-/// mesma ordem do /v1/web; o resultado final e ainda capped por
+/// 5.7: character cap of a page's text in web_fetch (the
+/// same order as /v1/web; the final result is still capped by
 /// TOOL_RESULT_CAP).
 pub const WEB_FETCH_CAP: usize = 12_000;
-/// 5.7: teto em bytes da pagina descarregada (igual ao /v1/web).
+/// 5.7: byte cap of the downloaded page (same as /v1/web).
 pub const WEB_FETCH_MAX_BYTES: usize = 5 * 1024 * 1024;
-/// 5.9: teto em chars do SVG da tool do canvas (a pagina e leve;
-/// o output do modelo e bounded como tudo o resto).
+/// 5.9: character cap of the canvas tool's SVG (the page is light;
+/// the model's output is bounded like everything else).
 pub const CANVAS_SVG_MAX: usize = 20_000;
 
-/// Uma ferramenta (nome + descricao + JSON Schema dos parametros) —
-/// a forma que a API do Ollama e o prompt usam.
+/// A tool (name + description + JSON Schema of parameters) —
+/// the form the Ollama API and the prompt use.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolDef {
     pub name: String,
     pub description: String,
-    /// JSON Schema dos parametros (Ollama: "parameters")
+    /// JSON Schema of parameters (Ollama: "parameters")
     #[serde(default)]
     pub parameters: J,
 }
 
 impl ToolDef {
-    /// a forma que a API do Ollama espera ("type": "function")
+    /// the form the Ollama API expects ("type": "function")
     pub fn to_ollama(&self) -> J {
         json!({
             "type": "function",
@@ -62,9 +62,9 @@ impl ToolDef {
     }
 }
 
-/// as ferramentas builtin (sempre ativas; nao dependem do config).
-/// A descricao vai para o modelo: tem de dizer QUANDO usar (a
-/// memoria entra primeiro, a ferramenta e o complemento).
+/// the builtin tools (always active; do not depend on config).
+/// The description goes to the model: it must say WHEN to use (memory
+/// comes first, the tool is the complement).
 pub fn builtin_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -126,9 +126,9 @@ ferramenta, e a tua resposta so e 1 frase a confirmar.".to_string(),
                 "required": ["svg"]
             }),
         },
-        // 5.10 (A2): o coding agent — o user trabalha em codigo e o
-        // agente tem de ver e mudar os ficheiros dele. Os caminhos
-        // relativos resolvem contra o CWD do user (o daemon sabe-o)
+        // 5.10 (A2): the coding agent — the user works in code and
+        // the agent must see and change their files. Relative
+        // paths resolve against the user's CWD (the daemon knows it)
         ToolDef {
             name: "ficheiro_ler".to_string(),
             description: "Le um ficheiro de texto e devolve as linhas \
@@ -253,10 +253,10 @@ ficheiros existem antes de ler."
                 "required": ["pattern"]
             }),
         },
-        // 5.10 (A3): o shell como ferramenta — o agente executa
-        // comandos (git, cargo, ...) no CWD do user. A autorizacao
-        // e a politica: comandos na allowlist correm; o resto PERGUNTA
-        // ao user (s/n/sempre) antes de correr
+        // 5.10 (A3): the shell as a tool — the agent executes
+        // commands (git, cargo, ...) in the user's CWD. Authorization
+        // is the policy: allowlisted commands run; the rest ASKS
+        // the user (yes/no/always) before running
         ToolDef {
             name: "executar".to_string(),
             description: "Executa um comando no shell do user (no CWD \
@@ -290,9 +290,9 @@ consulta depois com consultar_processo (defeito false)"
                 "required": ["cmd"]
             }),
         },
-        // 5.12 (P1.1): os processos em segundo plano (lancados pelo
-        // executar com background=true) — consultar o estado/saida
-        // e matar
+        // 5.12 (P1.1): background processes (launched by
+        // executar with background=true) — query the state/output
+        // and kill
         ToolDef {
             name: "consultar_processo".to_string(),
             description: "Consulta os processos que lancastes em \
@@ -330,8 +330,8 @@ travou ou o user pediu para parar."
                 "required": ["id"]
             }),
         },
-        // 5.12 (P1.2): o plano da conversa (visivel ao user num
-        // bloco no ecran; o modelo cria/atualiza)
+        // 5.12 (P1.2): the conversation plan (visible to the user in
+        // a block on screen; the model creates/updates it)
         ToolDef {
             name: "todo".to_string(),
             description: "O plano de trabalho da conversa (o user ve \
@@ -367,9 +367,9 @@ chamada substitui a anterior); lista vazia = limpar o plano."
                 "required": ["tarefas"]
             }),
         },
-        // 5.12 (P1.4): o sub-agente (a task tool do opencode) — o
-        // trabalho isolado volta como resumo pequeno; o contexto da
-        // conversa principal fica limpo
+        // 5.12 (P1.4): the sub-agent (opencode's task tool) —
+        // the isolated work comes back as a small summary; the main
+        // conversation's context stays clean
         ToolDef {
             name: "tarefa".to_string(),
             description: "Lanca um sub-agente: uma conversa FILHA, \
@@ -403,12 +403,12 @@ devolver).".to_string(),
     ]
 }
 
-/// 5.9: sanear o SVG que o modelo envia para o canvas (puro,
-/// testavel). REJEITA (nao tenta "reparar") tudo o que pode fazer
-/// mais do que desenhar: scripts, handlers de eventos (on*=), URLs
-/// javascript:, e referencias externas (http/https num desenho
-/// nao e arte legítima). Rejeitado = erro em texto para o modelo
-/// (o loop continua; o modelo pode enviar um SVG limpo).
+/// 5.9: sanitize the SVG the model sends to the canvas (pure,
+/// testable). REJECTS (does not try to "repair") anything that can do
+/// more than draw: scripts, event handlers (on*=), URLs
+/// javascript:, and external references (http/https in a drawing
+/// is not legitimate art). Rejected = error in text for the model
+/// (the loop continues; the model can send a clean SVG).
 pub fn sanitize_svg(svg: &str) -> Result<String, String> {
     let s = svg.trim();
     if s.is_empty() {
@@ -420,7 +420,7 @@ pub fn sanitize_svg(svg: &str) -> Result<String, String> {
         ));
     }
     let low = s.to_lowercase();
-    const BANIDOS: &[&str] = &[
+    const BANNED: &[&str] = &[
         "<script",
         "javascript:",
         "vbscript:",
@@ -434,22 +434,22 @@ pub fn sanitize_svg(svg: &str) -> Result<String, String> {
         "http://",
         "https://",
     ];
-    for b in BANIDOS {
+    for b in BANNED {
         if low.contains(b) {
             return Err(format!("conteudo nao permitido no svg: {b}"));
         }
     }
-    if tem_handler_on(&low) {
+    if has_on_handler(&low) {
         return Err("event handler (on*=) nao permitido no svg".to_string());
     }
     Ok(s.to_string())
 }
 
-/// varre a procura de handlers de eventos (onerror=, onclick =,
-/// ...): "on" precedido de separador (espaco ou <) e seguido de
-/// letras minusculas e '='. Falso positivo (texto com "on =")
-/// rejeita no lado seguro: o canvas so desenha
-fn tem_handler_on(s: &str) -> bool {
+/// scans for event handlers (onerror=, onclick =,
+/// ...): "on" preceded by a separator (space or <) and followed by
+/// lowercase letters and '='. A false positive (text with "on =")
+/// is rejected on the safe side: the canvas only draws
+fn has_on_handler(s: &str) -> bool {
     let ch: Vec<char> = s.chars().collect();
     let n = ch.len();
     let mut i = 0;
@@ -477,10 +477,10 @@ fn tem_handler_on(s: &str) -> bool {
     false
 }
 
-/// 5.7: o fingerprint da lista de ferramentas ATIVAS (entra no
-/// fingerprint da cache anscache: o conjunto de ferramentas muda
-/// sem as claims mudarem — a mesma licao das pontes do prompt:
-/// tudo o que e parte da geracao do prompt tem de invalidar a
+/// 5.7: the fingerprint of the ACTIVE tools list (enters the
+/// anscache fingerprint: the set of tools changes
+/// without the claims changing — the same lesson as the prompt bridges:
+/// everything that is part of prompt generation must invalidate the
 /// cache).
 pub fn tool_list_hash(defs: &[J]) -> String {
     let mut names: Vec<String> = defs
@@ -499,12 +499,12 @@ pub fn tool_list_hash(defs: &[J]) -> String {
     format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
 }
 
-/// um resultado de ferramenta capped. 5.10 (learning do codex):
-/// truncar o MEIO, nao a cauda — a cabeca (70%) guarda o comeco
-/// (contexto: cabecalhos, a primeira parte do ficheiro) e a cauda
-/// (30%) guarda o fim (a conclusao, o erro, o ultimo resultado).
-/// O marcador e explicito: o modelo sabe que ha material omitido
-/// e pode pedir o resto (read com offset/limit, web <url>)
+/// a capped tool result. 5.10 (learning from codex):
+/// truncate the MIDDLE, not the tail — the head (70%) keeps the start
+/// (context: headers, the first part of the file) and the tail
+/// (30%) keeps the end (the conclusion, the error, the last result).
+/// The marker is explicit: the model knows there is omitted material
+/// and can ask for the rest (read with offset/limit, web <url>)
 pub fn truncate_result(s: &str) -> String {
     let total = s.chars().count();
     if total <= TOOL_RESULT_CAP {
@@ -520,8 +520,8 @@ pub fn truncate_result(s: &str) -> String {
     out
 }
 
-/// o cliente HTTP do web_fetch (um por processo; timeout 30s; o
-/// user_agent e o mesmo do /v1/web — a memoria pessoal, declarada)
+/// the HTTP client of web_fetch (one per process; 30s timeout; the
+/// user_agent is the same as /v1/web — the personal memory, declared)
 fn http() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -533,10 +533,10 @@ fn http() -> &'static reqwest::blocking::Client {
     })
 }
 
-/// busca uma pagina e devolve o texto extraido (o mesmo extrator
-/// do /v1/web — um so caminho para "web para memoria"). O erro e
-/// um String: o loop devolve-o ao modelo em texto (o modelo pode
-/// tentar outra URL).
+/// fetches a page and returns the extracted text (the same extractor
+/// as /v1/web — one single path for "web to memory"). The error is
+/// a String: the loop returns it to the model in text (the model can
+/// try another URL).
 pub fn web_fetch(url: &str) -> Result<String, String> {
     let url = url.trim();
     if !url.starts_with("https://") && !url.starts_with("http://") {
@@ -565,18 +565,18 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
     if bytes.len() > WEB_FETCH_MAX_BYTES {
         return Err("pagina acima do teto (5 MB)".to_string());
     }
-    let texto = crate::daemon::extract_html_text(&String::from_utf8_lossy(&bytes));
-    let texto: String = texto.chars().take(WEB_FETCH_CAP).collect();
-    if texto.trim().is_empty() {
-        // 5.12 (P2.6): sem texto e orientacao (o proximo passo, nao
-        // o fim da linha)
+    let text = crate::daemon::extract_html_text(&String::from_utf8_lossy(&bytes));
+    let text: String = text.chars().take(WEB_FETCH_CAP).collect();
+    if text.trim().is_empty() {
+        // 5.12 (P2.6): no text = orientation (the next step, not
+        // the end of the line)
         return Err(
             "sem texto extraiivel na pagina (so JS?). Tenta outra URL \
 (ou a versao www) ou procura o facto na memoria (memoria_procurar)"
                 .to_string(),
         );
     }
-    Ok(texto)
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -584,17 +584,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_defs_tem_todas_e_forma_valida() {
+    fn builtin_defs_has_all_and_valid_shape() {
         let defs = builtin_defs();
-        // web_fetch + memoria_procurar + canvas_desenhar + as 5 de
-        // ficheiro (ler/escrever/editar/procurar/glob) + executar +
+        // web_fetch + memoria_procurar + canvas_desenhar + the 5
+        // file tools (ler/escrever/editar/procurar/glob) + executar +
         // consultar_processo + matar_processo + todo + tarefa
         assert_eq!(defs.len(), 13);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
         assert!(v["function"]["parameters"].is_object());
-        let nomes: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for n in [
             "memoria_procurar",
             "canvas_desenhar",
@@ -609,44 +609,44 @@ mod tests {
             "todo",
             "tarefa",
         ] {
-            assert!(nomes.contains(&n), "falta a tool {n}");
+            assert!(names.contains(&n), "falta a tool {n}");
         }
     }
 
     #[test]
-    fn sanear_svg_aceita_desenho_limpo() {
+    fn sanitize_svg_accepts_clean_drawing() {
         let svg = "<svg width=\"100\" height=\"100\"><circle cx=\"50\" \
 cy=\"50\" r=\"40\" fill=\"red\"/><path d=\"M10 80 Q50 95 90 80\" \
 stroke=\"blue\" fill=\"none\"/></svg>";
         assert_eq!(sanitize_svg(svg).unwrap(), svg);
-        // o trim aplica-se (whitespace de fora nao conta)
+        // trim applies (outer whitespace does not count)
         assert_eq!(sanitize_svg(&format!("  {svg}  ")).unwrap(), svg);
     }
 
     #[test]
-    fn sanear_svg_rejeita_conteudo_perigoso() {
+    fn sanitize_svg_rejects_dangerous_content() {
         assert!(sanitize_svg("").is_err());
         assert!(sanitize_svg("<svg onload='x'></svg>").is_err());
         assert!(sanitize_svg("<svg><script>x</script></svg>").is_err());
         assert!(sanitize_svg("<svg><a href=\"javascript:alert(1)\">a</a></svg>").is_err());
         assert!(sanitize_svg("<svg><image href=\"http://x/y.png\"/></svg>").is_err());
         assert!(sanitize_svg("<svg><iframe src=\"z\"></iframe></svg>").is_err());
-        // o handler so conta com o separador (font-family passa)
+        // the handler only counts with the separator (font-family passes)
         let ok = "<svg font-family=\"sans\"><text>on de verde</text></svg>";
         assert!(sanitize_svg(ok).is_ok());
     }
 
     #[test]
-    fn sanear_svg_capita_o_tamanho() {
-        let longo = format!("<svg><circle r=\"1\"/>{}</svg>", "x".repeat(CANVAS_SVG_MAX));
-        assert!(sanitize_svg(&longo).is_err());
+    fn sanitize_svg_caps_the_size() {
+        let long = format!("<svg><circle r=\"1\"/>{}</svg>", "x".repeat(CANVAS_SVG_MAX));
+        assert!(sanitize_svg(&long).is_err());
     }
 
     #[test]
-    fn tool_list_hash_estavel_e_sensivel() {
+    fn tool_list_hash_stable_and_sensitive() {
         let a = vec![json!({"function": {"name": "b"}}), json!({"function": {"name": "a"}})];
         let b = vec![json!({"function": {"name": "a"}}), json!({"function": {"name": "b"}})];
-        assert_eq!(tool_list_hash(&a), tool_list_hash(&b)); // a ordem nao conta
+        assert_eq!(tool_list_hash(&a), tool_list_hash(&b)); // order does not matter
         let c = vec![json!({"function": {"name": "a"}})];
         assert_ne!(tool_list_hash(&a), tool_list_hash(&c));
         assert_eq!(tool_list_hash(&a).len(), 8);
@@ -654,10 +654,10 @@ stroke=\"blue\" fill=\"none\"/></svg>";
     }
 
     #[test]
-    fn truncate_result_corta_o_meio_com_cabeca_e_cauda() {
+    fn truncate_result_cuts_the_middle_with_head_and_tail() {
         assert_eq!(truncate_result("curto"), "curto");
-        // linhas distintas: a cabeca tem as primeiras, a cauda as
-        // ultimas, o meio fica no marcador
+        // distinct lines: the head has the first, the tail the
+        // last, the middle stays in the marker
         let mut s = String::new();
         let n = TOOL_RESULT_CAP / 3 + 50;
         for i in 0..n {
@@ -668,13 +668,13 @@ stroke=\"blue\" fill=\"none\"/></svg>";
         assert!(t.contains("chars omitidos no meio"));
         assert!(t.ends_with(&format!("linha{:04}\n", n - 1)));
         assert!(t.chars().count() < s.chars().count());
-        // o teto cobre cabeca+cauda (o marcador e a sobra)
+        // the cap covers head+tail (the marker is the remainder)
         let marker = t.chars().count() - TOOL_RESULT_CAP;
         assert!(marker < 60);
     }
 
     #[test]
-    fn web_fetch_rejeita_url_invalida_sem_rede() {
+    fn web_fetch_rejects_invalid_url_without_network() {
         assert!(web_fetch("ftp://x").is_err());
         assert!(web_fetch("nao-uma-url").is_err());
     }

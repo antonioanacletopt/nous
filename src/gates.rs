@@ -1,14 +1,14 @@
-/// v5 gates: dois niveis (pergunta 15 decidida, 7ª discussao).
+/// v5 gates: two levels (question 15 decided, 7th discussion).
 ///
-/// - NIVEL 1 (obrigatorio): definido pelo USER em config.toml. O user
-///   dono da lista (pode crescer); o modelo propoe, o user aprova.
-///   NUNCA ultrapassar. A aplicacao e em CODIGO, nao no prompt: uma
-///   violacao e registada no log e a chamada afetada e bloqueada.
-/// - NIVEL 2 (aprendivel): o proprio modelo os define, como claims
-///   kind="gate" no grafo, desde que compativeis com o nivel 1 -
-///   podem acrescentar regras, NUNCA relaxar um gate do nivel 1. No
-///   prototipo aparecem no prompt do bebe como regras de
-///   comportamento; a forca em codigo vem depois (com as ferramentas).
+/// - LEVEL 1 (mandatory): defined by the USER in config.toml. The user
+///   owns the list (it can grow); the model proposes, the user approves.
+///   NEVER go beyond it. Enforcement is in CODE, not in the prompt: a
+///   violation is logged and the affected call is blocked.
+/// - LEVEL 2 (learnable): the model itself defines them, as claims
+///   kind="gate" in the graph, as long as they are compatible with
+///   level 1 - they may add rules, NEVER relax a level 1 gate. In the
+///   prototype they appear in the baby's prompt as behavior rules;
+///   enforcement in code comes later (with the tools).
 use std::collections::BTreeSet;
 
 use anyhow::Result;
@@ -19,11 +19,11 @@ use crate::secrets::SecretStore;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct GatesConfig {
-    /// gates do nivel 1 ativos (subconjunto dos ids conhecidos;
-    /// por defeito todos)
+    /// active level 1 gates (subset of the known ids;
+    /// default is all)
     pub level1: Vec<String>,
-    /// permite endpoint LLM nao local (hibrido P3). Os valores dos
-    /// segredos nunca saem da maquina, em qualquer caso.
+    /// allows a non-local LLM endpoint (hybrid P3). The secret
+    /// values never leave the machine, in any case.
     pub allow_remote_llm: bool,
 }
 
@@ -39,12 +39,12 @@ impl Default for GatesConfig {
     }
 }
 
-/// ids dos gates do nivel 1 conhecidos no prototipo
+/// ids of the level 1 gates known in the prototype
 pub const GATE_SECRETS_PROMPT: &str = "secrets-never-in-prompt";
 pub const GATE_SECRETS_RESPONSE: &str = "secrets-never-in-response";
 pub const GATE_LLM_LOCAL: &str = "llm-local-only";
 
-/// (id, descricao) de todos os gates do nivel 1 conhecidos
+/// (id, description) of all level 1 gates known
 pub const ALL_LEVEL1: &[(&str, &str)] = &[
     (
         GATE_SECRETS_PROMPT,
@@ -98,7 +98,7 @@ impl Gates {
         self.allow_remote_llm
     }
 
-    /// (id, descricao, ativo) - para `nous gates`
+    /// (id, description, active) - for `nous gates`
     pub fn list_level1(&self) -> Vec<(&'static str, &'static str, bool)> {
         ALL_LEVEL1
             .iter()
@@ -106,8 +106,8 @@ impl Gates {
             .collect()
     }
 
-    /// Antes do arranque: gates que validam a configuracao. Falhar
-    /// = o daemon recusa arrancar.
+    /// Before startup: gates that validate the configuration. Failing
+    /// = the daemon refuses to start.
     pub fn check_startup(&self, llm_base_url: &str) -> Result<()> {
         if self.enabled(GATE_LLM_LOCAL)
             && !self.allow_remote_llm
@@ -124,9 +124,9 @@ continuarao a nao sair da maquina"
     }
 }
 
-/// Gate nivel 1 ANTES de cada chamada ao LLM: substitui valores
-/// conhecidos de segredos por tokens (prevencao); se algum sobrar,
-/// bloqueia (tripwire - isso seria um bug de codigo).
+/// Level 1 gate BEFORE each LLM call: replaces known secret
+/// values with tokens (prevention); if any remain, it blocks
+/// (tripwire - that would be a code bug).
 pub fn prompt_gated(
     gates: &Gates,
     secrets: &SecretStore,
@@ -146,9 +146,9 @@ valores {} sobreviveram a substituicao (bug de codigo)",
     Ok(red)
 }
 
-/// Gate nivel 1 DEPOIS de cada chamada: se um valor de segredo
-/// aparecer na resposta do modelo, regista (o modelo nao deveria
-/// conhecer o valor). So os ids no log - nunca o valor.
+/// Level 1 gate AFTER each call: if a secret value appears in the
+/// model's response, it logs it (the model should not know the
+/// value). Only the ids in the log - never the value.
 pub fn response_gated(gates: &Gates, secrets: &SecretStore, who: &str, response: &str) {
     if gates.enabled(GATE_SECRETS_RESPONSE) {
         let hit = secrets.value_ids_in(response);

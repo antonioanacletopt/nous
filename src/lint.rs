@@ -1,14 +1,15 @@
-/// 3.5/3.6 (plano RAG): lint do grafo a zero LLM + decaimento
-/// reversivel. O lint corre no fim de cada sono e pela CLI
-/// (`nous lint`); o relatorio fica em data/lint.jsonl (guarda os
-/// ultimos 20) e as contradicoes abertas viram a pergunta
-/// "«A» contradiz «B» — qual manda?" (arbitragem 4.4).
+/// 3.5/3.6 (RAG plan): graph lint with zero LLM + reversible
+/// decay. The lint runs at the end of each sleep and via the CLI
+/// (`nous lint`); the report goes to data/lint.jsonl (keeps the
+/// last 20) and open contradictions become the question
+/// "«A» contradiz «B»" — which wins? (arbitration 4.4).
 ///
-/// Severidades: warn (algo a corrigir), info (higiena), advisory
-/// (nota de contexto).
+/// Severities: warn (something to fix), info (hygiene), advisory
+/// (context note).
 ///
-/// Decaimento (3.6): tudo REVERSIVEL — prev_score + auto_demoted
-/// ficam nos attrs e a reafirmacao (bump no sono) retira-os.
+/// Decay (3.6): everything REVERSIBLE — prev_score + auto_demoted
+/// stay in the attrs and reaffirmation (bump during sleep) removes
+/// them.
 use crate::graph::Graph;
 use crate::raw::now_ts;
 use anyhow::Result;
@@ -16,10 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// quantos relatorios guardar (o plano manda 20)
+/// how many reports to keep (the plan calls for 20)
 pub const LINT_KEEP: usize = 20;
 const MAX_SAMPLES: usize = 5;
-const DEMOTE_AFTER_SECS: i64 = 60 * 24 * 3600; // 60 dias
+const DEMOTE_AFTER_SECS: i64 = 60 * 24 * 3600; // 60 days
 const DEMOTE_MAX_SCORE: f64 = 0.5;
 const DEMOTE_DELTA: f64 = 0.10;
 const DEMOTE_MIN_SCORE: f64 = 0.05;
@@ -29,7 +30,7 @@ pub struct LintIssue {
     pub code: String,
     pub severity: String,
     pub count: u64,
-    /// no maximo MAX_SAMPLES amostras (o relatorio e para ler)
+    /// at most MAX_SAMPLES samples (the report is meant to be read)
     pub samples: Vec<String>,
 }
 
@@ -38,12 +39,12 @@ pub struct LintReport {
     pub ts: i64,
     pub claims: usize,
     pub issues: Vec<LintIssue>,
-    /// contradicoes abertas (ambas as pontas vivas), na forma da
-    /// pergunta: "«A» contradiz «B»"
+    /// open contradictions (both ends live), in the form of the
+    /// question: "«A» contradiz «B»"
     pub open_contradictions: Vec<String>,
-    /// 3.6: claims rebaixadas neste relatorio
+    /// 3.6: claims demoted in this report
     pub demoted: u64,
-    /// 3.6: deadlines vencidas marcadas "deprecated"
+    /// 3.6: expired deadlines marked "deprecated"
     pub deprecated: u64,
 }
 
@@ -69,7 +70,7 @@ fn dfs_cycle<'a>(
     color: &mut HashMap<&'a str, u8>,
     path: &mut Vec<String>,
 ) -> Option<Vec<String>> {
-    color.insert(node, 1); // em curso
+    color.insert(node, 1); // in progress
     path.push(node.to_string());
     if let Some(nbrs) = fwd.get(node) {
         for n in nbrs {
@@ -87,7 +88,7 @@ fn dfs_cycle<'a>(
             }
         }
     }
-    color.insert(node, 2); // fechado
+    color.insert(node, 2); // done
     path.pop();
     None
 }
@@ -97,8 +98,8 @@ fn short(t: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// Lint + decaimento (o decaimento E parte do lint: ambos so correm
-/// no sono — o writer unico, como tudo).
+/// Lint + decay (decay IS part of the lint: both only run during
+/// sleep — the sole writer, like everything else).
 pub fn run(g: &Graph) -> Result<LintReport> {
     let claims = g.list_claims(100_000)?;
     let now = now_ts();
@@ -106,7 +107,7 @@ pub fn run(g: &Graph) -> Result<LintReport> {
     let mut demoted = 0u64;
     let mut deprecated = 0u64;
 
-    // --- supersedes_cycle (warn): corrente nova->antiga em ciclo ---
+    // --- supersedes_cycle (warn): new->old chain in a cycle ---
     let sup = g.directed_links("SUPERSEDES")?;
     {
         let mut fwd: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -125,7 +126,7 @@ pub fn run(g: &Graph) -> Result<LintReport> {
         }
     }
 
-    // --- dangling_superseded (warn): status sem aresta ---
+    // --- dangling_superseded (warn): status without an edge ---
     let sup_ids: std::collections::HashSet<&str> =
         sup.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
     for c in &claims {
@@ -139,7 +140,7 @@ pub fn run(g: &Graph) -> Result<LintReport> {
         }
     }
 
-    // --- contradicoes: obsoletas (info) vs abertas (pergunta) ---
+    // --- contradictions: stale (info) vs open (question) ---
     let contra = g.undirected_pairs("CONTRADICTS")?;
     let by_id: HashMap<&str, &crate::graph::Claim> =
         claims.iter().map(|c| (c.id.as_str(), c)).collect();
@@ -165,12 +166,12 @@ pub fn run(g: &Graph) -> Result<LintReport> {
                     ));
                 }
             }
-            // uma ponta fora do limite de leitura: nao julgar
+            // one end outside the read limit: don't judge
             _ => {}
         }
     }
 
-    // --- provenancia orfa (advisory): fonte sem no Source ---
+    // --- orphan provenance (advisory): source with no Source node ---
     for c in &claims {
         if g.source_reliability(&c.source).is_none() {
             add_issue(
@@ -182,19 +183,19 @@ pub fn run(g: &Graph) -> Result<LintReport> {
         }
     }
 
-    // --- 3.6: decaimento reversivel ---
+    // --- 3.6: reversible decay ---
     for c in &claims {
         if c.kind == "gate" {
             continue;
         }
-        // ja fora do jogo: nao se toca
+        // already out of the game: don't touch it
         if ["false", "superseded", "deprecated"].contains(&c.status.as_str()) {
             continue;
         }
-        // deadline vencida -> deprecated (decisao: SO deadlines —
-        // um custo com data antiga e historia que o bebe precisa para
-        // responder "quanto custava?"; se o preco mudou a aresta
-        // SUPERSEDES trata, nao o decaimento)
+        // expired deadline -> deprecated (decision: ONLY deadlines —
+        // a cost with an old date is history the baby needs to
+        // answer "how much did it cost?"; if the price changed, the
+        // SUPERSEDES edge handles it, not the decay)
         if c.kind == "deadline" && c.event_time > 0 && c.event_time < now {
             if let Err(e) = g.update_claim(&c.id, Some("deprecated"), None) {
                 eprintln!("decaimento: falha em {}: {e}", c.id);
@@ -203,7 +204,7 @@ pub fn run(g: &Graph) -> Result<LintReport> {
             deprecated += 1;
             continue;
         }
-        // sem reafirmacao > 60 dias e score baixo: -0.10 com rastro
+        // no reaffirmation for > 60 days and low score: -0.10 with a trail
         if c.updated > 0
             && now.saturating_sub(c.updated) > DEMOTE_AFTER_SECS
             && c.score <= DEMOTE_MAX_SCORE
@@ -238,15 +239,15 @@ pub fn run(g: &Graph) -> Result<LintReport> {
     })
 }
 
-/// Guardar o relatorio (1 linha JSON; mantem os LINT_KEEP mais
-/// recentes — a mesma rotacao do log de chamadas).
+/// Save the report (1 JSON line; keeps the LINT_KEEP most recent —
+/// the same rotation as the calls log).
 pub fn store(path: &Path, r: &LintReport) -> Result<()> {
     let line = serde_json::to_string(r)?;
     if path.exists() {
         let old = std::fs::read_to_string(path)?;
         let old_lines: Vec<&str> = old.lines().collect();
-        // as mais RECENTES estao no fim: manter as LINT_KEEP-1
-        // ultimas e anexar a nova
+        // the most RECENT ones are at the end: keep the last
+        // LINT_KEEP-1 and append the new one
         let recent: Vec<&str> = old_lines.iter().rev().take(LINT_KEEP - 1).copied().collect();
         let mut buf = String::new();
         for l in recent.iter().rev() {
@@ -262,7 +263,7 @@ pub fn store(path: &Path, r: &LintReport) -> Result<()> {
     Ok(())
 }
 
-/// O ultimo relatorio guardado (para a CLI e a API).
+/// The last saved report (for the CLI and the API).
 pub fn latest(path: &Path) -> Option<LintReport> {
     let line = std::fs::read_to_string(path).ok()?.lines().last()?.to_string();
     serde_json::from_str(&line).ok()
@@ -273,7 +274,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rotacao_mantem_os_ultimos() {
+    fn rotation_keeps_last() {
         let dir = std::env::temp_dir().join(format!("nous_lint_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         let p = dir.join("lint.jsonl");

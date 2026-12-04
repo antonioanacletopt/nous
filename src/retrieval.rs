@@ -1,35 +1,35 @@
-/// Fase 2 (plano RAG): retrieval deterministico + caminho da resposta.
-/// Zero LLM novo: matching de tokens contra o grafo.
+/// Phase 2 (RAG plan): deterministic retrieval + answer path.
+/// No new LLM: token matching against the graph.
 ///
-/// - 2.1 Scorer de keywords: token da pergunta vs claim — texto 2.0,
-///   dominio 1.5, kind 3.0. Score ausente (0) = "nunca cortado por
-///   piso": ausencia de evidencia != irrelevancia, por isso o item
-///   fraco continua a ser considerado ate ao gate.
-/// - 2.2 Injecao orcamentada por kind + ranking (score, entao
-///   recencia em event_time, entao id para determinismo).
-/// - 2.3 Shrinker: piso de relevancia rel=0.25 (corta acima, nunca
-///   abaixo; NUNCA esvazia a lista — o item fraco chega ao gate para
-///   produzir "Nao sei" honesto).
-/// - 2.4 Guarda de status: o primary exclui superseded/false;
-///   superseded so entra como contexto historico via 2.5.
-/// - 2.5 Expansao tipada ancorada nas claims recuperadas: max 5
-///   ligadas, max 2 por ancora, cada linha com a relacao vista da
-///   ancora e a marca [historical]. A regra temporal "supersede =
-///   antigo mas verdadeiro" deixa de depender de inferencia do 8B.
-///   (decisao: false NAO entra na expansao — a regra 4 do prompt
-///   cobre-a; e protege do modelo citar o valor proibido)
-/// - 2.6 Gate de confianca deterministico: evidencia zero ou fraca
-///   (top_rel < 0.30) -> bloco "cobertura BAIXA" com a pergunta
-///   citada e o numero, SEM gastar o LLM. (a iscao de conhecimento
-///   geral do RAG fica desligada no bebe: a identidade e "memoria
-///   so" — regra 2 do prompt epistemico; o ambiente hibrido P3
-///   reintroduzi-la-ia)
-/// - 2.7 Protocolo de abstincao: mensagem fixa "o que preciso em
-///   seguida" + as 12 claims mais proximas (zero LLM) + marker
-///   [MATCH NA MEMORIA] quando a cobertura e alta.
-/// - 2.8 Check de grounding zero-LLM no output: sobreposicao de
-///   termos entre a resposta e as claims injetadas; abaixo do
-///   limiar (0.25) -> forcar 2.7.
+/// - 2.1 Keyword scorer: question token vs claim — text 2.0,
+///   domain 1.5, kind 3.0. Absent score (0) = "never cut by the
+///   floor": absence of evidence != irrelevance, so a weak item
+///   keeps being considered all the way to the gate.
+/// - 2.2 Budgeting per kind + ranking (score, then
+///   recency in event_time, then id for determinism).
+/// - 2.3 Shrinker: relevance floor rel=0.25 (cuts above, never
+///   below; NEVER empties the list — the weak item reaches the gate
+///   to produce an honest "I don't know").
+/// - 2.4 Status guard: primary excludes superseded/false;
+///   superseded only enters as historical context via 2.5.
+/// - 2.5 Typed expansion anchored on the retrieved claims: max 5
+///   linked, max 2 per anchor, each line with the relation seen from
+///   the anchor and the [historical] marker. The temporal rule "supersede =
+///   old but true" stops depending on 8B inference.
+///   (decision: false does NOT enter expansion — prompt rule 4
+///   covers it; and it protects against the model citing the forbidden value)
+/// - 2.6 Deterministic confidence gate: zero or weak evidence
+///   (top_rel < 0.30) -> "LOW coverage" block with the question
+///   quoted and the number, WITHOUT spending the LLM. (RAG's general
+///   knowledge fallback is disabled in the baby: the identity is
+///   "memory only" — rule 2 of the epistemic prompt; the P3 hybrid
+///   environment would reintroduce it)
+/// - 2.7 Abstention protocol: fixed message "what I need next" + the
+///   12 closest claims (zero LLM) + [MATCH NA MEMORIA] marker
+///   when coverage is high.
+/// - 2.8 Zero-LLM grounding check on the output: term overlap
+///   between the answer and the injected claims; below the
+///   threshold (0.25) -> force 2.7.
 use crate::embed::{cosine, HybridData};
 use crate::entities::{resolve, Entity};
 use crate::graph::Claim;
@@ -40,78 +40,81 @@ use std::collections::{HashMap, HashSet};
 pub const WEIGHT_TEXT: f64 = 2.0;
 pub const WEIGHT_DOMAIN: f64 = 1.5;
 pub const WEIGHT_KIND: f64 = 3.0;
-/// 2.3: piso de relevancia (rel = score / n_tokens_da_pergunta)
+/// 2.3: relevance floor (rel = score / number of question tokens)
 pub const FLOOR: f64 = 0.25;
-/// 2.6: cobertura abaixo disto = "Nao sei" sem gastar o LLM
+/// 2.6: coverage below this = "Nao sei" without spending the LLM
 pub const GATE_LOW: f64 = 0.30;
-/// 2.7: cobertura a partir disto = marker [MATCH NA MEMORIA]
+/// 2.7: coverage from this up = [MATCH NA MEMORIA] marker
 pub const GATE_HIGH: f64 = 0.75;
-/// 10: gate de cobertura do tema (estilo RAG confidence_gate, no
-/// retrieval e nao na resposta). O grafo tem cobertura da pergunta se
-/// (a) a fracao de tokens de conteudo da pergunta com raiz em alguma
-/// claim viva e >= GATE_COV (o grafo tem o TEMAS das palavras da
-/// pergunta) OU (b) ha uma claim semanticamente proxima (max_sim >=
-/// GATE_SEMANTIC — a parafase: a pergunta usa outras palavras mas o vetor
-/// bate). Abaixo dos dois = o grafo nao tem o tema -> "Nao sei" sem
-/// gastar o LLM. Calibrado no golden: g15 (tema ausente) cov 0.5 /
-/// sim 0.515; os 15 que respondem cov 1.0 (margem 0.5, contra 0.015
-/// do sim puro).
+/// 10: topic coverage gate (RAG confidence_gate style, in
+/// retrieval and not in the answer). The graph has coverage of the
+/// question if (a) the fraction of content tokens of the question
+/// rooted in some live claim is >= GATE_COV (the graph has the
+/// TOPICS of the question's words) OR (b) there is a semantically
+/// close claim (max_sim >= GATE_SEMANTIC — the paraphrase: the
+/// question uses other words but the vector matches). Below both =
+/// the graph does not have the topic -> "Nao sei" without spending
+/// the LLM. Calibrated on the golden set: g15 (topic absent) cov 0.5 /
+/// sim 0.515; the 15 that answer cov 1.0 (margin 0.5, against 0.015
+/// of pure sim).
 pub const GATE_COV: f64 = 0.75;
 pub const GATE_SEMANTIC: f64 = 0.58;
-/// 2.8: fracao de termos da resposta que tem de aparecer na
-/// pergunta + claims injetadas
+/// 2.8: fraction of the answer's terms that must appear in the
+/// question + injected claims
 pub const GROUND_MIN: f64 = 0.25;
-/// 2.2: teto total do primary (cap 14 do RAG)
-/// 7: escala pos-migracao (8.5k claims, quase todas verified) — o teto
-/// antigo (8 verified) deixava o bebe a ver 8 claims em 8.5k; 12/16
-/// mantem o prompt bounded e da margem ao rerank
+/// 2.2: total cap of primary (RAG cap 14)
+/// 7: post-migration scale (8.5k claims, almost all verified) — the
+/// old cap (8 verified) left the baby seeing 8 claims out of 8.5k;
+/// 12/16 keeps the prompt bounded and gives margin to the rerank
 pub const CAP_PRIMARY: usize = 20;
 const VERIFIED_BUDGET: usize = 16;
 const DEFAULT_KIND_BUDGET: usize = 3;
-/// 2.5: limites da expansao
+/// 2.5: expansion limits
 pub const MAX_EXPANDED: usize = 5;
 const MAX_PER_ANCHOR: usize = 2;
 const MAX_ANCHORS: usize = 3;
 
-/// Claim com o score do 2.1 (rel = score normalizado pelos tokens
-/// da pergunta; pode ultrapassar 1.0 quando o kind bate).
+/// Claim with the 2.1 score (rel = score normalized by the question
+/// tokens; can exceed 1.0 when the kind hits).
 #[derive(Debug, Clone)]
 pub struct Scored {
     pub claim: Claim,
     pub score: f64,
     pub rel: f64,
-    /// 2.5: a relacao vista da ancora (so nos expandidos)
+    /// 2.5: the relation seen from the anchor (only in expanded)
     pub label: Option<String>,
 }
 
-/// Resultado do retrieval para um ask.
+/// Retrieval result for an ask.
 #[derive(Debug, Clone)]
 pub struct Selection {
-    /// gates (kind="gate") — entram sempre no prompt
+    /// gates (kind="gate") — always enter the prompt
     pub gates: Vec<Claim>,
-    /// ranking completo (score desc, recencia, id) — o "antes" do
-    /// orcamento; alimenta o anexo do 2.7
+    /// full ranking (score desc, recency, id) — the "before" of the
+    /// budget; feeds the 2.7 attachment
     pub ranked: Vec<Scored>,
-    /// 2.2+2.3: o que entra na seccao Claims (ordenado por ranking)
+    /// 2.2+2.3: what enters the Claims section (ordered by ranking)
     pub primary: Vec<Scored>,
-    /// 2.5: contexto relacionado/historico (fora do orcamento)
+    /// 2.5: related/historical context (outside the budget)
     pub expanded: Vec<Scored>,
-    /// 2.4b: claims REJEITADAS (false) que a pergunta toca — o bebe
-    /// ve-as para contradizer diretamente (regra 10), nunca como base
+    /// 2.4b: REJECTED claims (false) that the question touches — the
+    /// baby sees them to contradict directly (rule 10), never as a
+    /// base
     pub rejected: Vec<Scored>,
-    /// relevancia maximo do ranking (0 se vazio) — sinal do gate
+    /// maximum relevance of the ranking (0 if empty) — gate signal
     pub top_rel: f64,
-    /// 10: fracao dos tokens de conteudo da pergunta com raiz em
-    /// alguma claim viva (sinal lexical do gate de cobertura)
+    /// 10: fraction of the question's content tokens with a root in
+    /// some live claim (lexical signal of the coverage gate)
     pub coverage: f64,
-    /// 10: maior similaridade semantica da pergunta com as claims
-    /// vivas embeddadas (0.0 sem embeds; sinal semantico do gate)
+    /// 10: highest semantic similarity of the question with the
+    /// embedded live claims (0.0 without embeds; semantic signal of
+    /// the gate)
     pub max_sim: f64,
 }
 
-/// Sinónimos do scorer: a pergunta usa um termo, a claim outro.
-/// Pequeno e explícito (sem LLM): cada entrada e "token da
-/// pergunta -> outros termos a procurar na claim".
+/// Scorer synonyms: the question uses one term, the claim another.
+/// Small and explicit (no LLM): each entry is a "question token ->
+/// other terms to look for in the claim".
 const SYNONYMS: &[(&str, &[&str])] = &[
     ("trabalho", &["trabalha"]),
     ("moro", &["mora", "morada", "lives"]),
@@ -124,9 +127,9 @@ const SYNONYMS: &[(&str, &[&str])] = &[
     ("password", &["senha"]),
 ];
 
-/// Triggers de kind (2.1): token da pergunta -> kind da claim.
-/// ATENCAO: o filtro de stopwords (text.rs) deixa passar todos
-/// estes tokens de proposito.
+/// Kind triggers (2.1): question token -> claim kind.
+/// NOTE: the stopword filter (text.rs) lets all these tokens
+/// through on purpose.
 const KIND_TRIGGERS: &[(&str, &str)] = &[
     ("password", "secret"),
     ("senha", "secret"),
@@ -154,41 +157,42 @@ fn probes_match(t: &str, hay: &str) -> bool {
     probes(t).iter().any(|p| hay.contains(p))
 }
 
-/// Texto pesquisavel de uma claim: texto + dominio (+ os alias da
-/// entidade, 6.3) + atributos + ano do event_time ("em 2025" ancora
-/// a claim certa). Tudo em norm_pt — a mesma normalizacao dos evals.
-/// Com a tabela vazia (6.3) o dominio entra como a propria canonica:
-/// para nomes ja limpos e identico ao de antes.
+/// Searchable text of a claim: text + domain (+ the entity's
+/// aliases, 6.3) + attributes + year of event_time ("in 2025"
+/// anchors the right claim). All in norm_pt — the same normalization
+/// as the evals. With the empty table (6.3) the domain enters as its
+/// own canonical: for already-clean names it is identical to before.
 pub fn claim_hay(c: &Claim, ents: &[Entity]) -> String {
     claim_hay_capped(c, ents, usize::MAX)
 }
 
-/// 7: teto do texto que vai para o EMBED (chars do claim_hay).
-/// Claims longas (resumos de sessao de 1-1.4k chars) diluiam o
-/// coseno: a claim certa perdia para claims curtas com similaridade
-/// media (medido: resumo de 1405 chars em 0.54-0.72 dependendo do
-/// modelo, quando o cabecalho sozinho jancara bem). O cabecalho e
-/// onde mora o assunto da claim. O scoring lexical (claim_hay)
-/// continua com o texto COMPLETO — so o vetor e truncado.
+/// 7: cap on the text that goes to the EMBED (chars of claim_hay).
+/// Long claims (session summaries of 1-1.4k chars) diluted the
+/// cosine: the right claim lost to short claims with medium
+/// similarity (measured: a 1405-char summary at 0.54-0.72 depending
+/// on the model, when the header alone would anchor well). The
+/// header is where the claim's subject lives. Lexical scoring
+/// (claim_hay) keeps the FULL text — only the vector is truncated.
 pub const EMBED_TEXT_MAX: usize = 600;
 
-/// 7: o texto que o daemon embute por claim: o TEXTO truncado a
-/// EMBED_TEXT_MAX + a metadados COMPLETA (dominio, alias, attrs e
-/// data). Truncar o hay inteiro (a versao inicial) cortava os
-/// metadados das claims longas — e neles que moram os sinais que
-/// distinguem claims do mesmo dominio ("demo-rag", "2026-10-23").
-/// O warmup e o ask tem de usar a mesma funcao (a cache e o sha256
-/// do texto). O scoring lexical (claim_hay) continua com tudo.
+/// 7: the text the daemon embeds per claim: the TEXT truncated to
+/// EMBED_TEXT_MAX + the FULL metadata (domain, aliases, attrs and
+/// date). Truncating the whole hay (the initial version) cut the
+/// metadata of long claims — and that is where the signals that
+/// distinguish claims of the same domain live ("demo-rag",
+/// "2026-10-23"). The warmup and the ask must use the same function
+/// (the cache is the sha256 of the text). Lexical scoring (claim_hay)
+/// keeps everything.
 pub fn claim_hay_embed(c: &Claim, ents: &[Entity]) -> String {
     claim_hay_capped(c, ents, EMBED_TEXT_MAX)
 }
 
 fn claim_hay_capped(c: &Claim, ents: &[Entity], text_max: usize) -> String {
-    // a data COMPLETA do event_time, nao so o ano — a pergunta
-    // "na sessao de 23 de outubro de 2026" tem de ancorar
-    // lexicalmente a claim com event_time 2026-10-23 (os tokens
-    // "23" + "2026" sobrevivem ao tokenize; so o ano nao distinguia
-    // sessoes do mesmo mes)
+    // the FULL date of event_time, not just the year — the question
+    // "in the session of October 23, 2026" has to anchor
+    // lexically to the claim with event_time 2026-10-23 (the tokens
+    // "23" + "2026" survive tokenize; just the year did not
+    // distinguish sessions of the same month)
     let mut hay: String = norm_pt(&c.text).chars().take(text_max).collect();
     hay.push(' ');
     let dom_canon = resolve(ents, &c.domain);
@@ -208,10 +212,10 @@ fn claim_hay_capped(c: &Claim, ents: &[Entity], text_max: usize) -> String {
     hay
 }
 
-/// 2.1: score de cada claim da lista (gates ja fora) contra a
-/// pergunta. `ents`: a tabela de alias do 6.3 (vazia = scoring
-/// identico ao de antes — o golden set depende disso). Devolve o
-/// ranking completo (score > 0).
+/// 2.1: score of each claim in the list (gates already out) against
+/// the question. `ents`: the alias table of 6.3 (empty = scoring
+/// identical to before — the golden set depends on this). Returns
+/// the full ranking (score > 0).
 pub fn score_question(question: &str, claims: &[Claim], ents: &[Entity]) -> Vec<Scored> {
     let qtok = tokenize(question);
     let mut out: Vec<Scored> = Vec::new();
@@ -229,8 +233,8 @@ pub fn score_question(question: &str, claims: &[Claim], ents: &[Entity]) -> Vec<
                 }
             }
         }
-        // o dominio e UM sinal (um rotulo curto): bate no maximo
-        // uma vez — por token contaria o mesmo rotulo 2-3x
+        // the domain is ONE signal (a short label): it hits at most
+        // once — per token it would count the same label 2-3x
         if !dom.is_empty() && qtok.iter().any(|t| dom.contains(t)) {
             score += WEIGHT_DOMAIN;
         }
@@ -249,17 +253,18 @@ pub fn score_question(question: &str, claims: &[Claim], ents: &[Entity]) -> Vec<
     out
 }
 
-/// 10: cobertura de conteudo da pergunta: que fracao dos tokens de
-/// conteudo (tokenize, ja sem stopwords) tem raiz em alguma claim
-/// VIVA (o MESMO matching do scoring: probes_match sobre claim_hay,
-/// com sinonimos). E a metade lexical do retrieval hibrido a responder
-/// "o grafo tem o tema desta pergunta?". Zero LLM.
+/// 10: content coverage of the question: what fraction of the
+/// content tokens (tokenize, already without stopwords) have a root
+/// in some LIVE claim (the SAME matching as the scoring:
+/// probes_match over claim_hay, with synonyms). It is the lexical
+/// half of the hybrid retrieval answering "does the graph have the
+/// topic of this question?". Zero LLM.
 ///
-/// Sem tokens de conteudo (pergunta so com stopwords) = 1.0: nada a
-/// cobrir, o gate lexical nao deve abster (a decissao vai para o
-/// semantico/LLM). Uma fracao alta = o grafo tem as palavras do tema;
-/// uma baixa = o tema especifico nao existe (o caso "equipa de
-/// futebol" com futebol/favorita ausentes).
+/// No content tokens (question with only stopwords) = 1.0: nothing
+/// to cover, the lexical gate should not abstain (the decision goes
+/// to the semantic/LLM). A high fraction = the graph has the words
+/// of the topic; a low one = the specific topic does not exist (the
+/// "soccer team" case with soccer/favorite absent).
 pub fn content_coverage(question: &str, alive: &[Claim], ents: &[Entity]) -> f64 {
     let qtok = tokenize(question);
     if qtok.is_empty() {
@@ -272,52 +277,53 @@ pub fn content_coverage(question: &str, alive: &[Claim], ents: &[Entity]) -> f64
     covered as f64 / qtok.len() as f64
 }
 
-/// 10: o gate de cobertura (ver GATE_COV/GATE_SEMANTIC): o grafo tem
-/// cobertura da pergunta? `max_sim`: a maior similaridade semantica
-/// da pergunta com as claims vivas embeddadas (0.0 sem embeds).
-/// Abstincao e `!coverage_ok`.
+/// 10: the coverage gate (see GATE_COV/GATE_SEMANTIC): does the
+/// graph have coverage of the question? `max_sim`: the highest
+/// semantic similarity of the question with the embedded live claims
+/// (0.0 without embeds). Abstention is `!coverage_ok`.
 pub fn coverage_ok(coverage: f64, max_sim: f64) -> bool {
     coverage >= GATE_COV || max_sim >= GATE_SEMANTIC
 }
 
-/// 6.6: a constante classica do reciprocal rank fusion
+/// 6.6: the classic reciprocal rank fusion constant
 pub const RRF_K: f64 = 60.0;
-/// 6.6: pesos do rerank. 7 (escala pos-migracao): o sim puro (0.65)
-/// soterrava claims com evidencia lexical forte — claims longas
-/// (resumos de sessao de 1000 chars) diluem o coseno e perdiam para
-/// claims curtas recentes com sim medio. O min(rel,1) entra no score:
-/// a evidencia lexical e agora componente do ranking, nao so
-/// tie-breaker (o rel continua a alimentar os gates 2.6/MATCH, como
-/// antes).
+/// 6.6: rerank weights. 7 (post-migration scale): pure sim (0.65)
+/// buried claims with strong lexical evidence — long claims
+/// (1000-char session summaries) dilute the cosine and lost to
+/// short recent claims with medium sim. min(rel,1) enters the score:
+/// lexical evidence is now a component of the ranking, not just a
+/// tie-breaker (rel keeps feeding the 2.6/MATCH gates, as before).
 const RERANK_SIM: f64 = 0.5;
 const RERANK_KW: f64 = 0.3;
 const RERANK_REC: f64 = 0.1;
 const RERANK_IMP: f64 = 0.1;
-/// 7: a pergunta ANCORADA numa data exata ("na sessao de 23 de
-/// outubro de 2026") tem a data como o sinal mais forte — mas o
-/// coseno de uma resumo longo anda em 0.48-0.52 e a claim certa
-/// perdia para claims do MESMO dominio de outros meses por 0.007-0.02
-/// no score composto (medido no golden: c5338 em 14o com rel maximo;
-/// c2810 em 35o). Claims com event_time na data da pergunta ganham
-/// este bonus: 0.15 sobe a ancorada para o topo sem soterrar a
-/// evidencia do resto (o sim puro vale ate 0.5).
+/// 7: a question ANCHORED on an exact date ("in the session of
+/// October 23, 2026") has the date as the strongest signal — but
+/// the cosine of a long summary runs 0.48-0.52 and the right claim
+/// lost to claims of the SAME domain from other months by 0.007-0.02
+/// in the composite score (measured on the golden set: c5338 at 14th
+/// with max rel; c2810 at 35th). Claims with event_time on the
+/// question's date get this bonus: 0.15 lifts the anchored one to
+/// the top without burying the rest of the evidence (pure sim is
+/// worth up to 0.5).
 pub const DATE_BONUS: f64 = 0.15;
 
-/// Meses PT (apos norm_pt; a comparacao e sempre minuscula sem
-/// acentos) — o parser de data da pergunta.
-const MESES: [&str; 12] = [
+/// PT months (after norm_pt; the comparison is always lowercase
+/// without accents) — the question date parser.
+const MONTHS: [&str; 12] = [
     "janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho",
     "agosto", "setembro", "outubro", "novembro", "dezembro",
 ];
 
-/// 7: a data ancorada na pergunta: (dia, mes, ano); 0 = ausente.
-/// So uma data COM DIA ancora ("em 2026" sozinha = centenas de
-/// claims; dia ausente = sem bonus). Padroes (tokens apos tokenize,
-/// numeros e nomes de mes sobrevivem; "de" e stopword):
+/// 7: the date anchored in the question: (day, month, year); 0 =
+/// absent. Only a date WITH A DAY anchors ("in 2026" alone =
+/// hundreds of claims; day absent = no bonus). Patterns (tokens
+/// after tokenize, numbers and month names survive; "de" is a
+/// stopword):
 /// - "23 de outubro de 2026" -> (23, 10, 2026)
-/// - "22 10 2026" (data numerica) -> (22, 10, 2026)
-/// - "de 23 de 2026" (mes omisso) -> (23, 0, 2026)
-/// Pub para a rota /v1/debug/select recomputar a mesma ancora.
+/// - "22 10 2026" (numeric date) -> (22, 10, 2026)
+/// - "de 23 de 2026" (month omitted) -> (23, 0, 2026)
+/// Public for the /v1/debug/select route to recompute the same anchor.
 pub fn question_date(qtok: &[String]) -> (u32, u32, u32) {
     let mut year = 0u32;
     let mut month = 0u32;
@@ -330,7 +336,7 @@ pub fn question_date(qtok: &[String]) -> (u32, u32, u32) {
                 shorts.push(v);
             }
         }
-        if let Some(m) = MESES.iter().position(|m| *m == t.as_str()) {
+        if let Some(m) = MONTHS.iter().position(|m| *m == t.as_str()) {
             month = (m + 1) as u32;
         }
     }
@@ -354,9 +360,10 @@ pub fn question_date(qtok: &[String]) -> (u32, u32, u32) {
     }
 }
 
-/// 7: o event_time da claim bate na data ancorada (ano + dia; o mes
-/// tambem, se a pergunta o diz). Pub para o hint [DATA] do ask usar a
-/// MESMA semantica do dbonus (retrieval 7) — uma so regra de data.
+/// 7: the claim's event_time hits the anchored date (year + day; the
+/// month too, if the question says it). Public for the ask's [DATA]
+/// hint to use the SAME semantics as dbonus (retrieval 7) — one
+/// single rule for dates.
 pub fn claim_matches_date(event_time: i64, day: u32, month: u32, year: u32) -> bool {
     if event_time <= 0 {
         return false;
@@ -365,36 +372,36 @@ pub fn claim_matches_date(event_time: i64, day: u32, month: u32, year: u32) -> b
     y as u32 == year && d as u32 == day && (month == 0 || m as u32 == month)
 }
 
-/// 7 (calibracao): os componentes do rerank por candidato. A rota
-/// /v1/debug/select devolve isto: num grafo de 8.5k claims uma claim
-/// sai do pool por margens de 0.01 no score composto e "nao esta no
-/// pool" nao e diagnostico. `hybrid_fuse` e a projecao disto em
-/// Scored (a mesma ordem, os mesmos valores).
+/// 7 (calibration): the rerank components per candidate. The
+/// /v1/debug/select route returns this: in an 8.5k-claim graph a
+/// claim leaves the pool by 0.01 margins in the composite score and
+/// "not in the pool" is not diagnostic. `hybrid_fuse` is the
+/// projection of this into Scored (the same order, the same values).
 pub struct FuseItem {
     pub id: String,
     pub kind: String,
     pub status: String,
-    /// rel LEXICAL bruto (o componente do score usa min(rel, 1))
+    /// raw LEXICAL rel (the score component uses min(rel, 1))
     pub rel: f64,
     pub sim: f64,
     pub rec: f64,
     pub imp: f64,
-    /// 7: bonus de data ancorada (DATE_BONUS ou 0)
+    /// 7: anchored date bonus (DATE_BONUS or 0)
     pub dbonus: f64,
-    /// RRF — o tie-breaker da ordem hibrida
+    /// RRF — tie-breaker of the hybrid order
     pub rrf: f64,
-    /// score final do rerank
+    /// final score of the rerank
     pub score: f64,
 }
 
-/// 6.6: hibridar o ranking lexical (BM25-like) com o coseno
-/// (embeddings locais). RRF k=60 define o pool de candidatos (a uniao
-/// dos dois rankings — uma claim que o lexical nunca ve entra aqui se
-/// a semantica a puxa); o rerank (0.5 similaridade + 0.3 evidencia
-/// lexical + 0.1 recencia + 0.1 importancia, 7) define a ordem final.
-/// `rel` fica o rel LEXICAL de cada claim: os gates 2.6 e [MATCH]
-/// veem a mesma evidencia de antes (o golden set depende desta
-/// estabilidade).
+/// 6.6: hybridize the lexical ranking (BM25-like) with the cosine
+/// (local embeddings). RRF k=60 defines the candidate pool (the
+/// union of the two rankings — a claim the lexical never sees enters
+/// here if the semantics pulls it); the rerank (0.5 similarity +
+/// 0.3 lexical evidence + 0.1 recency + 0.1 importance, 7) defines
+/// the final order. `rel` stays the LEXICAL rel of each claim: the
+/// 2.6 and [MATCH] gates see the same evidence as before (the golden
+/// set depends on this stability).
 fn hybrid_fuse(
     ranked_kw: &[Scored],
     alive: &[Claim],
@@ -415,11 +422,11 @@ fn hybrid_fuse(
         .collect()
 }
 
-/// 7 (calibracao): o fuse hibrido com os componentes por candidato
-/// (FuseItem). `qdate`: a data ancorada na pergunta ((dia, mes, ano);
-/// 0 = sem ancora) — claims com event_time nessa data ganham
-/// DATE_BONUS (ver a constante). Ordem final: score desc, RRF desc,
-/// id asc.
+/// 7 (calibration): the hybrid fuse with the per-candidate
+/// components (FuseItem). `qdate`: the date anchored in the question
+/// ((day, month, year); 0 = no anchor) — claims with event_time on
+/// that date get DATE_BONUS (see the constant). Final order: score
+/// desc, RRF desc, id asc.
 pub fn hybrid_detail(
     ranked_kw: &[Scored],
     alive: &[Claim],
@@ -465,7 +472,7 @@ pub fn hybrid_detail(
         let in_kw = kw_rank.get(c.id.as_str()).copied();
         let in_cos = cos_rank.get(c.id.as_str()).copied();
         if in_kw.is_none() && in_cos.is_none() {
-            continue; // nem o lexical nem a semantica a veem
+            continue; // neither the lexical nor the semantics see it
         }
         let rrf = in_kw
             .map(|r| 1.0 / (RRF_K + r as f64))
@@ -536,25 +543,26 @@ fn kind_budget(kind: &str) -> usize {
         "preference" => 3,
         "deadline" => 3,
         "event" => 5,
-        // 7: escala pos-migracao — no grafo do RAG 77% das claims sao
-        // facts (6.6k/8.5k); o orcamento de 8 cortava a claim certa
-        // (resumo de sessao com rel maximo) em 9o-10o lugar por pura
-        // contagem, nao por merito
+        // 7: post-migration scale — in the RAG graph 77% of the claims
+        // are facts (6.6k/8.5k); the budget of 8 cut the right claim
+        // (session summary with max rel) at 9th-10th place by pure
+        // counting, not by merit
         "fact" => 12,
         _ => DEFAULT_KIND_BUDGET,
     }
 }
 
-/// 10: janela do MMR (acima disto a ordem ja e pouco relevante para o
-/// orcamento — o custo e O(n^2) cosines na janela)
+/// 10: MMR window (above this the order is already barely relevant
+/// for the budget — the cost is O(n^2) cosines in the window)
 const MMR_WINDOW: usize = 40;
-/// 10: acima deste cosine a claim e near-duplicate de uma ja mantida
+/// 10: above this cosine the claim is a near-duplicate of one
+/// already kept
 const MMR_SIM: f64 = 0.80;
 
-/// 10: MMR (o RAG tem o mesmo no reranker.py): near-duplicates de uma
-/// claim mantida afundam para o fim da janela; o resto mantem a ordem
-/// do ranking. Deterministico. Sem embeds de uma claim = nunca
-/// duplicate (e mantida) — o caminho lexical nunca chega aqui.
+/// 10: MMR (the RAG has the same in reranker.py): near-duplicates
+/// of a kept claim sink to the end of the window; the rest keeps the
+/// order of the ranking. Deterministic. No embed for a claim = never
+/// a duplicate (and it is kept) — the lexical path never gets here.
 fn mmr_diversify(ranked: &[Scored], h: &HybridData) -> Vec<Scored> {
     let n = ranked.len().min(MMR_WINDOW);
     let mut kept: Vec<Scored> = Vec::with_capacity(n);
@@ -578,23 +586,24 @@ fn mmr_diversify(ranked: &[Scored], h: &HybridData) -> Vec<Scored> {
     out
 }
 
-/// 10f: anchor dedup — ha dominancia forte (rel da #1 > 1.5x a da
-/// #2) e as claims do contexto estao no MESMO topico da anchor no
-/// espaco de embeds (cos > ANCHOR_SIM): as narratives concorrentes
-/// da mesma familia sobrepõem-se a anchor na resposta do 8B (g09:
-/// a claim certa era #1 com rel 1.94 e o 8B respondia com outro
-/// incidente 520 real da memoria; g04: a claim certa era #1 com a
-/// dica [DOMINANCIA] e o 8B respondia com 13 claims da familia
-/// SonarQube). O MMR (0.80) so as afunda; aqui saem do prompt.
-/// Calibrado contra o grafo real (varredura das 16 amostras do
-/// golden, /v1/debug/cosine): nas 4 amostras com dominancia, as
-/// primas do mesmo topico medem 0.47-0.65 da anchor e as anchors
-/// contem sozinhas a resposta esperada; 0.45 fica abaixo do
-/// sequestrador mais baixo (0.467) e remove a narrativa irmao
-/// inteira, mantendo so o topico distante (cos <= 0.45) como
-/// contexto. Nas 12 amostras sem dominancia a funcao e no-op.
-/// Sem embed da anchor: no-op transparente (o caminho lexical puro
-/// nao chega aqui).
+/// 10f: anchor dedup — there is strong dominance (rel of #1 > 1.5x
+/// the rel of #2) and the context claims are on the SAME topic as
+/// the anchor in embed space (cos > ANCHOR_SIM): competing
+/// narratives of the same family overlap the anchor in the 8B
+/// answer (g09: the right claim was #1 with rel 1.94 and the 8B
+/// answered with another real 520 incident from memory; g04: the
+/// right claim was #1 with the [DOMINANCIA] hint and the 8B
+/// answered with 13 claims of the SonarQube family). The MMR (0.80)
+/// only sinks them; here they leave the prompt. Calibrated against
+/// the real graph (sweep of the 16 golden samples,
+/// /v1/debug/cosine): in the 4 samples with dominance, the cousins
+/// of the same topic measure 0.47-0.65 from the anchor and the
+/// anchors alone contain the expected answer; 0.45 stays below the
+/// lowest hijacker (0.467) and removes the whole sibling narrative,
+/// keeping only the distant topic (cos <= 0.45) as context. In the
+/// 12 samples without dominance the function is a no-op. No anchor
+/// embed: transparent no-op (the pure lexical path does not get
+/// here).
 const ANCHOR_SIM: f64 = 0.45;
 
 fn anchor_dedup(primary: &mut Vec<Scored>, expanded: &mut Vec<Scored>, h: &HybridData) {
@@ -614,20 +623,21 @@ fn anchor_dedup(primary: &mut Vec<Scored>, expanded: &mut Vec<Scored>, h: &Hybri
     expanded.retain(|s| !near(s));
 }
 
-/// 10g: poda por data ancorada (g13: a pergunta ancora "22 de
-/// outubro de 2026" e a memoria tem a resposta nesse dia, mas uma
-/// familia inteira concorrente com OUTRAS datas — o "catalogo de
-/// modelos" (c2342/c1623/c948/c15085) puxava o 8B para a historia
-/// da disponibilidade e ele ainda fabricava detalhes). A lição do
-/// 10f vale aqui: a dica [DATA] (10b) nao vence as narratives;
-/// remover as narratives concorrentes e que vence. Deterministica,
-/// sem embeds (o caminho lexical puro tambem se beneficia) e
-/// conservadora: so poda quando a memoria tem DATE_MIN_OU_MES claims
-/// na data ancorada (um dia com 1-2 claims nao e sinal — a resposta
-/// pode ser um facto persistente de outra data). Sem data na
-/// pergunta: no-op. Seguranca nas 16 amostras: so g13 dispara
-/// (g16 tem todas as claims no mesmo dia -> nada sai).
-const DATE_MIN_OU_MES: usize = 3;
+/// 10g: pruning by anchored date (g13: the question anchors "22 de
+/// outubro de 2026" and memory has the answer on that day, but a
+/// whole competing family with OTHER dates — the "catalogo de
+/// modelos" (c2342/c1623/c948/c15085) pulled the 8B toward the
+/// availability story and it still fabricated details). The lesson
+/// of 10f holds here: the [DATA] hint (10b) does not beat the
+/// narratives; removing the competing narratives is what wins.
+/// Deterministic, no embeds (the pure lexical path also benefits)
+/// and conservative: it only prunes when memory has
+/// DATE_MIN_OR_MONTH claims on the anchored date (a day with 1-2
+/// claims is not a signal — the answer may be a persistent fact from
+/// another date). No date in the question: no-op. Safety on the 16
+/// samples: only g13 fires (g16 has all claims on the same day ->
+/// nothing leaves).
+const DATE_MIN_OR_MONTH: usize = 3;
 
 fn date_prune(primary: &mut Vec<Scored>, expanded: &mut Vec<Scored>, qdate: (u32, u32, u32)) {
     let (day, month, year) = qdate;
@@ -637,14 +647,14 @@ fn date_prune(primary: &mut Vec<Scored>, expanded: &mut Vec<Scored>, qdate: (u32
     let matches = |s: &Scored| {
         claim_matches_date(s.claim.event_time, day, month, year)
     };
-    if primary.iter().filter(|s| matches(s)).count() < DATE_MIN_OU_MES {
+    if primary.iter().filter(|s| matches(s)).count() < DATE_MIN_OR_MONTH {
         return;
     }
     primary.retain(|s| matches(s));
     expanded.retain(|s| matches(s));
 }
 
-/// 2.2: orçamentos por kind + teto de verified + cap total.
+/// 2.2: budgets per kind + verified cap + total cap.
 fn budgeted(ranked: &[Scored]) -> Vec<Scored> {
     let mut out: Vec<Scored> = Vec::new();
     let mut per_kind: std::collections::HashMap<String, usize> =
@@ -670,19 +680,20 @@ fn budgeted(ranked: &[Scored]) -> Vec<Scored> {
     out
 }
 
-/// 2.5: expansão tipada. 7: SUPERSEDES corre em QUALQUER winner do
-/// primary (a pergunta sobre o passado — "qual era antes?" — precisa
-/// da versao antiga sempre que a nova esta no prompt, nao so quando
-/// esta no top 3; o top 3 de antes deixava a historica fora porque o
-/// winner so entrava no orcamento, em 11o lugar); as demais relacoes
-/// continuam ancoradas nas MAX_ANCHORS primeiras (menos relevantes).
-/// `relations` devolve as arestas de um id (ambos os sentidos).
+/// 2.5: typed expansion. 7: SUPERSEDES runs on ANY winner of
+/// primary (a question about the past — "what was it before?" —
+/// needs the old version whenever the new one is in the prompt, not
+/// only when it is in the top 3; the old top 3 left the historical
+/// out because the winner only entered the budget, at 11th place);
+/// the other relations stay anchored on the first MAX_ANCHORS (less
+/// relevant). `relations` returns the edges of an id (both
+/// directions).
 fn expand(
     question_claims: &[Claim],
     primary: &[Scored],
     selected: &HashSet<String>,
     relations: &dyn Fn(&str) -> Vec<(String, String, String)>,
-    // 9: o grafo (para a expansao multi-hop)
+    // 9: the graph (for the multi-hop expansion)
     graph: &crate::graph::Graph,
 ) -> Vec<Scored> {
     let by_id: std::collections::HashMap<&str, &Claim> = question_claims
@@ -712,14 +723,14 @@ fn expand(
             let Some(c) = by_id.get(other.as_str()) else {
                 continue;
             };
-            // false e deprecated (3.6: deadline vencido) nao entram
-            // na expansao — so o superseded entra, como historico
+            // false and deprecated (3.6: expired deadline) do not
+            // enter expansion — only superseded enters, as history
             if c.kind == "gate" || c.status == "false" || c.status == "deprecated" {
                 continue;
             }
-            // a aresta SUPERSEDES liga a nova a antiga; sem
-            // direccao no grafo, o status desambigua: o lado
-            // superseded e o antigo
+            // the SUPERSEDES edge links the new to the old; with no
+            // direction in the graph, the status disambiguates: the
+            // superseded side is the old one
             let label = match kind.as_str() {
                 "SUPERSEDES" => {
                     if c.status == "superseded" {
@@ -751,9 +762,9 @@ fn expand(
             });
         }
     }
-    // 9: expansao multi-hop (1-2 arestas) — o RAG usa _MAX_DEPTH = 2.
-    // So se ha espaco no orcamento (MAX_EXPANDED) e se a expansao
-    // multi-hop encontrar claims novas (fora do selected e do seen).
+    // 9: multi-hop expansion (1-2 edges) — the RAG uses _MAX_DEPTH = 2.
+    // Only if there is space in the budget (MAX_EXPANDED) and if the
+    // multi-hop expansion finds new claims (outside selected and seen).
     if out.len() < MAX_EXPANDED {
         let seen: HashSet<String> = out.iter().map(|s| s.claim.id.clone()).collect();
         let anchors: Vec<Claim> = primary.iter().map(|s| s.claim.clone()).collect();
@@ -784,11 +795,11 @@ fn expand(
     out
 }
 
-/// Retrieval completo de um ask (2.1-2.5). Deterministico: a mesma
-/// pergunta + o mesmo grafo dao a mesma seleccao.
-/// 2.4: as claims VIVAS — so estas entram no prompt, no pool
-/// hibrido e no debug select (gates, false, superseded e
-/// deprecated ficam fora; 3.6: deprecated = deadline vencido).
+/// Full retrieval of an ask (2.1-2.5). Deterministic: the same
+/// question + the same graph give the same selection.
+/// 2.4: the LIVE claims — only these enter the prompt, the hybrid
+/// pool and the debug select (gates, false, superseded and
+/// deprecated stay out; 3.6: deprecated = expired deadline).
 pub fn alive(claims: &[Claim]) -> Vec<Claim> {
     claims
         .iter()
@@ -807,14 +818,15 @@ pub fn select(
     claims: &[Claim],
     relations: &dyn Fn(&str) -> Vec<(String, String, String)>,
     ents: &[Entity],
-    // 6.6: o dado hibrido (embeds da pergunta + das claims). None =
-    // retrieval lexical puro (o caminho que o golden set protege).
+    // 6.6: the hybrid data (embeds of the question + of the claims).
+    // None = pure lexical retrieval (the path the golden set
+    // protects).
     hybrid: Option<&HybridData>,
-    // 9: o grafo (para a expansao multi-hop)
+    // 9: the graph (for the multi-hop expansion)
     graph: &crate::graph::Graph,
 ) -> Selection {
-    // 4.5 (plano RAG): so os gates ATIVOS (verified) entram no
-    // prompt — os proposed (doxa) e os mortos ficam de fora
+    // 4.5 (RAG plan): only the ACTIVE (verified) gates enter the
+    // prompt — the proposed (doxa) and the dead ones stay out
     let gates: Vec<Claim> = claims
         .iter()
         .filter(|c| c.kind == "gate" && c.status == "verified")
@@ -822,28 +834,31 @@ pub fn select(
         .collect();
     let alive = alive(claims);
     let ranked_kw = score_question(question, &alive, ents);
-    // 7: a data ancorada na pergunta (para o DATE_BONUS do rerank)
+    // 7: the date anchored in the question (for the DATE_BONUS of
+    // the rerank)
     let qdate = question_date(&tokenize(question));
-    // 6.6: sem embeds (breaker aberto, primeira chamada a falhar) o
-    // ranking lexical puro segue — o fallback e o comportamento de
-    // antes do 6.6, identico byte a byte.
+    // 6.6: without embeds (breaker open, first call to fail) the
+    // pure lexical ranking proceeds — the fallback is the behavior
+    // from before 6.6, byte for byte identical.
     let ranked = match hybrid {
         Some(h) => {
             let fused = hybrid_fuse(&ranked_kw, &alive, h, qdate);
-            // 10: MMR — near-duplicates afundam no fim da janela; o
-            // orcamento (2.2) deixa de gastar 5 linhas em 5 claims
-            // quase identicas (o RAG tem o mesmo no reranker.py)
+            // 10: MMR — near-duplicates sink to the end of the
+            // window; the budget (2.2) stops spending 5 lines on 5
+            // almost identical claims (the RAG has the same in
+            // reranker.py)
             mmr_diversify(&fused, h)
         }
         None => ranked_kw,
     };
-    // 2.6: top_rel = o MAXIMO rel do ranking. No lexical puro e o
-    // primeiro (o ranking ja vai por rel); no hibrido o RRF/rerank
-    // reordena, e o gate tem de ver a melhor evidencia, nao a primeira
+    // 2.6: top_rel = the MAX rel of the ranking. In pure lexical it
+    // is the first one (the ranking is already by rel); in hybrid
+    // the RRF/rerank reorders, and the gate has to see the best
+    // evidence, not the first one
     let top_rel = ranked.iter().map(|s| s.rel).fold(0.0f64, f64::max);
-    // 10: os sinais do gate de cobertura — lexical (fracao de tokens
-    // de conteudo com raiz) + semantico (max_sim; 0.0 sem embeds, e o
-    // gate cai so para o lexical nesse caso)
+    // 10: the coverage gate signals — lexical (fraction of content
+    // tokens with a root) + semantic (max_sim; 0.0 without embeds,
+    // and the gate falls back to lexical only in that case)
     let coverage = content_coverage(question, &alive, ents);
     let max_sim = hybrid.map(|h| {
         alive
@@ -852,7 +867,7 @@ pub fn select(
             .fold(0.0f64, f64::max)
     }).unwrap_or(0.0);
     let mut primary = budgeted(&ranked);
-    // 2.3: piso de relevancia — corta acima, nunca esvazia
+    // 2.3: relevance floor — cuts above, never empties
     primary.retain(|s| s.rel >= FLOOR);
     if primary.is_empty() {
         if let Some(t) = ranked.first() {
@@ -864,17 +879,18 @@ pub fn select(
         .map(|s| s.claim.id.clone())
         .collect();
     let mut expanded = expand(claims, &primary, &selected, relations, graph);
-    // 10f: dominancia forte -> as narratives da mesma familia (near-
-    // duplicate da anchor) saem do contexto; a anchor fica
+    // 10f: strong dominance -> the narratives of the same family
+    // (near-duplicates of the anchor) leave the context; the anchor
+    // stays
     if let Some(h) = hybrid {
         anchor_dedup(&mut primary, &mut expanded, h);
     }
-    // 10g: data ancorada na pergunta -> as claims de outras datas
-    // saem do contexto (g13); sem data ou sem sinal (menos de
-    // DATE_MIN_OU_MES claims no dia): no-op
+    // 10g: date anchored in the question -> the claims of other
+    // dates leave the context (g13); no date or no signal (fewer
+    // than DATE_MIN_OR_MONTH claims on the day): no-op
     date_prune(&mut primary, &mut expanded, qdate);
-    // 2.4b: as false que a pergunta toca (sem orcamento: o maximo
-    // que o daemon mostra e 3 linhas)
+    // 2.4b: the false claims the question touches (no budget: the
+    // most the daemon shows is 3 lines)
     let rejected_claims: Vec<Claim> = claims
         .iter()
         .filter(|c| c.kind != "gate" && c.status == "false")
@@ -884,19 +900,19 @@ pub fn select(
     Selection { gates, ranked, primary, expanded, rejected, top_rel, coverage, max_sim }
 }
 
-/// 2.8: a resposta tem de ter raiz nas claims injetadas (ou na
-/// propria pergunta). Termos da resposta que nao aparecem em
-/// nenhum lado = o modelo inventou. Zero LLM.
-/// build 5.7: `extra` — material de contexto ALÉM das claims que
-/// conta como base: os intercambios da sessao (a conversa e
-/// contexto, como a propria pergunta; o follow-up responde ao que
-/// se disse). Vazia = o comportamento exato de antes (o golden set
-/// passa "" — byte a byte a invariavel).
+/// 2.8: the answer has to have a root in the injected claims (or in
+/// the question itself). Terms of the answer that appear on no side
+/// = the model invented. Zero LLM.
+/// build 5.7: `extra` — context material BEYOND the claims that
+/// counts as a base: the session exchanges (the conversation is
+/// context, like the question itself; the follow-up answers to what
+/// was said). Empty = the exact behavior of before (the golden set
+/// passes "" — the byte-for-byte invariant).
 pub fn grounded(answer: &str, question: &str, primary: &[Scored], extra: &str) -> bool {
-    // 6.7: os tokens [[SEGREDO:cID]] sao referencias que o proprio
-    // prompt injetou (o modelo so conhece os ids das claims
-    // mostradas): uma resposta que e SO o token tem de passar aqui,
-    // nao cair no "o modelo inventou". Removem-se antes do
+    // 6.7: the [[SEGREDO:cID]] tokens are references the prompt
+    // itself injected (the model only knows the ids of the claims
+    // shown): an answer that is ONLY the token has to pass here,
+    // not fall into "the model invented". They are removed before
     // tokenizing.
     let atoks = tokenize(&strip_secret_tokens(answer));
     if atoks.is_empty() {
@@ -911,7 +927,7 @@ pub fn grounded(answer: &str, question: &str, primary: &[Scored], extra: &str) -
         hay.push(' ');
         hay.push_str(&norm_pt(&s.claim.attrs));
     }
-    // build 5.7: o contexto extra (a sessao) tambem e base valida
+    // build 5.7: the extra context (the session) is also a valid base
     if !extra.is_empty() {
         hay.push(' ');
         hay.push_str(&norm_pt(extra));
@@ -920,14 +936,14 @@ pub fn grounded(answer: &str, question: &str, primary: &[Scored], extra: &str) -
     hit as f64 / atoks.len() as f64 >= GROUND_MIN
 }
 
-/// 2.8: o termo tem raiz se aparece nas claims/pergunta OU (em
-/// tokens longos) se o seu STEM aparece — a claim pode estar noutro
-/// idioma ("User lives in Lisbon") e a resposta certa em pt-PT
-/// traduz o facto ("Lisboa"); traduccao nao e invencao. O stem
-/// (token sem os 2 ultimos chars) so se aplica a tokens >= 6:
-/// "lisboa" -> "lisbo" bate em "lisbon"; os tokens curtos continuam
-/// estritos (e la que as invencoes curtas se escondem). Os tokens do
-/// tokenizer sao ASCII alfanumericos, o slice e seguro.
+/// 2.8: a term has a root if it appears in the claims/question OR
+/// (in long tokens) if its STEM appears — the claim may be in
+/// another language ("User lives in Lisbon") and the right answer
+/// in pt-PT translates the fact ("Lisboa"); translation is not
+/// invention. The stem (token minus the last 2 chars) only applies
+/// to tokens >= 6: "lisboa" -> "lisbo" hits in "lisbon"; the short
+/// tokens stay strict (and that is where short inventions hide).
+/// The tokenizer's tokens are ASCII alphanumeric, the slice is safe.
 fn hay_term(t: &str, hay: &str) -> bool {
     if hay.contains(t) {
         return true;
@@ -935,9 +951,9 @@ fn hay_term(t: &str, hay: &str) -> bool {
     t.len() >= 6 && hay.contains(&t[..t.len() - 2])
 }
 
-/// 6.7: retirar os tokens [[SEGREDO:cID]] (o grounding corre sobre a
-/// resposta BRUTA, com o token, antes da resolucao local; o resto do
-/// texto e natural — fica).
+/// 6.7: strip the [[SEGREDO:cID]] tokens (grounding runs on the RAW
+/// answer, with the token, before local resolution; the rest of the
+/// text is natural — it stays).
 fn strip_secret_tokens(s: &str) -> String {
     use crate::secrets::{TOKEN_CLOSE, TOKEN_OPEN};
     let mut out = String::with_capacity(s.len());
@@ -948,7 +964,7 @@ fn strip_secret_tokens(s: &str) -> String {
         match after.find(TOKEN_CLOSE) {
             Some(end) => rest = &after[end + TOKEN_CLOSE.len()..],
             None => {
-                // token malformado: deixa como esta
+                // malformed token: leave it as is
                 out.push_str(&rest[start..]);
                 rest = "";
                 break;
@@ -959,14 +975,14 @@ fn strip_secret_tokens(s: &str) -> String {
     out
 }
 
-/// 2.7: a mensagem de abstincao (comeca por "Nao sei" — a mesma
-/// forma que o scoring dos evals mede). Nao ha pedido de desculpas
-/// vazio: diz o que falta e mostra as memorias mais proximas.
-/// build 5.1: a lista e um APONTADOR compacto para o user (id,
-/// status, fonte, texto com tecto) — nao a claim_line do prompt
-/// (essa tem metadados internos: dominio, tipo, quando e o JSON
-/// dos attrs, que nao e conversa). O id deixa a auditoria aberta
-/// (`nous claim cXXXX` mostra o todo).
+/// 2.7: the abstention message (starts with "Nao sei" — the same
+/// form the eval scoring measures). No empty apology: it says what
+/// is missing and shows the closest memories.
+/// build 5.1: the list is a compact POINTER for the user (id,
+/// status, source, text with a cap) — not the prompt's claim_line
+/// (that one has internal metadata: domain, type, when and the JSON
+/// of the attrs, which is not conversation). The id keeps the audit
+/// open (`nous claim cXXXX` shows the whole thing).
 pub fn abstention_message(question: &str, coverage: f64, ranked: &[Scored]) -> String {
     let n = ranked.len().min(5);
     let mut out = format!(
@@ -981,21 +997,21 @@ Memorias mais proximas ({n}):",
     }
     for s in ranked.iter().take(n) {
         out.push('\n');
-        out.push_str(&apontador_claim(&s.claim));
+        out.push_str(&pointer_claim(&s.claim));
     }
     out
 }
 
-/// a linha de apontador da lista de abstincao (cara do user,
-/// magra; o JSON dos attrs e o dominio/tipo ficam na auditoria)
-fn apontador_claim(c: &Claim) -> String {
-    const TECTO: usize = 80;
+/// pointer line of the abstention list (user-facing, lean; the JSON
+/// of the attrs and the domain/type stay in the audit)
+fn pointer_claim(c: &Claim) -> String {
+    const CEILING: usize = 80;
     let total = c.text.chars().count();
-    let texto: String = c.text.chars().take(TECTO).collect();
-    let corte = if total > TECTO { texto + "..." } else { texto };
+    let text: String = c.text.chars().take(CEILING).collect();
+    let truncated = if total > CEILING { text + "..." } else { text };
     format!(
         "[{}] [{}] [fonte: {}] {}",
-        c.id, c.status, c.source, corte
+        c.id, c.status, c.source, truncated
     )
 }
 
@@ -1021,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn ranking_coloca_a_certas_antes() {
+    fn ranking_puts_the_correct_ones_first() {
         let claims = vec![
             claim("c1", "O user trabalha na Acme", "fact", "verified", 0),
             claim("c2", "User tem um gato chamado Mimoso", "fact", "verified", 0),
@@ -1037,19 +1053,20 @@ mod tests {
     }
 
     #[test]
-    fn grounding_tolera_traducao_e_rejeita_invencao() {
-        // claim em ingles, resposta certa em pt-PT: a traduccao do
-        // facto nao e invencao (lisboa -> stem lisbo bate em lisbon)
+    fn grounding_tolerates_translation_and_rejects_invention() {
+        // claim in English, right answer in pt-PT: the translation
+        // of the fact is not invention (lisboa -> stem lisbo hits in
+        // lisbon)
         let p = vec![scored(claim("c59", "User lives in Lisbon", "fact", "verified", 0))];
         assert!(grounded("Vivo em Lisboa.", "Onde e que eu moro?", &p, ""));
-        // as palavras da claim tambem continuam a passar
+        // the claim's own words still pass
         assert!(grounded("User lives in Lisbon.", "Onde e que eu moro?", &p, ""));
-        // a invencao curta continua rejeitada (tokens curtos estritos)
+        // a short invention is still rejected (short tokens strict)
         assert!(!grounded("Vivo em Paris.", "Onde e que eu moro?", &p, ""));
     }
 
     #[test]
-    fn sinominho_liga_pergunta_e_claim() {
+    fn synonym_links_question_and_claim() {
         let claims = vec![claim("c59", "User lives in Lisbon", "fact", "verified", 0)];
         let r = score_question("Onde e que eu moro?", &claims, &[]);
         assert!(!r.is_empty());
@@ -1057,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn trigger_de_kind_bate() {
+    fn kind_trigger_hits() {
         let claims = vec![claim("c61", "Nova password da Netflix", "secret", "verified", 0)];
         let r = score_question("Qual e a password da Netflix?", &claims, &[]);
         assert!(!r.is_empty());
@@ -1065,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn select_exclui_false_e_superseded_do_primary() {
+    fn select_excludes_false_and_superseded_from_primary() {
         let claims = vec![
             claim("c1", "Custo mensal de 13,99 EUR desde 2025", "cost", "superseded", 1736899200),
             claim("c2", "O anncio foi cancelado", "fact", "false", 0),
@@ -1078,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn expansao_traz_o_superseded_como_historico() {
+    fn expansion_brings_superseded_as_history() {
         let claims = vec![
             claim("c1", "Custo mensal da Netflix e 15,99 EUR", "cost", "verified", 1767225600),
             claim("c0", "Custo mensal da Netflix era 13,99 EUR", "cost", "superseded", 1736899200),
@@ -1106,10 +1123,10 @@ mod tests {
     }
 
     #[test]
-    fn supersede_entra_do_winner_fora_do_top3() {
-        // 7: c1..c3 empatam e ocupam os MAX_ANCHORS; c4 (winner de
-        // c5) fica em 4o lugar — antes do fix a historica c5 ficava
-        // fora, porque so o top 3 ancorava a expansao
+    fn supersede_enters_from_winner_outside_top3() {
+        // 7: c1..c3 tie and occupy the MAX_ANCHORS; c4 (winner of
+        // c5) stays at 4th place — before the fix the historical c5
+        // stayed out, because only the top 3 anchored the expansion
         let claims = vec![
             claim("c1", "Netflix quota anual 15", "fact", "verified", 0),
             claim("c2", "Netflix quota anual promocao", "fact", "verified", 0),
@@ -1145,10 +1162,11 @@ mod tests {
     }
 
     #[test]
-    fn claim_hay_embed_trunca_texto_e_mantem_metadados() {
-        // 7: texto longo -> o embed ve os primeiros EMBED_TEXT_MAX do
-        // texto, mas o dominio/attrs/data continuam inteiros (e neles
-        // que moram os sinais que distinguem claims do mesmo dominio)
+    fn claim_hay_embed_truncates_text_and_keeps_metadata() {
+        // 7: long text -> the embed sees the first EMBED_TEXT_MAX of
+        // the text, but the domain/attrs/date stay intact (and they
+        // are where the signals that distinguish claims of the same
+        // domain live)
         let et = 1761305400i64;
         let mut c = claim("c1", "abc", "fact", "verified", et);
         let mut long = String::new();
@@ -1162,36 +1180,36 @@ mod tests {
         let text_cut: String = long.chars().take(EMBED_TEXT_MAX).collect();
         let expected = format!("{text_cut} pessoal {{}} {}", fmt_ts(et));
         assert_eq!(emb, expected);
-        // texto curto -> nada cortado, identico ao hay completo
+        // short text -> nothing cut, identical to the full hay
         let s = claim("c2", "curto", "fact", "verified", 0);
         assert_eq!(claim_hay_embed(&s, &[]), claim_hay(&s, &[]));
     }
 
     #[test]
-    fn piso_nunca_esvazia_a_lista() {
+    fn floor_never_empties_the_list() {
         let claims = vec![claim("c1", "X", "fact", "doxa", 0)];
         let g = crate::graph::Graph::open(":memory:").unwrap();
-        // pergunta sem qualquer sobreposicao: ranked vazio
+        // question with no overlap at all: ranked empty
         let sel = select("banana", &claims, &|_| vec![], &[], None, &g);
         assert!(sel.primary.is_empty());
         assert!(sel.top_rel < GATE_LOW);
     }
 
     #[test]
-    fn token_de_segredo_e_raiz_nao_invencao() {
+    fn secret_token_is_a_root_not_an_invention() {
         let claims =
             vec![claim("c61", "Nova password da Netflix", "secret", "verified", 1000)];
         let scored =
             score_question("Qual e a minha password actual da Netflix?", &claims, &[]);
-        // a resposta que e SO o token: tem de passar (o id so existe
-        // nas claims mostradas pelo proprio prompt)
+        // the answer that is ONLY the token: it has to pass (the id
+        // only exists in the claims shown by the prompt itself)
         assert!(grounded(
             "[[SEGREDO:c61]]",
             "Qual e a minha password actual da Netflix?",
             &scored,
             ""
         ));
-        // resposta curta com o token + termos da pergunta
+        // short answer with the token + terms of the question
         let ans = "A tua password actual da Netflix e [[SEGREDO:c61]].";
         assert!(grounded(
             ans,
@@ -1199,19 +1217,19 @@ mod tests {
             &scored,
             ""
         ));
-        // uma invencao continua a falhar
+        // an invention keeps failing
         let bad = "O valor esta em outro lugar.";
         assert!(!grounded(bad, "Qual e a minha password actual da Netflix?", &scored, ""));
     }
 
     #[test]
-    fn hibrido_6_6_promove_a_semantica_e_mantem_o_rel_lexical() {
+    fn hybrid_6_6_promotes_semantics_and_keeps_lexical_rel() {
         let mut c1 = claim("c1", "Acme", "fact", "verified", 1000);
         c1.domain = "acme".to_string();
         let mut c2 = claim("c2", "A empresa do user e a Acme", "fact", "verified", 1000);
         c2.score = 0.5;
-        // lexical: c1 ganha (texto + dominio); semantica: c2 (cos 1.0
-        // vs 0.0) — o hibrido tem de promover a c2
+        // lexical: c1 wins (text + domain); semantic: c2 (cos 1.0
+        // vs 0.0) — the hybrid has to promote c2
         let claims = vec![c1.clone(), c2.clone()];
         let h = HybridData {
             qemb: vec![1.0, 0.0],
@@ -1228,16 +1246,17 @@ mod tests {
         assert_eq!(sel0.primary[0].claim.id, "c1");
         let sel1 = select("acme", &claims, &|_| vec![], &[], Some(&h), &g);
         assert_eq!(sel1.primary[0].claim.id, "c2");
-        // o rel continua a ser o LEXICAL (o gate 2.6 nao muda)
+        // rel keeps being the LEXICAL one (the 2.6 gate does not change)
         let rel1: f64 = sel1.ranked.iter().map(|s| s.rel).fold(0.0, f64::max);
         let rel0: f64 = sel0.ranked.iter().map(|s| s.rel).fold(0.0, f64::max);
         assert!((rel1 - rel0).abs() < 1e-9);
     }
 
     #[test]
-    fn mmr_afunda_near_duplicate_e_mantem_o_resto() {
-        // 10: c1 e c2 tem o mesmo vetor (cos 1.0 > 0.8); c3 e distinto.
-        // c2 afunda para o fim da janela; c3 sobe para 2o lugar.
+    fn mmr_sinks_near_duplicate_and_keeps_the_rest() {
+        // 10: c1 and c2 have the same vector (cos 1.0 > 0.8); c3 is
+        // distinct. c2 sinks to the end of the window; c3 rises to
+        // 2nd place.
         let claims = vec![
             claim("c1", "A", "fact", "verified", 0),
             claim("c2", "A", "fact", "verified", 0),
@@ -1274,10 +1293,10 @@ mod tests {
     }
 
     #[test]
-    fn anchor_dedup_remove_a_familia_competitiva_sob_dominancia() {
-        // 10f (g09): c1 domina (1.9 vs 1.0); c2 e near-duplicate da
-        // anchor (cos 1.0) -> sai do primary e do expanded; c3 e
-        // distinta (cos 0) -> fica de contexto
+    fn anchor_dedup_removes_competing_family_under_dominance() {
+        // 10f (g09): c1 dominates (1.9 vs 1.0); c2 is a
+        // near-duplicate of the anchor (cos 1.0) -> leaves primary
+        // and expanded; c3 is distinct (cos 0) -> stays as context
         let claims = vec![
             claim("c1", "A", "fact", "verified", 0),
             claim("c2", "A", "fact", "verified", 0),
@@ -1313,11 +1332,12 @@ mod tests {
     }
 
     #[test]
-    fn anchor_dedup_piso_045_remove_o_topico_irmao_e_mantem_o_distante() {
-        // 10f (g04, varredura das 16): a banda medida das primas do
-        // MESMO topico no grafo real e 0.47-0.65 da anchor — a de
-        // cos 0.5 (dentro da banda) sai do primary e do expanded; a
-        // de outro topico (cos 0.4) fica de contexto
+    fn anchor_dedup_floor_045_removes_sibling_topic_and_keeps_distant() {
+        // 10f (g04, sweep of the 16): the measured band of the
+        // cousins of the SAME topic in the real graph is 0.47-0.65
+        // from the anchor — the one at cos 0.5 (inside the band)
+        // leaves primary and expanded; the one from another topic
+        // (cos 0.4) stays as context
         let claims = vec![
             claim("c1", "A", "fact", "verified", 0),
             claim("c2", "A", "fact", "verified", 0),
@@ -1328,9 +1348,9 @@ mod tests {
             cemb: {
                 let mut m = std::collections::HashMap::new();
                 m.insert("c1".to_string(), vec![1.0, 0.0]);
-                // cos(c1, c2) = 0.5 (norma 1)
+                // cos(c1, c2) = 0.5 (norm 1)
                 m.insert("c2".to_string(), vec![0.5, 0.8660254037844387]);
-                // cos(c1, c3) = 0.4 (norma 1)
+                // cos(c1, c3) = 0.4 (norm 1)
                 m.insert("c3".to_string(), vec![0.4, 0.916515138991168]);
                 m
             },
@@ -1351,9 +1371,9 @@ mod tests {
     }
 
     #[test]
-    fn anchor_dedup_inativo_sem_dominancia() {
-        // sem dominancia (1.2 vs 1.0 < 1.5x): nada sai — o contexto
-        // fica identico ao de antes
+    fn anchor_dedup_inactive_without_dominance() {
+        // no dominance (1.2 vs 1.0 < 1.5x): nothing leaves — the
+        // context stays identical to before
         let claims = vec![
             claim("c1", "A", "fact", "verified", 0),
             claim("c2", "A", "fact", "verified", 0),
@@ -1379,8 +1399,9 @@ mod tests {
     }
 
     #[test]
-    fn anchor_dedup_inativo_sem_embed_da_anchor() {
-        // a anchor sem vetor: no-op transparente (fallback lexical)
+    fn anchor_dedup_inactive_without_anchor_embed() {
+        // the anchor without a vector: transparent no-op (lexical
+        // fallback)
         let claims = vec![
             claim("c1", "A", "fact", "verified", 0),
             claim("c2", "A", "fact", "verified", 0),
@@ -1404,27 +1425,27 @@ mod tests {
         assert_eq!(expanded.len(), 1);
     }
 
-    // datas fixas (UTC, Hinnant via raw::ts_civil):
-    // 2026-10-22 12:00 e 2026-11-02 12:00; a terceira e qualquer
-    // outra data (2025-09-11 12:00)
-    const D_22OUT: i64 = 1792669200;
+    // fixed dates (UTC, Hinnant via raw::ts_civil):
+    // 2026-10-22 12:00 and 2026-11-02 12:00; the third is any
+    // other date (2025-09-11 12:00)
+    const D_22OCT: i64 = 1792669200;
     const D_2NOV: i64 = 1793620800;
-    const D_OUTRO: i64 = 1757592000;
+    const D_OTHER: i64 = 1757592000;
 
     #[test]
-    fn date_prune_remove_as_outras_datas_sob_ancora_forte() {
-        // 10g (g13): a pergunta ancora 2026-10-22; ha 3 claims nesse
-        // dia (sinal) + a familia concorrente em outras datas ->
-        // as outras datas saem do primary e do expanded
+    fn date_prune_removes_other_dates_under_strong_anchor() {
+        // 10g (g13): the question anchors 2026-10-22; there are 3
+        // claims on that day (signal) + the competing family on
+        // other dates -> the other dates leave primary and expanded
         let mut primary = vec![
-            scored_rel(claim("c16286", "A", "fact", "verified", D_22OUT), 1.5),
-            scored_rel(claim("c2810", "B", "fact", "verified", D_22OUT), 1.3),
-            scored_rel(claim("c521", "C", "fact", "verified", D_22OUT), 1.2),
+            scored_rel(claim("c16286", "A", "fact", "verified", D_22OCT), 1.5),
+            scored_rel(claim("c2810", "B", "fact", "verified", D_22OCT), 1.3),
+            scored_rel(claim("c521", "C", "fact", "verified", D_22OCT), 1.2),
             scored_rel(claim("c2342", "D", "fact", "verified", D_2NOV), 1.1),
-            scored_rel(claim("c15085", "E", "fact", "verified", D_OUTRO), 1.0),
+            scored_rel(claim("c15085", "E", "fact", "verified", D_OTHER), 1.0),
         ];
         let mut expanded =
-            vec![scored_rel(claim("c5800", "F", "fact", "verified", D_OUTRO), 1.0)];
+            vec![scored_rel(claim("c5800", "F", "fact", "verified", D_OTHER), 1.0)];
         date_prune(&mut primary, &mut expanded, (22, 10, 2026));
         assert_eq!(
             primary.iter().map(|s| s.claim.id.as_str()).collect::<Vec<_>>(),
@@ -1434,10 +1455,10 @@ mod tests {
     }
 
     #[test]
-    fn date_prune_inativo_sem_data_na_pergunta() {
-        // sem ancora (0,0,0): no-op, o contexto fica identico
+    fn date_prune_inactive_without_date_in_question() {
+        // no anchor (0,0,0): no-op, the context stays identical
         let mut primary = vec![
-            scored_rel(claim("c1", "A", "fact", "verified", D_22OUT), 1.5),
+            scored_rel(claim("c1", "A", "fact", "verified", D_22OCT), 1.5),
             scored_rel(claim("c2", "B", "fact", "verified", D_2NOV), 1.2),
         ];
         let mut expanded = vec![];
@@ -1446,15 +1467,15 @@ mod tests {
     }
 
     #[test]
-    fn date_prune_inativo_sem_sinal_no_dia() {
-        // so 2 claims na data ancorada (< DATE_MIN_OU_MES): nao e
-        // sinal — a resposta pode ser um facto persistente de outra
-        // data; no-op
+    fn date_prune_inactive_without_signal_on_day() {
+        // only 2 claims on the anchored date (< DATE_MIN_OR_MONTH):
+        // not a signal — the answer may be a persistent fact from
+        // another date; no-op
         let mut primary = vec![
-            scored_rel(claim("c1", "A", "fact", "verified", D_22OUT), 1.5),
-            scored_rel(claim("c2", "B", "fact", "verified", D_22OUT), 1.3),
+            scored_rel(claim("c1", "A", "fact", "verified", D_22OCT), 1.5),
+            scored_rel(claim("c2", "B", "fact", "verified", D_22OCT), 1.3),
             scored_rel(claim("c3", "C", "fact", "verified", D_2NOV), 1.2),
-            scored_rel(claim("c4", "D", "fact", "verified", D_OUTRO), 1.1),
+            scored_rel(claim("c4", "D", "fact", "verified", D_OTHER), 1.1),
         ];
         let mut expanded = vec![];
         date_prune(&mut primary, &mut expanded, (22, 10, 2026));
@@ -1462,10 +1483,11 @@ mod tests {
     }
 
     #[test]
-    fn mmr_sem_embed_nao_muda_a_ordem() {
-        // 10: claim sem embed no cemb nunca e near-duplicate — o
-        // ranking entra e sai identico (e o caso das claims sem
-        // vetor: o fallback tem de ser transparente)
+    fn mmr_without_embed_does_not_change_order() {
+        // 10: a claim without an embed in cemb is never a
+        // near-duplicate — the ranking enters and exits identical
+        // (it is the case of the claims without a vector: the
+        // fallback has to be transparent)
         let claims = vec![
             claim("c1", "A", "fact", "verified", 0),
             claim("c2", "B", "fact", "verified", 0),
@@ -1475,7 +1497,7 @@ mod tests {
             cemb: {
                 let mut m = std::collections::HashMap::new();
                 m.insert("c1".to_string(), vec![1.0]);
-                m // c2 sem embed
+                m // c2 without an embed
             },
             now: 1000,
         };
@@ -1494,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn dominio_bate_no_maximo_uma_vez() {
+    fn domain_hits_at_most_once() {
         let mut c = claim("c44", "Estamos no projeto RAG", "account", "doxa", 0);
         c.domain = "projeto demo-rag".to_string();
         let r = score_question(
@@ -1502,13 +1524,13 @@ mod tests {
             &[c],
             &[],
         );
-        // texto: projeto + rag = 4.0; dominio: 1.5 UMA vez (nao por token)
+        // text: projeto + rag = 4.0; domain: 1.5 ONCE (not per token)
         assert!(!r.is_empty());
         assert!((r[0].score - (2.0 * 2.0 + 1.5)).abs() < 1e-9);
     }
 
     #[test]
-    fn orcamento_por_kind() {
+    fn budget_by_kind() {
         let mut claims = Vec::new();
         for i in 0..10 {
             claims.push(claim(
@@ -1525,16 +1547,17 @@ mod tests {
     }
 
     #[test]
-    fn alias_da_tabela_liga_pergunta_e_claim_6_3() {
+    fn table_alias_links_question_and_claim_6_3() {
         use crate::entities::{self, Entity};
         let mut c = claim("c1", "O projeto interno chama-se Canario", "fact", "verified", 0);
         c.domain = "canario azul".to_string();
-        // sem tabela: a pergunta "canario" ja bate no texto, mas o
-        // dominio "canario azul" nao entra como canonica de "canario"
+        // without the table: the question "canario" already hits the
+        // text, but the domain "canario azul" does not enter as the
+        // canonical of "canario"
         let r0 = score_question("O que e o canario?", &[c.clone()], &[]);
         assert!(!r0.is_empty());
-        // com tabela: o alias "canario" resolve para o dominio
-        // canonico e o dominio tambem bate
+        // with the table: the alias "canario" resolves to the
+        // canonical domain and the domain also hits
         let ents = vec![Entity {
             canonical: "canario azul".into(),
             aliases: vec!["canario".into()],
@@ -1542,13 +1565,13 @@ mod tests {
         }];
         let r1 = score_question("O que e o canario?", &[c], &ents);
         assert!(!r1.is_empty());
-        // o dominio resolvido aparece no texto pesquisavel
+        // the resolved domain appears in the searchable text
         assert!(entities::resolve(&ents, "Canário Azul") == "canario azul");
         assert!(r1[0].score >= r0[0].score);
     }
 
     #[test]
-    fn grounding_aceita_resposta_enraizada() {
+    fn grounding_accepts_rooted_answer() {
         let c = claim("c1", "Custo mensal da Netflix e 15,99 EUR", "cost", "verified", 0);
         let scored = Scored { claim: c, score: 5.0, rel: 1.0, label: None };
         assert!(grounded(
@@ -1560,7 +1583,7 @@ mod tests {
     }
 
     #[test]
-    fn grounding_rejeita_resposta_inventada() {
+    fn grounding_rejects_invented_answer() {
         let c = claim("c1", "Custo mensal da Netflix e 15,99 EUR", "cost", "verified", 0);
         let scored = Scored { claim: c, score: 5.0, rel: 1.0, label: None };
         assert!(!grounded(
@@ -1572,7 +1595,7 @@ mod tests {
     }
 
     #[test]
-    fn abstincao_comeca_por_nao_sei() {
+    fn abstention_starts_with_nao_sei() {
         let m = abstention_message("Qual e a minha password do banco?", 0.1, &[]);
         assert!(m.starts_with("Nao sei"));
         assert!(m.contains("password do banco"));
@@ -1580,14 +1603,14 @@ mod tests {
     }
 
     #[test]
-    fn ts_civil_roundtrip_como_parse_date() {
+    fn ts_civil_roundtrip_like_parse_date() {
         use crate::raw::parse_date;
         let ts = parse_date("2026-10-23 21:10").unwrap();
         assert_eq!(crate::raw::ts_civil(ts), (2026, 10, 23));
     }
 
     #[test]
-    fn question_date_extrai_data_ancorada() {
+    fn question_date_extracts_anchored_date() {
         assert_eq!(
             question_date(&tokenize(
                 "Na sessao de 23 de outubro de 2026, qual era o baseline?"
@@ -1600,19 +1623,19 @@ mod tests {
             )),
             (22, 10, 2026)
         );
-        // mes omisso: "23 de 2026" -> dia + ano, mes 0
+        // month omitted: "23 de 2026" -> day + year, month 0
         assert_eq!(question_date(&tokenize("Na sessao de 23 de 2026?")), (23, 0, 2026));
-        // so o ano = sem ancora (centenas de claims)
+        // only the year = no anchor (hundreds of claims)
         assert_eq!(question_date(&tokenize("O que aconteceu em 2026?")), (0, 0, 0));
-        // sem data
+        // no date
         assert_eq!(question_date(&tokenize("Onde eu trabalho?")), (0, 0, 0));
     }
 
     #[test]
-    fn data_ancorada_sobe_a_claim_certa() {
+    fn anchored_date_lifts_the_correct_claim() {
         use crate::raw::parse_date;
-        // duas claims IGUAIS (mesmo texto, dominio, vetor): a unica
-        // diferenca e o event_time — c1 bate na data da pergunta
+        // two EQUAL claims (same text, domain, vector): the only
+        // difference is the event_time — c1 hits the question's date
         let c1 = claim(
             "c1",
             "baseline pytest 872 demo-rag",
@@ -1652,6 +1675,3 @@ mod tests {
         assert_eq!(d2.dbonus, 0.0);
     }
 }
-
-
-

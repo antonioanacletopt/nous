@@ -1,22 +1,21 @@
-/// 6.4 (plano RAG): cache semantico de respostas com contador de
-/// geracao de claims.
+/// 6.4 (RAG plan): semantic answer cache with a claims generation counter.
 ///
-/// A memoria do bebe cresce (ingesta no sono, feedback, resolucao de
-/// contradicoes): uma resposta certa ontem pode deixar de ser hoje.
-/// E o gap que o RAG python tem (cache sem geracao) e por isso que o
-/// Nous leva este bloco:
-/// - geracao = fingerprint das claims (id|status|updated ordenado,
-///   sha256): QUALQUER mudanca na memoria invalida tudo, sem ter de
-///   tocar nos pontos de escrita
-/// - so asks reais usam o cache; o eval faz BYPASS (mede o sistema
-///   de verdade, nunca o atalho)
-/// - o matcher e deterministico (norm_pt + Jaccard >= HIT_JACCARD):
-///   "semantico" no estado atual do sistema; o 6.6 passa a cosine
-/// - so se guarda respostas ok (a versao COM O TOKEN [[SEGREDO:cID]];
-///   o valor nunca toca o disco — a invariavel dos segredos)
+/// The baby's memory grows (ingestion during sleep, feedback, resolution of
+/// contradictions): an answer that was right yesterday may stop being right today.
+/// And the gap that the python RAG has (a cache with no generation) is why the
+/// Nous carries this block:
+/// - generation = fingerprint of the claims (id|status|updated sorted,
+///   sha256): ANY change in memory invalidates everything, without having
+///   to touch the write points
+/// - only real asks use the cache; the eval does BYPASS (measures the system
+///   for real, never the shortcut)
+/// - the matcher is deterministic (norm_pt + Jaccard >= HIT_JACCARD):
+///   "semantic" in the current state of the system; 6.6 moves to cosine
+/// - only ok answers are stored (the version WITH THE TOKEN [[SEGREDO:cID]];
+///   the value never touches the disk — the secrets invariant)
 ///
-/// Ficheiro: data/answer_cache.json (fora do grafo: e derivado,
-/// regeneravel a qualquer momento com um clear).
+/// File: data/answer_cache.json (outside the graph: it's derived,
+/// regenerable at any time with a clear).
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,25 +25,25 @@ use std::path::Path;
 use crate::graph::Claim;
 use crate::text::{norm_pt, question_tokens};
 
-/// 6.4: Jaccard minimo para hit (pergunta identica em norm_pt = 1.0;
-/// parafrase pequena com vocabulario em comum chega a ~0.85).
+/// 6.4: minimum Jaccard for a hit (identical question in norm_pt = 1.0;
+/// a small paraphrase sharing vocabulary reaches ~0.85).
 pub const HIT_JACCARD: f64 = 0.85;
-/// 6.4: teto LRU da cache (evica o menos usado).
+/// 6.4: LRU cap of the cache (evicts the least used).
 pub const MAX_ENTRIES: usize = 200;
 
-/// Uma resposta em cache: a versao COM O TOKEN (a invariavel dos
-/// segredos) + o contexto que a produziu.
+/// A cached answer: the version WITH THE TOKEN (the secrets invariant) +
+/// the context that produced it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CacheEntry {
-    /// a pergunta como foi feita (para leitura humana)
+    /// the question as it was asked (for human reading)
     pub question: String,
-    /// norm_pt(pergunta) — o matcher compara aqui
+    /// norm_pt(question) — the matcher compares here
     pub question_norm: String,
-    /// tokenize(question_norm) — o Jaccard usa
+    /// tokenize(question_norm) — the Jaccard uses it
     pub tokens: Vec<String>,
-    /// resposta bruta do modelo (tokens [[SEGREDO:cID]] inclusos)
+    /// raw model answer (tokens [[SEGREDO:cID]] included)
     pub answer: String,
-    /// as claims que a produziram (o ask log guarda as mesmas)
+    /// the claims that produced it (the ask log stores the same ones)
     pub claim_ids: Vec<String>,
     pub ts: i64,
     pub hits: u32,
@@ -52,26 +51,26 @@ pub struct CacheEntry {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CacheFile {
-    /// 6.4: a geracao (fingerprint) que produziu `entries`
+    /// 6.4: the generation (fingerprint) that produced `entries`
     #[serde(default)]
     pub gen: String,
     #[serde(default)]
     pub entries: Vec<CacheEntry>,
 }
 
-/// 6.4: fingerprint do que produz uma resposta: o conjunto de
-/// claims + o modelo de embed + o TEMPLATE do prompt. Qualquer
-/// mudanca de qualquer claim (status ou updated) produz outra
-/// geracao; 7: trocar o modelo de embed tambem (a via semantica
-/// muda); MEDIDO: o template tambem tem de entrar — a cache continuou
-/// a servir respostas de antes de duas mudancas de prompt (a ponte
-/// [AGORA], o header da sessao) ate as claims mudarem, como se o
-/// prompt nao tivesse mudado. Ordenado por id: o mesmo conjunto da
-/// sempre o mesmo fingerprint, independentemente da ordem da lista.
-/// 5.7: o EXTRA (o conjunto de FERRAMENTAS ativas) tambem entra:
-/// muda sem as claims mudarem — a mesma licao das pontes do
-/// prompt (tudo o que e parte da geracao do prompt tem de
-/// invalidar a cache).
+/// 6.4: fingerprint of what produces an answer: the set of
+/// claims + the embed model + the TEMPLATE of the prompt. Any
+/// change to any claim (status or updated) produces a different
+/// generation; 7: swapping the embed model too (the semantic path
+/// changes); MEASURED: the template also has to go in — the cache kept
+/// serving answers from before two prompt changes (the bridge
+/// [AGORA], the session header) until the claims changed, as if the
+/// prompt had not changed. Sorted by id: the same set always gives
+/// the same fingerprint, regardless of the list order.
+/// 5.7: the EXTRA (the set of active TOOLS) also goes in:
+/// it changes without the claims changing — the same lesson as the
+/// prompt bridges (anything that is part of the prompt generation has to
+/// invalidate the cache).
 pub fn fingerprint(claims: &[Claim], embed_model: &str, template: &str, extra: &str) -> String {
     let mut items: Vec<(String, String, i64)> = claims
         .iter()
@@ -97,7 +96,7 @@ pub fn fingerprint(claims: &[Claim], embed_model: &str, template: &str, extra: &
     d.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// 6.4: Jaccard de dois conjuntos de tokens (0 se algum e vazio).
+/// 6.4: Jaccard of two sets of tokens (0 if either is empty).
 pub fn jaccard(a: &[String], b: &[String]) -> f64 {
     let sa: HashSet<&str> = a.iter().map(|s| s.as_str()).collect();
     let sb: HashSet<&str> = b.iter().map(|s| s.as_str()).collect();
@@ -109,18 +108,18 @@ pub fn jaccard(a: &[String], b: &[String]) -> f64 {
     inter as f64 / union as f64
 }
 
-/// 6.4: matcher — tres caminhos, do mais forte ao mais frouxo:
-/// 1. pergunta igual em norm_pt (mesma pergunta, outras maiusculas)
-/// 2. acrescimo puro: os tokens de um estao TODOS no outro (sem
-///    trocar uma unica palavra — trocar "netflix" por "disney" e
-///    outra pergunta, por mais longo que seja o resto). MEDIDO: o
-///    acrescimo tem de ser do MESMO aspeto — se a diferenca traz
-///    um interrogativo novo ("como", "que") ou um pronome pessoal
-///    ("me", "te"), e outra pergunta: "em que projeto estamos" NAO
-///    e "como me chamo e em que projeto estamos".
-/// 3. Jaccard >= HIT_JACCARD (parafrase com vocabulario quase igual)
-/// Tokens que marcam um novo aspeto na diferenca (interrogativos +
-/// pronomes pessoais):
+/// 6.4: matcher — three paths, from the strongest to the loosest:
+/// 1. question equal in norm_pt (same question, different capitals)
+/// 2. pure addition: ALL of one's tokens are in the other (without
+///    swapping a single word — swapping "netflix" for "disney" is
+///    a different question, no matter how long the rest is). MEASURED: the
+///    addition has to be of the SAME aspect — if the difference brings
+///    a new interrogative ("como", "que") or a personal pronoun
+///    ("me", "te"), it is a different question: "em que projeto estamos" is NOT
+///    "como me chamo e em que projeto estamos".
+/// 3. Jaccard >= HIT_JACCARD (paraphrase with nearly identical vocabulary)
+/// Tokens that mark a new aspect in the difference (interrogatives +
+/// personal pronouns):
 const ASPECT_MARKERS: &[&str] = &[
     "que", "qual", "quais", "quem", "quando", "onde", "quanto", "como",
     "me", "te", "eu", "tu", "vos", "lhes", "ele", "ela",
@@ -138,21 +137,21 @@ pub fn match_entry(entry: &CacheEntry, question: &str) -> bool {
         return false;
     }
     let (small, big) = if et.len() <= qt.len() { (&et, &qt) } else { (&qt, &et) };
-    // o lado curto tem de ter substantivo (>=3 tokens): "netflix"
-    // sozinha nao herda a resposta de "qual e o custo da netflix"
+    // the short side has to have substance (>=3 tokens): "netflix"
+    // alone does not inherit the answer of "qual e o custo da netflix"
     if small.len() >= 3 && small.is_subset(big) {
-        // o acrescimo nao pode trazer novo interrogativo/pronome
-        let tem_novo_aspeto = big
+        // the addition cannot bring a new interrogative/pronoun
+        let has_new_aspect = big
             .difference(small)
             .any(|t| ASPECT_MARKERS.contains(t));
-        if !tem_novo_aspeto {
+        if !has_new_aspect {
             return true;
         }
     }
     jaccard(&entry.tokens, &qtokens) >= HIT_JACCARD
 }
 
-/// O ficheiro da cache (o daemon e o unico escritor, como o core).
+/// The cache file (the daemon is the only writer, like the core).
 pub struct CacheStore {
     path: std::path::PathBuf,
 }
@@ -180,8 +179,8 @@ impl CacheStore {
         Ok(())
     }
 
-    /// 6.4: procurar uma resposta. So e hit se a geracao bater (a
-    /// memoria nao mudou) e o matcher passar.
+    /// 6.4: look up an answer. Only a hit if the generation matches (the
+    /// memory has not changed) and the matcher passes.
     pub fn get(&self, question: &str, gen: &str) -> Option<CacheEntry> {
         let mut cf = self.load().ok()?;
         if cf.gen != gen || gen.is_empty() {
@@ -193,14 +192,14 @@ impl CacheStore {
         cf.entries.get(idx).cloned()
     }
 
-    /// 6.4: esvaziar a cache (apaga o ficheiro; regenera no put).
+    /// 6.4: empty the cache (deletes the file; regenerated on put).
     pub fn clear(&self) {
         std::fs::remove_file(&self.path).ok();
     }
 
-    /// 6.4: guardar uma resposta. Geracao nova = entradas antigas
-    /// morrem (a memoria mudou; as respostas velhas ficam sem raiz).
-    /// Pergunta equivalente ja guardada = atualiza no sitio.
+    /// 6.4: store an answer. New generation = old entries
+    /// die (the memory changed; the old answers are left without a root).
+    /// Equivalent question already stored = update in place.
     pub fn put(
         &self,
         question: &str,
@@ -235,7 +234,7 @@ impl CacheStore {
                 hits: 1,
             });
         }
-        // LRU por recencia de uso: evica o mais antigo
+        // LRU by recency of use: evicts the oldest
         cf.entries.sort_by_key(|e| (e.ts, e.hits));
         while cf.entries.len() > MAX_ENTRIES {
             cf.entries.remove(0);
@@ -267,35 +266,35 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_ignora_a_ordem_da_lista() {
+    fn fingerprint_ignores_list_order() {
         let a = vec![claim("c1", "verified", 1), claim("c2", "verified", 2)];
         let b = vec![claim("c2", "verified", 2), claim("c1", "verified", 1)];
         assert_eq!(fingerprint(&a, "m", "t", ""), fingerprint(&b, "m", "t", ""));
     }
 
     #[test]
-    fn fingerprint_muda_com_qualquer_alteracao() {
+    fn fingerprint_changes_with_any_modification() {
         let base = vec![claim("c1", "verified", 1)];
-        let mutado_status = vec![claim("c1", "false", 1)];
-        let mutado_ts = vec![claim("c1", "verified", 2)];
+        let mutated_status = vec![claim("c1", "false", 1)];
+        let mutated_ts = vec![claim("c1", "verified", 2)];
         let extra = vec![claim("c1", "verified", 1), claim("c2", "verified", 3)];
         let f = fingerprint(&base, "m", "t", "");
-        assert_ne!(f, fingerprint(&mutado_status, "m", "t", ""));
-        assert_ne!(f, fingerprint(&mutado_ts, "m", "t", ""));
+        assert_ne!(f, fingerprint(&mutated_status, "m", "t", ""));
+        assert_ne!(f, fingerprint(&mutated_ts, "m", "t", ""));
         assert_ne!(f, fingerprint(&extra, "m", "t", ""));
-        // 7: trocar o modelo de embed invalida a geracao
+        // 7: swapping the embed model invalidates the generation
         assert_ne!(f, fingerprint(&base, "outro-modelo", "t", ""));
-        // o template do prompt tambem invalida (medido: a cache
-        // servia respostas obsoletas apos mudancas de prompt)
+        // the prompt template also invalidates (measured: the cache
+        // was serving obsolete answers after prompt changes)
         assert_ne!(f, fingerprint(&base, "m", "outro-template", ""));
-        // 5.7: o conjunto de ferramentas tambem invalida (muda sem
-        // as claims mudarem)
+        // 5.7: the set of tools also invalidates (changes without
+        // the claims changing)
         assert_ne!(f, fingerprint(&base, "m", "t", "hash-das-tools"));
-        assert_eq!(f.len(), 16); // 8 bytes em hex
+        assert_eq!(f.len(), 16); // 8 bytes in hex
     }
 
     #[test]
-    fn jaccard_e_basico() {
+    fn jaccard_is_basic() {
         let a = vec!["netflix".into(), "custo".into()];
         let b = vec!["netflix".into(), "custo".into()];
         assert!((jaccard(&a, &b) - 1.0).abs() < 1e-9);
@@ -305,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn matcher_igual_em_norm_pt_e_parafrase() {
+    fn matcher_equal_in_norm_pt_and_paraphrase() {
         let e = CacheEntry {
             question: "Qual e o custo da Netflix?".into(),
             question_norm: norm_pt("Qual e o custo da Netflix?"),
@@ -315,26 +314,26 @@ mod tests {
             ts: 1,
             hits: 1,
         };
-        // identica (acentos maiusculas nao importam)
+        // identical (accented capitals don't matter)
         assert!(match_entry(&e, "QUAL É O CUSTO DA NETFLIX?"));
-        // parafrase por acrescimo puro (uma palavra extra, nenhuma
-        // trocada)
+        // paraphrase by pure addition (one extra word, none
+        // swapped)
         assert!(match_entry(&e, "qual e o custo mensal da netflix"));
-        // TROCA de uma palavra = outra pergunta (o caso perigoso:
-        // o resto da frase e igual)
+        // SWAP of a word = different question (the dangerous case:
+        // the rest of the sentence is equal)
         assert!(!match_entry(&e, "qual e o custo da disney"));
-        // pergunta diferente nao bate
+        // different question does not match
         assert!(!match_entry(&e, "onde e que eu trabalho"));
-        // token sozinha nao herda a resposta de uma pergunta longa
+        // a lone token does not inherit the answer of a long question
         assert!(!match_entry(&e, "netflix"));
     }
 
     #[test]
-    fn matcher_acrescimo_com_novo_aspeto_nao_e_a_mesma_pergunta() {
-        // MEDIDO ao vivo: "Em que projeto estamos?" herdou a resposta
-        // de "Como me chamo e em que projeto estamos?" (subconjunto
-        // de tokens) — mas o acrescimo traz outro interrogativo +
-        // pronome ("como me chamo"): e outra pergunta
+    fn matcher_addition_with_new_aspect_is_not_the_same_question() {
+        // MEASURED live: "Em que projeto estamos?" inherited the answer
+        // of "Como me chamo e em que projeto estamos?" (a subset of
+        // tokens) — but the addition brings another interrogative +
+        // pronoun ("como me chamo"): it is a different question
         let e = CacheEntry {
             question: "Como me chamo e em que projeto estamos?".into(),
             question_norm: norm_pt("Como me chamo e em que projeto estamos?"),
@@ -345,24 +344,24 @@ mod tests {
             hits: 1,
         };
         assert!(!match_entry(&e, "Em que projeto estamos?"));
-        // acrescimo do mesmo aspeto (sem novo interrogativo/pronome)
-        // continua a bater
+        // addition of the same aspect (no new interrogative/pronoun)
+        // still matches
         assert!(match_entry(&e, "como me chamo e em que projeto estamos exatamente"));
-        // pronome novo no acrescimo tambem e outro aspeto
+        // a new pronoun in the addition is also another aspect
         assert!(!match_entry(&e, "como me chamas a ti e em que projeto estamos"));
     }
 
     #[test]
-    fn get_somente_com_a_mesma_geracao() {
+    fn get_only_with_the_same_generation() {
         let d = std::env::temp_dir().join(format!("anscache-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
         let s = CacheStore::open(&d);
         s.put("Qual e o custo da Netflix?", "15,99 EUR.", &["c3".into()], "gen1", 1)
             .unwrap();
         assert!(s.get("qual e o custo da netflix", "gen1").is_some());
-        // geracao nova (memoria mudou) = cache invalidada
+        // new generation (memory changed) = cache invalidated
         assert!(s.get("qual e o custo da netflix", "gen2").is_none());
-        // guardar com a nova geracao limpa as entradas antigas
+        // storing with the new generation clears the old entries
         s.put("onde e que eu moro?", "Lisboa.", &["c59".into()], "gen2", 2).unwrap();
         let cf = s.load().unwrap();
         assert_eq!(cf.gen, "gen2");
@@ -372,17 +371,17 @@ mod tests {
     }
 
     #[test]
-    fn put_atualiza_pergunta_equivalente_e_limita_lru() {
+    fn put_updates_equivalent_question_and_limits_lru() {
         let d = std::env::temp_dir().join(format!("anscache-lru-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
         let s = CacheStore::open(&d);
         s.put("pergunta um?", "r1", &[], "g", 1).unwrap();
-        // equivalente (norm_pt igual) -> atualiza, nao duplica
+        // equivalent (norm_pt equal) -> update, does not duplicate
         s.put("PERGUNTA UM?", "r1b", &[], "g", 2).unwrap();
         let cf = s.load().unwrap();
         assert_eq!(cf.entries.len(), 1);
         assert_eq!(cf.entries[0].answer, "r1b");
-        // enchermos alem do teto -> evica a mais antiga
+        // filling past the cap -> evicts the oldest
         for k in 0..MAX_ENTRIES {
             let q = format!("pergunta numero {k} diferente");
             s.put(&q, "r", &[], "g", 100 + k as i64).unwrap();

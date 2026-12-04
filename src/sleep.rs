@@ -1,33 +1,34 @@
-/// O "sono" (v6): filtra o RAW do dia, extrai claims, classifica contra o
-/// grafo, atribui scores pelas fontes e guarda o falso como registo.
+/// "Sleep" (v6): filters the day's RAW log, extracts claims, classifies them
+/// against the graph, assigns scores per source, and stores the false
+/// one as a record.
 ///
-/// Regras P5 (simplices e explicitas; vao ser apertadas nas proximas versoes):
-/// - claim nova: score = reliability da fonte; "verified" se >= threshold
-/// - duplicate:  reforco +0.10 na claim existente
-/// - supports:   reforco +0.05 na claim existente
-/// - contradicts com claim existente forte (verified ou >= threshold):
-///   a nova e guardada como FALSA (memoria negativa, v3)
-/// - contradicts com existente fraca: as duas ficam "disputed"
+/// P5 rules (simple and explicit; will be tightened in later versions):
+/// - new claim: score = source reliability; "verified" if >= threshold
+/// - duplicate:  reinforcement +0.10 on the existing claim
+/// - supports:   reinforcement +0.05 on the existing claim
+/// - contradicts a strong existing claim (verified or >= threshold):
+///   the new one is stored as FALSE (negative memory, v3)
+/// - contradicts a weak existing one: both become "disputed"
 ///
-/// Fase 3 (plano RAG) — hardening:
-/// - 3.1 pre-filtro deterministico + dedupe ANTES de qualquer chamada;
-///   caps por corrida (chamadas LLM, merges, invalidacoes); o cursor
-///   so avanca pelo prefixo de entradas totalmente processadas
-/// - 3.2 sanity checks sobre os veredictos do 8B (sobreposicao minima,
-///   sem SUPERSEDE mais recente, sem SUPPORTS numa false, segredos
-///   nunca por texto; baixa confianca -> re-ask estrito; desacordo
-///   -> disputed, nao chute)
-/// - 3.3 never-lose: classes de padrao com cotas correm sobre o RAW e
-///   juntam-se a extracao do 8B (o 8B parafraseia prosa, nunca e dono
-///   dos numeros)
-/// - 3.5/3.6: lint do grafo + decaimento reversivel no fim do sono
+/// Phase 3 (RAG plan) — hardening:
+/// - 3.1 deterministic pre-filter + dedupe BEFORE any call;
+///   per-run caps (LLM calls, merges, invalidations); the cursor
+///   only advances over the prefix of fully processed entries
+/// - 3.2 sanity checks on the 8B verdicts (minimum overlap,
+///   no SUPERSEDE of something newer, no SUPPORTS on a false,
+///   secrets never by text; low confidence -> strict re-ask;
+///   disagreement -> disputed, no guessing)
+/// - 3.3 never-lose: standard pattern classes with quotas run over
+///   the RAW and are merged into the 8B's extraction (the 8B
+///   paraphrases prose, it is never the owner of the numbers)
+/// - 3.5/3.6: graph lint + reversible decay at the end of sleep
 ///
-/// Fase 5 (plano RAG) — guardrails mecanicos:
-/// - 5.1 breaker aberto em 'extract' -> sono adiado (dependencia
-///   morta nao se bate; as entradas ficam pendentes)
-/// - 5.3 doom-loop (janela 5, limiar 3, hash do input completo):
-///   mesma chamada identica 3x -> abortar + entrada no error log
-/// - 5.4 ritmo minimo entre chamadas dentro da corrida
+/// Phase 5 (RAG plan) — mechanical guardrails:
+/// - 5.1 breaker open on 'extract' -> sleep deferred (a dead
+///   dependency is not pounded on; the entries stay pending)
+/// - 5.3 doom loop (window 5, threshold 3, hash of the full input):
+///   same identical call 3x -> abort + entry in the error log
+/// - 5.4 minimum pace between calls within the run
 use crate::config::Config;
 use crate::feedback::{self, ErrorEntry};
 use crate::gates::{self, Gates};
@@ -52,30 +53,30 @@ pub struct Report {
     pub supports: u64,
     pub contradictions: u64,
     pub marked_false: u64,
-    /// v8: segredos guardados encriptados
+    /// v8: secrets stored encrypted
     pub secrets: u64,
-    /// passo 3: ligacoes RELATED_TO criadas
+    /// step 3: RELATED_TO links created
     pub related: u64,
-    /// passo 5: claims substituidas (superseded)
+    /// step 5: claims superseded
     pub superseded: u64,
-    // ----- fase 3 (plano RAG) -----
-    /// 3.1: entradas cortadas pelo pre-filtro (zero LLM)
+    // ----- phase 3 (RAG plan) -----
+    /// 3.1: entries cut by the pre-filter (zero LLM)
     pub filtered: u64,
-    /// 3.1: entradas cortadas pelo dedupe por texto normalizado
+    /// 3.1: entries cut by normalized-text dedupe
     pub deduped: u64,
-    /// 3.1: chamadas LLM gastas nesta corrida (contadas pelos caps)
+    /// 3.1: LLM calls spent in this run (counted by the caps)
     pub llm_calls: u64,
-    /// 3.1: caps atingidos (o sono parou antes do fim do prefixo)
+    /// 3.1: caps hit (sleep stopped before the end of the prefix)
     pub caps: Vec<&'static str>,
-    /// 3.5: issues abertas no lint do fim do sono
+    /// 3.5: open issues in the end-of-sleep lint
     pub lint_issues: u64,
-    /// 3.5: contradicoes abertas ("qual manda?" — arbitragem 4.4)
+    /// 3.5: open contradictions ("which wins?" — arbitration 4.4)
     pub open_contradictions: u64,
-    /// 3.6: claims rebaixadas pelo decaimento reversivel
+    /// 3.6: claims demoted by the reversible decay
     pub demoted: u64,
-    // ----- fase 5 (plano RAG) -----
-    /// 5.3: chamadas abortadas por doom-loop (mesma chamada identica
-    /// 3x na janela de 5)
+    // ----- phase 5 (RAG plan) -----
+    /// 5.3: calls aborted by the doom loop (same identical call
+    /// 3x in a window of 5)
     pub doom_loops: u64,
 }
 
@@ -87,14 +88,14 @@ struct Verdict {
     ref_id: Option<String>,
     #[serde(default)]
     reason: String,
-    /// 3.2: desacordo do classificador entre duas leituras — a claim
-    /// nasce "disputed" ligada, sem chute de estado
+    /// 3.2: classifier disagreement between two readings — the claim
+    /// is born "disputed" linked, no state guessing
     #[serde(default)]
     conflict: bool,
 }
 
-/// v8: uma claim extraida com a categorizacao dinamica.
-/// (pub: o never-lose 3.3 produz os mesmos objetos)
+/// v8: an extracted claim with dynamic categorization.
+/// (pub: the 3.3 never-lose produces the same objects)
 #[derive(Deserialize, Default, Clone, Debug)]
 pub struct Extracted {
     #[serde(default)]
@@ -110,10 +111,10 @@ pub struct Extracted {
     pub sensitivity: String,
     #[serde(default)]
     pub attributes: serde_json::Value,
-    /// "YYYY-MM-DD" ou "YYYY-MM-DD HH:MM" (quando aconteceu / se decidiu)
+    /// "YYYY-MM-DD" or "YYYY-MM-DD HH:MM" (when it happened / was decided)
     #[serde(default)]
     pub event_time: Option<String>,
-    /// apenas se kind=secret: o valor (jamais no campo text)
+    /// only if kind=secret: the value (never in the text field)
     #[serde(default)]
     pub secret_value: Option<String>,
 }
@@ -122,24 +123,25 @@ fn norm_key(t: &str) -> String {
     norm_pt(t).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `max_entries`: limite de entradas por sono (o daemon usa o valor do
-/// config; a CLI usa None = todas). `ops`: tracker de saude do kernel
-/// (fase 1) — se a operacao "extract" estiver instavel, o sono adia-se
-/// sem gastar o kernel (as entradas ficam pendentes).
-/// `lint_path`: data/lint.jsonl (3.5/3.6: o sono termina com lint a
-/// zero LLM + decaimento reversivel).
-/// passo 2: teto da resposta que entra no extrator — a chamada tem
-/// de caber no contexto do kernel (o Ollama trava sem erro se
-/// estourar) e a parte essencial de um resumo aparece cedo.
+/// `max_entries`: entry limit per sleep (the daemon uses the config
+/// value; the CLI uses None = all). `ops`: kernel health tracker
+/// (phase 1) — if the "extract" operation is unstable, sleep defers
+/// itself without spending the kernel (the entries stay pending).
+/// `lint_path`: data/lint.jsonl (3.5/3.6: sleep ends with a zero-LLM
+/// lint + reversible decay).
+/// step 2: cap on the answer that goes into the extractor — the call
+/// must fit in the kernel's context (Ollama hangs without an error if
+/// it overflows) and the essential part of a summary appears early.
 const EXTRACT_ANSWER_CAP: usize = 4000;
 
-/// passo 2: o que vai para o extrator. A pergunta (text) vai SEMPRE;
-/// a resposta so quando e de OUTRO modelo (status "upstream" —
-/// fonte externa). A resposta do proprio bebe e circular (derivada
-/// das claims do grafo; re-extra-la incha o grafo com ruido e ate
-/// cria "segredos" fantasmas) e nunca entra. Por codigo, nao por
-/// pedido no prompt (o kernel 8B segue regras assim a meio). O
-/// formato "Pergunta:/Resposta:" e o contrato do prompt do extrator.
+/// step 2: what goes into the extractor. The question (text) ALWAYS
+/// goes; the answer only when it is from ANOTHER model (status
+/// "upstream" — external source). The baby's own answer is circular
+/// (derived from the graph's claims; re-extracting it would bloat the
+/// graph with noise and even create phantom "secrets"), so it never
+/// goes in. By code, not by a request in the prompt (the 8B kernel
+/// only half-follows rules like this). The "Pergunta:/Resposta:"
+/// format is the extractor prompt's contract.
 fn extract_base(e: &RawEntry) -> String {
     if e.status.as_deref() == Some("upstream") {
         if let Some(a) = e.answer.as_deref().filter(|a| !a.trim().is_empty()) {
@@ -150,11 +152,11 @@ fn extract_base(e: &RawEntry) -> String {
     e.text.clone()
 }
 
-/// passo 2 (medido no 1o sono com resposta upstream): o 8B copiou os
-/// marcadores estruturais da entrada ("Pergunta:", "Resposta:") e a
-/// linha de contexto para o texto da claim. Guarda dura em codigo —
-/// o mesmo principio do extract_base (o kernel 8B segue regras de
-/// prompt a meio).
+/// step 2 (measured in the first sleep with an upstream answer): the
+/// 8B copied the entry's structural markers ("Pergunta:", "Resposta:")
+/// and the context line into the claim's text. Hard guard in code —
+/// the same principle as extract_base (the 8B kernel only half-follows
+/// prompt rules).
 fn is_marker_junk(text: &str) -> bool {
     text.contains("Pergunta:")
         || text.contains("Resposta:")
@@ -185,9 +187,10 @@ pub fn run(
     if entries.is_empty() {
         return Ok(rep);
     }
-    // fase 1.4: kernel instavel em 'extract' (>=5 amostras e >=50% de
-    // falhas na janela de 600s) -> nao gastar o kernel: as entradas
-    // ficam pendentes (o cursor NAO avanca) e o proximo sono retenta.
+    // phase 1.4: kernel unstable on 'extract' (>=5 samples and >=50%
+    // failures in a 600s window) -> don't spend the kernel: the
+    // entries stay pending (the cursor does NOT advance) and the
+    // next sleep retries.
     if ops.is_unhealthy("extract") {
         eprintln!(
             "sono adiado: kernel instavel em 'extract' (janela 600s); \
@@ -196,10 +199,10 @@ as {} entradas ficam pendentes",
         );
         return Ok(rep);
     }
-    // 5.1: breaker aberto em 'extract' (falhas seguidas contadas no
-    // Llm) -> adiar como o kernel instavel: a dependencia morta nao
-    // se bate, e o sono nao e o sitio certo para esperar 30s por um
-    // probe que o ask vai fazer
+    // 5.1: breaker open on 'extract' (consecutive failures counted in
+    // Llm) -> defer like the unstable kernel: a dead dependency is
+    // not pounded on, and sleep is not the right place to wait 30s
+    // for a probe that ask will do anyway
     if llm.breaker().is_open("extract") {
         eprintln!(
             "sono adiado: circuit breaker aberto em 'extract' (5.1); \
@@ -208,11 +211,11 @@ as {} entradas ficam pendentes",
         );
         return Ok(rep);
     }
-    // 5.4: ritmo minimo entre chamadas desta corrida (token bucket
-    // simplificado — intervalo minimo; so acorda em rajadas anormais)
+    // 5.4: minimum pace between calls of this run (simplified
+    // token bucket — minimum interval; only wakes on abnormal bursts)
     let mut pace = Pace::new(cfg.guardrails.sleep_llm_min_interval_secs);
-    // 5.3: o error log e onde o doom-loop deixa o rasto ("NAO
-    // REPETIR" — o mesmo mecanismo da fase 4.2)
+    // 5.3: the error log is where the doom loop leaves its trace
+    // ("NAO REPETIR" — the same mechanism as phase 4.2)
     let err_log = feedback::ErrorLog::open(
         lint_path
             .parent()
@@ -220,14 +223,14 @@ as {} entradas ficam pendentes",
             .join("error_log.jsonl"),
     );
 
-    // 3.1: o grafo antes do sono — alimenta o dedupe (texto
-    // normalizado) e o classificador. Claims criadas DENTRO deste
-    // sono ficam para a classificacao do proximo sono (documentado:
-    // dentro de uma corrida o classificador compara contra o estado
-    // que existia no comeco).
-    // 7: dedupe contra TODO o grafo pos-migracao (10k claims) — o
-    // norm_key em 100k textos custa milissegundos, a falha de dedupe
-    // custa duplicados permanentes
+    // 3.1: the graph before sleep — feeds the dedupe (normalized
+    // text) and the classifier. Claims created DURING this sleep
+    // go to the next sleep's classification (documented: within a
+    // run the classifier compares against the state that existed
+    // at the start).
+    // 7: dedupe against the WHOLE post-migration graph (10k claims)
+    // — norm_key on 100k texts costs milliseconds, a dedupe failure
+    // costs permanent duplicates
     let existing: Vec<Claim> = g.list_claims(100_000)?;
     let graph_texts: HashSet<String> =
         existing.iter().map(|c| norm_key(&c.text)).collect();
@@ -240,28 +243,29 @@ as {} entradas ficam pendentes",
     let mut invalidations = 0u64;
     let mut stopped = false;
 
-    // ===== FASE A: pre-filtro + dedupe (zero LLM) =====
+    // ===== PHASE A: pre-filter + dedupe (zero LLM) =====
     let n = entries.len();
-    // pre_done: decidida NA FASE A (filtrada/dedupada) — nunca vai
-    // para o kernel. NAO e usada para marcar entradas extraidas:
-    // essas ficam marcadas em extract_out (Some, ainda que vazia).
+    // pre_done: decided in PHASE A (filtered/deduped) — never goes
+    // to the kernel. NOT used to mark extracted entries:
+    // those are marked in extract_out (Some, even if empty).
     let mut pre_done = vec![false; n];
     let mut base_text: Vec<Option<String>> = vec![None; n];
     let mut batch_seen: HashSet<String> = HashSet::new();
     for (i, e) in entries.iter().enumerate() {
-        // 3.1: small-talk/fragmento/conselho nao chega ao kernel —
-        // a decisao e sobre o que o USER DISSE (o text); a resposta
-        // (quando ha) entra no extrator sem filtro proprio.
+        // 3.1: small-talk/fragment/advice never reaches the kernel —
+        // the decision is on what the USER SAID (the text); the
+        // answer (when there is one) enters the extractor without
+        // its own filter.
         if !crate::filter::keep(&e.text) {
             pre_done[i] = true;
             rep.filtered += 1;
             continue;
         }
-        // passo 2: intercambio estruturado — so a resposta de outro
-        // modelo ("upstream") e fonte de factos (extract_base)
+        // step 2: structured exchange — only the answer of another
+        // model ("upstream") is a source of facts (extract_base)
         let base = extract_base(e);
-        // 3.1: dedupe por texto normalizado ANTES de qualquer
-        // chamada — repetida no lote ou ja no grafo = nada novo
+        // 3.1: dedupe by normalized text BEFORE any call —
+        // repeated in the batch or already in the graph = nothing new
         let key = norm_key(&base);
         if graph_texts.contains(&key) || batch_seen.contains(&key) {
             batch_seen.insert(key);
@@ -273,7 +277,7 @@ as {} entradas ficam pendentes",
         base_text[i] = Some(base);
     }
 
-    // ===== FASE B: extracao (1 chamada LLM por entrada) + never-lose =====
+    // ===== PHASE B: extraction (1 LLM call per entry) + never-lose =====
     let mut extract_out: Vec<Option<Vec<Extracted>>> = vec![None; n];
     let sleep_ts = now_ts();
     let system = "Extrai claims atomicas do texto fornecido. \
@@ -317,8 +321,8 @@ fundador da Microsoft?\" -> nada.
 Se nao ha claims no texto, responde [].";
     for (i, e) in entries.iter().enumerate() {
         let Some(base) = base_text[i].as_deref() else { continue; };
-        // 3.1: cap de chamadas — o restante fica pendente (o cursor
-        // avanca so ate ao prefixo processado)
+        // 3.1: call cap — the rest stays pending (the cursor
+        // only advances up to the processed prefix)
         if llm_calls >= max_calls {
             stopped = true;
             break;
@@ -327,24 +331,25 @@ Se nao ha claims no texto, responde [].";
         if let Some(ctx) = &e.context {
             user.push_str(&format!("\n\n[Contexto do chamador: {ctx}]"));
         }
-        // Gates nivel 1 (v5): o valor de um segredo NUNCA entra no
-        // contexto do LLM. Valores conhecidos viram tokens; se
-        // algum sobrar, a entrada segue sem claims + log
-        // (tripwire = bug de codigo).
+        // Level 1 gates (v5): the value of a secret NEVER enters the
+        // LLM context. Known values become tokens; if any remain,
+        // the entry goes through without claims + log (tripwire =
+        // code bug).
         let user = match gates::prompt_gated(gates, secrets, &user) {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("{e}");
-                // processada sem claims (a fase C marca como feita)
+                // processed without claims (phase C marks it as done)
                 extract_out[i] = Some(Vec::new());
                 continue;
             }
         };
         let rid = format!("s{sleep_ts}-x{i}");
-        // 5.3: doom loop — hash do INPUT COMPLETO (stage+system+user);
-        // a chamada identica 3x na janela de 5 aborta (o 8B em loop,
-        // ou a entrada pathologica a voltar sono tras de sono apos
-        // caps). Entrada segue sem claims, como o lixo.
+        // 5.3: doom loop — hash of the FULL INPUT (stage+system+user);
+        // the same identical call 3x in a window of 5 aborts (the
+        // 8B in a loop, or the pathological entry coming back sleep
+        // after sleep after caps). Entry goes through without
+        // claims, like junk.
         let sig = call_signature("extract", &system, &user);
         if llm.doom().record(&sig) {
             rep.doom_loops += 1;
@@ -353,7 +358,7 @@ Se nao ha claims no texto, responde [].";
             extract_out[i] = Some(Vec::new());
             continue;
         }
-        // 5.4: ritmo minimo entre chamadas
+        // 5.4: minimum pace between calls
         pace.wait();
         llm_calls += 1;
         let v = match llm.chat_json("extract", &rid, &system, &user, true) {
@@ -363,16 +368,16 @@ Se nao ha claims no texto, responde [].";
                 if msg.contains("resposta nao e JSON valido")
                     || msg.contains("sem conteudo na resposta")
                 {
-                    // o modelo devolveu lixo (ou vazio): extracao e
-                    // best-effort - a entrada segue sem claims. O sono
-                    // NAO pode ficar bloqueado para sempre numa
-                    // entrada problematica.
+                    // the model returned junk (or empty): extraction
+                    // is best-effort - the entry goes through without
+                    // claims. Sleep must NOT stay blocked forever on
+                    // a problematic entry.
                     eprintln!("extracao falhou nesta entrada (segue sem claims): {msg}");
                     extract_out[i] = Some(Vec::new());
                     continue;
                 }
-                // LLM inacessivel (timeout, rede): aborta - as
-                // entradas ficam pendentes para o proximo sono
+                // LLM unreachable (timeout, network): abort - the
+                // entries stay pending for the next sleep
                 return Err(e);
             }
         };
@@ -389,15 +394,15 @@ Se nao ha claims no texto, responde [].";
                 event_time: item.get("event_time").and_then(|x| x.as_str()).map(|s| s.to_string()),
                 secret_value: item.get("secret_value").and_then(|x| x.as_str()).map(|s| s.to_string()),
             };
-            // Invariavel do pipeline de segredos: o valor tem de
-            // existir LITERALMENTE no texto de origem. O modelo
-            // transcreve, nao cria - uma PERGUNTA sobre uma password
-            // nao tem valor, e o kernel 8B de vez em quando
-            // "completa" com algo inventado (segredo fantasma).
-            // Um token [[SEGREDO:cID]] nao e valor: e uma referencia
-            // a um segredo existente (apos a redacao do gate, o
-            // modelo so ve tokens para valores ja conhecidos).
-            // Sem valor no texto, a claim baixa para fact.
+            // Secret pipeline invariant: the value must exist
+            // LITERALLY in the source text. The model transcribes,
+            // it does not create - a QUESTION about a password has
+            // no value, and the 8B kernel from time to time
+            // "completes" with something invented (phantom secret).
+            // A [[SEGREDO:cID]] token is not a value: it is a
+            // reference to an existing secret (after gate redaction,
+            // the model only sees tokens for already known values).
+            // No value in the text, the claim downgrades to fact.
             if ex.kind == "secret" {
                 let ok = ex
                     .secret_value
@@ -412,25 +417,26 @@ Se nao ha claims no texto, responde [].";
                     ex.sensitivity = "personal".to_string();
                 }
             }
-            // passo 2: a claim tem de ser uma proposicao do mundo —
-            // nao um marcador estrutural da entrada copiado (guarda
-            // dura; o prompt pede o mesmo mas o 8B segue a meio)
+            // step 2: a claim must be a proposition of the world —
+            // not a structural marker of the entry that was copied
+            // (hard guard; the prompt asks the same but the 8B
+            // only half-follows)
             if !ex.text.is_empty() && !is_marker_junk(&ex.text) {
                 claims.push(ex);
             }
         }
-        // 3.3: never-lose — as classes de padrao juntam-se a
-        // extracao do 8B; se o 8B ja apanhou a frase (mesmo texto
-        // normalizado), ganha o 8B (os atributos dele sao mais
-        // ricos).
-        // passo 2 (medido): corre so sobre o que o USER DISSE
-        // (e.text, ja redactado) — os gatilhos (decidi, vou,
-        // caminhos) estao calibrados para a fala do user. Sobre a
-        // resposta do agente disparavam classes a torto (medido:
-        // "Registo a decisao e vou deixa-la..." virou claim de
-        // decision; a linha de contexto, com caminho, virou claim
-        // de facto). A resposta tem dono: o 8B, com o prompt
-        // calibrado para ela.
+        // 3.3: never-lose — the standard pattern classes are merged
+        // into the 8B's extraction; if the 8B already caught the
+        // sentence (same normalized text), the 8B wins (its
+        // attributes are richer).
+        // step 2 (measured): runs only over what the USER SAID
+        // (e.text, already redacted) — the triggers (decidi, vou,
+        // caminhos) are calibrated for the user's speech. Over the
+        // agent's answer they fired classes at random (measured:
+        // "Registo a decisao e vou deixa-la..." became a decision
+        // claim; the context line, with a path, became a fact
+        // claim). The answer has an owner: the 8B, with the prompt
+        // calibrated for it.
         let have: HashSet<String> = claims.iter().map(|c| norm_key(&c.text)).collect();
         let nl_base = match secrets.redact(&e.text) {
             Ok(t) => t,
@@ -441,9 +447,10 @@ Se nao ha claims no texto, responde [].";
                 claims.push(ex);
             }
         }
-        // Some (ainda que vazia) = processada: a fase C classifica as
-        // claims (zero claims = nada a classificar) e marca a entrada
-        // como feita. NAO usar pre_done: esse e so da fase A.
+        // Some (even if empty) = processed: phase C classifies the
+        // claims (zero claims = nothing to classify) and marks the
+        // entry as done. Do NOT use pre_done: that one is only
+        // for phase A.
         extract_out[i] = Some(claims);
     }
     rep.claims_extracted = extract_out
@@ -452,17 +459,17 @@ Se nao ha claims no texto, responde [].";
         .map(|v| v.len())
         .sum::<usize>() as u64;
 
-    // ===== FASE C: classificacao (chamadas LLM) + apply (com caps) =====
+    // ===== PHASE C: classification (LLM calls) + apply (with caps) =====
     let existing: Vec<Claim> =
         existing.into_iter().filter(|c| c.kind != "gate").collect();
     let mut entry_done = vec![false; n];
     'outer: for i in 0..n {
         let claims = match extract_out[i].as_ref() {
             Some(c) => c,
-            // None = a fase A ja decidiu (filtrada/dedupada) OU a
-            // extracao nao chegou ate aqui (cap). No primeiro caso a
-            // entrada esta feita; no segundo, fica pendente (a
-            // watermark para antes dela).
+            // None = phase A already decided (filtered/deduped) OR
+            // extraction never reached here (cap). In the first case
+            // the entry is done; in the second, it stays pending
+            // (the watermark stops before it).
             None => {
                 if pre_done[i] {
                     entry_done[i] = true;
@@ -475,8 +482,8 @@ Se nao ha claims no texto, responde [].";
                 stopped = true;
                 break 'outer;
             }
-            // 3.2: o veredicto passa pela sanity (e o re-ask estrito
-            // pode gastar 1 chamada extra — contada)
+            // 3.2: the verdict goes through sanity (and the strict
+            // re-ask may spend 1 extra call — counted)
             let v = classify(
                 g,
                 &existing,
@@ -491,8 +498,8 @@ Se nao ha claims no texto, responde [].";
                 &mut pace,
                 &err_log,
             )?;
-            // caps: merges (duplicates com alvo valido) e
-            // invalidacoes (supersedes / contradicts)
+            // caps: merges (duplicates with a valid target) and
+            // invalidations (supersedes / contradicts)
             let ref_ok = v.ref_id.as_deref().and_then(|r| g.claim(r).ok().flatten()).is_some();
             if v.action == "duplicate" && ref_ok && merges >= max_merges {
                 stopped = true;
@@ -513,9 +520,9 @@ Se nao ha claims no texto, responde [].";
         entry_done[i] = true;
     }
 
-    // ===== FASE D: watermark — o cursor avanca so pelo prefixo
-    // ===== de entradas TOTALMENTE processadas (3.7). O restante
-    // fica pendente para o proximo sono.
+    // ===== PHASE D: watermark — the cursor only advances over the
+    // ===== prefix of FULLY processed entries (3.7). The rest stays
+    // pending for the next sleep.
     let mut advanced = 0usize;
     for i in 0..n {
         if entry_done[i] {
@@ -550,12 +557,12 @@ o resto fica pendente",
         );
     }
 
-    // passo 7 (retencao do RAW, Q17): o buffer e um log de append -
-    // o pendente esta no FIM do ficheiro, apos o cursor. Apos o
-    // sono, tudo ate ao novo cursor esta processado e move para
-    // raw-archive.jsonl (local; historico completo para revisao); o
-    // que resta (so se o sono truncou) e o pendente - o cursor volta
-    // a 0
+    // step 7 (RAW retention, Q17): the buffer is an append-only log
+    // - the pending part is at the END of the file, after the
+    // cursor. After sleep, everything up to the new cursor is
+    // processed and moves to raw-archive.jsonl (local; full history
+    // for review); what remains (only if sleep truncated) is the
+    // pending part - the cursor goes back to 0
     let new_cursor = cursor + advanced as u64;
     if cfg.idle.archive_raw {
         raw.archive_processed(new_cursor as usize)?;
@@ -567,10 +574,10 @@ o resto fica pendente",
     m.sleep_runs += 1;
     rep.llm_calls = llm_calls;
 
-    // 3.5/3.6: o sono termina com lint a zero LLM + decaimento
-    // reversivel; o relatorio fica em data/lint.jsonl (guarda os
-    // ultimos 20) e as contradicoes abertas viram a pergunta
-    // "«A» contradiz «B» — qual manda?" (arbitragem 4.4)
+    // 3.5/3.6: sleep ends with a zero-LLM lint + reversible decay;
+    // the report goes to data/lint.jsonl (keeps the last 20) and
+    // the open contradictions become the question "«A» contradicts
+    // «B» — which wins?" (arbitration 4.4)
     match crate::lint::run(g) {
         Ok(lr) => {
             rep.lint_issues = lr.issues.iter().map(|i| i.count).sum();
@@ -586,17 +593,17 @@ o resto fica pendente",
         Err(e) => eprintln!("lint do sono falhou (segue): {e}"),
     }
 
-    // 6.2: reabastecimento do bloco de memoria core — so quando
-    // VAZIO (o sono nunca reescreve o texto que o user escolheu);
-    // as claims verified de score mais alto viram a semente
+    // 6.2: refilling the core memory block — only when EMPTY
+    // (sleep never rewrites the text the user chose); the verified
+    // claims with the highest score become the seed
     let core = crate::coremem::CoreStore::open(
         lint_path.parent().unwrap_or_else(|| Path::new("data")),
     );
-    // 6.3: a tabela de alias cresce com o vocabulario real do user
-    // (os dominios das claims — texto livre do 8B). Idempotente: no
-    // sono seguinte a mesma semente nao cria nada.
-    // 7: o vocabulario da semente (dominios + core) vem de TODO o
-    // grafo, nao das 400 primeiras
+    // 6.3: the alias table grows with the user's real vocabulary
+    // (the claims' domains — free text of the 8B). Idempotent: the
+    // next sleep the same seed creates nothing.
+    // 7: the seed vocabulary (domains + core) comes from the WHOLE
+    // graph, not the first 400
     match g.list_claims(100_000) {
         Ok(all) => {
             if let Ok(Some(m)) = core.replenish_from_claims(&all, now_ts()) {
@@ -626,9 +633,10 @@ o resto fica pendente",
                     }
                 }
             }
-            // 6.1: resumos de dominio (worker do sono: TTL 7 dias,
-            // refresh a cada >=5 claims novas ou geracao diferente).
-            // Fail-soft: uma falha guarda o resumo antigo.
+            // 6.1: domain summaries (sleep worker: TTL 7 days,
+            // refresh on every >=5 new claims or a different
+            // generation). Fail-soft: a failure keeps the old
+            // summary.
             let data_dir = lint_path.parent().unwrap_or_else(|| Path::new("data"));
             let summaries_store = crate::summaries::SummaryStore::open(data_dir);
             let ents2 = crate::entities::EntityTable::open(data_dir)
@@ -653,29 +661,30 @@ o resto fica pendente",
     Ok(rep)
 }
 
-/// Quantas claims existentes por chamada de classificacao: o prompt tem
-/// de caber no contexto do kernel (4096 tokens, e o qwen3 "pensar" conta
-/// contra isso - um prompt cheio + raciocinio faz o Ollama TRAVAR).
-/// Listas em fatias: cada chamada cabe folgado e escala para sempre.
+/// How many existing claims per classification call: the prompt must
+/// fit in the kernel's context (4096 tokens, and qwen3 "thinking"
+/// counts against it - a full prompt + reasoning makes Ollama HANG).
+/// Lists in chunks: each call fits with room to spare and scales
+/// forever.
 const CLASSIFY_CHUNK: usize = 25;
 
-/// MEDIDO: o classificador ja varria TODAS as fatias do grafo — num
-/// grafo de 11k claims, uma unica classificacao gastava 458 chamadas
-/// (~1 hora no 8B) e o cap de chamadas, checado so entre claims, nunca
-/// a via. A decisao move para o retrieval deterministico (o principio
-/// do gate 10 do ask: a decisao esta no retrieval, nao na frase): as
-/// fatias sao ranqueadas por sobreposicao de tokens com a claim nova
-/// (zero LLM) e so as TOP_K com >= MIN_OVERLAP termos (o minimo que
-/// um veredicto de ligacao pede pela sanity) chegam ao classificador.
-/// Zero candidatos = veredicto "new" com zero chamadas.
+/// MEASURED: the classifier was already sweeping ALL chunks of the
+/// graph — on an 11k-claim graph, a single classification would spend
+/// 458 calls (~1 hour on the 8B) and the call cap, only checked
+/// between claims, was never reached. The decision moves to
+/// deterministic retrieval (the principle of ask's gate 10: the
+/// decision is in retrieval, not in the phrase): chunks are ranked
+/// by token overlap with the new claim (zero LLM), and only the
+/// TOP_K with >= MIN_OVERLAP terms (the minimum that a link verdict
+/// asks for in sanity) reach the classifier. Zero candidates =
+/// "new" verdict with zero calls.
 const CLASSIFY_TOP_K: usize = 3;
 const CLASSIFY_MIN_OVERLAP: usize = 2;
 
-/// Puro: as indices das fatias (na ordem de `existing.chunks(
-/// CLASSIFY_CHUNK)`) com >= CLASSIFY_MIN_OVERLAP tokens de conteudo
-/// partilhados com a claim nova, top K por score. Empate: a fatia mais
-/// antiga ganha. Zero LLM — a varria de 11k textos custa
-/// milissegundos.
+/// Pure: the indices of the chunks (in the order of `existing.chunks(
+/// CLASSIFY_CHUNK)`) with >= CLASSIFY_MIN_OVERLAP content tokens
+/// shared with the new claim, top K by score. Tie: the oldest chunk
+/// wins. Zero LLM — the sweep of 11k texts costs milliseconds.
 fn rank_chunks(existing: &[Claim], new_text: &str) -> Vec<usize> {
     let nt: HashSet<String> = tokenize(new_text).into_iter().collect();
     if nt.is_empty() {
@@ -697,15 +706,15 @@ fn rank_chunks(existing: &[Claim], new_text: &str) -> Vec<usize> {
     scored.into_iter().map(|(i, _)| i).collect()
 }
 
-/// Classificar uma nova claim contra as existentes (uma chamada do LLM
-/// por fatia candidata: o kernel 8B perde a ordem em arrays longos e o
-/// prompt fica muito mais fiable com um unico objeto de resposta; as
-/// candidatas vao por `rank_chunks` — MEDIDO acima). A lista de
-/// existentes usa linhas REDUZIDAS (sem attrs/when: o JSON de
-/// atributos e ruido para a decisao de ligacao).
-/// Se varias fatias encontrarem ligacoes, ganha a de prioridade:
+/// Classifies a new claim against the existing ones (one LLM call per
+/// candidate chunk: the 8B kernel loses order in long arrays, and the
+/// prompt is much more reliable with a single response object; the
+/// candidates come from `rank_chunks` — MEASURED above). The list of
+/// existing uses REDUCED lines (no attrs/when: the attributes JSON is
+/// noise for the link decision).
+/// If several chunks find links, the one with priority wins:
 /// contradicts > supersedes > duplicate > supports > related.
-/// No fim: 3.2 sanity checks (e o re-ask estrito, se preciso).
+/// At the end: 3.2 sanity checks (and the strict re-ask, if needed).
 fn classify(
     g: &Graph,
     existing: &[Claim],
@@ -722,9 +731,9 @@ fn classify(
 ) -> Result<Verdict> {
     let mut best: Option<Verdict> = None;
     let mut best_chunk: &[Claim] = &[];
-    // so as fatias ranqueadas; o cap vale DENTRO da varria tambem
-    // (antes o cap era so entre claims: uma classificacao so podia
-    // passa-lo)
+    // only the ranked chunks; the cap holds WITHIN the sweep too
+    // (before the cap was only between claims: one classification
+    // could pass it)
     let all: Vec<&[Claim]> = existing.chunks(CLASSIFY_CHUNK).collect();
     for ci in rank_chunks(existing, &new.text) {
         if *llm_calls >= max_calls {
@@ -733,11 +742,11 @@ fn classify(
         let chunk = all[ci];
         let chunk_tag = chunk.first().map(|c| c.id.as_str()).unwrap_or("?");
         let rid = format!("s{sleep_ts}-c{ci}-{chunk_tag}");
-        // 5.3: o mesmo par chunk/claim re-classificado (o sono
-        // interrompido por caps retoma na corrida seguinte): o hash e
-        // do input COMPLETO da chamada; 3 repeticoes na janela de 5 ->
-        // parar a re-classificacao (o veredicto cai em 'new': seguro,
-        // nao liga por chute) + rasto no error log
+        // 5.3: the same chunk/claim pair re-classified (a sleep
+        // interrupted by caps resumes in the next run): the hash is
+        // of the FULL input of the call; 3 repetitions in a window of
+        // 5 -> stop re-classifying (the verdict falls to 'new':
+        // safe, no link by guess) + trace in the error log
         let chunk_sig: String = chunk
             .iter()
             .map(|c| format!("{}|{}", c.id, c.text))
@@ -757,7 +766,7 @@ fn classify(
                 conflict: false,
             });
         }
-        // 5.4: ritmo minimo entre chamadas
+        // 5.4: minimum pace between calls
         pace.wait();
         *llm_calls += 1;
         let v = classify_one(gates, secrets, llm, chunk, &new.text, new_source, &rid)?;
@@ -776,9 +785,9 @@ fn classify(
     sanity(g, llm, gates, secrets, best_chunk, new, &v, llm_calls)
 }
 
-/// 3.2: sanity checks sobre o veredicto do 8B (zero LLM, so o
-/// re-ask estrito gasta uma chamada). O classificador e o elo fraco
-/// da cadeia: estas regras impedem que ele faça o que nao pode.
+/// 3.2: sanity checks on the 8B verdict (zero LLM, only the strict
+/// re-ask spends one call). The classifier is the weak link in the
+/// chain: these rules stop it from doing what it cannot.
 fn sanity(
     g: &Graph,
     llm: &Llm,
@@ -793,8 +802,8 @@ fn sanity(
     if out.action == "new" {
         return Ok(out);
     }
-    // ref_id tem de apontar para uma claim real (o writer valida:
-    // o 8B so escolhe de ids enumerados, mas pode inventar um)
+    // ref_id must point to a real claim (the writer validates:
+    // the 8B only picks from enumerated ids, but it can invent one)
     let Some(target) = out
         .ref_id
         .clone()
@@ -813,9 +822,9 @@ fn sanity(
         "duplicate" | "supersedes" | "supports" | "contradicts" | "related"
     );
     if linked {
-        // segredos NUNCA comparados por texto: o texto de um segredo
-        // e metadada ("Password da Netflix") e e IDENTICO por
-        // desenho — a ligacao vem do dominio/servico, nao do texto
+        // secrets are NEVER compared by text: a secret's text is
+        // metadata ("Password da Netflix") and is IDENTICAL by
+        // design — the link comes from the domain/service, not the text
         if new.kind == "secret" || target.kind == "secret" {
             let same_domain = norm_pt(&new.domain) == norm_pt(&target.domain);
             let new_svc = new
@@ -838,10 +847,10 @@ fn sanity(
                 return Ok(out);
             }
         } else {
-            // sobreposicao minima de termos com o candidato: um
-            // veredicto sem partilha de palavras nao e ligacao, e
-            // chute. related pede 1 (e o nome do tema); as acoes de
-            // estado pedem 2
+            // minimum term overlap with the candidate: a verdict
+            // without shared words is not a link, it is a guess.
+            // related asks for 1 (and the topic name); the state
+            // actions ask for 2
             let need = if out.action == "related" { 1 } else { 2 };
             let nt: HashSet<String> = tokenize(&new.text).into_iter().collect();
             let tt: HashSet<String> = tokenize(&target.text).into_iter().collect();
@@ -857,8 +866,8 @@ fn sanity(
                 return Ok(out);
             }
         }
-        // nao pode SUPERSEDE uma event_time mais recente: o facto
-        // novo e ANTERIOR ao existente, nao o substitui
+        // cannot SUPERSEDE one with a newer event_time: the new fact
+        // is OLDER than the existing one, it does not replace it
         if out.action == "supersedes" {
             let new_et = new
                 .event_time
@@ -876,8 +885,8 @@ fn sanity(
                 return Ok(out);
             }
         }
-        // nao pode SUPPORTS (nem consolidar) uma false: a memoria
-        // negativa nao se reforce; a ligacao fica (related), sem bump
+        // cannot SUPPORTS (nor consolidate) a false: negative memory
+        // is not reinforced; the link stays (related), without a bump
         if (out.action == "supports" || out.action == "duplicate") && target.status == "false" {
             eprintln!(
                 "sanity: {} sobre uma claim false ({}) — vira related",
@@ -887,16 +896,16 @@ fn sanity(
             out.reason = format!("{} rebaixado por sanity (alvo false)", out.reason);
         }
     }
-    // baixa confianca: ligacao com razao vazia/curta -> re-ask UMA
-    // vez com prompt estrito diferente. Desacordo -> disputed, nao
-    // chute (3.2).
+    // low confidence: link with an empty/short reason -> re-ask
+    // ONCE with a different strict prompt. Disagreement ->
+    // disputed, no guessing (3.2).
     if out.action != "new" && out.ref_id.is_some() && out.reason.trim().len() < 4 {
         *llm_calls += 1;
         let strict = match classify_one_strict(gates, secrets, llm, chunk, &new.text, v, "reask") {
             Ok(s) => s,
             Err(e) => {
-                // o re-ask falhou (LLM): mantém o veredicto original
-                // — best-effort, o sono nao bloqueia
+                // the re-ask failed (LLM): keep the original verdict
+                // — best-effort, sleep does not block
                 eprintln!("sanity: re-ask estrito falhou (segue o original): {e}");
                 return Ok(out);
             }
@@ -904,7 +913,7 @@ fn sanity(
         if strict.action == out.action && strict.ref_id == out.ref_id {
             out.reason = format!("{} (confirmado no re-ask)", out.reason);
         } else if strict.action == "new" {
-            // o classificador desistiu da ligacao: respeita-se
+            // the classifier gave up on the link: respect it
             eprintln!("sanity: re-ask desfez a ligacao ({} -> new)", out.action);
             out = Verdict {
                 action: "new".to_string(),
@@ -913,8 +922,9 @@ fn sanity(
                 conflict: false,
             };
         } else {
-            // desacordo entre as duas leituras: nao se chuta — a claim
-            // nasce "disputed" ligada, com a aresta RELATED_TO
+            // disagreement between the two readings: no guessing —
+            // the claim is born "disputed" linked, with the
+            // RELATED_TO edge
             eprintln!(
                 "sanity: desacordo do classificador ({} vs {}) — disputed",
                 out.action, strict.action
@@ -999,8 +1009,9 @@ responde APENAS um objeto JSON: \
     parse_verdict(gates, secrets, llm, system, &body, rid)
 }
 
-/// 3.2: o re-ask estrito — prompt DIFERENTE (o mesmo prompt so
-/// reproduz o mesmo erro do 8B), sem exemplos, com a duvida explicita.
+/// 3.2: the strict re-ask — a DIFFERENT prompt (the same prompt only
+/// reproduces the same 8B error), without examples, with the doubt
+/// explicit.
 fn classify_one_strict(
     gates: &Gates,
     secrets: &SecretStore,
@@ -1029,8 +1040,8 @@ responde APENAS um objeto JSON: \
     parse_verdict(gates, secrets, llm, &system, &body, tag)
 }
 
-/// chamada do classificador + parse tolerante (compartilhado pelo
-/// veredicto normal e pelo re-ask estrito).
+/// classifier call + tolerant parsing (shared by the normal verdict
+/// and the strict re-ask).
 fn parse_verdict(
     gates: &Gates,
     secrets: &SecretStore,
@@ -1039,8 +1050,8 @@ fn parse_verdict(
     body: &str,
     rid: &str,
 ) -> Result<Verdict> {
-    // gates nivel 1 (v5): os valores de segredos nunca entram no
-    // contexto do LLM (o texto do novo facto pode conter um)
+    // level 1 gates (v5): secret values never enter the LLM context
+    // (the new fact's text can contain one)
     let system = gates::prompt_gated(gates, secrets, &system)?;
     let body = gates::prompt_gated(gates, secrets, &body)?;
     let v = match llm.chat_json("classify", rid, &system, &body, true) {
@@ -1050,10 +1061,10 @@ fn parse_verdict(
             if msg.contains("resposta nao e JSON valido")
                 || msg.contains("sem conteudo na resposta")
             {
-                // lixo/vazio: default seguro e "new" (claim nova sem
-                // ligacao) - a classificacao e best-effort e o sono
-                // nao pode bloquear por uma chamada caprichosa. As
-                // outras fatias continuam a poder achar ligacoes.
+                // junk/empty: safe default is "new" (new claim
+                // without a link) - classification is best-effort and
+                // sleep cannot block on one capricious call. The
+                // other chunks can still find links.
                 eprintln!("classificacao sem resposta valida nesta fatia (default: new): {msg}");
                 return Ok(Verdict {
                     action: "new".to_string(),
@@ -1062,7 +1073,7 @@ fn parse_verdict(
                     conflict: false,
                 });
             }
-            // LLM inacessivel: aborta (as entradas ficam pendentes)
+            // LLM unreachable: abort (the entries stay pending)
             return Err(e);
         }
     };
@@ -1099,14 +1110,14 @@ fn apply(
     let threshold = cfg.policy.verify_threshold;
     let reliability = g.source_reliability(source).unwrap_or(0.5);
 
-    // ref_id tem de apontar para uma claim real; se nao, trata-se como nova
+    // ref_id must point to a real claim; if not, it is treated as new
     let ref_id: Option<String> = v
         .ref_id
         .clone()
         .filter(|r| g.claim(r).ok().flatten().is_some());
 
-    // 3.2: desacordo do classificador — a claim nasce "disputed"
-    // ligada (RELATED_TO), sem chute de estado e sem bump
+    // 3.2: classifier disagreement — the claim is born "disputed"
+    // linked (RELATED_TO), no state guessing and no bump
     if v.conflict {
         if let Some(r) = ref_id {
             let id = g.next_claim_id()?;
@@ -1114,8 +1125,8 @@ fn apply(
             g.create_claim(&id, &draft)?;
             if draft.kind == "secret" {
                 if let Some(val) = claim.secret_value.as_deref().filter(|s| !s.trim().is_empty()) {
-                    // 6.7: escopo por dominio (a claim traz o dominio;
-                    // "geral" = global, o default)
+                    // 6.7: scoping by domain (the claim carries the
+                    // domain; "geral" = global, the default)
                     secrets.store_scoped(&id, &claim.domain, val)?;
                     m.secrets += 1;
                     rep.secrets += 1;
@@ -1128,14 +1139,15 @@ fn apply(
             m.related += 1;
             return Ok(());
         }
-        // sem alvo valido: cai em "nova" abaixo
+        // no valid target: falls to "new" below
     }
 
-    // Passo 5: um segredo novo sobre o mesmo facto NUNCA e consolidacao
-    // - o valor novo nao pode ser descartado. O classifier so ve o
-    // texto (que e identico ao da existente; o valor fica invisivel a
-    // ele por design), por isso o fallback vive no codigo: se o alvo
-    // e tambem um segredo com valor, reencena como supersedes.
+    // Step 5: a new secret about the same fact is NEVER consolidation
+    // - the new value cannot be discarded. The classifier only sees
+    // the text (which is identical to the existing one's; the value
+    // is invisible to it by design), so the fallback lives in code:
+    // if the target is also a secret with a value, re-stage as
+    // supersedes.
     if v.action == "duplicate" && claim.kind == "secret" {
         let has_val = claim
             .secret_value
@@ -1160,9 +1172,9 @@ fn apply(
         }
     }
 
-    // Passo 4: duplicate = CONSOLIDACAO. O facto ja existe: reforga a
-    // existente e nao cria um novo no (o bebe para de inchar a cada
-    // re-extracao do mesmo facto).
+    // Step 4: duplicate = CONSOLIDATION. The fact already exists:
+    // reinforce the existing one and do not create a new node (the
+    // baby stops bloating on every re-extraction of the same fact).
     if v.action == "duplicate" {
         if let Some(r) = ref_id {
             rep.duplicates += 1;
@@ -1170,7 +1182,7 @@ fn apply(
             bump(g, &r, 0.10, threshold);
             return Ok(());
         }
-        // ref_id invalido: cai em "nova" abaixo
+        // invalid ref_id: falls to "new" below
     }
 
     let is_edge = matches!(
@@ -1178,12 +1190,12 @@ fn apply(
         "supports" | "contradicts" | "related" | "supersedes"
     ) && ref_id.is_some();
 
-    // estado de criacao
+    // creation status
     let mut status = if reliability >= threshold { "verified" } else { "doxa" };
     if is_edge && v.action == "contradicts" {
         if let Some(ex) = g.claim(ref_id.as_ref().unwrap())? {
             if ex.status == "verified" || ex.score >= threshold {
-                status = "false"; // memoria negativa: o falso e guardado, nao apagado
+                status = "false"; // negative memory: the false is stored, not deleted
             } else {
                 status = "disputed";
             }
@@ -1193,8 +1205,9 @@ fn apply(
     let id = g.next_claim_id()?;
     let draft = draft_of(claim, source, status, reliability);
     g.create_claim(&id, &draft)?;
-    // v8: segredos - o valor encripta e fica fora do grafo (e do LLM).
-    // 6.7: o escopo segue o dominio da claim ("geral" = global)
+    // v8: secrets - the value is encrypted and stays out of the
+    // graph (and of the LLM).
+    // 6.7: the scope follows the claim's domain ("geral" = global)
     if draft.kind == "secret" {
         if let Some(val) = claim.secret_value.as_deref().filter(|s| !s.trim().is_empty()) {
             secrets.store_scoped(&id, &claim.domain, val)?;
@@ -1207,8 +1220,8 @@ fn apply(
 
     if is_edge {
         let r = ref_id.unwrap();
-        // Passo 3: ligacoes retroativas - um facto novo sobre o mesmo
-        // entidade/tema liga-se ao existente (RELATED_TO)
+        // Step 3: retroactive links - a new fact about the same
+        // entity/topic links to the existing one (RELATED_TO)
         let kind = match v.action.as_str() {
             "contradicts" => "CONTRADICTS",
             "related" => "RELATED_TO",
@@ -1227,9 +1240,9 @@ fn apply(
                 m.related += 1;
             }
             "supersedes" => {
-                // passo 5: a antiga NAO e falsa - era verdadeira e
-                // ficou desatualizada. Fica marcada e a ligacao
-                // SUPERSEDES liga a nova a antiga.
+                // step 5: the old one is NOT false - it was true and
+                // became outdated. It stays marked and the SUPERSEDES
+                // link ties the new one to the old one.
                 rep.superseded += 1;
                 m.superseded += 1;
                 if let Some(ex) = g.claim(&r)? {
@@ -1245,7 +1258,7 @@ fn apply(
                     m.marked_false += 1;
                     rep.marked_false += 1;
                 } else if let Some(ex) = g.claim(&r)? {
-                    // a existente deixa de estar confirmada: passa a disputada
+                    // the existing one is no longer confirmed: it becomes disputed
                     if ex.status == "verified" {
                         g.update_claim(&r, Some("disputed"), None)?;
                     }
@@ -1258,7 +1271,7 @@ fn apply(
 }
 
 fn draft_of(claim: &Extracted, source: &str, status: &str, reliability: f64) -> ClaimDraft {
-    // v8: categorizacao dinamica com valores por defeito sensatos
+    // v8: dynamic categorization with sensible default values
     let kind = if claim.kind.is_empty() { "fact" } else { claim.kind.as_str() };
     let domain = if claim.domain.is_empty() { "geral" } else { claim.domain.as_str() };
     let sensitivity = if claim.sensitivity.is_empty() {
@@ -1289,14 +1302,15 @@ fn draft_of(claim: &Extracted, source: &str, status: &str, reliability: f64) -> 
     }
 }
 
-/// Reforco na claim existente; promove a "verified" ao passar o threshold.
-/// 3.6: se a claim tinha sido rebaixada pelo decaimento (auto_demoted
-/// nos attrs), a reafirmacao retira a marca — o decaimento e reversivel.
-/// 5.3: o rasto do doom-loop no error log (idempotente por assinatura:
-/// a mesma chamada abortada 10x so aparece uma vez). As palavras aqui
-/// sao do sistema, nao do user: a injecao 4.2 so as mostra se a
-/// pergunta do user bater com os termos — e nesse caso "nao repetir a
-/// mesma chamada" e exatamente a mensagem certa.
+/// Reinforcement on the existing claim; promotes to "verified" when
+/// the threshold is passed.
+/// 3.6: if the claim had been demoted by the decay (auto_demoted in
+/// attrs), the re-assertion removes the mark — the decay is reversible.
+/// 5.3: the doom loop's trace in the error log (idempotent by
+/// signature: the same call aborted 10x appears only once). The words
+/// here are the system's, not the user's: the 4.2 injection only
+/// shows them if the user's question matches the terms — and in that
+/// case "do not repeat the same call" is exactly the right message.
 fn doom_error_log(err_log: &feedback::ErrorLog, sig: &str, stage: &str) {
     let e = ErrorEntry {
         key: format!("dl-{stage}-{sig}"),
@@ -1361,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_base_upstream_inclui_a_resposta() {
+    fn extract_base_upstream_includes_the_answer() {
         let e = entry(
             "o que decidimos no deploy?",
             Some("decidimos usar Neo4j para o grafo"),
@@ -1375,9 +1389,9 @@ mod tests {
     }
 
     #[test]
-    fn extract_base_resposta_propria_nao_entra() {
-        // resposta do proprio bebe (cli/api) ou do 8B em modo
-        // degradado = circular: so a pergunta vai ao extrator
+    fn extract_base_own_answer_does_not_enter() {
+        // the baby's own answer (cli/api) or the 8B's in degraded
+        // mode = circular: only the question goes to the extractor
         let e = entry("qual e o projeto?", Some("o projeto e o nous"), Some("ok"));
         assert_eq!(extract_base(&e), "qual e o projeto?");
         let d = entry(
@@ -1389,8 +1403,8 @@ mod tests {
     }
 
     #[test]
-    fn extract_base_upstream_sem_resposta_so_a_pergunta() {
-        // tool_call puro (sem conteudo) ou resposta vazia: pergunta
+    fn extract_base_upstream_no_answer_only_question() {
+        // pure tool_call (no content) or empty answer: the question
         let e = entry("pergunta longa", None, Some("upstream"));
         assert_eq!(extract_base(&e), "pergunta longa");
         let e2 = entry("pergunta longa", Some("   "), Some("upstream"));
@@ -1398,16 +1412,16 @@ mod tests {
     }
 
     #[test]
-    fn extract_base_entrada_sem_estruturar_so_o_texto() {
-        // ingest direta (sem resposta/status): o texto como esta
+    fn extract_base_unstructured_entry_only_text() {
+        // direct ingest (no answer/status): the text as-is
         let e = entry("fragmento de conhecimento", None, None);
         assert_eq!(extract_base(&e), "fragmento de conhecimento");
     }
 
     #[test]
-    fn extract_base_trunca_a_resposta_longa() {
-        let longa = "x".repeat(EXTRACT_ANSWER_CAP + 500);
-        let e = entry("pergunta", Some(&longa), Some("upstream"));
+    fn extract_base_truncates_long_answer() {
+        let long_answer = "x".repeat(EXTRACT_ANSWER_CAP + 500);
+        let e = entry("pergunta", Some(&long_answer), Some("upstream"));
         let b = extract_base(&e);
         assert!(b.len() <= "Pergunta: pergunta\nResposta: ".len() + EXTRACT_ANSWER_CAP);
         assert!(!b.contains(&"x".repeat(EXTRACT_ANSWER_CAP + 1)));
@@ -1415,24 +1429,24 @@ mod tests {
     }
 
     #[test]
-    fn marker_junk_apana_os_marcadores_copiados() {
-        // medido no 1o sono com resposta upstream: o 8B copiou os
-        // marcadores para o texto da claim
+    fn marker_junk_catches_copied_markers() {
+        // measured in the first sleep with an upstream answer: the
+        // 8B copied the markers into the claim's text
         assert!(is_marker_junk("Resposta: Registei a decisao sobre os commits"));
         assert!(is_marker_junk("Pergunta: qual e o projeto?"));
         assert!(is_marker_junk(
             "[Contexto do chamador: projeto 'AI - Studies' (directoria C:\\...)]"
         ));
-        // proposicao limpa passa
+        // clean proposition passes
         assert!(!is_marker_junk(
             "O padrao de commits passa a ser feat: X para funcionalidades"
         ));
     }
 
     #[test]
-    fn pre_ranking_elege_a_fatia_com_sobreposicao() {
-        // 4 fatias de filler + 1 fatia que partilha termos de
-        // conteudo com a claim nova: so essa e candidata
+    fn pre_ranking_picks_the_chunk_with_overlap() {
+        // 4 chunks of filler + 1 chunk that shares content terms
+        // with the new claim: only it is a candidate
         let mut existing: Vec<Claim> = Vec::new();
         for i in 0..(CLASSIFY_CHUNK * 4) {
             existing.push(claim(
@@ -1454,24 +1468,24 @@ mod tests {
     }
 
     #[test]
-    fn pre_ranking_sem_sobreposicao_dao_zero_chamadas() {
-        // sem >= 2 termos de conteudo partilhados: zero candidatos
-        // (o veredicto cai em "new" sem gastar o kernel — o principio
-        // do gate 10)
+    fn pre_ranking_no_overlap_zero_calls() {
+        // without >= 2 shared content terms: zero candidates (the
+        // verdict falls to "new" without spending the kernel — the
+        // principle of gate 10)
         let existing: Vec<Claim> = (0..CLASSIFY_CHUNK)
             .map(|i| claim(&format!("f{i}"), &format!("futebol basquete {i}")))
             .collect();
         assert!(rank_chunks(&existing, "o tempo de resposta do daemon").is_empty());
-        // texto sem tokens de conteudo tambem: zero
+        // text without content tokens too: zero
         assert!(rank_chunks(&existing, "que e a").is_empty());
     }
 
     #[test]
-    fn pre_ranking_limita_a_top_k_por_score() {
-        // 6 fatias com sobreposicao: so as 3 com mais termos
+    fn pre_ranking_limits_to_top_k_by_score() {
+        // 6 chunks with overlap: only the 3 with the most terms
         let mut existing: Vec<Claim> = Vec::new();
         for chunk_i in 0..6 {
-            let termos = match chunk_i {
+            let terms = match chunk_i {
                 0 => "fingerprint template prompt cache resposta",
                 1 => "fingerprint template cache",
                 2 => "fingerprint prompt cache",
@@ -1480,7 +1494,7 @@ mod tests {
                 _ => "cache",
             };
             for _ in 0..CLASSIFY_CHUNK {
-                existing.push(claim(&format!("t{}", existing.len()), termos));
+                existing.push(claim(&format!("t{}", existing.len()), terms));
             }
         }
         let ranked = rank_chunks(
@@ -1488,7 +1502,7 @@ mod tests {
             "o fingerprint da cache inclui o template do prompt de resposta",
         );
         assert_eq!(ranked.len(), CLASSIFY_TOP_K);
-        // a mais rica (5 termos) e a primeira
+        // the richest (5 terms) is the first
         assert_eq!(ranked[0], 0);
     }
 }

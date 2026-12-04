@@ -1,21 +1,23 @@
-/// BUILD 5.7: cliente MCP (Model Context Protocol) — transporte
-/// stdio (JSON-RPC 2.0 nas stdin/stdout do processo, uma
-/// mensagem por linha).
+/// BUILD 5.7: MCP (Model Context Protocol) client — stdio
+/// transport (JSON-RPC 2.0 over the process stdin/stdout, one
+/// message per line).
 ///
-/// O user liga os SEUS servidores MCP no config ([[mcp.server]]):
-/// o daemon arranca-os, lista as ferramentas (tools/list) e expoe
-/// as ao kernel junto das builtin (o loop de ferramentas do 5.7
-/// executa-as via tools/call). Inspirado no cliente do opencode
-/// (mesmo transporte, mesma sequencia de handshake).
+/// The user connects their own MCP servers in the config
+/// ([[mcp.server]]): the daemon launches them, lists the tools
+/// (tools/list) and exposes them to the kernel alongside the
+/// builtins (the 5.7 tool loop runs them via tools/call).
+/// Inspired by the opencode client (same transport, same
+/// handshake sequence).
 ///
-/// Fail-soft (a casa nunca cai porque um servidor morre):
-/// - um servidor que nao arranca ou falha no handshake e logado e
-///   fica sem ferramentas (o daemon continua)
-/// - um servidor que morre a meio fica marcado dead (a proxima
-///   chamada falha limpo; a resposta volta ao modelo em texto)
-/// - uma requisicao em voo por servidor (lock por tentativa):
-///   simples e robusto; as threads por pedido do 5.6.2 isolam a
-///   espera
+/// Fail-soft (the house never falls because a server dies):
+/// - a server that fails to start or fails the handshake is
+///   logged and left without tools (the daemon continues)
+/// - a server that dies mid-way is marked dead (the next
+///   call fails cleanly; the response comes back to the model
+///   as text)
+/// - one in-flight request per server (lock per attempt):
+///   simple and robust; the 5.6.2 per-request threads isolate
+///   the wait
 use crate::tools::ToolDef;
 use serde_json::{json, Value as J};
 use std::io::{BufRead, BufReader, Write};
@@ -25,34 +27,35 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// os servidores MCP declarados no config ([[mcp.server]])
+/// the MCP servers declared in the config ([[mcp.server]])
 #[derive(Debug, Clone, serde::Deserialize, Default)]
 pub struct McpConfig {
     #[serde(default)]
     pub servers: Vec<McpServerCfg>,
 }
 
-/// um servidor MCP (transporte stdio: o daemon arranca o processo)
+/// an MCP server (stdio transport: the daemon launches the process)
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct McpServerCfg {
-    /// nome curto (logs e a listagem do /v1/tools)
+    /// short name (logs and the /v1/tools listing)
     pub name: String,
-    /// o executavel a arrancar
+    /// the executable to launch
     pub command: String,
-    /// argumentos do processo
+    /// the process arguments
     #[serde(default)]
     pub args: Vec<String>,
 }
 
-/// a versao do protocol que anunciamos (a mais antiga estavel e
-/// universal: o servidor responde com a versao que suporta)
+/// the protocol version we announce (the oldest stable one and
+/// universal: the server responds with the version it supports)
 const PROTOCOL_VERSION: &str = "2024-11-05";
-/// timeout por requisicao (segundos): um servidor a pender nao
-/// prende o ask para sempre
+/// per-request timeout (seconds): a hanging server does not
+/// block the ask forever
 const REQUEST_TIMEOUT_SECS: u64 = 60;
 
-/// o resultado de tools/list (funcao pura, testavel): o result
-/// JSON-RPC -> a lista de ToolDef (o schema vai em "inputSchema").
+/// the result of tools/list (pure function, testable): the
+/// JSON-RPC result -> the list of ToolDef (the schema goes in
+/// "inputSchema").
 pub fn parse_tool_list(result: &J) -> Vec<ToolDef> {
     result
         .get("tools")
@@ -77,8 +80,8 @@ pub fn parse_tool_list(result: &J) -> Vec<ToolDef> {
         .unwrap_or_default()
 }
 
-/// o resultado de tools/call (funcao pura, testavel): as partes
-/// content[] -> um texto (as partes textuais, na ordem).
+/// the result of tools/call (pure function, testable): the
+/// content[] parts -> one text (the textual parts, in order).
 pub fn join_content(result: &J) -> Result<String, String> {
     let parts = result
         .get("content")
@@ -98,23 +101,25 @@ pub fn join_content(result: &J) -> Result<String, String> {
 
 struct McpServer {
     cfg: McpServerCfg,
-    /// o processo (a stdout ja foi entregue a thread de leitura; a
-    /// handle fica aqui para o kill no Drop)
+    /// the process (stdout was already handed to the reading
+    /// thread; the handle stays here for the kill in Drop)
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<Box<dyn Write + Send>>>,
-    /// as linhas que o servidor escreve (a thread de leitura
-    /// manda-as para aqui). Mutex: o Receiver nao e Sync e o
-    /// registry e lido de varias threads (pedidos concorrentes 5.6.2)
+    /// the lines the server writes (the reading thread
+    /// sends them here). Mutex: the Receiver is not Sync and the
+    /// registry is read from several threads (concurrent requests
+    /// 5.6.2)
     rx: Mutex<mpsc::Receiver<String>>,
     dead: Arc<AtomicBool>,
     next_id: AtomicU64,
-    /// uma requisicao em voo por servidor
+    /// one in-flight request per server
     call_lock: Mutex<()>,
 }
 
 impl McpServer {
-    /// arranca o processo + a thread de leitura (o handshake fica
-    /// para o registry: so ai se sabe se o servidor fala MCP)
+    /// launches the process + the reading thread (the handshake
+    /// is left to the registry: only there it is known if the
+    /// server speaks MCP)
     fn start(cfg: McpServerCfg) -> Result<Self, String> {
         let mut child = Command::new(&cfg.command)
             .args(&cfg.args)
@@ -140,14 +145,14 @@ impl McpServer {
                 loop {
                     line.clear();
                     match r.read_line(&mut line) {
-                        Ok(0) => break, // EOF: o servidor terminou
+                        Ok(0) => break, // EOF: the server ended
                         Ok(_) => {
                             let l = line.trim().to_string();
                             if l.is_empty() {
                                 continue;
                             }
                             if tx.send(l).is_err() {
-                                break; // o reader ja saiu
+                                break; // the reader already left
                             }
                         }
                         Err(_) => break,
@@ -166,9 +171,9 @@ impl McpServer {
         })
     }
 
-    /// handshake MCP: initialize -> notifications/initialized ->
-    /// tools/list. Devolve as ferramentas (pode ser vazio: o
-    /// servidor serve so prompts/recursos).
+    /// MCP handshake: initialize -> notifications/initialized ->
+    /// tools/list. Returns the tools (may be empty: the
+    /// server may serve only prompts/resources).
     fn handshake(&self) -> Result<Vec<ToolDef>, String> {
         let res = self.request(
             "initialize",
@@ -189,7 +194,7 @@ impl McpServer {
         Ok(parse_tool_list(&res))
     }
 
-    /// escreve uma linha no stdin (a proteccao e o mutex da stdin)
+    /// writes a line to stdin (the protection is the stdin mutex)
     fn write_line(&self, line: &str) -> Result<(), String> {
         let mut st = self
             .stdin
@@ -209,9 +214,9 @@ impl McpServer {
         self.write_line(&msg.to_string())
     }
 
-    /// uma requisicao JSON-RPC (id unico; espera a resposta com o
-    /// id correspondente, com timeout). So uma em voo por
-    /// servidor: try_lock (ocupado = erro limpo para o modelo).
+    /// a JSON-RPC request (unique id; waits for the response with
+    /// the matching id, with timeout). Only one in flight per
+    /// server: try_lock (busy = clean error for the model).
     fn request(&self, method: &str, params: J) -> Result<J, String> {
         if self.dead.load(Ordering::Relaxed) {
             return Err(format!("mcp {}: servidor inativo", self.cfg.name));
@@ -248,7 +253,7 @@ impl McpServer {
                             };
                         }
                     }
-                    // notificacao ou linha sem id: continua
+                    // notification or line without id: continue
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(format!("mcp {}: timeout em {method}", self.cfg.name));
@@ -261,8 +266,7 @@ impl McpServer {
         }
     }
 
-    /// executa uma ferramenta do servidor (o resultado vai para o
-    /// modelo em texto)
+    /// runs a server tool (the result goes to the model as text)
     pub fn call(&self, name: &str, args: &J) -> Result<String, String> {
         let res = self.request(
             "tools/call",
@@ -292,15 +296,15 @@ impl Drop for McpServer {
     }
 }
 
-/// o conjunto de servidores MCP vivos + as ferramentas que
-/// expuseram (o daemon cria no arranque; o Drop mata os processos)
+/// the set of live MCP servers + the tools they exposed (the
+/// daemon creates it at start; Drop kills the processes)
 pub struct McpRegistry {
     servers: Vec<(McpServer, Vec<ToolDef>)>,
 }
 
 impl McpRegistry {
-    /// arranca os servidores do config (fail-soft: um servidor
-    /// caido e logado e fica sem ferramentas; o daemon continua)
+    /// launches the servers from the config (fail-soft: a dead
+    /// server is logged and left without tools; the daemon continues)
     pub fn start(cfgs: &[McpServerCfg], log: &dyn Fn(&str)) -> Self {
         let mut servers = Vec::new();
         for c in cfgs {
@@ -324,8 +328,8 @@ impl McpRegistry {
         Self { servers }
     }
 
-    /// as ferramentas dos servidores vivos (nomes unicos: o
-    /// primeiro servidor com o nome vence)
+    /// the tools of the live servers (unique names: the first
+    /// server with the name wins)
     pub fn tools(&self) -> Vec<&ToolDef> {
         let mut seen = std::collections::HashSet::new();
         self.servers
@@ -335,8 +339,8 @@ impl McpRegistry {
             .collect()
     }
 
-    /// executa uma ferramenta dos servidores vivos (None = nao e
-    /// ferramenta MCP — o caller devolve "ferramenta desconhecida")
+    /// runs a tool of the live servers (None = not an MCP tool —
+    /// the caller returns "ferramenta desconhecida")
     pub fn call(&self, name: &str, args: &J) -> Option<Result<String, String>> {
         for (s, ts) in &self.servers {
             if ts.iter().any(|t| t.name == name) {
@@ -346,7 +350,7 @@ impl McpRegistry {
         None
     }
 
-    /// o estado por servidor (/v1/tools e os logs do user)
+    /// the state per server (/v1/tools and the user logs)
     pub fn server_status(&self) -> Vec<J> {
         self.servers
             .iter()
@@ -366,7 +370,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_tool_list_mapa_o_formato_mcp() {
+    fn parse_tool_list_maps_the_mcp_format() {
         let v = json!({
             "tools": [
                 {
@@ -383,24 +387,24 @@ mod tests {
         assert_eq!(ts[0].description, "busca coisas");
         assert_eq!(ts[0].parameters["properties"]["q"]["type"], "string");
         assert_eq!(ts[1].name, "sem-descricao");
-        assert_eq!(ts[1].parameters["type"], "object"); // o default
+        assert_eq!(ts[1].parameters["type"], "object"); // the default
     }
 
     #[test]
-    fn parse_tool_list_vazio_ou_lixo() {
+    fn parse_tool_list_empty_or_garbage() {
         assert!(parse_tool_list(&json!({})).is_empty());
         assert!(parse_tool_list(&json!({"tools": null})).is_empty());
         assert!(parse_tool_list(&J::String("x".into())).is_empty());
     }
 
     #[test]
-    fn join_content_junta_as_partes_textuais() {
+    fn join_content_joins_the_text_parts() {
         let v = json!({"content": [
             {"type": "text", "text": "a "},
             {"type": "text", "text": "b"}
         ]});
         assert_eq!(join_content(&v).unwrap(), "a b");
-        // partes nao textuais ignoram-se (image, resource...)
+        // non-textual parts are ignored (image, resource...)
         let v2 = json!({"content": [
             {"type": "image", "data": "xx"},
             {"type": "text", "text": "ok"}
@@ -409,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn join_content_erro_nos_vazios() {
+    fn join_content_errors_on_empty() {
         assert!(join_content(&json!({})).is_err());
         assert!(join_content(&json!({"content": []})).is_err());
         assert!(join_content(&json!({"content": [{"type": "image"}]})).is_err());

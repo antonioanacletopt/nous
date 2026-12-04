@@ -1,87 +1,87 @@
-// build 5: a trait da cara da conversa — "um cerebro, duas
-// caras". A logica (ask, !, @, guard, review, canvas) vive em
-// funcoes que recebem &mut dyn Face; a cara de texto (pipe, ssh,
-// log, fallback) e a cara TUI (terminal interativo) so desenham
-// e recolhem. Zero logica duplicada entre as duas caras.
+// build 5: the face-of-the-conversation trait — "one brain, two
+// faces". The logic (ask, !, @, guard, review, canvas) lives in
+// functions that take &mut dyn Face; the text face (pipe, ssh,
+// log, fallback) and the TUI face (interactive terminal) only
+// draw and collect. Zero duplicated logic between the two faces.
 
 use anyhow::Result;
 
-/// o tom de uma linha (a logica decide o tom; a cara decide a cor)
+/// the tone of a line (the logic decides the tone; the face decides the color)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// a linha do user (a TUI mostra a tag "tu"; o texto ignora)
+    /// the user's line (the TUI shows the "tu" tag; the text face ignores it)
     User,
-    /// um cabecalho de acao (a tarefa do agente, o comando a autorizar)
+    /// an action header (the agent's task, the command to authorize)
     Title,
-    /// texto de apoio (dicas de uso, confirmacoes brandas)
+    /// supporting text (usage hints, soft confirmations)
     Meta,
-    /// a voz do modelo (respostas; a TUI faz o markdown)
+    /// the model's voice (replies; the TUI does the markdown)
     Body,
-    /// uma consulta de memoria do agente
+    /// an agent memory query
     Memory,
-    /// o guard de backup
+    /// the backup guard
     Guard,
-    /// o painel de revisao
+    /// the review panel
     Review,
-    /// sucesso (excecao criada, exit 0, backup feito)
+    /// success (exception created, exit 0, backup done)
     Ok,
-    /// aviso (limites, falhas brandas, status != ok)
+    /// warning (limits, soft failures, status != ok)
     Warning,
-    /// erro
+    /// error
     Error,
-    /// a saida bruta de um comando
+    /// the raw output of a command
     Output,
-    /// 5.10 (A4): uma linha de diff (a TUI colore por sinal: + / -)
+    /// 5.10 (A4): a diff line (the TUI colors by sign: + / -)
     Diff,
 }
 
-/// a cara: a logica manda linhas e perguntas; a cara desenha-as
-/// e devolve a entrada do user
+/// the face: the logic sends lines and questions; the face draws
+/// them and returns the user's input
 pub trait Face {
-    /// uma linha de saida
-    fn line(&mut self, tomo: Tone, s: &str);
-    /// uma decisao (autorizar, backup, palavra final): mostra o
-    /// rotulo e devolve a linha do user (trim)
-    fn question(&mut self, rotulo: &str) -> Result<String>;
-    /// a entrada principal (trim). None = EOF (so a cara de texto)
+    /// an output line
+    fn line(&mut self, tone: Tone, s: &str);
+    /// a decision (authorize, backup, final word): shows the
+    /// label and returns the user's line (trimmed)
+    fn question(&mut self, label: &str) -> Result<String>;
+    /// the main input (trimmed). None = EOF (text face only)
     fn pending_input(&mut self) -> Result<Option<String>>;
-    /// o indicador de trabalho (o daemon a responder)
-    fn thinking(&mut self, rotulo: &str);
+    /// the work indicator (the daemon answering)
+    fn thinking(&mut self, label: &str);
     fn stop_thinking(&mut self);
-    /// 5.10 (B): um delta de texto EM STREAM (o modelo a falar, a
-    /// medida que chega). Default: ignorar (a cara de texto nao
-    /// faz stream — so a resposta final via delta_fim)
+    /// 5.10 (B): a text delta IN STREAM (the model speaking, as
+    /// it arrives). Default: ignore (the text face does not
+    /// stream — only the final reply via delta_end)
     fn delta(&mut self, _s: &str) {}
-    /// 5.10 (B): o texto FINAL do stream (autoritativo: segredos
-    /// resolvidos). Substitui o que foi em stream. Default: uma
-    /// linha normal (a cara de texto mostra a resposta aqui)
+    /// 5.10 (B): the FINAL text of the stream (authoritative:
+    /// secrets resolved). Replaces what was streamed. Default: a
+    /// plain line (the text face shows the reply here)
     fn delta_end(&mut self, s: &str) {
         self.line(Tone::Body, s);
     }
-    /// 5.10 (B): o rid do ask em stream (para o Esc poder cancelar
-    /// no daemon). None = o ask terminou. Default: ignorar
+    /// 5.10 (B): the rid of the streaming ask (so Esc can cancel
+    /// it in the daemon). None = the ask ended. Default: ignore
     fn stream_rid(&mut self, _rid: Option<&str>) {}
-    /// 5.13 (nova sessao): limpar a area da conversa (o /novo).
-    /// Default: nada (a cara de texto e um log que rola — nao ha
-    /// area para limpar; so a TUI tem)
+    /// 5.13 (new session): clear the conversation area (/novo).
+    /// Default: nothing (the text face is a rolling log — there
+    /// is no area to clear; only the TUI has one)
     fn clear(&mut self) {}
-    /// 5.12 (P1.2): o plano da conversa mudou (a tool do agente).
-    /// (texto, estado) — a TUI mostra num bloco fixo; a cara de
-    /// texto desenha as linhas (o default)
-    fn todo(&mut self, tarefas: &[(String, String)]) {
-        let feitos = tarefas
+    /// 5.12 (P1.2): the conversation plan changed (the agent tool).
+    /// (text, state) — the TUI shows it in a fixed block; the
+    /// text face draws the lines (the default)
+    fn todo(&mut self, tasks: &[(String, String)]) {
+        let done = tasks
             .iter()
             .filter(|(_, e)| e == "concluido")
             .count();
-        if tarefas.is_empty() {
+        if tasks.is_empty() {
             self.line(Tone::Meta, "plano limpo");
             return;
         }
         self.line(
             Tone::Meta,
-            &format!("plano ({}/{})", feitos, tarefas.len()),
+            &format!("plano ({}/{})", done, tasks.len()),
         );
-        for (t, e) in tarefas {
+        for (t, e) in tasks {
             let m = match e.as_str() {
                 "concluido" => "[x]",
                 "em_curso" => "[>]",
@@ -92,17 +92,17 @@ pub trait Face {
     }
 }
 
-/// a cara de texto: o REPL de sempre (pipe, ssh, log, fallback
-/// quando a TUI nao corre). Sem cores, sem indicador —
-/// exatamente o que o user ja tem
+/// the text face: the REPL as always (pipe, ssh, log, fallback
+/// when the TUI doesn't run). No colors, no indicator —
+/// exactly what the user already has
 pub struct Text;
 
 impl Face for Text {
-    fn line(&mut self, _tomo: Tone, s: &str) {
+    fn line(&mut self, _tone: Tone, s: &str) {
         println!("{s}");
     }
-    fn question(&mut self, rotulo: &str) -> Result<String> {
-        print!("{rotulo}");
+    fn question(&mut self, label: &str) -> Result<String> {
+        print!("{label}");
         std::io::Write::flush(&mut std::io::stdout())?;
         let mut r = String::new();
         std::io::stdin().read_line(&mut r)?;
@@ -117,6 +117,6 @@ impl Face for Text {
         }
         Ok(Some(l.trim().to_string()))
     }
-    fn thinking(&mut self, _rotulo: &str) {}
+    fn thinking(&mut self, _label: &str) {}
     fn stop_thinking(&mut self) {}
 }

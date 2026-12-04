@@ -1,18 +1,19 @@
-/// Fase 1 (plano RAG): telemetria por chamada LLM + saude do kernel.
+/// Phase 1 (RAG plan): telemetry per LLM call + kernel health.
 ///
-/// - CallLog: uma linha JSON por chamada LLM em data/nous_llm_calls.jsonl
-///   (stage, prompt hash, tokens, latencia, sucesso, classe de erro).
-///   NUNCA o texto do prompt: apenas o hash (sha256, 8-hex) — o principio
-///   do RAG: o log fica local (e rotacionado), o grafo fica limpo, e o
-///   hash permite agrupar chamadas por template sem guardar conteudo
-///   sensivel.
-/// - OpTracker: janela deslizante por operacao (extract / classify /
-///   answer). O kernel fica "instavel" com >=5 amostras e >=50% de falhas
-///   na janela (lição F7 do RAG: sem um minimo de amostras, o aprendido
-///   "aparenta adaptativo e e pior"). Quem dorme ou responde consulta
-///   antes de gastar o kernel.
-/// - TraceRing: os ultimos 200 pedidos (ask/eval) com os ids das claims
-///   que entraram no prompt — a resposta a "por que fundamentou (ou nao)".
+/// - CallLog: one JSON line per LLM call in data/nous_llm_calls.jsonl
+///   (stage, prompt hash, tokens, latency, success, error class).
+///   NEVER the prompt text: only the hash (sha256, 8-hex) — the RAG
+///   principle: the log stays local (and rotated), the graph stays clean,
+///   and the hash allows grouping calls by template without storing
+///   sensitive content.
+/// - OpTracker: sliding window per operation (extract / classify /
+///   answer). The kernel becomes "unhealthy" with >=5 samples and >=50%
+///   failures in the window (RAG lesson F7: without a minimum number of
+///   samples, the learned behavior "looks adaptive and is worse").
+///   Whoever sleeps or answers consults before spending the kernel.
+/// - TraceRing: the last 200 requests (ask/eval) with the ids of the
+///   claims that entered the prompt — the answer to "why it grounded
+///   (or not)".
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-// ----- log de chamadas LLM (JSONL rotacionado) -----
+// ----- LLM call log (rotated JSONL) -----
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CallRecord {
@@ -34,7 +35,7 @@ pub struct CallRecord {
     pub request_id: String,
     /// extract | classify | answer | conversa | <stage>-parse
     pub stage: String,
-    /// sha256 do prompt system, 8-hex (vazio em registos de parse)
+    /// sha256 of the system prompt, 8-hex (empty in parse records)
     pub prompt_hash: String,
     pub user_chars: u64,
     pub latency_ms: u64,
@@ -50,8 +51,8 @@ const DEFAULT_MAX_LINES: u64 = 10_000;
 pub struct CallLog {
     path: PathBuf,
     max_lines: u64,
-    /// contador aproximado em memoria (evita ler o ficheiro a cada
-    /// chamada; a contagem exata acontece so na rotacao)
+    /// approximate in-memory counter (avoids reading the file on every
+    /// call; the exact count only happens on rotation)
     count: Mutex<u64>,
     write_lock: Mutex<()>,
 }
@@ -81,8 +82,8 @@ impl CallLog {
         let _w = self.write_lock.lock().unwrap();
         let mut n = *self.count.lock().unwrap();
         if n >= self.max_lines {
-            // rotacao: manter a metade mais recente (o ficheiro e pequeno
-            // e isto acontece raramente — uma vez por 10k chamadas)
+            // rotation: keep the most recent half (the file is small
+            // and this happens rarely — once per 10k calls)
             if let Ok(t) = std::fs::read_to_string(&self.path) {
                 let lines: Vec<&str> = t.lines().collect();
                 let keep_from = lines.len().saturating_sub((self.max_lines / 2) as usize);
@@ -109,14 +110,14 @@ impl CallLog {
         *self.count.lock().unwrap() = n;
     }
 
-    /// Numero de linhas no ficheiro (para testes / verificacao).
+    /// Number of lines in the file (for tests / verification).
     #[cfg(test)]
     pub fn file_lines(&self) -> u64 {
         Self::count_lines(&self.path)
     }
 }
 
-// ----- saude do kernel por operacao -----
+// ----- kernel health per operation -----
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StageStats {
@@ -129,8 +130,8 @@ pub struct StageStats {
     pub unhealthy: bool,
 }
 
-/// janela deslizante por operacao (lições do RAG: janela 600s;
-/// minimo de amostras antes de confiar num valor aprendido)
+/// sliding window per operation (RAG lessons: 600s window;
+/// minimum number of samples before trusting a learned value)
 const WINDOW_SECS: i64 = 600;
 const MIN_SAMPLES: u64 = 5;
 const UNHEALTHY_RATE: f64 = 0.5;
@@ -157,7 +158,7 @@ impl OpTracker {
         self.record_at(stage, now_ms(), ok, latency_ms);
     }
 
-    /// variante com timestamp explicito (testes da janela)
+    /// variant with an explicit timestamp (window tests)
     pub fn record_at(&self, stage: &str, ts: i64, ok: bool, latency_ms: u64) {
         let mut h = self.inner.lock().unwrap();
         let v = h.entry(stage.to_string()).or_default();
@@ -186,7 +187,7 @@ impl OpTracker {
         self.stats(stage).unhealthy
     }
 
-    /// todas as operacoes observadas (para /v1/stats), ordenadas
+    /// all observed operations (for /v1/stats), sorted
     pub fn all(&self) -> Vec<(String, StageStats)> {
         let h = self.inner.lock().unwrap();
         let now = now_ms();
@@ -229,7 +230,7 @@ fn compute<'a>(
     s
 }
 
-// ----- trace por pedido (ring 200) -----
+// ----- trace per request (ring 200) -----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestTrace {
@@ -240,7 +241,7 @@ pub struct RequestTrace {
     pub total_ms: u64,
     /// "ok" | "dont_know" | "kernel_unhealthy" | "error"
     pub status: String,
-    /// ids das claims que entraram no prompt (o "por que fundamentou")
+    /// ids of the claims that entered the prompt (the "why it grounded")
     pub claim_ids: Vec<String>,
     pub prompt_chars: u64,
     pub user_chars: u64,
@@ -275,14 +276,14 @@ impl TraceRing {
         }
     }
 
-    /// os mais recentes primeiro
+    /// most recent first
     pub fn recent(&self, n: usize) -> Vec<RequestTrace> {
         let q = self.inner.lock().unwrap();
         q.iter().rev().take(n).cloned().collect()
     }
 }
 
-// ----- testes (postura do RAG: formas exatas + falsos positivos) -----
+// ----- tests (RAG stance: exact shapes + false positives) -----
 
 #[cfg(test)]
 mod tests {
@@ -295,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn calllog_rota_mantendo_metade() {
+    fn calllog_rotation_keeps_half() {
         let d = tmp_dir("rot");
         let p = d.join("calls.jsonl");
         let log = CallLog::with_max(p.clone(), 10);
@@ -313,18 +314,18 @@ mod tests {
                 error: None,
             });
         }
-        // 15 registos com max 10: a rotacao dispara quando o ficheiro
-        // ja tem 10 (mantem 5) e o ficheiro volta a crescer ate 10
+        // 15 records with max 10: rotation fires when the file
+        // already has 10 (keeps 5) and the file grows back to 10
         let n = log.file_lines();
         assert_eq!(n, 10, "a rotacao nunca deixa passar o max; havia {n}");
         let content = std::fs::read_to_string(&p).unwrap();
-        // as linhas mais antigas ficaram de fora
+        // the oldest lines were left out
         assert!(!content.contains("\"r0\""));
         assert!(content.contains("\"r14\""));
     }
 
     #[test]
-    fn tracker_nao_instavel_com_poucas_falhas() {
+    fn tracker_not_unhealthy_with_few_failures() {
         let t = OpTracker::new();
         for _ in 0..4 {
             t.record("extract", false, 100);
@@ -333,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn tracker_instavel_com_cinco_falhas_na_janela() {
+    fn tracker_unhealthy_with_five_failures_in_window() {
         let t = OpTracker::new();
         for _ in 0..5 {
             t.record("extract", false, 100);
@@ -346,9 +347,9 @@ mod tests {
     }
 
     #[test]
-    fn tracker_sucessos_diluem_abaixo_do_limiar() {
+    fn tracker_successes_dilute_below_threshold() {
         let t = OpTracker::new();
-        // 2 falhas + 4 sucessos = 40% < 50%: nao e instavel
+        // 2 failures + 4 successes = 40% < 50%: not unhealthy
         for _ in 0..2 {
             t.record("answer", false, 100);
         }
@@ -359,15 +360,15 @@ mod tests {
     }
 
     #[test]
-    fn tracker_janela_expira() {
+    fn tracker_window_expires() {
         let t = OpTracker::new();
         let now = now_ms();
-        // 5 falhas antigas (fora da janela)
+        // 5 old failures (outside the window)
         for _ in 0..5 {
             t.record_at("classify", now - 700_000, false, 100);
         }
         assert!(!t.is_unhealthy("classify"), "fora da janela de 600s");
-        // e 5 recentes: instavel
+        // and 5 recent ones: unhealthy
         for _ in 0..5 {
             t.record_at("classify", now, false, 100);
         }
@@ -375,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn ring_limita_a_200() {
+    fn ring_limits_to_200() {
         let r = TraceRing::new();
         for i in 0..250 {
             r.push(RequestTrace {

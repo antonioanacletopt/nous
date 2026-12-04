@@ -1,10 +1,10 @@
-/// Monitor de sistema para o sono autonomo (P6): CPU e RAM livre,
-/// portavel Windows e Linux.
+/// System monitor for autonomous sleep (P6): CPU and free RAM,
+/// portable on Windows and Linux.
 ///
-/// CPU: dois amostras cumulativas desde o arranque; o uso e a diferenca
-/// de ocupacao entre elas. RAM: leitura pontual.
+/// CPU: two cumulative samples since boot; usage is the difference
+/// in occupancy between them. RAM: point-in-time reading.
 
-/// (ticks de inatividade, ticks totais) desde o arranque do sistema.
+/// (idle ticks, total ticks) since system boot.
 pub fn cpu_sample() -> Option<(u64, u64)> {
     #[cfg(windows)]
     {
@@ -19,7 +19,7 @@ pub fn cpu_sample() -> Option<(u64, u64)> {
         if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
             return None;
         }
-        // o kernel time ja inclui o idle
+        // kernel time already includes idle
         Some((idle, kernel + user))
     }
     #[cfg(not(windows))]
@@ -43,7 +43,7 @@ pub fn cpu_sample() -> Option<(u64, u64)> {
     }
 }
 
-/// percentagem de RAM livre (0..100).
+/// free RAM as a percentage (0..100).
 pub fn ram_free_percent() -> f64 {
     #[cfg(windows)]
     {

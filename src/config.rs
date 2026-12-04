@@ -11,58 +11,58 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default)]
     pub idle: IdleConfig,
-    /// gates v5: nivel 1 do user (config), aplicados em codigo
+    /// gates v5: level 1 of the user (config), applied in code
     #[serde(default)]
     pub gates: crate::gates::GatesConfig,
-    /// fase 1 (plano RAG): medicao da acuracia (golden set + eval)
+    /// phase 1 (RAG plan): accuracy measurement (golden set + eval)
     #[serde(default)]
     pub eval: EvalConfig,
-    /// fase 5 (plano RAG): guardrails mecanicos (breaker, bounded,
-    /// doom-loop, ritmo do sono) + 6.6 (modelo de embeds)
+    /// phase 5 (RAG plan): mechanical guardrails (breaker, bounded,
+    /// doom loop, sleep rhythm) + 6.6 (embed model)
     #[serde(default)]
     pub guardrails: GuardrailsConfig,
-    /// fase 8: modelo upstream do proxy de agente (o Nous apresenta-se
-    /// como modelo ao OpenCode e faz proxy para este). None = sem
-    /// proxy; o daemon fica so com o oraculo local
+    /// phase 8: upstream model of the agent proxy (Nous presents itself
+    /// as a model to OpenCode and proxies to it). None = no proxy;
+    /// the daemon stays with only the local oracle
     #[serde(default)]
     pub upstream: Option<UpstreamConfig>,
-    /// build 5.7: servidores MCP (transporte stdio: o daemon arranca
-    /// os processos e expoe as ferramentas ao kernel). Vazio = sem
-    /// MCP (o daemon segue so com as ferramentas builtin)
+    /// build 5.7: MCP servers (stdio transport: the daemon starts
+    /// the processes and exposes the tools to the kernel). Empty = no
+    /// MCP (the daemon continues with only the builtin tools)
     #[serde(default)]
     pub mcp: crate::mcp::McpConfig,
-    /// build 5.8: orquestracao do chat (ruteio local/upstream).
-    /// Ausente = defeitos (routing ON)
+    /// build 5.8: chat orchestration (local/upstream routing).
+    /// Absent = default (routing ON)
     #[serde(default)]
     pub chat: ChatConfig,
-    /// build 5.10: a politica da tool de shell (executar). `allow`
-    /// = os prefixos de programa que correm SEM pedir; o resto
-    /// pergunta ao user (s/n/sempre). Defeito conservador: git/cargo
+    /// build 5.10: policy of the shell (exec) tool. `allow`
+    /// = the program prefixes that run WITHOUT asking; the rest
+    /// asks the user (y/n/always). Conservative default: git/cargo
     #[serde(default)]
     pub shell: ShellConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
 }
 
-/// build 5.8: a orquestracao do chat (o kernel local decide a rota).
-/// O trabalho complexo vai pela MESMA rota de proxy dos agentes
-/// (um proxy, N consumidores); o resto fica no oraculo local
-/// (disciplina epistemica em codigo). routing OFF = tudo local
-/// (comportamento do 5.7, byte a byte)
+/// build 5.8: chat orchestration (the local kernel decides the route).
+/// Complex work goes through the SAME proxy route as the agents
+/// (one proxy, N consumers); the rest stays on the local oracle
+/// (epistemic discipline in code). routing OFF = everything local
+/// (5.7 behavior, byte for byte)
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatConfig {
     #[serde(default = "default_chat_routing")]
     pub routing: bool,
-    /// 5.12 (P1.3): o teto de rodadas de ferramentas do loop de
-    /// coding (defeito 8; clampado 2..=12 no daemon — bounded)
-    // alias: configs antigos (5.14 e antes) usam o nome pt
-    #[serde(default = "default_chat_rodadas", alias = "rodadas")]
+    /// 5.12 (P1.3): cap on tool rounds of the coding loop
+    /// (default 8; clamped 2..=12 in the daemon — bounded)
+    // alias: old configs (5.14 and earlier) use the pt name
+    #[serde(default = "default_chat_rounds", alias = "rodadas")]
     pub rounds: u32,
-    /// 5.12 (P2.5): review de edicoes (a approval do opencode/codex,
-    /// opcional): true = a TUI mostra o diff ANTES de cada
-    /// escrever/editar e pergunta s/n. Desligado por defeito: o
-    /// padrao continua rapido (o diff/revert por ask ja da o
-    /// safety net; o executar ja pede autorizacao)
+    /// 5.12 (P2.5): edit review (like the opencode/codex approval,
+    /// optional): true = the TUI shows the diff BEFORE each
+    /// write/edit and asks y/n. Off by default: the default stays
+    /// fast (the diff/revert by ask already gives the safety net;
+    /// exec already asks for authorization)
     #[serde(default, alias = "revisao_edicoes")]
     pub edit_review: bool,
 }
@@ -81,16 +81,16 @@ fn default_chat_routing() -> bool {
     true
 }
 
-fn default_chat_rodadas() -> u32 {
+fn default_chat_rounds() -> u32 {
     8
 }
 
-/// build 5.10 (A3): a tool de shell executa no CWD do user. O
-/// `allow` lista os PREFIXOS de programa (o 1o token: git, cargo,
-/// npm, ...) que correm sem pedir; qualquer outro programa PERGUNTA
-/// ao user antes (s=uma vez, sempre, N). O "sempre" persiste em
-/// data/shell-always.json (fora do config: e um estado de uso, nao
-/// configuracao)
+/// build 5.10 (A3): the shell tool runs in the user's CWD. `allow`
+/// lists the PREFIXES of programs (the 1st token: git, cargo, npm,
+/// ...) that run without asking; any other program ASKS the user
+/// before (once, always, N). "always" persists in
+/// data/shell-always.json (outside the config: it is a usage state, not
+/// configuration)
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShellConfig {
     #[serde(default = "default_shell_allow")]
@@ -106,12 +106,12 @@ impl Default for ShellConfig {
 }
 
 fn default_shell_allow() -> Vec<String> {
-    // conservador: as ferramentas do coding agent diario (leitura e
-    // build, sem rede nem escrita arbitraria). 5.13 (fix, MEDIDO do
-    // user): os programas inofensivos entram na lista por defeito —
-    // os comandos de LEITURA/Saida (builtins do cmd + os GNU do
-    // Git for Windows) deixam de pedir; executar/rede/apagar
-    // (powershell, iex, curl, rm, del, for, ...) NUNCA entra aqui
+    // conservative: the daily coding agent tools (reading and
+    // building, no network nor arbitrary writes). 5.13 (fix, MEASURED from the
+    // user): harmless programs enter the list by default — the
+    // READING/output commands (cmd builtins + the GNU ones from
+    // Git for Windows) stop asking; exec/network/delete
+    // (powershell, iex, curl, rm, del, for, ...) NEVER enters here
     vec![
         "git".into(),
         "cargo".into(),
@@ -131,68 +131,68 @@ fn default_shell_allow() -> Vec<String> {
     ]
 }
 
-/// fase 8: o modelo upstream do proxy (compativel OpenAI). A chave
-/// API NUNCA vai em ficheiro: o config nomeia a variavel de ambiente.
+/// phase 8: upstream model of the proxy (OpenAI-compatible). The API
+/// key NEVER goes in a file: the config names the environment variable.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpstreamConfig {
     pub base_url: String,
     pub model: String,
-    /// nome da variavel de ambiente que guarda a API key
+    /// name of the environment variable that holds the API key
     pub api_key_env: String,
-    /// timeout por tentativa (segundos) — respostas longas de agente
+    /// timeout per attempt (seconds) — long agent responses
     #[serde(default = "default_upstream_timeout")]
     pub timeout_secs: u64,
-    /// campos extra do corpo do pedido (completam o que o cliente
-    /// nao enviou; ex.: chat_template_kwargs)
+    /// extra fields of the request body (complement what the client
+    /// did not send; e.g.: chat_template_kwargs)
     #[serde(default)]
     pub body: Option<serde_json::Value>,
-    /// 8: variantes do modelo (ex.: "deep" = thinking on). O OpenCode
-    /// envia o campo "variant" e o proxy mapeia para o body
-    /// correspondente. None = sem variantes (usa body fixo)
+    /// 8: model variants (e.g.: "deep" = thinking on). OpenCode
+    /// sends the "variant" field and the proxy maps it to the
+    /// corresponding body. None = no variants (uses a fixed body)
     #[serde(default)]
     pub variants: Option<std::collections::HashMap<String, serde_json::Value>>,
-    /// 8: deteção automatica de complexidade (heuristica simples):
-    /// se a ultima mensagem user for longa (>300 chars) ou tiver
-    /// keywords de complexidade ("por que", "porque", "analisar",
-    /// "debug", "arquitetura", "otimizar"), usa a variante "deep"
-    /// (thinking on). So se variants estiver definido
+    /// 8: automatic complexity detection (simple heuristic):
+    /// if the last user message is long (>300 chars) or has
+    /// complexity keywords ("por que", "porque", "analisar",
+    /// "debug", "arquitetura", "otimizar"), it uses the "deep" variant
+    /// (thinking on). Only if variants is defined
     #[serde(default)]
     pub auto_variant: bool,
-    /// build 3: auto mode do router de modelos. OFF (defeito) =
-    /// sempre o modelo preferido (comportamento atual, determinista);
-    /// ON = o proxy rota por actividade (ver Capabilities) com
-    /// fallback para o proximo modelo sadio. O desenho e
-    /// provider-agnostico (qualquer endpoint OpenAI-compativel).
+    /// build 3: auto mode of the model router. OFF (default) =
+    /// always the preferred model (current behavior, deterministic);
+    /// ON = the proxy routes by activity (see Capabilities) with
+    /// fallback to the next healthy model. The design is
+    /// provider-agnostic (any OpenAI-compatible endpoint).
     #[serde(default)]
     pub auto_model: bool,
-    /// build 3: capacidades declaradas. A API do provider NAO expoe
-    /// o que cada modelo sabe (verificado no GET /models: so id e
-    /// nome) — por isso as capacidades vivem aqui, parameterizaveis,
-    /// e crescem com o catalogo. O auto-routing NUNCA usa modelos
-    /// nao declarados (o catalogo tem modelos nao chat: embeds,
+    /// build 3: declared capabilities. The provider API does NOT
+    /// expose what each model knows (checked on GET /models: only id
+    /// and name) — so capabilities live here, parameterizable, and
+    /// grow with the catalog. Auto-routing NEVER uses models that are
+    /// not declared (the catalog has non-chat models: embeds,
     /// rerankers, ASR).
     #[serde(default)]
     pub capabilities: Capabilities,
 }
 
-/// build 3: o que cada familia de modelos sabe fazer (declarado pelo
-/// dono do config; nomes tal como no GET /models do provider).
+/// build 3: what each model family knows how to do (declared by the
+/// config owner; names exactly as in the provider's GET /models).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Capabilities {
-    /// modelos que entendem imagens (uma requisicao com imagem so
-    /// vai para um destes)
-    #[serde(default)]
-    pub visao: Vec<String>,
-    /// modelos rapidos/leves para requisicoes basicas (cumprimentos,
-    /// perguntinhas)
-    #[serde(default)]
-    pub rapido: Vec<String>,
-    /// build 5.8: modelos com suporte a tool calling (o loop de
-    /// ferramentas do chat so lhes e exposto). Vazio = o preferred
-    /// decide (o mesmo criterio do visao: sem declaracao, o modelo
-    /// diario). MEDIDO: o Mistral-Small-24B (vLLM) devolve 400 a
-    /// "auto" tool choice (sem --enable-auto-tool-choice) — enviar
-    /// tools a quem nao suporta gasta a chamada e abre o fallback
+    /// models that understand images (a request with an image only
+    /// goes to one of these)
+    #[serde(default, alias = "visao")]
+    pub vision: Vec<String>,
+    /// fast/light models for basic requests (greetings, small
+    /// questions)
+    #[serde(default, alias = "rapido")]
+    pub fast: Vec<String>,
+    /// build 5.8: models with tool calling support (the chat's tool
+    /// loop is only exposed to them). Empty = the preferred decides
+    /// (same criterion as vision: without a declaration, the everyday
+    /// model). MEASURED: Mistral-Small-24B (vLLM) returns 400 to
+    /// "auto" tool choice (without --enable-auto-tool-choice) — sending
+    /// tools to one that does not support it wastes the call and opens the fallback
     #[serde(default)]
     pub tools: Vec<String>,
 }
@@ -201,23 +201,23 @@ fn default_upstream_timeout() -> u64 {
     300
 }
 
-/// fase 5 (plano RAG): guardrails mecanicos — tudo deterministico,
-/// zero LLM. O travamento silencioso do Ollama deixa de ser mistério
-/// e passa a ser evento contado.
+/// phase 5 (RAG plan): mechanical guardrails — everything deterministic,
+/// zero LLM. Ollama's silent stalling stops being a mystery and
+/// becomes a counted event.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct GuardrailsConfig {
-    /// 5.1: falhas seguidas que abrem o circuit breaker
+    /// 5.1: consecutive failures that open the circuit breaker
     pub breaker_threshold: u32,
-    /// 5.1: cooldown do breaker aberto (segundos) antes da probe
+    /// 5.1: cooldown of an open breaker (seconds) before the probe
     pub breaker_cooldown_secs: u64,
-    /// 5.2: timeout por tentativa LLM (segundos); a resposta de um
-    /// pedido e a soma de no maximo 2 tentativas (1 retry)
+    /// 5.2: timeout per LLM attempt (seconds); a response is a request
+    /// and at most the sum of 2 attempts (1 retry)
     pub llm_timeout_secs: u64,
-    /// 5.4: intervalo minimo entre chamadas LLM dentro de um sono
-    /// (segundos; 0 desliga o ritmo)
+    /// 5.4: minimum interval between LLM calls within a sleep
+    /// (seconds; 0 disables the rhythm)
     pub sleep_llm_min_interval_secs: f64,
-    /// 6.6: modelo de embeds locais (Ollama)
+    /// 6.6: local embed model (Ollama)
     pub embed_model: String,
 }
 
@@ -233,16 +233,16 @@ impl Default for GuardrailsConfig {
     }
 }
 
-/// fase 1 (plano RAG): o golden set vive em data/golden.json; o eval
-/// e deterministico a zero LLM, mas cada amostra e um ask REAL ao
-/// kernel (por isso rodar em cada sono desliga por defeito — demora
-/// minutos)
+/// phase 1 (RAG plan): the golden set lives in data/golden.json; the eval
+/// is deterministic with zero LLM, but each sample is a REAL ask to
+/// the kernel (that is why running on each sleep is off by default — it
+/// takes minutes)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct EvalConfig {
-    /// correr o eval no fim de cada sono
+    /// run the eval at the end of each sleep
     pub on_sleep: bool,
-    /// K do recall@K sobre a selecao de claims
+    /// K of recall@K over the claim selection
     pub top_k: usize,
 }
 
@@ -258,7 +258,7 @@ impl Default for EvalConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ApiConfig {
-    /// porta da API local (compativel OpenAI)
+    /// port of the local API (OpenAI-compatible)
     pub port: u16,
 }
 
@@ -268,40 +268,40 @@ impl Default for ApiConfig {
     }
 }
 
-/// limiares do sono autonomo (P6) - tudo configuravel; o daemon avisa
-/// no daemon.log e no stats se o buffer anda por dormir ha demasiado
-/// tempo para os valores atuais
+/// thresholds of autonomous sleep (P6) - all configurable; the daemon warns
+/// in daemon.log and in stats if the buffer has been due to sleep for too
+/// long for the current values
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct IdleConfig {
-    /// intervalo entre verificacoes de inatividade (segundos)
+    /// interval between inactivity checks (seconds)
     pub check_interval_secs: u64,
-    /// CPU abaixo deste percentual conta como inativa
+    /// CPU below this percentage counts as inactive
     pub cpu_max_percent: f64,
-    /// RAM livre acima deste percentual conta como disponivel
+    /// free RAM above this percentage counts as available
     pub ram_free_min_percent: f64,
-    /// inatividade sustentada necessaria para dormir (minutos)
+    /// sustained inactivity required to sleep (minutes)
     pub idle_for_minutes: u64,
-    /// maximo de entradas RAW processadas por sono
+    /// max of RAW entries processed per sleep
     pub sleep_max_entries: usize,
-    /// horas de buffer por dormir antes de avisar o user
+    /// hours of buffer to sleep before warning the user
     pub warn_stale_hours: u64,
-    /// passo 7 (Q17): apos cada sono com sucesso, mover as entradas
-    /// processadas para raw-archive.jsonl (o buffer fica so com o
-    /// pendente). O arquivo e local; retencao maxima e sanitizacao
-    /// continuam em aberto na pergunta 17
+    /// step 7 (Q17): after each successful sleep, move the
+    /// processed entries to raw-archive.jsonl (the buffer keeps only
+    /// the pending). The archive is local; max retention and sanitization
+    /// remain open in question 17
     #[serde(default = "default_archive_raw")]
     pub archive_raw: bool,
-    /// 3.1 (plano RAG): teto de chamadas LLM por sono — o restante
-    /// fica pendente para o proximo sono (o cursor so avanca pelo
-    /// prefixo processado)
+    /// 3.1 (RAG plan): cap of LLM calls per sleep — the rest
+    /// stays pending for the next sleep (the cursor only advances by
+    /// the processed prefix)
     #[serde(default = "default_max_llm_calls")]
     pub max_llm_calls: u64,
-    /// 3.1: teto de consolidacoes (duplicates com alvo) por sono
+    /// 3.1: cap of consolidations (duplicates with a target) per sleep
     #[serde(default = "default_max_merges")]
     pub max_merges: u64,
-    /// 3.1: teto de invalidacoes (supersedes / contradicts com alvo)
-    /// por sono — o sono NAO deve limpar o grafo de uma vez
+    /// 3.1: cap of invalidations (supersedes / contradicts with a target)
+    /// per sleep — a sleep must NOT clean the graph all at once
     #[serde(default = "default_max_invalidations")]
     pub max_invalidations: u64,
 }
@@ -344,21 +344,21 @@ pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
     pub api_key_env: String,
-    /// chave direta no config (o config.toml e gitignored);
-    /// se ausente, usa a variavel de ambiente api_key_env
+    /// direct key in the config (config.toml is gitignored);
+    /// if absent, uses the environment variable api_key_env
     #[serde(default)]
     pub api_key: Option<String>,
-    /// contexto (num_ctx) pedido ao LLM por requisicao. O kernel
-    /// qwen3:8b por defeito so tem 4096: com o prompt cheio de
-    /// claims + o "pensar" do modelo, o Ollama TRAVA (nao da erro).
-    /// 8192 da margem para centenas de claims.
+    /// context (num_ctx) requested from the LLM per request. The kernel
+    /// qwen3:8b by default only has 4096: with the prompt full of
+    /// claims + the model's "thinking", Ollama HANGS (no error).
+    /// 8192 gives margin for hundreds of claims.
     #[serde(default = "default_context_length")]
     pub context_length: u32,
-    /// teto de tokens da geracao (num_predict). O qwen3 "pensa" antes
-    /// de responder e, em algumas perguntas, o raciocinio entra em
-    /// loop e come todo o contexto (Ollama trava). O teto limita o
-    // raciocinio sem prejudicar respostas curtas (JSON de extracao,
-    // classificacao ou uma frase de conversa).
+    /// cap of generated tokens (num_predict). qwen3 "thinks" before
+    /// answering and, in some questions, the reasoning goes into a
+    /// loop and eats the whole context (Ollama hangs). The cap limits
+    // the reasoning without hurting short responses (JSON extraction,
+    // classification or a conversation phrase).
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
 }
@@ -374,7 +374,7 @@ fn default_max_tokens() -> u32 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Policy {
-    /// score a partir do qual uma claim e "verified"
+    /// score from which a claim is "verified"
     pub verify_threshold: f64,
 }
 
@@ -388,24 +388,24 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from("data")
 }
 
-/// build 4: o lar do config no modo instalado (por user, sem
-/// administradores): %LOCALAPPDATA%\Nous
+/// build 4: home of the config in installed mode (per user, no
+/// administrators): %LOCALAPPDATA%\Nous
 pub fn installed_home() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Nous"))
 }
 
-/// build 4: onde o `nous install` cola o exe (junto do lar do
-/// config, na convencao por-user do Windows)
+/// build 4: where `nous install` drops the exe (next to the config
+/// home, in the per-user convention of Windows)
 pub fn installed_exe_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("nous"))
 }
 
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
-        // build 4: dois modos — dev (./config.toml no CWD, como
-        // antes) e instalado (%LOCALAPPDATA%\Nous\config.toml,
-        // valido de qualquer diretorio). O CWD tem prioridade:
-        // quem trabalha no repo nao muda de comportamento
+        // build 4: two modes — dev (./config.toml in the CWD, as
+        // before) and installed (%LOCALAPPDATA%\Nous\config.toml,
+        // valid from any directory). The CWD has priority:
+        // who works in the repo does not change behavior
         let p = PathBuf::from(path);
         let used = if p.exists() {
             p
@@ -426,10 +426,10 @@ config.example.toml para config.toml",
         let text = std::fs::read_to_string(&used)
             .with_context(|| format!("config ilegivel: {}", used.display()))?;
         let mut cfg: Config = toml::from_str(&text).context("config.toml invalido")?;
-        // build 4: um data_dir RELATIVO resolve sempre junto do
-        // ficheiro de config (no modo instalado o grafo e os dados
-        // vivem em %LOCALAPPDATA%\Nous, nunca no CWD aleatorio; no
-        // modo dev o parent e vazio e o ./data do CWD mantem-se)
+        // build 4: a RELATIVE data_dir always resolves next to the
+        // config file (in installed mode the graph and the data live
+        // in %LOCALAPPDATA%\Nous, never in a random CWD; in dev mode
+        // the parent is empty and the CWD's ./data is kept)
         if cfg.data_dir.is_relative() {
             if let Some(dir) = used.parent() {
                 if !dir.as_os_str().is_empty() {
@@ -455,11 +455,11 @@ config.example.toml para config.toml",
 mod tests {
     use super::default_shell_allow;
 
-    // 5.13 (fix, MEDIDO do user): os programas inofensivos entram na
-    // allowlist por defeito (os compostos "git log && echo ---"
-    // deixam de pedir) — mas executar/rede/apagar NUNCA entra
+    // 5.13 (fix, MEASURED from the user): harmless programs enter the
+    // allowlist by default (the compound "git log && echo ---"
+    // stops asking) — but exec/network/delete NEVER enters
     #[test]
-    fn allowlist_por_defeito_inclui_leitura_e_exclui_o_perigoso() {
+    fn allowlist_default_includes_reads_and_excludes_dangerous() {
         let a = default_shell_allow();
         for p in [
             "git", "cargo", "echo", "type", "cat", "head", "tail", "dir",

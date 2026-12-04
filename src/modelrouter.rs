@@ -1,23 +1,25 @@
-/// build 3: router de modelos do proxy (auto mode).
+/// build 3: model router for the proxy (auto mode).
 ///
-/// Deterministico, zero LLM — a mesma disciplina de actionpol e
-/// taskrules. O principio por tras (decisao do user): o plano, a
-/// execucao e o review devem preferencialmente usar modelos
-/// DIFERENTES (auto-preferencia + erros correlados do mesmo modelo);
-/// e nunca se enviam dados a modelos que estao sempre a falhar.
+/// Deterministic, zero LLM — the same discipline as actionpol and
+/// taskrules. The principle behind it (the user's decision): the
+/// plan, the execution and the review should preferably use
+/// DIFFERENT models (self-preference + correlated errors from the
+/// same model); and never send data to models that are always
+/// failing.
 ///
-/// - CATALOGO: a lista de modelos que o provider expoe (GET /models,
-///   contracto OpenAI — o mesmo que llm.rs::check ja le). O catalogo
-///   tambem inclui modelos NAO chat (embeds, rerankers, ASR): e
-///   informativo, NAO autoriza routing.
-/// - CAPACIDADES: declarado no config (a API nao expoe o que cada
-///   modelo sabe — verificado). O auto-routing so usa modelos
-///   declarados; o preferido e sempre o ultimo recurso (o config e a
-///   escolha do user, e um catalogo atrasado nunca bloqueia).
-/// - METRICAS: sucesso/falha/latencia por modelo (persistido em
-///   data/model_metrics.json). "Nao pedir a quem anda a falhar" =
-///   circuit breaker POR MODELO (o mesmo mecanismo das operacoes,
-///   chave "model:<id>").
+/// - CATALOG: the list of models the provider exposes (GET /models,
+///   OpenAI contract — the same one llm.rs::check already reads).
+///   The catalog also includes NON-chat models (embeds, rerankers,
+///   ASR): it is informational and does NOT authorize routing.
+/// - CAPABILITIES: declared in the config (the API does not expose
+///   what each model knows — verified). Auto-routing only uses
+///   declared models; the preferred is always the last resort (the
+///   config is the user's choice, and a stale catalog never
+///   blocks).
+/// - METRICS: success/failure/latency per model (persisted in
+///   data/model_metrics.json). "Don't ask who is always failing" =
+///   per-model circuit breaker (the same mechanism as for
+///   operations, key "model:<id>").
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -27,59 +29,63 @@ use std::time::Duration;
 
 use crate::config::{Capabilities, GuardrailsConfig};
 
-/// intervalo da renovação do catalogo (segundos)
+/// catalog refresh interval (seconds)
 pub const REFRESH_SECS: u64 = 900;
 
-/// build 5.4: descoberta empirica de visao. O GET /models nao expoe
-/// capacidades (medido: so id e nome), por isso a lista de modelos
-/// que aceitam imagens e MEDIDA: uma sonda de imagem minima por
-/// modelo. Bounded (PROBE_LIMIT por rodada) e com cooldown — o
-/// catalogo nao muda de dia para dia. O resultado persiste em
-/// model_vision.json (sobrevive ao restart; o config visao=[] = auto,
-/// visao nao vazio = override do user, como acordado)
+/// build 5.4: empirical discovery of vision. GET /models does not
+/// expose capabilities (measured: only id and name), so the list of
+/// models that accept images is MEASURED: a minimal image probe per
+/// model. Bounded (PROBE_LIMIT per round) and with a cooldown — the
+/// catalog does not change day to day. The result persists in
+/// model_vision.json (survives restart; config vision=[] = auto,
+/// vision non-empty = user's override, as agreed)
 pub const VISION_COOLDOWN_SECS: i64 = 6 * 3600;
-/// sem nenhum modelo encontrado a janela e mais curta (o catalogo
-/// pode ter novos modelos; 1h e a paciencia maxima)
+/// with no model found the window is shorter (the catalog may have
+/// new models; 1h is the maximum patience)
 pub const VISION_EMPTY_SECS: i64 = 3600;
-/// teto de sondas por rodada de descoberta
+/// ceiling of probes per discovery round
 pub const PROBE_LIMIT: usize = 8;
-/// a sonda: um PNG de 1x1 pixel (o minimo que e imagem)
+/// the probe: a 1x1 pixel PNG (the minimum that is an image)
 const PROBE_PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VisionCache {
-    /// modelos MEDIDOS por aceitarem a sonda de imagem
-    #[serde(default)]
-    pub visao: Vec<String>,
-    /// ts da ultima rodada de descoberta (0 = nunca)
+    /// models MEASURED to accept the image probe
+    #[serde(default, alias = "visao")]
+    pub vision: Vec<String>,
+    /// ts of the last discovery round (0 = never)
     #[serde(default)]
     pub last_probe: i64,
 }
 
-/// build 5.4: deve rodar a descoberta? (funcao pura — o relogio
-/// entra por parametro, testavel sem tempo real)
+/// build 5.4: should discovery run? (pure function — the clock
+/// comes in by parameter, testable without real time)
 pub fn needs_discovery(agora: i64, cache: &VisionCache) -> bool {
     if cache.last_probe == 0 {
         return true;
     }
-    let janela = if cache.visao.is_empty() {
+    let window = if cache.vision.is_empty() {
         VISION_EMPTY_SECS
     } else {
         VISION_COOLDOWN_SECS
     };
-    agora.saturating_sub(cache.last_probe) >= janela
+    agora.saturating_sub(cache.last_probe) >= window
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct ModelStats {
     n: u64,
-    falhas: u64,
-    soma_ms: u64,
-    /// falhas de PLANO (402 gold_only): o modelo existe no catalogo
-    /// mas o plano do user nao o cobre — facto estavel, mereceu a
-    /// chegar ao grafo como claim (a telemetria alimenta o sono do
-    /// conhecimento, por decisao do user: "sempre automatico")
+    // alias: data/model_metrics.json from older builds uses the pt names
+    #[serde(default, alias = "falhas")]
+    failures: u64,
+    #[serde(default, alias = "soma_ms")]
+    total_ms: u64,
+    /// PLAN failures (402 gold_only): the model exists in the
+    /// catalog but the user's plan does not cover it — a stable
+    /// fact, it deserved to reach the graph as a claim (telemetry
+    /// feeds the knowledge sleep, by the user's decision: "always
+    /// automatic")
     #[serde(default)]
     plan_402: u64,
 }
@@ -99,18 +105,18 @@ pub struct ModelRouter {
     catalog: Arc<Mutex<Vec<String>>>,
     metrics: Arc<Mutex<MetricsFile>>,
     metrics_path: PathBuf,
-    /// build 5.4: capacidades MEDIDAS (descoberta empirica de visao)
+    /// build 5.4: MEASURED capabilities (empirical vision discovery)
     vision: Arc<Mutex<VisionCache>>,
     vision_path: PathBuf,
     breaker: Arc<crate::guardrails::CircuitBreaker>,
-    /// instante da ultima tentativa de renovação (sucesso OU falha —
-    /// nunca martelar o provider num erro)
-    /// 5.11 (C7): None = ainda nao refreshou ("nasce vencido").
-    /// NAO fazer `Instant::now() - REFRESH_SECS` para isso: no
-    /// Windows o epoch do Instant e o boot do sistema, e um
-    /// reboot recente (uptime < REFRESH_SECS) daria overflow
-    /// (panico no arranque do daemon — MEDIDO no reboot de
-    /// 2026-12-02)
+    /// time of the last refresh attempt (success OR failure —
+    /// never hammer the provider on an error)
+    /// 5.11 (C7): None = has not refreshed yet ("born expired").
+    /// Do NOT do `Instant::now() - REFRESH_SECS` for that: on
+    /// Windows the Instant epoch is the system boot, and a recent
+    /// reboot (uptime < REFRESH_SECS) would overflow
+    /// (panic at daemon startup — MEASURED on the 2026-12-02
+    /// reboot)
     last_refresh: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
@@ -155,19 +161,20 @@ impl ModelRouter {
                 guard.breaker_threshold,
                 guard.breaker_cooldown_secs,
             )),
-            // nasce "vencida" (None): a primeira chamada renova o
-            // catalogo (o C7 do 5.11: sem o overflow do reboot)
+            // born "expired" (None): the first call refreshes the
+            // catalog (the C7 of 5.11: without the reboot overflow)
             last_refresh: std::sync::Mutex::new(None),
         }
     }
 
-    /// renovação opportunistica (sem thread nova): so toca a rede se
-    /// a ultima tentativa tiver mais de REFRESH_SECS. A tentativa
-    /// conta tambem em falha — provider caido nao gera martelada.
+    /// opportunistic refresh (no new thread): only touches the net
+    /// if the last attempt was more than REFRESH_SECS old. A failed
+    /// attempt counts too — a down provider does not generate
+    /// hammering.
     pub fn maybe_refresh(&self) {
         let stale = {
             let mut t = self.last_refresh.lock().unwrap();
-            // None (ainda nao refreshou) = vencido
+            // None (has not refreshed yet) = expired
             let stale = match *t {
                 None => true,
                 Some(i) => i.elapsed() >= Duration::from_secs(REFRESH_SECS),
@@ -178,15 +185,15 @@ impl ModelRouter {
             stale
         };
         if stale {
-            // best-effort: falha = o catalogo antigo (ou vazio) vale;
-            // o preferred segue a ser o ultimo recurso
+            // best-effort: failure = the old catalog (or empty)
+            // holds; the preferred keeps being the last resort
             let _ = self.refresh();
         }
     }
 
-    /// renovar o catalogo (GET /models). Falha nao e fatal: o catalogo
-    /// antigo (ou vazio) continua a valer e o preferred segue a ser o
-    /// ultimo recurso.
+    /// refresh the catalog (GET /models). Failure is not fatal: the
+    /// old catalog (or empty) keeps holding and the preferred keeps
+    /// being the last resort.
     pub fn refresh(&self) -> Result<usize> {
         let v: serde_json::Value = self
             .client
@@ -212,17 +219,17 @@ impl ModelRouter {
         self.catalog.lock().unwrap().clone()
     }
 
-    /// build 5.4: a leitura da cache empirica (para o /v1/stats e a
-    /// claim de telemetria)
+    /// build 5.4: reading of the empirical cache (for /v1/stats and
+    /// the telemetry claim)
     pub fn vision_cache(&self) -> VisionCache {
         self.vision.lock().unwrap().clone()
     }
 
-    /// so para os testes de outros modulos (a escrita real e so da
-    /// descoberta)
+    /// only for other modules' tests (the real write is only from
+    /// discovery)
     #[cfg(test)]
     pub fn set_vision(&self, v: Vec<String>) {
-        self.vision.lock().unwrap().visao = v;
+        self.vision.lock().unwrap().vision = v;
     }
 
     fn call(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
@@ -244,12 +251,12 @@ impl ModelRouter {
             .map_err(|e| anyhow::anyhow!("JSON invalido: {e}"))
     }
 
-    /// build 5.4: a sonda de visao — uma imagem minima (1x1) para o
-    /// modelo. Aceitou = facto MEDIDO (o catalogo nao diz). Telemetria
-    /// justa: sucesso conta como qualquer chamada; falha de visao NAO
-    /// e falha do modelo (o "nao suporta imagem" e o comportamento
-    /// correto de um modelo de texto) — so o 402 conta, como facto
-    /// estavel do plano
+    /// build 5.4: the vision probe — a minimal image (1x1) to the
+    /// model. Accepted = MEASURED fact (the catalog does not say it).
+    /// Fair telemetry: success counts like any call; a vision
+    /// failure is NOT a model failure ("does not support image" is
+    /// the correct behavior of a text model) — only 402 counts, as a
+    /// stable fact of the plan
     pub fn probe_model(&self, model: &str) -> (bool, String) {
         let body = serde_json::json!({
             "model": model,
@@ -280,84 +287,85 @@ impl ModelRouter {
         }
     }
 
-    /// build 5.4: a descoberta empirica (design do user, aprovado):
-    /// o preferred rejeitou a imagem -> sonda o catalogo, bounded,
-    /// na ordem do provider. Nunca sonda o preferred (se estamos
-    /// aqui, ele acabou de rejeitar) nem modelos ja provados. O
-    /// resultado junta-se aos conhecidos e persiste; a rodada inteira
-    /// fica com o carimbo no cooldown
+    /// build 5.4: the empirical discovery (user's design, approved):
+    /// the preferred rejected the image -> probe the catalog,
+    /// bounded, in the provider's order. Never probe the preferred
+    /// (if we are here, it just rejected) nor already-proven models.
+    /// The result joins the known ones and persists; the whole round
+    /// gets the stamp in the cooldown
     pub fn discover_vision(&self) -> (Vec<String>, bool) {
-        let agora = crate::raw::now_ts();
+        let now = crate::raw::now_ts();
         let cache = self.vision.lock().unwrap().clone();
-        if !needs_discovery(agora, &cache) {
-            return (cache.visao, false);
+        if !needs_discovery(now, &cache) {
+            return (cache.vision, false);
         }
         let _ = self.refresh();
         let cat = self.catalog();
-        let conhecidos: std::collections::BTreeSet<&str> =
-            cache.visao.iter().map(String::as_str).collect();
-        // os declarados no config ja sao a escolha do user: nao
-        // gastam uma sonda
-        let declarados: std::collections::BTreeSet<&str> =
-            self.caps.visao.iter().map(String::as_str).collect();
-        let candidatos: Vec<String> = cat
+        let known: std::collections::BTreeSet<&str> =
+            cache.vision.iter().map(String::as_str).collect();
+        // the ones declared in the config are already the user's
+        // choice: they do not spend a probe
+        let declared: std::collections::BTreeSet<&str> =
+            self.caps.vision.iter().map(String::as_str).collect();
+        let candidates: Vec<String> = cat
             .into_iter()
             .filter(|m| m != &self.preferred)
-            .filter(|m| !conhecidos.contains(m.as_str()))
-            .filter(|m| !declarados.contains(m.as_str()))
+            .filter(|m| !known.contains(m.as_str()))
+            .filter(|m| !declared.contains(m.as_str()))
             .take(PROBE_LIMIT)
             .collect();
-        // as falhas de sonda por modelo ficam nas metricas (402
-        // contado; o resto nao e falha do modelo — ver probe_model);
-        // o daemon da o log da rodada inteira
-        let mut achados: Vec<String> = Vec::new();
-        for m in &candidatos {
+        // per-model probe failures stay in the metrics (402
+        // counted; the rest is not a model failure — see
+        // probe_model); the daemon logs the whole round
+        let mut found: Vec<String> = Vec::new();
+        for m in &candidates {
             let (ok, _det) = self.probe_model(m);
             if ok {
-                achados.push(m.clone());
+                found.push(m.clone());
             }
         }
-        let mut visao = cache.visao;
-        for a in &achados {
-            if !visao.contains(a) {
-                visao.push(a.clone());
+        let mut vision = cache.vision;
+        for a in &found {
+            if !vision.contains(a) {
+                vision.push(a.clone());
             }
         }
-        let novo = VisionCache {
-            visao: visao.clone(),
-            last_probe: agora,
+        let new_cache = VisionCache {
+            vision: vision.clone(),
+            last_probe: now,
         };
-        if let Ok(t) = serde_json::to_string_pretty(&novo) {
+        if let Ok(t) = serde_json::to_string_pretty(&new_cache) {
             let _ = std::fs::create_dir_all(
                 self.vision_path.parent().unwrap_or(std::path::Path::new(".")),
             );
             let _ = std::fs::write(&self.vision_path, t);
         }
-        *self.vision.lock().unwrap() = novo;
-        (visao, true)
+        *self.vision.lock().unwrap() = new_cache;
+        (vision, true)
     }
 
     fn key(m: &str) -> String {
         format!("model:{m}")
     }
 
-    /// sadio = no catalogo e com o breaker fechado (leitura pura —
-    /// allow() transita half-open e nao serve para sondar)
+    /// healthy = in the catalog and with the breaker closed (pure
+    /// read — allow() transitions to half-open and is not for
+    /// probing)
     fn healthy(&self, m: &str) -> bool {
         let cat = self.catalog.lock().unwrap();
         cat.iter().any(|c| c == m) && !self.breaker.is_open(&Self::key(m))
     }
 
-    /// build 5.4: quem entende imagens — os declarados no config
-    /// primeiro (a escolha do user manda), depois os MEDIDOS (a
-    /// descoberta empirica; sem config = o preferred decide, por
-    /// experiencia do user com o modelo diario)
+    /// build 5.4: who understands images — the ones declared in the
+    /// config first (the user's choice wins), then the MEASURED ones
+    /// (empirical discovery; no config = the preferred decides, by
+    /// the user's experience with the daily model)
     pub fn vision_candidates(&self, preferred: &str) -> Vec<String> {
-        if !self.caps.visao.is_empty() {
-            return self.caps.visao.clone();
+        if !self.caps.vision.is_empty() {
+            return self.caps.vision.clone();
         }
         let mut out = vec![preferred.to_string()];
-        for m in self.vision.lock().unwrap().visao.iter() {
+        for m in self.vision.lock().unwrap().vision.iter() {
             if !out.contains(m) {
                 out.push(m.clone());
             }
@@ -365,13 +373,14 @@ impl ModelRouter {
         out
     }
 
-    /// build 5.8: quem sabe tool calling — os declarados no config
-    /// primeiro (a escolha do user manda); vazio = so o preferred
-    /// (o mesmo criterio do visao: sem declaracao, o modelo diario
-    /// decide). MEDIDO no 5.8: o Mistral-Small-24B (vLLM) devolve
-    /// 400 a "auto" tool choice (sem --enable-auto-tool-choice) —
-    /// enviar tools a quem nao suporta gasta a chamada e abre o
-    /// fallback a cada saudacao
+    /// build 5.8: who knows tool calling — the ones declared in the
+    /// config first (the user's choice wins); empty = only the
+    /// preferred (the same criterion as vision: no declaration, the
+    /// daily model decides). MEASURED in 5.8: Mistral-Small-24B
+    /// (vLLM) returns 400 to "auto" tool choice (without
+    /// --enable-auto-tool-choice) — sending tools to a model that
+    /// does not support them wastes the call and opens the fallback
+    /// on every greeting
     pub fn tools_capable(&self, model: &str) -> bool {
         if self.caps.tools.is_empty() {
             return model == &self.preferred;
@@ -379,10 +388,10 @@ impl ModelRouter {
         self.caps.tools.iter().any(|t| t == model)
     }
 
-    /// build 5.8: o primeiro modelo SAUDIO com a capacidade
-    /// "tools" (declarados primeiro, depois o preferred). None se
-    /// nenhum sadio a tem (fail-soft: a rota segue sem tools e o
-    /// modelo responde sem o loop de agem)
+    /// build 5.8: the first HEALTHY model with the "tools"
+    /// capability (declared first, then the preferred). None if no
+    /// healthy one has it (fail-soft: the route goes on without
+    /// tools and the model answers without the agem loop)
     pub fn first_tools_healthy(&self) -> Option<String> {
         let decl = self.caps.tools.iter().find(|m| self.healthy(m));
         if let Some(m) = decl {
@@ -395,9 +404,9 @@ impl ModelRouter {
         }
     }
 
-    /// a escolha do pedido: (modelo primario, fallback opcional).
-    /// auto=false ou sem router = (preferred, None) — o comportamento
-    /// atual, byte a byte.
+    /// the request's choice: (primary model, optional fallback).
+    /// auto=false or no router = (preferred, None) — the current
+    /// behavior, byte for byte.
     pub fn select(&self, auto: bool, has_image: bool, complex: bool) -> (String, Option<String>) {
         if !auto {
             return (self.preferred.clone(), None);
@@ -410,7 +419,7 @@ impl ModelRouter {
                 .unwrap_or_else(|| self.preferred.clone())
         } else if !complex {
             self.caps
-                .rapido
+                .fast
                 .iter()
                 .find(|m| self.healthy(m))
                 .cloned()
@@ -418,31 +427,31 @@ impl ModelRouter {
         } else {
             self.preferred.clone()
         };
-        // fallback: o primeiro sadio DIFERENTE do primario — o
-        // preferido tem prioridade (a escolha do user)
+        // fallback: the first healthy one DIFFERENT from the
+        // primary — the preferred has priority (the user's choice)
         let mut cands: Vec<String> = Vec::new();
         if self.preferred != primary {
             cands.push(self.preferred.clone());
         }
-        cands.extend(self.caps.rapido.iter().cloned());
-        cands.extend(self.caps.visao.iter().cloned());
-        cands.extend(self.vision.lock().unwrap().visao.iter().cloned());
+        cands.extend(self.caps.fast.iter().cloned());
+        cands.extend(self.caps.vision.iter().cloned());
+        cands.extend(self.vision.lock().unwrap().vision.iter().cloned());
         let fb = cands
             .into_iter()
             .find(|m| m != &primary && self.healthy(m));
         (primary, fb)
     }
 
-    /// build 3 (review): os revisores de uma tarefa pesada —
-    /// DIFERENTES do autor (o principio do user: modelos diferentes
-    /// apanham cegueiras diferentes) e uns dos outros, saudos,
-    /// preferindo o preferred. Em paralelo: o tempo e o do mais
-    /// lento, nao a soma.
+    /// build 3 (review): the reviewers of a heavy task —
+    /// DIFFERENT from the author (the user's principle: different
+    /// models catch different blind spots) and from each other,
+    /// healthy, preferring the preferred. In parallel: the time is
+    /// that of the slowest, not the sum.
     pub fn select_reviewers(&self, author: &str, n: usize) -> Vec<String> {
         self.maybe_refresh();
         let mut cands: Vec<String> = vec![self.preferred.clone()];
-        cands.extend(self.caps.rapido.iter().cloned());
-        cands.extend(self.caps.visao.iter().cloned());
+        cands.extend(self.caps.fast.iter().cloned());
+        cands.extend(self.caps.vision.iter().cloned());
         let mut out: Vec<String> = Vec::new();
         for m in cands {
             if out.len() >= n {
@@ -460,9 +469,9 @@ impl ModelRouter {
         let s = m.models.entry(model.to_string()).or_default();
         s.n += 1;
         if ok {
-            s.soma_ms += latency_ms;
+            s.total_ms += latency_ms;
         } else {
-            s.falhas += 1;
+            s.failures += 1;
             if plan_402 {
                 s.plan_402 += 1;
             }
@@ -477,20 +486,22 @@ impl ModelRouter {
         self.record(model, true, latency_ms, false);
     }
 
-    /// `reason` e o erro da chamada: o 402 gold_only (fora do plano)
-    /// e contado separadamente porque e um facto estavel do provider,
-    /// nao uma instabilidade do modelo — e o que chega ao grafo
+    /// `reason` is the call's error: 402 gold_only (out of plan) is
+    /// counted separately because it is a stable fact of the
+    /// provider, not a model instability — and it is what reaches
+    /// the graph
     pub fn on_failure(&self, model: &str, reason: &str) {
         self.breaker.on_failure(&Self::key(model));
         self.record(model, false, 0, reason.contains("402") || reason.contains("gold_only"));
     }
 
-    /// build 3: o resumo ESTATVEL do estado do plano (para a claim
-    /// no grafo). O texto so muda quando um modelo MUDA DE CLASSE
-    /// (sadio / instavel / fora-do-plano) ou quando aparece um
-    /// modelo novo nas metricas — os contadores crus nunca entram
-    /// (mudariam a cada pedido e o grafo viraria spam). Os
-    /// contadores vivos ficam no model_metrics.json e no /v1/stats
+    /// build 3: the STABLE summary of the plan state (for the claim
+    /// in the graph). The text only changes when a model CHANGES
+    /// CLASS (healthy / unstable / out-of-plan) or when a new model
+    /// appears in the metrics — the raw counters never enter (they
+    /// would change on every request and the graph would turn into
+    /// spam). The live counters stay in model_metrics.json and in
+    /// /v1/stats
     pub fn state_summary(&self) -> String {
         let m = self.metrics.lock().unwrap();
         let mut parts: Vec<String> = Vec::new();
@@ -498,16 +509,16 @@ impl ModelRouter {
             if s.n == 0 {
                 continue;
             }
-            let classe = if s.plan_402 > 0 {
+            let class_ = if s.plan_402 > 0 {
                 "fora do plano (402 gold_only)"
             } else if self.breaker.is_open(&Self::key(id)) {
                 "instavel (breaker aberto)"
-            } else if s.n >= 3 && (s.falhas as f64) / (s.n as f64) > 0.5 {
+            } else if s.n >= 3 && (s.failures as f64) / (s.n as f64) > 0.5 {
                 "instavel"
             } else {
                 "sadio"
             };
-            parts.push(format!("{id}: {classe}"));
+            parts.push(format!("{id}: {class_}"));
         }
         parts.sort();
         if parts.is_empty() {
@@ -520,26 +531,26 @@ impl ModelRouter {
         }
     }
 
-    /// o estado para /v1/stats e `nous models`
+    /// the state for /v1/stats and `nous models`
     pub fn json(&self) -> serde_json::Value {
         let m = self.metrics.lock().unwrap();
-        let modelos: serde_json::Map<String, serde_json::Value> = m
+        let models: serde_json::Map<String, serde_json::Value> = m
             .models
             .iter()
             .map(|(id, s)| {
-                let taxa = if s.n == 0 {
+                let rate = if s.n == 0 {
                     0.0
                 } else {
-                    ((s.falhas as f64 / s.n as f64) * 100.0).round() / 100.0
+                    ((s.failures as f64 / s.n as f64) * 100.0).round() / 100.0
                 };
-                let media = if s.n == 0 { 0 } else { s.soma_ms / (s.n - s.falhas).max(1) };
+                let avg = if s.n == 0 { 0 } else { s.total_ms / (s.n - s.failures).max(1) };
                 (
                     id.clone(),
                     serde_json::json!({
                         "n": s.n,
-                        "falhas": s.falhas,
-                        "taxa_falhas": taxa,
-                        "media_ms_sucesso": media,
+                        "falhas": s.failures,
+                        "taxa_falhas": rate,
+                        "media_ms_sucesso": avg,
                         "breaker": self.breaker.is_open(&Self::key(id)),
                     }),
                 )
@@ -550,20 +561,22 @@ impl ModelRouter {
             "preferred": self.preferred,
             "catalogo": self.catalog(),
             "capacidades": {
-                "visao": self.caps.visao,
-                // build 5.4: as duas fontes lado a lado (o user ve
-                // o que e declaracao e o que e medicao)
-                "visao_empirica": vc.visao,
+                "visao": self.caps.vision,
+                // build 5.4: the two sources side by side (the user
+                // sees what is a declaration and what is a
+                // measurement)
+                "visao_empirica": vc.vision,
                 "ultima_sonda": vc.last_probe,
-                "rapido": self.caps.rapido,
+                "rapido": self.caps.fast,
             },
-            "metricas": modelos,
+            "metricas": models,
         })
     }
 }
 
-/// ha imagem no pedido? (partes "image_url" nos content arrays — o
-/// formato OpenAI que os clientes enviam). Deterministico, zero LLM.
+/// is there an image in the request? ("image_url" parts in the
+/// content arrays — the OpenAI format that clients send).
+/// Deterministic, zero LLM.
 pub fn has_image_content(body: &serde_json::Value) -> bool {
     body.get("messages")
         .and_then(|m| m.as_array())
@@ -590,8 +603,8 @@ mod tests {
     fn router() -> (ModelRouter, PathBuf) {
         let d = tempfile_dir();
         let caps = Capabilities {
-            visao: vec!["visao-a".into()],
-            rapido: vec!["rapido-a".into(), "rapido-b".into()],
+            vision: vec!["visao-a".into()],
+            fast: vec!["rapido-a".into(), "rapido-b".into()],
             tools: vec![],
         };
         let r = ModelRouter::new(
@@ -614,22 +627,23 @@ mod tests {
     }
 
     #[test]
-    fn auto_off_e_o_preferred_simples() {
+    fn auto_off_is_just_preferred() {
         let (r, _d) = router();
         assert_eq!(r.select(false, false, false), ("preferred".into(), None));
         assert_eq!(r.select(false, true, true), ("preferred".into(), None));
     }
 
-    // 5.11 (C7): regresso do bug do reboot MEDIDO em 2026-12-02 —
-    // o "nasce vencido" era `Instant::now() - REFRESH_SECS`: no
-    // Windows o epoch do Instant e o boot do sistema, entao com
-    // uptime < REFRESH_SECS o constructor panicoava (overflow) e o
-    // daemon morria antes de logar (o auto-arranque no logon
-    // parecia "nao funcionar"). Com Option, None = vencido: o
-    // constructor nunca subtrai e a primeira maybe_refresh vai a
-    // rede (endpoint morto do helper = best-effort, nao fatal)
+    // 5.11 (C7): regression for the reboot bug MEASURED on
+    // 2026-12-02 — the "born expired" was
+    // `Instant::now() - REFRESH_SECS`: on Windows the Instant epoch
+    // is the system boot, so with uptime < REFRESH_SECS the
+    // constructor panicked (overflow) and the daemon died before
+    // logging (the autostart at logon seemed to "not work"). With
+    // Option, None = expired: the constructor never subtracts and
+    // the first maybe_refresh goes to the net (the helper's dead
+    // endpoint = best-effort, not fatal)
     #[test]
-    fn nasce_vencido_sem_overflow_do_uptime() {
+    fn born_expired_no_uptime_overflow() {
         let (r, _d) = router();
         assert!(
             r.last_refresh.lock().unwrap().is_none(),
@@ -644,7 +658,7 @@ ponto morto do endpoint)"
     }
 
     #[test]
-    fn basico_leva_o_rapido_sadio() {
+    fn basic_picks_healthy_fast() {
         let (r, _d) = router();
         fill(&r, &["preferred", "rapido-a", "visao-a"]);
         let (p, fb) = r.select(true, false, false);
@@ -653,32 +667,33 @@ ponto morto do endpoint)"
     }
 
     #[test]
-    fn complexo_ou_preferred_sem_rapido() {
+    fn complex_or_preferred_without_fast() {
         let (r, _d) = router();
         fill(&r, &["preferred", "rapido-a"]);
         assert_eq!(r.select(true, false, true).0, "preferred");
-        // rapido fora do catalogo (retirado do provider): preferred
+        // fast model out of the catalog (removed from the provider):
+        // preferred
         let (r2, _d2) = router();
         fill(&r2, &["preferred"]);
         assert_eq!(r2.select(true, false, false).0, "preferred");
     }
 
     #[test]
-    fn imagem_leva_o_visao() {
+    fn image_picks_vision() {
         let (r, _d) = router();
         fill(&r, &["preferred", "visao-a"]);
         assert_eq!(r.select(true, true, false).0, "visao-a");
-        // sem visao declarado: preferred (nunca um modelo aleatorio)
+        // no vision declared: preferred (never a random model)
         let (r2, _d2) = router();
         fill(&r2, &["preferred"]);
         assert_eq!(r2.select(true, true, false).0, "preferred");
     }
 
     #[test]
-    fn modelo_sempre_a_falhar_para_de_ser_escolhido() {
+    fn always_failing_model_not_chosen() {
         let (r, _d) = router();
         fill(&r, &["preferred", "rapido-a", "rapido-b"]);
-        // rapido-a abre o breaker (threshold do default = 5)
+        // rapido-a opens the breaker (default threshold = 5)
         for _ in 0..5 {
             r.on_failure("rapido-a", "timeout");
         }
@@ -692,30 +707,31 @@ ponto morto do endpoint)"
     }
 
     #[test]
-    fn revisores_diferentes_do_autor_umas_dos_outros() {
+    fn reviewers_differ_from_author_and_each_other() {
         let (r, _d) = router();
         fill(&r, &["preferred", "rapido-a", "rapido-b"]);
-        // painel de 2: o preferred e o primeiro rapido, ambos
-        // diferentes do autor
+        // panel of 2: the preferred and the first fast one, both
+        // different from the author
         assert_eq!(
             r.select_reviewers("outro-modelo", 2),
             vec!["preferred".to_string(), "rapido-a".to_string()]
         );
-        // o preferred como autor: o painel desce para os rapidos
+        // the preferred as author: the panel goes down to the fast
+        // ones
         assert_eq!(
             r.select_reviewers("preferred", 2),
             vec!["rapido-a".to_string(), "rapido-b".to_string()]
         );
-        // pedir 3 quando so ha 2 saudos: devolve 2 (degrada, nunca
-        // inventa um modelo)
+        // asking 3 when only 2 are healthy: returns 2 (degrades,
+        // never invents a model)
         assert_eq!(r.select_reviewers("x", 3).len(), 3);
-        // catalogo vazio: nenhum revisor (degrada, nunca bloqueia)
+        // empty catalog: no reviewer (degrades, never blocks)
         let (r2, _d2) = router();
         assert!(r2.select_reviewers("x", 2).is_empty());
     }
 
     #[test]
-    fn metricas_persistem_e_somam() {
+    fn metrics_persist_and_sum() {
         let (r, d) = router();
         std::fs::create_dir_all(&d).ok();
         r.on_success("m1", 1000);
@@ -725,7 +741,7 @@ ponto morto do endpoint)"
         assert_eq!(v["metricas"]["m1"]["n"], 3);
         assert_eq!(v["metricas"]["m1"]["falhas"], 1);
         assert_eq!(v["metricas"]["m1"]["media_ms_sucesso"], 2000);
-        // nova instancia no mesmo data_dir: herda as metricas
+        // new instance in the same data_dir: inherits the metrics
         let caps = r.caps.clone();
         let r2 = ModelRouter::new("http://x", "preferred", "k", &caps, &d, &GuardrailsConfig::default());
         assert_eq!(r2.json()["metricas"]["m1"]["n"], 3);
@@ -733,40 +749,43 @@ ponto morto do endpoint)"
     }
 
     #[test]
-    fn has_image_apena_em_partes_de_imagem() {
-        let sem = serde_json::json!({"messages": [{"role": "user", "content": "ola"}]});
-        assert!(!has_image_content(&sem));
-        let com = serde_json::json!({"messages": [{"role": "user", "content": [
+    fn has_image_only_in_image_parts() {
+        let no_image = serde_json::json!({"messages": [{"role": "user", "content": "ola"}]});
+        assert!(!has_image_content(&no_image));
+        let with_image = serde_json::json!({"messages": [{"role": "user", "content": [
             {"type": "text", "text": "que ha na imagem?"},
             {"type": "image_url", "image_url": {"url": "data:..."}},
         ]}]});
-        assert!(has_image_content(&com));
-        let vazio = serde_json::json!({});
-        assert!(!has_image_content(&vazio));
+        assert!(has_image_content(&with_image));
+        let empty = serde_json::json!({});
+        assert!(!has_image_content(&empty));
     }
 
     #[test]
-    fn resumo_estavel_so_muda_com_a_classe() {
+    fn stable_summary_only_changes_with_class() {
         let (r, _d) = router();
-        // sem metricas: vazio (a claim nao existe / nao se toca)
+        // no metrics: empty (the claim does not exist / is not
+        // touched)
         assert!(r.state_summary().is_empty());
-        // sadio: o texto nao depende dos contadores (duas chamadas
-        // iguais = mesma string; o grafo nao recebe spam)
+        // healthy: the text does not depend on the counters (two
+        // equal calls = same string; the graph does not receive
+        // spam)
         r.on_success("q", 400);
         let a = r.state_summary();
         r.on_success("q", 900);
         assert_eq!(a, r.state_summary(), "sucesso extra nao muda a classe");
         assert!(a.contains("q: sadio"), "{a}");
-        // 402 gold_only: facto estavel do plano
+        // 402 gold_only: stable fact of the plan
         r.on_failure("q", "HTTP 402 Payment Required: gold_only");
         assert!(r.state_summary().contains("fora do plano (402 gold_only)"));
-        // falhas sem 402: instavel so com amostra (n>=3, >50%)
+        // failures without 402: unstable only with a sample
+        // (n>=3, >50%)
         let (r2, _d2) = router();
         r2.on_success("m", 100);
         r2.on_failure("m", "timeout");
         r2.on_failure("m", "timeout");
         assert!(r2.state_summary().contains("m: instavel"));
-        // uma falha isolada em muito sucesso: continua sadio
+        // an isolated failure amid many successes: still healthy
         let (r3, _d3) = router();
         for _ in 0..4 {
             r3.on_success("s", 100);
@@ -775,9 +794,9 @@ ponto morto do endpoint)"
         assert!(r3.state_summary().contains("s: sadio"));
     }
 
-    // ===== build 5.4: visao (descoberta empirica) =====
+    // ===== build 5.4: vision (empirical discovery) =====
 
-    /// router com config vazio (visao=[]): o modo auto do user
+    /// router with empty config (vision=[]): the user's auto mode
     fn router_auto() -> (ModelRouter, PathBuf) {
         let d = tempfile_dir();
         let caps = Capabilities::default();
@@ -793,68 +812,68 @@ ponto morto do endpoint)"
     }
 
     #[test]
-    fn deve_descobrir_respeita_o_cooldown() {
-        // nunca sondou: sim
+    fn needs_discovery_respects_cooldown() {
+        // never probed: yes
         assert!(needs_discovery(1_000_000, &VisionCache::default()));
-        // rodou ha pouco e achou: nao
+        // ran recently and found: no
         let c = VisionCache {
-            visao: vec!["a".into()],
+            vision: vec!["a".into()],
             last_probe: 1_000_000,
         };
         assert!(!needs_discovery(1_000_000 + 100, &c));
         assert!(!needs_discovery(1_000_000 + VISION_COOLDOWN_SECS - 1, &c));
-        // passou o cooldown: sim
+        // cooldown passed: yes
         assert!(needs_discovery(1_000_000 + VISION_COOLDOWN_SECS, &c));
-        // sem resultados a janela e mais curta
-        let vazio = VisionCache {
-            visao: vec![],
+        // with no results the window is shorter
+        let empty = VisionCache {
+            vision: vec![],
             last_probe: 1_000_000,
         };
-        assert!(!needs_discovery(1_000_000 + 100, &vazio));
-        assert!(needs_discovery(1_000_000 + VISION_EMPTY_SECS, &vazio));
-        // relatorio antes da primeira sonda: nunca (sem panics)
+        assert!(!needs_discovery(1_000_000 + 100, &empty));
+        assert!(needs_discovery(1_000_000 + VISION_EMPTY_SECS, &empty));
+        // report before the first probe: never (no panics)
         assert!(!needs_discovery(0, &VisionCache {
-            visao: vec![],
+            vision: vec![],
             last_probe: 1_000_000
         }));
     }
 
     #[test]
-    fn visao_candidados_preferred_primeiro_sem_config() {
+    fn vision_candidates_preferred_first_no_config() {
         let (r, _d) = router_auto();
-        // config vazio: preferred primeiro, depois os medidos
-        r.vision.lock().unwrap().visao = vec!["medido-1".into(), "medido-2".into()];
+        // empty config: preferred first, then the measured ones
+        r.vision.lock().unwrap().vision = vec!["medido-1".into(), "medido-2".into()];
         assert_eq!(
             r.vision_candidates("preferred"),
             vec!["preferred".to_string(), "medido-1".to_string(), "medido-2".to_string()]
         );
-        // sem cache: so o preferred
+        // no cache: only the preferred
         let (r2, _d2) = router_auto();
         assert_eq!(r2.vision_candidates("preferred"), vec!["preferred".to_string()]);
     }
 
     #[test]
-    fn visao_candidados_config_e_o_override() {
+    fn vision_candidates_config_is_the_override() {
         let (r, _d) = router();
-        // config declarado: manda (nem o preferred entra)
+        // declared config: wins (even the preferred does not enter)
         assert_eq!(r.vision_candidates("preferred"), vec!["visao-a".to_string()]);
     }
 
-    // ===== build 5.8: capacidade "tools" (loop de agem do chat) =====
+    // ===== build 5.8: "tools" capability (chat agem loop) =====
 
     #[test]
-    fn tools_capable_sem_config_so_o_preferred() {
-        // vazio = o criterio do visao: sem declaracao, o modelo
-        // diario decide (os rapidos nao recebem tools)
+    fn tools_capable_no_config_only_preferred() {
+        // empty = the vision criterion: no declaration, the daily
+        // model decides (the fast ones do not receive tools)
         let (r, _d) = router_auto();
         assert!(r.tools_capable("preferred"));
         assert!(!r.tools_capable("rapido-a"));
     }
 
     #[test]
-    fn tools_capable_config_manda() {
-        // declarado: so os declarados (o preferred pode ficar de
-        // fora se o user assim o quiser)
+    fn tools_capable_config_wins() {
+        // declared: only the declared ones (the preferred can stay
+        // out if the user wants so)
         let d = tempfile_dir();
         let mut caps = Capabilities::default();
         caps.tools = vec!["modelo-tools".to_string()];
@@ -872,13 +891,14 @@ ponto morto do endpoint)"
     }
 
     #[test]
-    fn first_tools_healthy_sobrepoe_o_catalogo() {
-        // vazio (criterio do visao): so o preferred, se sadio
+    fn first_tools_healthy_declared_overrides_catalog() {
+        // empty (vision criterion): only the preferred, if healthy
         let (r, _d) = router_auto();
         assert!(r.first_tools_healthy().is_none(), "sem catalogo, nenhum sadio");
         fill(&r, &["preferred"]);
         assert_eq!(r.first_tools_healthy().as_deref(), Some("preferred"));
-        // declarado: o primeiro sadio da lista (nem o preferred)
+        // declared: the first healthy of the list (not even the
+        // preferred)
         let d = tempfile_dir();
         let mut caps = Capabilities::default();
         caps.tools = vec!["t-a".to_string(), "t-b".to_string()];
@@ -892,7 +912,8 @@ ponto morto do endpoint)"
         );
         fill(&r2, &["t-b", "preferred"]);
         assert_eq!(r2.first_tools_healthy().as_deref(), Some("t-b"));
-        // nenhum sadio: None (fail-soft; a rota segue sem tools)
+        // no healthy one: None (fail-soft; the route goes on
+        // without tools)
         let d3 = tempfile_dir();
         let r3 = ModelRouter::new(
             "http://127.0.0.1:1/v1",
@@ -906,35 +927,36 @@ ponto morto do endpoint)"
     }
 
     #[test]
-    fn select_de_imagem_usa_a_cache_empirica() {
-        // config vazio: o preferred manda enquanto estiver sadio
+    fn image_select_uses_empirical_cache() {
+        // empty config: the preferred wins while it is healthy
         let (r2, _d2) = router_auto();
         fill(&r2, &["preferred", "medido-1"]);
-        r2.vision.lock().unwrap().visao = vec!["medido-1".into()];
+        r2.vision.lock().unwrap().vision = vec!["medido-1".into()];
         assert_eq!(r2.select(true, true, false).0, "preferred".to_string());
-        // o preferred fora do catalogo: o medido sadio entra
+        // the preferred out of the catalog: the healthy measured
+        // one enters
         let (r3, _d3) = router_auto();
         fill(&r3, &["medido-1"]);
-        r3.vision.lock().unwrap().visao = vec!["medido-1".into()];
+        r3.vision.lock().unwrap().vision = vec!["medido-1".into()];
         assert_eq!(r3.select(true, true, false).0, "medido-1".to_string());
-        // sem nada (config vazio, cache vazia): preferred, sempre
+        // nothing (empty config, empty cache): preferred, always
         let (r, _d) = router_auto();
         fill(&r, &["preferred"]);
         assert_eq!(r.select(true, true, false).0, "preferred".to_string());
     }
 
     #[test]
-    fn a_cache_empirica_persiste_e_herda() {
+    fn empirical_cache_persists_and_inherits() {
         let (_r, d) = router_auto();
         std::fs::create_dir_all(&d).ok();
-        // o mesmo formato que discover_vision escreve
+        // the same format discover_vision writes
         let t = serde_json::to_string_pretty(&VisionCache {
-            visao: vec!["medido-1".into()],
+            vision: vec!["medido-1".into()],
             last_probe: 42,
         })
         .unwrap();
         std::fs::write(d.join("model_vision.json"), t).unwrap();
-        // nova instancia: herda (a descoberta nao se repete)
+        // new instance: inherits (discovery does not repeat)
         let r2 = ModelRouter::new(
             "http://x",
             "preferred",
@@ -943,7 +965,7 @@ ponto morto do endpoint)"
             &d,
             &GuardrailsConfig::default(),
         );
-        assert_eq!(r2.vision_cache().visao, vec!["medido-1".to_string()]);
+        assert_eq!(r2.vision_cache().vision, vec!["medido-1".to_string()]);
         assert_eq!(r2.vision_cache().last_probe, 42);
         assert_eq!(r2.json()["capacidades"]["visao_empirica"][0], "medido-1");
         std::fs::remove_dir_all(&d).ok();

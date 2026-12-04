@@ -1,20 +1,20 @@
-/// Fase 9/10: o grafo a dar o seu verdadeiro poder.
+/// Phase 9/10: where the graph gets its true power.
 ///
-/// A deteccao de arestas (CONTRADICTS, REFINES, SUPPORTS, DUPLICATES,
-/// RELATED_TO) ja vive no SONO (os veredictos do 8B criam as arestas —
-/// sleep.rs); este modulo so tem a EXPANSAO multi-hop do retrieval
-/// (1-2 arestas; o RAG usa _MAX_DEPTH = 2). O RAG tem 5 tipos de
-/// arestas com expansao multi-hop; o Nous tem os mesmos tipos e a
-/// expansao.
+/// Edge detection (CONTRADICTS, REFINES, SUPPORTS, DUPLICATES,
+/// RELATED_TO) already lives in SONO (the 8B's verdicts create the edges —
+/// sleep.rs); this module only has the multi-hop EXPANSION of retrieval
+/// (1-2 edges; RAG uses _MAX_DEPTH = 2). RAG has 5 types of
+/// edges with multi-hop expansion; Nous has the same types and the
+/// expansion.
 use crate::graph::{Claim, Graph};
 use std::collections::HashSet;
 
-/// 9: limites da expansao multi-hop
+/// 9: multi-hop expansion limits
 pub const MAX_MULTI_HOP_DEPTH: usize = 2;
 pub const MAX_MULTI_HOP_CLAIMS: usize = 8;
 pub const MAX_PER_ANCHOR: usize = 2;
 
-/// 9: tipos de arestas (além de SUPERSEDES, que já existe)
+/// 9: edge kinds (in addition to SUPERSEDES, which already exists)
 pub const EDGE_KINDS: &[&str] = &[
     "CONTRADICTS",
     "REFINES",
@@ -23,8 +23,8 @@ pub const EDGE_KINDS: &[&str] = &[
     "RELATED_TO",
 ];
 
-/// 9: expansao multi-hop (1-2 arestas) a partir das claims recuperadas.
-/// Devolve as claims ligadas (com o tipo de aresta e o motivo).
+/// 9: multi-hop expansion (1-2 edges) from the retrieved claims.
+/// Returns the linked claims (with the edge kind and the reason).
 pub fn multi_hop_expand(
     graph: &Graph,
     anchors: &[Claim],
@@ -50,8 +50,8 @@ pub fn multi_hop_expand(
             if visited.contains(&other_id) {
                 continue;
             }
-            // 9: so tipos de aresta relevantes (SUPERSEDES ja e tratado
-            // no retrieval; aqui entram as novas)
+            // 9: only relevant edge kinds (SUPERSEDES is already handled
+            // in retrieval; the new ones come in here)
             if !EDGE_KINDS.contains(&kind.as_str()) && kind != "SUPERSEDES" {
                 continue;
             }
@@ -63,7 +63,7 @@ pub fn multi_hop_expand(
                 if out.len() >= MAX_MULTI_HOP_CLAIMS {
                     return out;
                 }
-                // 9: seguir mais 1 aresta (so se depth < 2)
+                // 9: follow 1 more edge (only if depth < 2)
                 if depth + 1 < MAX_MULTI_HOP_DEPTH {
                     queue.push((claim_clone, depth + 1));
                 }

@@ -1,5 +1,5 @@
-/// Metricas do prototipo (P5, peca 5): as tres medicoes que importam -
-/// falsas detetadas no sono, contradicoes sinalizadas, e taxa de "nao sei".
+/// Prototype metrics (P5, part 5): the three measurements that matter -
+/// false claims detected during sleep, flagged contradictions, and the "I don't know" rate.
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -15,17 +15,17 @@ pub struct Metrics {
     pub marked_false: u64,
     pub asks: u64,
     pub dont_know: u64,
-    /// v8: segredos guardados encriptados
+    /// v8: secrets stored encrypted
     #[serde(default)]
     pub secrets: u64,
-    /// passo 3: ligacoes RELATED_TO criadas
+    /// step 3: RELATED_TO connections created
     #[serde(default)]
     pub related: u64,
-    /// passo 5: claims substituidas (superseded)
+    /// step 5: claims replaced (superseded)
     #[serde(default)]
     pub superseded: u64,
-    // ----- fase 4: feedback do user (a taxa de aceitacao e o
-    //               primeiro proxy vivo de acuracia) -----
+    // ----- phase 4: user feedback (the acceptance rate is the first
+    //              live proxy for accuracy) -----
     #[serde(default)]
     pub feedback_total: u64,
     #[serde(default)]

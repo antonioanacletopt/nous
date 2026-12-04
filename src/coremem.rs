@@ -1,32 +1,32 @@
-/// 6.2 (plano RAG): bloco de memoria core — o que o bebe tem SEMPRE
-/// no inicio do prompt, independentemente do retrieval (como a
-/// "personalidade fixa" de um LLM de conversa).
+/// 6.2 (RAG plan): core memory block — what the baby has ALWAYS
+/// at the start of the prompt, regardless of retrieval (like the
+/// "fixed personality" of a conversational LLM).
 ///
-/// - 1500-2000 chars (o teto e duro: cheio -> falha com "consolida
-///   primeiro" — o bloco nao cresce sem ser revisto)
-/// - versao + rollback (historico dos ultimos 10 textos)
-/// - replace por substring unica (a edicao e cirurgica e forcada a
-///   ser especifica — sem substring unica, nao ha substituiçao)
-/// - reabastecido no sono com as claims de score mais alto (so quando
-///   vazio: o sono nao reescreve o que o user escolheu)
+/// - 1500-2000 chars (the ceiling is hard: full -> fails with "consolida
+///   primeiro" — the block does not grow without being reviewed)
+/// - version + rollback (history of the last 10 texts)
+/// - replace by unique substring (the edit is surgical and forced
+///   to be specific — without a unique substring, there is no replacement)
+/// - replenished in sleep with the highest-scoring claims (only when
+///   empty: sleep does not rewrite what the user chose)
 ///
-/// Ficheiro: data/core_memory.json (fora do grafo: e texto do user,
-/// nao um facto).
+/// File: data/core_memory.json (outside the graph: it is user text,
+/// not a fact).
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// 6.2: teto do bloco (chars). Abaixo disso cabe tudo; acima, o user
-/// tem de consolidar (resumir) antes de guardar.
+/// 6.2: block ceiling (chars). Below it everything fits; above it, the user
+/// must consolidate (summarize) before saving.
 pub const CORE_MAX_CHARS: usize = 2000;
-/// 6.2: quantos textos antigos manter para rollback
+/// 6.2: how many old texts to keep for rollback
 pub const CORE_HISTORY: usize = 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CoreSnapshot {
     #[serde(alias = "versao")]
     pub version: u32,
-    // alias: o core em disco de builds antigas usa o nome pt
+    // alias: the on-disk core of older builds uses the pt name
     #[serde(alias = "texto")]
     pub text: String,
     pub ts: i64,
@@ -72,13 +72,13 @@ impl CoreStore {
         Ok(())
     }
 
-    /// 6.2: substituir o bloco inteiro. Cheio -> "consolida primeiro".
-    pub fn set(&self, texto: &str, ts: i64) -> Result<CoreMemory> {
-        let texto = texto.trim().to_string();
-        if texto.chars().count() > CORE_MAX_CHARS {
+    /// 6.2: replace the whole block. Full -> "consolida primeiro".
+    pub fn set(&self, text: &str, ts: i64) -> Result<CoreMemory> {
+        let text = text.trim().to_string();
+        if text.chars().count() > CORE_MAX_CHARS {
             anyhow::bail!(
                 "bloco cheio ({} > {} chars): consolida primeiro",
-                texto.chars().count(),
+                text.chars().count(),
                 CORE_MAX_CHARS
             );
         }
@@ -93,15 +93,15 @@ impl CoreStore {
                 mem.history.remove(0);
             }
         }
-        mem.text = texto;
+        mem.text = text;
         mem.version += 1;
         mem.updated = ts;
         self.save(&mem)?;
         Ok(mem)
     }
 
-    /// 6.2: replace por substring UNICA — a edicao cirurgica. Se a
-    /// substring aparece 0 ou mais de 1 vezes, falha (sem ambiguidade).
+    /// 6.2: replace by UNIQUE substring — the surgical edit. If the
+    /// substring appears 0 or more than 1 time, it fails (no ambiguity).
     pub fn replace(
         &self,
         old: &str,
@@ -147,7 +147,7 @@ consolida primeiro",
         Ok(mem)
     }
 
-    /// 6.2: voltar ao texto anterior (e esvazia o historico ate ali)
+    /// 6.2: go back to the previous text (and clears the history up to it)
     pub fn rollback(&self, ts: i64) -> Result<CoreMemory> {
         let mut mem = self.load()?;
         let Some(prev) = mem.history.pop() else {
@@ -165,10 +165,10 @@ consolida primeiro",
         Ok(mem)
     }
 
-    /// 6.2: reabastecimento do sono — so quando o bloco esta VAZIO
-    /// (o sono nao reescreve o que o user escolheu). As claims de
-    /// score mais alto (verified, depois score desc, depois recencia)
-    /// viram o bloco semente, dentro do teto.
+    /// 6.2: sleep replenishment — only when the block is EMPTY
+    /// (sleep does not rewrite what the user chose). The highest-scoring
+    /// claims (verified, then score desc, then recency)
+    /// become the seed block, within the ceiling.
     pub fn replenish_from_claims(
         &self,
         claims: &[crate::graph::Claim],
@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn set_replace_rollback_e_chedo() {
+    fn set_replace_rollback_and_full() {
         let s = CoreStore::open(&tmp());
         let m = s.set("a b c", 1).unwrap();
         assert_eq!(m.version, 1);
@@ -224,21 +224,21 @@ mod tests {
         assert_eq!(m.version, 2);
         let m = s.rollback(3).unwrap();
         assert_eq!(m.text, "a b c");
-        // replace com substring nao unica falha
+        // replace with a non-unique substring fails
         s.set("x y x", 4).unwrap();
         assert!(s.replace("x", "z", 5).is_err());
-        // cheeo: acima do teto -> "consolida primeiro"
+        // full: above the ceiling -> "consolida primeiro"
         let big = "a".repeat(CORE_MAX_CHARS + 1);
         let e = s.set(&big, 6).unwrap_err().to_string();
         assert!(e.contains("consolida primeiro"));
-        // replace que ultrapassa o teto tambem falha (o " fim" sobra)
+        // replace that goes past the ceiling also fails (the " fim" is left over)
         s.set("inicio fim", 7).unwrap();
         let add = "a".repeat(CORE_MAX_CHARS);
         assert!(s.replace("inicio", &add, 8).is_err());
     }
 
     #[test]
-    fn replenish_so_quando_vazio() {
+    fn replenish_only_when_empty() {
         use crate::graph::Claim;
         let d = std::env::temp_dir().join(format!("coremem-test2-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
@@ -258,10 +258,10 @@ mod tests {
             event_time: 0,
         };
         let claims = vec![c.clone(), c];
-        // vazio -> semeia
+        // empty -> seeds
         let m = s.replenish_from_claims(&claims, 1).unwrap();
         assert!(m.is_some() && m.unwrap().text.contains("Acme"));
-        // agora ocupado -> o sono nao reescreve
+        // now occupied -> sleep does not rewrite
         assert!(s.replenish_from_claims(&claims, 2).unwrap().is_none());
     }
 }

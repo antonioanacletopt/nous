@@ -1,21 +1,21 @@
-/// 5.12 (P2.3): comandos personalizados — os /cmd do opencode, na
-/// casa do Nous. Ficheiros .md cujo CORPO vira o pedido quando o
-/// user digita /nome [args] no TUI ($ARGUMENTOS substituido pelos
-/// argumentos). A casa e %LOCALAPPDATA%\Nous\commands\*.md; o
-/// projeto e <cwd>\.nous\commands\*.md (o projeto tem precedencia
-/// sobre a casa — o mesmo criterio dos AGENTS.md).
+/// 5.12 (P2.3): custom commands — opencode's /cmd, at home with
+/// Nous. .md files whose BODY becomes the request when the user
+/// types /name [args] in the TUI ($ARGUMENTOS replaced by the
+/// arguments). Home is %LOCALAPPDATA%\Nous\commands\*.md; the
+/// project is <cwd>\.nous\commands\*.md (the project takes
+/// precedence over home — the same rule as AGENTS.md).
 ///
-/// Design (simples e robusto):
-/// - functions puras (testaveis sem filesystem real)
-/// - a validacao do nome e estreita: um nome invalido nao e
-///   comando (a linha vai para o modelo como pergunta normal —
-///   zero surpresa para quem escreve "/path/qualquer-coisa")
-/// - o corpo pode ter qualquer texto (e o pedido que o user
-///   escreveria; o $ARGUMENTOS e a unica convencao)
+/// Design (simple and robust):
+/// - pure functions (testable without a real filesystem)
+/// - name validation is strict: an invalid name is not a
+///   command (the line goes to the model as a normal question —
+///   zero surprise for whoever writes "/path/whatever")
+/// - the body can hold any text (it is the request the user
+///   would type; $ARGUMENTOS is the only convention)
 use std::path::{Path, PathBuf};
 
-/// nome de comando valido: 1..=32 chars de [a-z0-9_-] (sem
-/// espacos, sem maiusculas, sem caminho)
+/// valid command name: 1..=32 chars of [a-z0-9_-] (no spaces,
+/// no uppercase, no path)
 pub fn valid_name(n: &str) -> bool {
     (1..=32).contains(&n.chars().count())
         && n
@@ -23,28 +23,28 @@ pub fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// o diretorio "casa" dos comandos (%LOCALAPPDATA%\Nous\commands)
+/// the "home" directory of commands (%LOCALAPPDATA%\Nous\commands)
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Nous").join("commands"))
 }
 
-/// os dois sitios de procura, em ordem de precedencia (o projeto
-/// primeiro; casa None = sem diretorio de user, so o projeto)
+/// the two lookup sites, in precedence order (project first;
+/// home None = no user directory, project only)
 pub fn dirs(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     (cwd.join(".nous").join("commands"), home_dir())
 }
 
-/// achar um comando pelo nome (o nome e o nome do ficheiro sem o
-/// .md). O projeto tem precedencia sobre a casa; corpo vazio = nao
-/// existe. Puro (testavel: a casa e passada)
-pub fn find_in(cwd: &Path, casa: Option<&Path>, nome: &str) -> Option<(String, PathBuf)> {
-    if !valid_name(nome) {
+/// find a command by name (the name is the file name without the
+/// .md). The project takes precedence over home; empty body = does
+/// not exist. Pure (testable: home is passed in)
+pub fn find_in(cwd: &Path, home: Option<&Path>, name: &str) -> Option<(String, PathBuf)> {
+    if !valid_name(name) {
         return None;
     }
-    let dirs = [Some(cwd.join(".nous").join("commands")), casa.map(PathBuf::from)];
+    let dirs = [Some(cwd.join(".nous").join("commands")), home.map(PathBuf::from)];
     for d in dirs.into_iter().flatten() {
-        let p = d.join(format!("{nome}.md"));
+        let p = d.join(format!("{name}.md"));
         if let Ok(t) = std::fs::read_to_string(&p) {
             let t = t.trim().to_string();
             if !t.is_empty() {
@@ -55,19 +55,19 @@ pub fn find_in(cwd: &Path, casa: Option<&Path>, nome: &str) -> Option<(String, P
     None
 }
 
-/// a versao com a casa real do ambiente
-pub fn find(cwd: &Path, nome: &str) -> Option<(String, PathBuf)> {
-    find_in(cwd, home_dir().as_deref(), nome)
+/// the version with the real environment home
+pub fn find(cwd: &Path, name: &str) -> Option<(String, PathBuf)> {
+    find_in(cwd, home_dir().as_deref(), name)
 }
 
-/// expandir o corpo no pedido: cada $ARGUMENTOS vira os
-/// argumentos (vazio = vazio; sem o marcador = o corpo tal qual)
-pub fn expand(corpo: &str, args: &str) -> String {
-    corpo.replace("$ARGUMENTOS", args)
+/// expand the body into the request: each $ARGUMENTOS becomes the
+/// arguments (empty = empty; no marker = the body as-is)
+pub fn expand(body: &str, args: &str) -> String {
+    body.replace("$ARGUMENTOS", args)
 }
 
-/// os comandos disponiveis (para a lista do "ajuda"): projeto +
-/// casa, sem duplicados (o projeto vence na colisao)
+/// the available commands (for the "help" list): project +
+/// home, without duplicates (the project wins on collision)
 pub fn list(cwd: &Path) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     for (d, _) in [(Some(cwd.join(".nous").join("commands")), 0), (home_dir(), 1)]
@@ -82,18 +82,18 @@ pub fn list(cwd: &Path) -> Vec<(String, PathBuf)> {
             if p.extension().and_then(|x| x.to_str()) != Some("md") {
                 continue;
             }
-            let nome = p
+            let name = p
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if !valid_name(&nome) {
+            if !valid_name(&name) {
                 continue;
             }
-            if out.iter().any(|(n, _)| n == &nome) {
-                continue; // o ja listado (do projeto) vence
+            if out.iter().any(|(n, _)| n == &name) {
+                continue; // the already-listed one (from the project) wins
             }
-            out.push((nome, p));
+            out.push((name, p));
         }
     }
     out
@@ -117,93 +117,93 @@ mod tests {
     }
 
     #[test]
-    fn nome_valido_reconhece_os_limites() {
+    fn valid_name_recognizes_the_limits() {
         assert!(valid_name("revisa"));
         assert!(valid_name("a-b_c1"));
         assert!(valid_name(&"a".repeat(32)));
         assert!(!valid_name(""));
         assert!(!valid_name(&"a".repeat(33)));
-        assert!(!valid_name("Revisa")); // maiusculas nao
+        assert!(!valid_name("Revisa")); // no uppercase
         assert!(!valid_name("com espaco"));
         assert!(!valid_name("com/ponto"));
         assert!(!valid_name("com.ponto"));
     }
 
     #[test]
-    fn achar_dao_projeto_precendencia_sobre_a_casa() {
-        let proj = dir();
-        let casa = dir();
-        let _ = std::fs::create_dir_all(proj.join(".nous").join("commands"));
-        let _ = std::fs::create_dir_all(&casa);
+    fn find_in_gives_project_precedence_over_home() {
+        let project = dir();
+        let home = dir();
+        let _ = std::fs::create_dir_all(project.join(".nous").join("commands"));
+        let _ = std::fs::create_dir_all(&home);
         std::fs::write(
-            casa.join("revisa.md"),
+            home.join("revisa.md"),
             "revisao da CASA",
         )
         .unwrap();
-        // so casa: acha na casa
-        let (corpo, cam) = find_in(&proj, Some(&casa), "revisa").unwrap();
-        assert_eq!(corpo, "revisao da CASA");
-        assert!(cam.starts_with(&casa));
-        // projeto criado: o do projeto vence
+        // home only: found in home
+        let (body, path) = find_in(&project, Some(&home), "revisa").unwrap();
+        assert_eq!(body, "revisao da CASA");
+        assert!(path.starts_with(&home));
+        // project created: the project's one wins
         std::fs::write(
-            proj.join(".nous").join("commands").join("revisa.md"),
+            project.join(".nous").join("commands").join("revisa.md"),
             "revisao do PROJETO",
         )
         .unwrap();
-        let (corpo, cam) = find_in(&proj, Some(&casa), "revisa").unwrap();
-        assert_eq!(corpo, "revisao do PROJETO");
-        assert!(cam.starts_with(&proj));
-        // sem casa: o do projeto continua a achar
-        let (corpo, _) = find_in(&proj, None, "revisa").unwrap();
-        assert_eq!(corpo, "revisao do PROJETO");
-        // nome invalido = None (a linha nao e comando)
-        assert!(find_in(&proj, Some(&casa), "Revisa").is_none());
-        assert!(find_in(&proj, Some(&casa), "").is_none());
-        // nao existe em parte nenhuma
-        assert!(find_in(&proj, Some(&casa), "inexistente").is_none());
-        // corpo vazio = nao existe
-        std::fs::write(casa.join("vazio.md"), "   \n").unwrap();
-        assert!(find_in(&proj, Some(&casa), "vazio").is_none());
-        let _ = std::fs::remove_dir_all(&proj);
-        let _ = std::fs::remove_dir_all(&casa);
+        let (body, path) = find_in(&project, Some(&home), "revisa").unwrap();
+        assert_eq!(body, "revisao do PROJETO");
+        assert!(path.starts_with(&project));
+        // no home: the project's one is still found
+        let (body, _) = find_in(&project, None, "revisa").unwrap();
+        assert_eq!(body, "revisao do PROJETO");
+        // invalid name = None (the line is not a command)
+        assert!(find_in(&project, Some(&home), "Revisa").is_none());
+        assert!(find_in(&project, Some(&home), "").is_none());
+        // does not exist anywhere
+        assert!(find_in(&project, Some(&home), "inexistente").is_none());
+        // empty body = does not exist
+        std::fs::write(home.join("vazio.md"), "   \n").unwrap();
+        assert!(find_in(&project, Some(&home), "vazio").is_none());
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn expandir_substitui_os_argumentos() {
-        // so uma ocorrencia
+    fn expand_replaces_the_arguments() {
+        // only one occurrence
         assert_eq!(
             expand("revisa $ARGUMENTOS", "src/main.rs"),
             "revisa src/main.rs"
         );
-        // varias ocorrencias: todas
+        // several occurrences: all of them
         assert_eq!(
             expand("$ARGUMENTOS no $ARGUMENTOS", "x"),
             "x no x"
         );
-        // sem marcador: tal qual
+        // no marker: as-is
         assert_eq!(expand("revisa tudo", "x"), "revisa tudo");
-        // argumentos vazios: o marcador some
+        // empty arguments: the marker goes away
         assert_eq!(expand("revisa $ARGUMENTOS", ""), "revisa ");
     }
 
     #[test]
-    fn listar_dedup_com_o_projeto_a_vencer() {
-        let proj = dir();
-        let casa = dir();
-        let _ = std::fs::create_dir_all(proj.join(".nous").join("commands"));
-        let _ = std::fs::create_dir_all(&casa);
-        std::fs::write(casa.join("a.md"), "casa").unwrap();
-        std::fs::write(casa.join("b.md"), "casa").unwrap();
-        std::fs::write(proj.join(".nous").join("commands").join("a.md"), "proj")
+    fn list_dedup_with_the_project_winning() {
+        let project = dir();
+        let home = dir();
+        let _ = std::fs::create_dir_all(project.join(".nous").join("commands"));
+        let _ = std::fs::create_dir_all(&home);
+        std::fs::write(home.join("a.md"), "casa").unwrap();
+        std::fs::write(home.join("b.md"), "casa").unwrap();
+        std::fs::write(project.join(".nous").join("commands").join("a.md"), "proj")
             .unwrap();
-        std::fs::write(proj.join(".nous").join("commands").join("ignora.txt"), "x")
+        std::fs::write(project.join(".nous").join("commands").join("ignora.txt"), "x")
             .unwrap();
-        // a lista precisa de forcar a casa para o teste ser
-        // deterministico (a casa real do ambiente entra via dirs)
-        let mut nomes: Vec<String> = Vec::new();
+        // listing must force the home dir so the test is
+        // deterministic (the real environment home enters via dirs)
+        let mut names: Vec<String> = Vec::new();
         for d in [
-            Some(proj.join(".nous").join("commands")),
-            Some(casa.clone()),
+            Some(project.join(".nous").join("commands")),
+            Some(home.clone()),
         ]
         .into_iter()
         .flatten()
@@ -213,17 +213,17 @@ mod tests {
                 if p.extension().and_then(|x| x.to_str()) != Some("md") {
                     continue;
                 }
-                let nome = p.file_stem().unwrap().to_string_lossy().to_string();
-                if !nomes.contains(&nome) && valid_name(&nome) {
-                    nomes.push(nome);
+                let name = p.file_stem().unwrap().to_string_lossy().to_string();
+                if !names.contains(&name) && valid_name(&name) {
+                    names.push(name);
                 }
             }
         }
-        // a.md aparece UMA vez (o projeto vence), b.md da casa
-        assert_eq!(nomes.iter().filter(|n| *n == "a").count(), 1);
-        assert!(nomes.contains(&"b".to_string()));
-        assert!(!nomes.iter().any(|n| n == "ignora"));
-        let _ = std::fs::remove_dir_all(&proj);
-        let _ = std::fs::remove_dir_all(&casa);
+        // a.md appears ONCE (the project wins), b.md from home
+        assert_eq!(names.iter().filter(|n| *n == "a").count(), 1);
+        assert!(names.contains(&"b".to_string()));
+        assert!(!names.iter().any(|n| n == "ignora"));
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -1,30 +1,31 @@
-/// Segredos (v8 + upgrade 6.7): os valores ficam encriptados em
-/// repouso (AES-256-GCM mantido) e NUNCA entram no contexto do LLM
-/// nem no RAW. O grafo guarda apenas a metadada da claim
-/// (kind=secret); o valor fica em data/secrets.enc. No contexto da
-/// claim aparece apenas a descricao; quando o user pede o valor, o
-/// modelo devolve o token [[SEGREDO:cID]] e o daemon/CLI substitui-o
-/// localmente.
+/// Secrets (v8 + upgrade 6.7): values stay encrypted at rest
+/// (AES-256-GCM preserved) and NEVER enter the LLM context or the RAW.
+/// The graph only keeps the claim's metadata (kind=secret); the value
+/// lives in data/secrets.enc. In the claim's context only the
+/// description appears; when the user asks for the value, the model
+/// returns the token [[SEGREDO:cID]] and the daemon/CLI substitutes it
+/// locally.
 ///
-/// 6.7 (plano RAG; [D: secrets_service.py]):
-/// - passphrase mestra (OPCIONAL): a chave e ARGON2ID(passphrase,
-///   salt) e o salt fica NO GRAFO (claim "vault-salt", kind=vault —
-///   o salt e publico por design; so a passphrase e segredo). Sem
-///   passphrase, o comportamento v8 continua (chave aleatoria em
-///   data/secret.key, sempre desbloqueado) — a casa funciona como
-///   antes ate o user escolher proteger o cofre.
-/// - sessao de 30min, fail-closed no restart: no modo passphrase a
-///   chave derivada so existe na memoria do daemon; o daemon volta a
-///   arrancar BLOQUEADO (o ask falha com mensagem clara; nada vaza).
-/// - zero info-leak antes de autenticar: /v1/vault e /v1/secrets
-///   so devolvem metadada; o erro de unlock e generico (nao diz
-///   quantos segredos ha nem quais).
-/// - escopo por dominio com fallback global: o segredo so resolve no
-///   contexto do seu dominio (ou em qualquer, se for global); o
-///   contexto "desconhecido" e permitido (o dono da casa).
-/// - auditoria: ultimo_acesso + contagem em cada retrieval explicita.
-/// - rotacao = re-encryptar TUDO com salt novo (ou chave nova, no modo
-///   aleatorio).
+/// 6.7 (RAG plan; [D: secrets_service.py]):
+/// - master passphrase (OPTIONAL): the key is ARGON2ID(passphrase,
+///   salt) and the salt lives IN THE GRAPH (claim "vault-salt",
+///   kind=vault — the salt is public by design; only the passphrase
+///   is secret). Without a passphrase, v8 behavior continues (random
+///   key in data/secret.key, always unlocked) — the house works as
+///   before until the user chooses to protect the vault.
+/// - 30-minute session, fail-closed on restart: in passphrase mode
+///   the derived key only exists in the daemon's memory; the daemon
+///   comes back up LOCKED (the ask fails with a clear message;
+///   nothing leaks).
+/// - zero info-leak before auth: /v1/vault and /v1/secrets only
+///   return metadata; the unlock error is generic (it does not say
+///   how many secrets there are or which ones).
+/// - per-domain scoping with global fallback: a secret only resolves
+///   in the context of its domain (or in any context, if it is
+///   global); the "desconhecido" context is allowed (the house owner).
+/// - audit: last_access + count on every explicit retrieval.
+/// - rotation = re-encrypt EVERYTHING with a new salt (or a new key,
+///   in random mode).
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, Result};
@@ -38,41 +39,41 @@ use std::sync::Mutex;
 
 pub const TOKEN_OPEN: &str = "[[SEGREDO:";
 pub const TOKEN_CLOSE: &str = "]]";
-/// 6.7: duracao da sessao (segundos) — 30min (a referencia usa 1800s)
+/// 6.7: session duration (seconds) — 30min (the reference uses 1800s)
 pub const SESSION_TTL_SECS: i64 = 1800;
-/// 6.7: a claim do grafo que guarda o salt (publico)
+/// 6.7: the graph claim that stores the salt (public)
 pub const SALT_CLAIM_ID: &str = "vault-salt";
-/// 6.7: entrada de integridade (plaintext conhecido) para validar o
-/// unlock — evita adivinhar a passphrase contra um cofre vazio
+/// 6.7: integrity entry (known plaintext) to validate the unlock —
+/// prevents guessing the passphrase against an empty vault
 const CHECK_ID: &str = "__vault_check__";
-const CHECK_PT: &str = "nous-vault-ok";
+const CHECK_PLAINTEXT: &str = "nous-vault-ok";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultMode {
-    /// v8: chave aleatoria em data/secret.key (sempre desbloqueado)
+    /// v8: random key in data/secret.key (always unlocked)
     Random,
-    /// 6.7: chave = argon2id(passphrase, salt no grafo); sessao 30min
+    /// 6.7: key = argon2id(passphrase, salt in the graph); 30-min session
     Passphrase,
 }
 
-/// Linha do cofre: valor encriptado + escopo + auditoria. Os campos
-/// novos tem default: ficheiros v8 (so id+enc) abrem como estao.
+/// Vault entry: encrypted value + scope + audit. The new fields have
+/// defaults: v8 files (id+enc only) open as-is.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 struct Entry {
     id: String,
     /// base64(nonce 12 || ciphertext)
     enc: String,
-    /// 6.7: escopo (dominio da claim; vazio = global)
+    /// 6.7: scope (claim domain; empty = global)
     #[serde(default)]
     domain: String,
-    /// 6.7: auditoria
+    /// 6.7: audit
     #[serde(default)]
     pub last_access: i64,
     #[serde(default)]
     pub access_count: u32,
 }
 
-/// 6.7: metadada publica (o valor NUNCA sai daqui)
+/// 6.7: public metadata (the value NEVER leaves here)
 #[derive(Clone, Debug)]
 pub struct SecretMeta {
     pub id: String,
@@ -85,16 +86,16 @@ pub struct SecretStore {
     path: std::path::PathBuf,
     key_path: std::path::PathBuf,
     mode: Mutex<VaultMode>,
-    /// a chave ativa (random: a do ficheiro; passphrase: a derivada no
-    /// ultimo unlock com sucesso)
+    /// the active key (random: the one from the file; passphrase: the one
+    /// derived at the last successful unlock)
     enc: Mutex<Aes256Gcm>,
-    /// 6.7: validade da sessao (epoch secs; 0 = nenhuma)
+    /// 6.7: session validity (epoch secs; 0 = none)
     session_until: Mutex<i64>,
 }
 
 impl SecretStore {
-    /// v8: chave aleatoria em data/secret.key (criada no primeiro uso).
-    /// Sempre desbloqueado — o modo de fabrica da casa.
+    /// v8: random key in data/secret.key (created on first use).
+    /// Always unlocked — the factory mode of the house.
     pub fn open(data_dir: &Path) -> Result<Self> {
         let key_path = data_dir.join("secret.key");
         let enc = if key_path.exists() {
@@ -122,8 +123,8 @@ impl SecretStore {
         })
     }
 
-    /// 6.7: arranque em modo passphrase — BLOQUEADO (fail-closed no
-    /// restart): a chave so aparece apos um unlock com sucesso.
+    /// 6.7: startup in passphrase mode — LOCKED (fail-closed on
+    /// restart): the key only appears after a successful unlock.
     pub fn open_locked(data_dir: &Path) -> Result<Self> {
         let enc = Aes256Gcm::new_from_slice(&[0u8; 32]).map_err(|e| anyhow!("vault: {e}"))?;
         Ok(Self {
@@ -139,13 +140,13 @@ impl SecretStore {
         *self.mode.lock().unwrap()
     }
 
-    /// 6.7: o cofre esta bloqueado? (modos: random nunca; passphrase
-    /// sim ate haver sessao viva)
+    /// 6.7: is the vault locked? (modes: random never; passphrase
+    /// yes until there is a live session)
     pub fn is_locked(&self) -> bool {
         self.mode() == VaultMode::Passphrase && crate::raw::now_ts() >= *self.session_until.lock().unwrap()
     }
 
-    /// 6.7: segundos que faltam para expirar a sessao (0 = bloqueado)
+    /// 6.7: seconds left before the session expires (0 = locked)
     pub fn session_expires_in(&self) -> i64 {
         if self.mode() != VaultMode::Passphrase {
             return 0;
@@ -153,9 +154,9 @@ impl SecretStore {
         self.session_until.lock().unwrap().saturating_sub(crate::raw::now_ts()).max(0)
     }
 
-    /// 6.7: salt no grafo (claim SALT_CLAIM_ID; o hex vive nos attrs
-    /// — o decaimento/lint nunca o toca e a rotacao o atualiza sem
-    /// recrear a claim).
+    /// 6.7: salt in the graph (claim SALT_CLAIM_ID; the hex lives in the
+    /// attrs — decay/lint never touches it and rotation updates it
+    /// without recreating the claim).
     pub fn read_salt(graph: &crate::graph::Graph) -> Option<String> {
         graph
             .claim(SALT_CLAIM_ID)
@@ -173,8 +174,8 @@ impl SecretStore {
             })
     }
 
-    /// 6.7: a chave ativa. Bloqueado = Err (fail-closed: o ask falha
-    /// com mensagem clara em vez de deixar valores passarem).
+    /// 6.7: the active key. Locked = Err (fail-closed: the ask fails
+    /// with a clear message instead of letting values through).
     fn active_enc(&self) -> Result<Aes256Gcm> {
         if self.is_locked() {
             anyhow::bail!(
@@ -186,14 +187,14 @@ fail-closed no restart)"
         Ok(self.enc.lock().unwrap().clone())
     }
 
-    /// 6.7: argon2id(passphrase, salt) -> chave AES-256 (32 bytes).
-    /// Parametros default da lib (m=19MB, t=2, p=1) — suficiente para
-    /// o cofre local (nao e um login de internet a 1M de tentativas).
+    /// 6.7: argon2id(passphrase, salt) -> AES-256 key (32 bytes).
+    /// Default parameters of the lib (m=19MB, t=2, p=1) — enough for
+    /// a local vault (it is not an internet login with 1M attempts).
     pub fn derive_key(passphrase: &str, salt_hex: &str) -> Result<Aes256Gcm> {
         let salt = decode_hex(salt_hex)
             .ok_or_else(|| anyhow!("salt invalido (hex esperado)"))?;
-        // <8 bytes: o password-hash PANICA no invariante (em vez de
-        // dar erro) — o salt do grafo pode estar corrompido
+        // <8 bytes: password-hash PANICS on the invariant (instead of
+        // returning an error) — the salt in the graph may be corrupted
         if salt.len() < 8 {
             anyhow::bail!("salt invalido (minimo 8 bytes)");
         }
@@ -207,17 +208,18 @@ fail-closed no restart)"
         Aes256Gcm::new_from_slice(out.as_bytes()).map_err(|e| anyhow!("chave: {e}"))
     }
 
-    /// 6.7: unlock — deriva a chave e valida com a entrada de
-    /// integridade (plaintext conhecido). O erro e generico: nao diz
-    /// se o cofre tem segredos, quantos, nem quais (zero info-leak).
+    /// 6.7: unlock — derives the key and validates it against the
+    /// integrity entry (known plaintext). The error is generic: it
+    /// does not say whether the vault has secrets, how many, or which
+    /// ones (zero info-leak).
     pub fn unlock(&self, passphrase: &str, salt_hex: &str) -> Result<()> {
         let enc = Self::derive_key(passphrase, salt_hex)?;
         let map = self.load_map()?;
         let check = map
             .get(CHECK_ID)
             .ok_or_else(|| anyhow!("passphrase invalida"))?;
-        let pt = Self::decrypt_blob(&enc, &check.enc).map_err(|_| anyhow!("passphrase invalida"))?;
-        if pt != CHECK_PT {
+        let plain = Self::decrypt_blob(&enc, &check.enc).map_err(|_| anyhow!("passphrase invalida"))?;
+        if plain != CHECK_PLAINTEXT {
             anyhow::bail!("passphrase invalida");
         }
         *self.enc.lock().unwrap() = enc;
@@ -225,19 +227,20 @@ fail-closed no restart)"
         Ok(())
     }
 
-    /// 6.7: ativar a passphrase mestra (uma vez): re-encrypta tudo
-    /// com a chave derivada (ROTACAO), cria a entrada de integridade
-    /// e entra em sessao. O salt e o modo ficam no grafo por quem
-    /// chama (o daemon). Apos isto, o restart arranque bloqueado.
+    /// 6.7: enable the master passphrase (once): re-encrypts
+    /// everything with the derived key (ROTATION), creates the
+    /// integrity entry and enters a session. The salt and the mode
+    /// are kept in the graph by the caller (the daemon). After this,
+    /// a restart starts locked.
     pub fn set_passphrase(&self, passphrase: &str, salt_hex: &str) -> Result<()> {
         let new_enc = Self::derive_key(passphrase, salt_hex)?;
         let old = self.enc.lock().unwrap().clone();
         let mut map = self.load_map()?;
         for e in map.values_mut() {
-            let pt = Self::decrypt_blob(&old, &e.enc)?;
-            e.enc = encrypt_b64(&new_enc, &pt)?;
+            let plain = Self::decrypt_blob(&old, &e.enc)?;
+            e.enc = encrypt_b64(&new_enc, &plain)?;
         }
-        let blob = encrypt_b64(&new_enc, CHECK_PT)?;
+        let blob = encrypt_b64(&new_enc, CHECK_PLAINTEXT)?;
         map.insert(
             CHECK_ID.to_string(),
             Entry {
@@ -255,9 +258,9 @@ fail-closed no restart)"
         Ok(())
     }
 
-    /// 6.7: rotacao = re-encryptar TUDO. Modo aleatorio: chave
-    /// aleatoria nova (o ficheiro e atualizado). Modo passphrase:
-    /// salt novo (quem chama o escreve no grafo) + re-derivacao.
+    /// 6.7: rotation = re-encrypt EVERYTHING. Random mode: a new
+    /// random key (the file is updated). Passphrase mode: a new salt
+    /// (the caller writes it to the graph) + re-derivation.
     pub fn rotate(&self, passphrase: Option<&str>, salt_hex: Option<&str>) -> Result<()> {
         let old = self.enc.lock().unwrap().clone();
         let new_enc = match self.mode() {
@@ -281,8 +284,8 @@ fail-closed no restart)"
         };
         let mut map = self.load_map()?;
         for e in map.values_mut() {
-            let pt = Self::decrypt_blob(&old, &e.enc)?;
-            e.enc = encrypt_b64(&new_enc, &pt)?;
+            let plain = Self::decrypt_blob(&old, &e.enc)?;
+            e.enc = encrypt_b64(&new_enc, &plain)?;
         }
         self.save_map(&map)?;
         *self.enc.lock().unwrap() = new_enc;
@@ -320,10 +323,10 @@ fail-closed no restart)"
         Ok(())
     }
 
-    /// 6.7: guardar (ou substituir) o valor com o escopo (dominio da
-    /// claim; vazio ou "geral" = global). A auditoria de uma entrada
-    /// existente preserva-se (a rotacao de valor nao zera o historico
-    /// de acessos).
+    /// 6.7: store (or replace) the value with its scope (the claim's
+    /// domain; empty or "geral" = global). The audit of an existing
+    /// entry is preserved (value rotation does not zero the access
+    /// history).
     pub fn store_scoped(&self, id: &str, domain: &str, value: &str) -> Result<()> {
         let enc = self.active_enc()?;
         let mut map = self.load_map()?;
@@ -343,8 +346,8 @@ fail-closed no restart)"
         self.save_map(&map)
     }
 
-    /// Apagar o valor de uma claim (ex.: ao apagar a claim - o valor
-    /// nao fica orphanado no cofre).
+    /// Delete a claim's value (e.g. when the claim is deleted — the
+    /// value does not stay orphaned in the vault).
     pub fn delete(&self, id: &str) -> Result<()> {
         let mut map = self.load_map()?;
         if map.remove(id).is_some() {
@@ -354,7 +357,7 @@ fail-closed no restart)"
         }
     }
 
-    /// 6.7: metadada so (id, escopo, auditoria) — o valor NUNCA.
+    /// 6.7: metadata only (id, scope, audit) — never the value.
     pub fn metadata(&self) -> Result<Vec<SecretMeta>> {
         let map = self.load_map()?;
         let mut out: Vec<SecretMeta> = map
@@ -371,10 +374,10 @@ fail-closed no restart)"
         Ok(out)
     }
 
-    /// Todos os valores do cofre (id + valor), ordenados por id.
-    /// Usado apenas pelos gates do nivel 1 (o valor nunca entra no
-    /// contexto do LLM) - sempre em processo, nunca sai da maquina.
-    /// Bloqueado = Err (fail-closed).
+    /// All values in the vault (id + value), sorted by id.
+    /// Used only by the level 1 gates (the value never enters the
+    /// LLM context) — always in-process, never leaves the machine.
+    /// Locked = Err (fail-closed).
     pub fn values(&self) -> Result<Vec<(String, String)>> {
         let enc = self.active_enc()?;
         let map = self.load_map()?;
@@ -390,9 +393,9 @@ fail-closed no restart)"
         Ok(out)
     }
 
-    /// Gate nivel 1 'secrets-never-in-prompt' (prevencao): substitui
-    /// cada valor conhecido do texto pelo seu token. O valor deixa de
-    /// estar no contexto do LLM; o modelo ve uma referencia.
+    /// Level 1 gate 'secrets-never-in-prompt' (prevention): replaces
+    /// each known value in the text with its token. The value stops
+    /// being in the LLM context; the model sees a reference.
     pub fn redact(&self, text: &str) -> Result<String> {
         let mut out = text.to_string();
         for (id, value) in self.values()? {
@@ -404,8 +407,8 @@ fail-closed no restart)"
         Ok(out)
     }
 
-    /// Gate nivel 1 (tripwire): ids de segredos cujo valor aparece no
-    /// texto. Vazio = limpo. (So os ids - NUNCA o valor num log.)
+    /// Level 1 gate (tripwire): ids of secrets whose value appears in
+    /// the text. Empty = clean. (Only the ids — NEVER the value in a log.)
     pub fn value_ids_in(&self, text: &str) -> Vec<String> {
         let mut hit = Vec::new();
         if let Ok(vals) = self.values() {
@@ -418,9 +421,9 @@ fail-closed no restart)"
         hit
     }
 
-    /// Descifrar localmente. None se a claim nao tem valor guardado.
-    /// 6.7: auditoria (ultimo_acesso + contagem) em cada retrieval
-    /// explicita — o redact/scan nao conta (so o user a pedir vale).
+    /// Decrypt locally. None if the claim has no stored value.
+    /// 6.7: audit (last_access + count) on every explicit retrieval —
+    /// redact/scan does not count (only the user asking counts).
     pub fn retrieve(&self, id: &str) -> Result<Option<String>> {
         let enc = self.active_enc()?;
         let mut map = self.load_map()?;
@@ -444,19 +447,19 @@ fail-closed no restart)"
         if blob.len() < 13 {
             anyhow::bail!("cofre: blob demasiado curto");
         }
-        let pt = enc
+        let plain = enc
             .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
             .map_err(|e| anyhow!("cofre: {e}"))?;
-        String::from_utf8(pt).map_err(|e| anyhow!("cofre: utf8: {e}"))
+        String::from_utf8(plain).map_err(|e| anyhow!("cofre: utf8: {e}"))
     }
 }
 
-/// 6.7: escopo por dominio com fallback global. Segredos com dominio
-/// vazio, "global" ou "geral" (o default do grafo) resolvem em
-/// qualquer contexto. Contexto "desconhecido" = permitido (o dono da
-/// casa fala sem contexto; protege os fluxos sem ctx e o golden
-/// set). "eval (golden set)" = o harness de medicao do proprio dono,
-/// tao confiavel como ele. O resto: so no proprio dominio.
+/// 6.7: per-domain scoping with global fallback. Secrets with an
+/// empty domain, "global" or "geral" (the graph's default) resolve in
+/// any context. Context "desconhecido" = allowed (the house owner
+/// speaks without context; protects the no-ctx flows and the golden
+/// set). "eval (golden set)" = the owner's own measurement harness,
+/// as trustworthy as the owner. Everything else: only in its own domain.
 pub fn scope_allowed(secret_domain: &str, ctx: &str) -> bool {
     secret_domain.is_empty()
         || secret_domain == "global"
@@ -466,12 +469,12 @@ pub fn scope_allowed(secret_domain: &str, ctx: &str) -> bool {
         || ctx == secret_domain
 }
 
-/// Substituir tokens [[SEGREDO:cID]] pelo valor descifrado, localmente.
-/// 6.7: com escopo — um token so resolve se o contexto permitir
-/// (scope_allowed). Tokens de segredos sem valor guardado ficam como
-/// "[[SEGREDO:cID]] (sem valor)"; fora de escopo, "(fora do escopo)".
+/// Substitute tokens [[SEGREDO:cID]] with the decrypted value, locally.
+/// 6.7: with scoping — a token only resolves if the context allows
+/// it (scope_allowed). Tokens of secrets with no stored value stay
+/// as "[[SEGREDO:cID]] (sem valor)"; out of scope, "(fora do escopo)".
 pub fn resolve_tokens(store: &SecretStore, text: &str, ctx: &str) -> String {
-    // os escopos leem-se SEM descifrar (metadada)
+    // the scopes are read WITHOUT decrypting (metadata)
     let scope: BTreeMap<String, String> = store
         .metadata()
         .unwrap_or_default()
@@ -501,7 +504,7 @@ pub fn resolve_tokens(store: &SecretStore, text: &str, ctx: &str) -> String {
                 rest = &after[end + TOKEN_CLOSE.len()..];
             }
             None => {
-                // token malformado: deixa como esta
+                // malformed token: leave it as-is
                 out.push_str(TOKEN_OPEN);
                 rest = after;
             }
@@ -532,7 +535,7 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// 6.7: salt novo, 32 bytes, em hex (64 chars).
+/// 6.7: a new salt, 32 bytes, in hex (64 chars).
 fn new_salt_hex() -> String {
     let mut salt = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -543,9 +546,9 @@ fn salt_attrs(salt_hex: &str) -> String {
     format!(r#"{{"salt_hex": "{salt_hex}"}}"#)
 }
 
-/// 6.7: a claim do grafo que guarda o salt (metadada publica — o
-/// segredo e a passphrase mestra, nunca o salt; por isso a claim e
-/// "public" e fica fora da pesquisa: kind "vault" e filtrada em
+/// 6.7: the graph claim that stores the salt (public metadata — the
+/// secret is the master passphrase, never the salt; so the claim is
+/// "public" and stays out of the search: kind "vault" is filtered in
 /// list_claims).
 fn salt_draft(salt_hex: &str) -> crate::graph::ClaimDraft {
     crate::graph::ClaimDraft {
@@ -562,10 +565,10 @@ passphrase mestra)".into(),
     }
 }
 
-/// 6.7: ativar a passphrase mestra (transicao aleatorio ->
-/// passphrase, UMA vez): salt novo no grafo, re-encryptacao de tudo
-/// com a chave derivada (rotacao), entrada de integridade e sessao.
-/// Apos isto, qualquer processo novo abre BLOQUEADO (fail-closed no
+/// 6.7: enable the master passphrase (random -> passphrase
+/// transition, ONCE): new salt in the graph, re-encryption of
+/// everything with the derived key (rotation), integrity entry and
+/// session. After this, any new process opens LOCKED (fail-closed on
 /// restart).
 pub fn enable_passphrase(
     graph: &crate::graph::Graph,
@@ -584,9 +587,10 @@ ja existe no grafo)"
     Ok(())
 }
 
-/// 6.7: rotacao em modo passphrase com salt NOVO: valida a
-/// passphrase atual (nao se roda com chave errada), re-deriva,
-/// re-encrypta tudo e atualiza o salt no grafo (os attrs da claim).
+/// 6.7: rotation in passphrase mode with a NEW salt: validates the
+/// current passphrase (never runs with the wrong key), re-derives,
+/// re-encrypts everything and updates the salt in the graph (the claim's
+/// attrs).
 pub fn rotate_passphrase(
     graph: &crate::graph::Graph,
     store: &SecretStore,
@@ -613,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_e_audit() {
+    fn roundtrip_and_audit() {
         let d = tmp("round");
         let store = SecretStore::open(&d).unwrap();
         store.store_scoped("c1", "netflix", "pa55").unwrap();
@@ -621,7 +625,7 @@ mod tests {
         assert_eq!(store.retrieve("c1").unwrap().as_deref(), Some("pa55"));
         store.retrieve("c1").unwrap();
         let m = store.metadata().unwrap();
-        assert_eq!(m.len(), 2); // a entrada de integridade nunca conta
+        assert_eq!(m.len(), 2); // the integrity entry never counts
         let c1 = m.iter().find(|e| e.id == "c1").unwrap();
         assert_eq!(c1.access_count, 2);
         assert!(c1.last_access > 0);
@@ -630,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn redact_e_tripwire() {
+    fn redact_and_tripwire() {
         let d = tmp("redact");
         let store = SecretStore::open(&d).unwrap();
         store.store_scoped("c1", "", "segredo123").unwrap();
@@ -638,39 +642,39 @@ mod tests {
         assert_eq!(red, "a password e [[SEGREDO:c1]] ok");
         assert_eq!(store.value_ids_in("x segredo123 y"), vec!["c1".to_string()]);
         assert!(store.value_ids_in("limpo").is_empty());
-        // o token resolve localmente (e audita o acesso)
+        // the token resolves locally (and audits the access)
         let solved = resolve_tokens(&store, "pw: [[SEGREDO:c1]]", "desconhecido");
         assert_eq!(solved, "pw: segredo123");
     }
 
     #[test]
-    fn escopo_por_dominio() {
+    fn scope_per_domain() {
         let d = tmp("escopo");
         let store = SecretStore::open(&d).unwrap();
         store.store_scoped("c1", "netflix", "pw-nflx").unwrap();
         store.store_scoped("c2", "", "pw-global").unwrap();
         let t = "[[SEGREDO:c1]] | [[SEGREDO:c2]]";
-        // dono sem contexto: tudo resolve (protege o golden set)
+        // owner without context: everything resolves (protects the golden set)
         assert_eq!(resolve_tokens(&store, t, "desconhecido"), "pw-nflx | pw-global");
-        // no dominio proprio: resolve
+        // in its own domain: resolves
         assert_eq!(resolve_tokens(&store, t, "netflix"), "pw-nflx | pw-global");
-        // em outro dominio: o scoped fica bloqueado, o global passa
-        let fora = resolve_tokens(&store, t, "acme");
-        assert!(fora.contains("(fora do escopo do contexto atual)"));
-        assert!(fora.contains("pw-global"));
-        assert!(!fora.contains("pw-nflx"));
-        // o harness de medicao do dono
+        // in another domain: the scoped one stays blocked, the global one passes
+        let outside = resolve_tokens(&store, t, "acme");
+        assert!(outside.contains("(fora do escopo do contexto atual)"));
+        assert!(outside.contains("pw-global"));
+        assert!(!outside.contains("pw-nflx"));
+        // the owner's measurement harness
         assert_eq!(resolve_tokens(&store, t, "eval (golden set)"), "pw-nflx | pw-global");
-        // token sem valor guardado: fica marcado, nada vaza
-        let sem = resolve_tokens(&store, "[[SEGREDO:z99]]", "desconhecido");
-        assert!(sem.contains("(sem valor)"));
+        // token without a stored value: stays marked, nothing leaks
+        let no_value = resolve_tokens(&store, "[[SEGREDO:z99]]", "desconhecido");
+        assert!(no_value.contains("(sem valor)"));
     }
 
     #[test]
-    fn scope_allowed_regras() {
+    fn scope_allowed_rules() {
         assert!(scope_allowed("", "qualquer"));
         assert!(scope_allowed("global", "qualquer"));
-        assert!(scope_allowed("geral", "qualquer")); // o default do grafo
+        assert!(scope_allowed("geral", "qualquer")); // the graph's default
         assert!(scope_allowed("netflix", "desconhecido"));
         assert!(scope_allowed("netflix", "netflix"));
         assert!(scope_allowed("netflix", "eval (golden set)"));
@@ -678,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_bloqueado() {
+    fn fail_closed_locked() {
         let d = tmp("locked");
         let store = SecretStore::open_locked(&d).unwrap();
         assert!(store.is_locked());
@@ -686,34 +690,34 @@ mod tests {
         assert!(store.values().is_err());
         assert!(store.retrieve("c1").is_err());
         assert!(store.store_scoped("c1", "", "v").is_err());
-        // a metadada nao precisa da chave (le-se sem descifrar)
+        // the metadata does not need the key (read without decrypting)
         assert!(store.metadata().unwrap().is_empty());
     }
 
     #[test]
-    fn passphrase_sessao_e_rotacao() {
+    fn passphrase_session_and_rotation() {
         let d = tmp("passphrase");
-        let store = SecretStore::open(&d).unwrap(); // modo aleatorio c/ dados
+        let store = SecretStore::open(&d).unwrap(); // random mode with data
         store.store_scoped("c1", "netflix", "valor1").unwrap();
         let salt1 = new_salt_hex();
         store.set_passphrase("chave1", &salt1).unwrap();
         assert_eq!(store.mode(), VaultMode::Passphrase);
-        assert!(!store.is_locked()); // a sessao acabou de abrir
+        assert!(!store.is_locked()); // the session just opened
         assert!(store.session_expires_in() > 0);
         assert_eq!(store.retrieve("c1").unwrap().as_deref(), Some("valor1"));
-        // novo processo: BLOQUEADO (a chave so existia na memoria)
+        // new process: LOCKED (the key only existed in memory)
         let store2 = SecretStore::open_locked(&d).unwrap();
         assert!(store2.is_locked());
         assert!(store2.retrieve("c1").is_err());
-        // passphrase errada: erro generico (zero info-leak)
+        // wrong passphrase: generic error (zero info-leak)
         let e = store2.unlock("errada", &salt1).unwrap_err().to_string();
         assert!(e.contains("passphrase invalida"));
-        // a certa: a sessao abre e os valores descifram
+        // the right one: the session opens and the values decrypt
         store2.unlock("chave1", &salt1).unwrap();
         assert_eq!(store2.retrieve("c1").unwrap().as_deref(), Some("valor1"));
         assert!(store2.metadata().unwrap().iter().all(|m| m.id != "c1" || m.access_count > 0));
-        // rotacao com salt novo: os valores sobrevivem; o salt antigo
-        // deixa de validar
+        // rotation with a new salt: the values survive; the old salt
+        // stops validating
         let salt2 = new_salt_hex();
         store2.rotate(Some("chave1"), Some(&salt2)).unwrap();
         let store3 = SecretStore::open_locked(&d).unwrap();
@@ -724,20 +728,20 @@ mod tests {
     }
 
     #[test]
-    fn rotacao_aleatoria_preserva_valores() {
+    fn random_rotation_preserves_values() {
         let d = tmp("rot");
         let store = SecretStore::open(&d).unwrap();
         store.store_scoped("c1", "", "valor1").unwrap();
         store.rotate(None, None).unwrap();
-        // um processo novo usa a chave nova do ficheiro
+        // a new process uses the new key from the file
         let store2 = SecretStore::open(&d).unwrap();
         assert_eq!(store2.retrieve("c1").unwrap().as_deref(), Some("valor1"));
     }
 
     #[test]
-    fn derive_key_valida_o_salt() {
-        assert!(SecretStore::derive_key("pp", "xyz").is_err()); // hex impar
-        // o password-hash exige salt >= 8 bytes (o nosso e 32)
+    fn derive_key_validates_salt() {
+        assert!(SecretStore::derive_key("pp", "xyz").is_err()); // odd-length hex
+        // password-hash requires salt >= 8 bytes (ours is 32)
         assert!(SecretStore::derive_key("pp", "aabbccddeeff0011").is_ok());
     }
 }

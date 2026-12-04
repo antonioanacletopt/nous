@@ -1,19 +1,19 @@
-/// 3.1 (plano RAG): pre-filtro deterministico do RAW — so o
-/// conhecimento duravel chega ao extrator (zero LLM). Small-talk,
-/// fragmentos, conselhos e narracao de progresso caem ANTES de
-/// gastar o kernel.
+/// 3.1 (RAG plan): deterministic pre-filter on RAW — only durable
+/// knowledge reaches the extractor (zero LLM). Small-talk,
+/// fragments, advice and progress narration drop BEFORE spending
+/// the kernel.
 ///
-/// Decisoes (fiéis ao plano, adaptadas ao bebe):
-/// - planos ("vou X", "decidi X") NAO caem: para o bebe isso e a
-///   decisao duravel, nao narracao
-/// - passo 2: o filtro decide sobre o que o USER DISSE (o text da
-///   entrada); a resposta (campo answer, quando ha) entra no
-///   extrator sem filtro proprio (sleep::extract_base)
+/// Decisions (faithful to the plan, adapted to the baby):
+/// - plans ("vou X", "decidi X") do NOT drop: for the baby this is
+///   the durable decision, not narration
+/// - step 2: the filter decides on what the USER SAID (the input's
+///   text); the reply (answer field, when present) enters the
+///   extractor without its own filter (sleep::extract_base)
 use crate::text::{norm_pt, tokenize};
 
-/// Aberturas de small-talk (pt, ja normalizadas). Frases de uma
-/// palavra so batem a palavra inteira, nao o prefixo ("sim, o preco
-/// e X" tem de sobreviver).
+/// Small-talk openings (pt, already normalized). Single-word
+/// phrases match the whole word, not the prefix ("sim, o preco e X"
+/// must survive).
 const SMALL_TALK: &[&str] = &[
     "ola", "oi", "bom dia", "boa tarde", "boa noite", "tudo bem",
     "obrigado", "obrigada", "obrigad", "valeu", "combinado",
@@ -21,22 +21,22 @@ const SMALL_TALK: &[&str] = &[
     "ok", "tchau", "falamos", "ate mais", "de nada",
 ];
 
-/// Conselhos: "NO advice" — direcao momentanea, nao conhecimento
-/// duravel do user.
+/// Advice: "NO advice" — momentary direction, not the user's
+/// durable knowledge.
 const ADVICE: &[&str] = &[
     "deverias", "deves", "aconselho", "sugiro", "poderias", "tenta",
 ];
 
-/// Narracao de progresso: estado passageiro ("acabei de X").
-/// "NO plans, NO progress narration" (a decisao dura e outra
-/// classe: 3.3 apanha-a).
+/// Progress narration: transient state ("acabei de X").
+/// "NO plans, NO progress narration" (the durable decision is
+/// another class: 3.3 catches it).
 const NARRATION: &[&str] = &[
     "acabei de", "ja fiz", "ja terminei", "so isso", "isto e tudo",
     "nada mais", "era so isso",
 ];
 
-/// "ola, tudo bem" -> "ola tudo bem": a pontuacao nao pode bloquear
-/// o casamento ("Ola," e small-talk tanto quanto "Ola").
+/// "ola, tudo bem" -> "ola tudo bem": punctuation must not block
+/// the match ("Ola," is small-talk just like "Ola").
 fn strip_punct(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
@@ -51,9 +51,9 @@ fn starts_with_phrase(n: &str, p: &str) -> bool {
     }
 }
 
-/// Sinal que justifica uma entrada curta: numero (um preco, uma
-/// medida, um ano), data, email, url, caminho — exatamente a
-/// materia-prima que o extrator pequeno perde (3.3).
+/// Signal that justifies a short input: number (a price, a
+/// measure, a year), date, email, url, path — exactly the
+/// raw material the small extractor loses (3.3).
 fn has_signal(t: &str) -> bool {
     t.chars().any(|c| c.is_ascii_digit())
         || t.contains('@')
@@ -62,14 +62,14 @@ fn has_signal(t: &str) -> bool {
         || t.contains("~/")
 }
 
-/// A entrada avanca para extracao? (true = fica).
+/// Does the input advance to extraction? (true = kept).
 pub fn keep(raw: &str) -> bool {
     let t = raw.trim();
     if t.len() < 25 {
         return false;
     }
-    // normaliza e retira pontuacao: "Ola," e small-talk tanto quanto
-    // "Ola" (a virgula nao pode bloquear o casamento de prefixo)
+    // normalize and strip punctuation: "Ola," is small-talk just
+    // like "Ola" (the comma must not block the prefix match)
     let n = strip_punct(&norm_pt(t));
     for p in SMALL_TALK {
         if starts_with_phrase(&n, p) {
@@ -86,8 +86,8 @@ pub fn keep(raw: &str) -> bool {
             return false;
         }
     }
-    // entrada curta so vive com sinal; sem sinal, <6 tokens de
-    // conteudo = conversa, nao memoria
+    // short input only survives with signal; without signal, <6
+    // tokens of content = conversation, not memory
     if tokenize(t).len() < 6 && !has_signal(t) {
         return false;
     }
@@ -99,7 +99,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn small_talk_ca() {
+    fn small_talk_drops() {
         assert!(!keep("ola tudo bem?"));
         assert!(!keep("Obrigado pela ajuda com o projeto!"));
         assert!(!keep("ok"));
@@ -107,39 +107,39 @@ mod tests {
     }
 
     #[test]
-    fn small_talk_com_pontuacao_tambem_ca() {
-        // a virgula apos a abertura nao pode passar o filtro
+    fn small_talk_with_punctuation_also_drops() {
+        // the comma after the opening must not get through the filter
         assert!(!keep("Ola, tudo bem? So estava a passar para dizer ola."));
         assert!(!keep("Oi! Como vai tudo por ai?"));
     }
 
     #[test]
-    fn sim_com_facto_sobrevive() {
-        // "sim" como abertura nao pode matar um facto
+    fn sim_with_fact_survives() {
+        // "sim" as an opening must not kill a fact
         assert!(keep("sim, o preco da Netflix passou a ser 15,99 EUR"));
     }
 
     #[test]
-    fn facto_curto_com_sinal_sobrevive() {
+    fn short_fact_with_signal_survives() {
         assert!(keep("O custo mensal passou para 15,99"));
         assert!(keep("A password nova e Xk9#mP2"));
         assert!(keep("O prazo do contrato e ate 2027-03-01"));
     }
 
     #[test]
-    fn facto_curto_sem_sinal_ca() {
+    fn short_fact_without_signal_drops() {
         assert!(!keep("Mudei a password"));
         assert!(!keep("Estou bem, obrigado"));
     }
 
     #[test]
-    fn conselho_ca_e_decisao_sobrevive() {
+    fn advice_drops_and_decision_survives() {
         assert!(!keep("Deverias fazer backup do projeto todas as semanas"));
         assert!(keep("Decidi que o projeto vai usar Neo4j para o grafo"));
     }
 
     #[test]
-    fn narracao_ca() {
+    fn narration_drops() {
         assert!(!keep("Acabei de fazer o deploy e tudo a correr bem agora"));
     }
 }

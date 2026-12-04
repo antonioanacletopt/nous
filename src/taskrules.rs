@@ -1,29 +1,28 @@
-/// 4.5 (plano RAG): lifecycle dos gates nivel 2 — regras de
-/// comportamento do bebe, versionadas e aprovadas explicitamente.
+/// 4.5 (RAG plan): level-2 gate lifecycle — baby behavior rules,
+/// versioned and explicitly approved.
 ///
-/// - regra nova nasce "proposed" (status doxa, FORA do prompt)
-/// - so a aprovacao explicita do user a torna verified (entra no
-///   prompt)
-/// - correccao = nova versao: a antiga fica superseded (nunca
-///   apagada) + aresta SUPERSEDES (nova -> antiga)
-/// - guarda anti-duplicado: texto normalizado + sobreposicao de
-///   tokens, com override force
-/// - promocao por repeticao: o contador de auditoria (attrs) cresce
-///   com as aceitacoes de feedback em asks onde o gate estava no
-///   prompt; em GATE_PROMOTE_AT o gate fica permanente
+/// - a new rule is born "proposed" (doxa status, OUT of the prompt)
+/// - only the user's explicit approval makes it verified (enters
+///   the prompt)
+/// - correction = new version: the old one becomes superseded
+///   (never deleted) + SUPERSEDES edge (new -> old)
+/// - duplicate guard: normalized text + token overlap, with force
+///   override
+/// - promotion by repetition: the audit counter (attrs) grows with
+///   feedback acceptances on asks where the gate was in the prompt;
+///   at GATE_PROMOTE_AT the gate becomes permanent
 ///
-/// Zero LLM: regras de comportamento sao aprovadas por humano, nao
-/// inferidas.
+/// Zero LLM: behavior rules are approved by a human, not inferred.
 use crate::graph::{Claim, ClaimDraft, Graph};
 use crate::raw::now_ts;
 use crate::text::{norm_pt, tokenize};
 use anyhow::{anyhow, Result};
 
-/// aceitacoes de feedback precisas para promover um gate a
-/// "permanente" (numero de auditoria em attrs)
+/// exact feedback acceptances needed to promote a gate to
+/// "permanent" (audit number in attrs)
 pub const GATE_PROMOTE_AT: u64 = 5;
-/// sobreposicao de tokens de conteudo que faz duas regras serem
-/// consideradas duplicadas (interseccao / o conjunto mais pequeno)
+/// content token overlap that makes two rules be considered
+/// duplicates (intersection / the smaller set)
 const DUP_OVERLAP: f64 = 0.8;
 
 fn tokens(t: &str) -> Vec<String> {
@@ -42,17 +41,17 @@ fn overlap(a: &[String], b: &[String]) -> f64 {
     inter / denom
 }
 
-/// gate existente (viva) que e duplicado do texto: texto normalizado
-/// identico ou sobreposicao de tokens alta. `exclude` retira um id
-/// (a correccao compara contra as outras versoes).
+/// existing (live) gate that duplicates the text: identical
+/// normalized text or high token overlap. `exclude` removes one id
+/// (the correction compares against the other versions).
 pub fn find_duplicate(g: &Graph, text: &str, exclude: Option<&str>) -> Result<Option<Claim>> {
     find_duplicate_kind(g, "gate", text, exclude)
 }
 
-/// a guarda anti-duplicado generalizada por kind (build 2: as
-/// excecoes de acao kind="action-rule" partilham a mesma guarda).
-/// `exclude` retira um id (a correccao compara contra as outras
-/// versoes).
+/// the anti-duplicate guard generalized by kind (build 2: the
+/// action-rule exceptions kind="action-rule" share the same guard).
+/// `exclude` removes one id (the correction compares against the
+/// other versions).
 pub fn find_duplicate_kind(
     g: &Graph,
     kind: &str,
@@ -77,8 +76,8 @@ pub fn find_duplicate_kind(
     Ok(None)
 }
 
-/// regra nova nasce "proposed" (doxa): fora do prompt ate a
-/// aprovacao. A guarda anti-duplicado bloqueia a menos que force.
+/// a new rule is born "proposed" (doxa): out of the prompt until
+/// approval. The anti-duplicate guard blocks it unless force.
 pub fn propose(g: &Graph, text: &str, force: bool) -> Result<Claim> {
     let text = text.trim();
     if text.is_empty() {
@@ -109,7 +108,7 @@ pub fn propose(g: &Graph, text: &str, force: bool) -> Result<Claim> {
     Ok(g.claim(&id)?.ok_or_else(|| anyhow!("gate nao ficou criada"))?)
 }
 
-/// aprovacao explicita: proposed -> verified (entra no prompt).
+/// explicit approval: proposed -> verified (enters the prompt).
 pub fn approve(g: &Graph, id: &str) -> Result<Claim> {
     let c = g.claim(id)?.ok_or_else(|| anyhow!("claim '{id}' nao existe"))?;
     if c.kind != "gate" {
@@ -124,10 +123,11 @@ pub fn approve(g: &Graph, id: &str) -> Result<Claim> {
     Ok(g.claim(&id)?.ok_or_else(|| anyhow!("gate nao ficou atualizada"))?)
 }
 
-/// correccao = nova versao (task_rules): a antiga fica superseded +
-/// SUPERSEDES (nova -> antiga), nunca apagada. Se a antiga era
-/// ativa, a nova e ativa (correccao direta do user); se era
-/// proposed, a nova e proposed (ainda nao foi aprovada).
+/// correction = new version (task_rules): the old one becomes
+/// superseded + SUPERSEDES (new -> old), never deleted. If the old
+/// one was active, the new one is active (direct correction by the
+/// user); if it was proposed, the new one is proposed (not approved
+/// yet).
 pub fn correct(g: &Graph, id: &str, new_text: &str) -> Result<Claim> {
     let new_text = new_text.trim();
     if new_text.is_empty() {
@@ -143,13 +143,13 @@ pub fn correct(g: &Graph, id: &str, new_text: &str) -> Result<Claim> {
             old.status
         );
     }
-    let ver = {
+    let version = {
         let v: serde_json::Value = serde_json::from_str(&old.attrs).unwrap_or(serde_json::json!({}));
         v.get("versao").and_then(|x| x.as_u64()).unwrap_or(1) + 1
     };
     let nid = g.next_claim_id()?;
     let attrs = serde_json::json!({
-        "versao": ver,
+        "versao": version,
         "supera": old.id
     });
     let draft = ClaimDraft {
@@ -173,10 +173,10 @@ pub fn correct(g: &Graph, id: &str, new_text: &str) -> Result<Claim> {
     Ok(g.claim(&nid)?.ok_or_else(|| anyhow!("nova versao nao ficou criada"))?)
 }
 
-/// promocao por repeticao: o ask aceito em que o gate estava no
-/// prompt conta na auditoria (attrs.repeticoes); em GATE_PROMOTE_AT
-/// o gate fica permanente (attrs.permanente). Devolve o numero de
-/// gates atualizados.
+/// promotion by repetition: an accepted ask where the gate was in
+/// the prompt counts into the audit (attrs.repeticoes); at
+/// GATE_PROMOTE_AT the gate becomes permanent (attrs.permanente).
+/// Returns the number of updated gates.
 pub fn on_accept(g: &Graph, gate_ids: &[String]) -> Result<usize> {
     let mut n = 0;
     for id in gate_ids {
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn overlap_igual_e_diferente() {
+    fn overlap_same_and_different() {
         let a = tokens("responde sempre em portugues de portugal e sem markdown");
         let b = tokens("Responde SEMPRE em português de Portugal, sem markdown");
         assert!(overlap(&a, &b) >= DUP_OVERLAP);
@@ -232,22 +232,22 @@ mod tests {
     }
 
     #[test]
-    fn propor_aprovar_corrigir() {
+    fn propose_approve_correct() {
         let (d, g) = temp_graph();
-        // nasce proposed (doxa), fora do prompt
+        // born "proposed" (doxa), out of the prompt
         let c1 = propose(&g, "Responde sempre em pt-PT, nunca em pt-BR", false).unwrap();
         assert_eq!(c1.status, "doxa");
-        // guardas: o mesmo texto (normalizado) e sobreposicao alta
+        // guards: same text (normalized) and high overlap
         let dup = find_duplicate(&g, "responde sempre em pt-PT, nunca em pt-BR!", None).unwrap();
         assert!(dup.is_some());
         assert!(propose(&g, "Responde sempre em pt-PT, nunca em pt-BR", false).is_err());
-        // force passa
+        // force passes
         let cf = propose(&g, "Responde sempre em pt-PT, nunca em pt-BR", true).unwrap();
-        // aprovacao explicita
+        // explicit approval
         let a1 = approve(&g, &c1.id).unwrap();
         assert_eq!(a1.status, "verified");
         assert!(approve(&g, &c1.id).is_err(), "ja verified");
-        // correccao = nova versao: a antiga fica superseded (fica la)
+        // correction = new version: the old one becomes superseded (stays there)
         let c2 = correct(&g, &c1.id, "Responde em pt-PT, curto, em texto simples").unwrap();
         assert_eq!(c2.status, "verified", "correccao de gate ativa e ativa");
         let old = g.claim(&c1.id).unwrap().unwrap();
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn correccao_de_proposta_mantem_proposta() {
+    fn correction_of_proposal_keeps_proposal() {
         let (d, g) = temp_graph();
         let c1 = propose(&g, "Cita sempre a fonte de cada facto", false).unwrap();
         let c2 = correct(&g, &c1.id, "Cita a fonte (id da claim) de cada facto").unwrap();
@@ -269,21 +269,21 @@ mod tests {
     }
 
     #[test]
-    fn promocao_por_repeticao_com_auditoria() {
+    fn promotion_by_repetition_with_audit() {
         let (d, g) = temp_graph();
         let c1 = propose(&g, "Nunca inventes datas", false).unwrap();
         approve(&g, &c1.id).unwrap();
         for _ in 0..GATE_PROMOTE_AT {
             on_accept(&g, &[c1.id.clone()]).unwrap();
         }
-        let fin = g.claim(&c1.id).unwrap().unwrap();
-        let a: serde_json::Value = serde_json::from_str(&fin.attrs).unwrap();
+        let final_claim = g.claim(&c1.id).unwrap().unwrap();
+        let a: serde_json::Value = serde_json::from_str(&final_claim.attrs).unwrap();
         assert_eq!(a["repeticoes"].as_u64().unwrap(), GATE_PROMOTE_AT);
         assert_eq!(a["permanente"].as_bool().unwrap(), true);
-        // idempotencia do flag: nao reescreve a marcar outra vez
+        // idempotency of the flag: does not rewrite to mark again
         on_accept(&g, &[c1.id.clone()]).unwrap();
-        let fin = g.claim(&c1.id).unwrap().unwrap();
-        let a: serde_json::Value = serde_json::from_str(&fin.attrs).unwrap();
+        let final_claim = g.claim(&c1.id).unwrap().unwrap();
+        let a: serde_json::Value = serde_json::from_str(&final_claim.attrs).unwrap();
         assert_eq!(a["repeticoes"].as_u64().unwrap(), GATE_PROMOTE_AT + 1);
         std::fs::remove_dir_all(&d).ok();
     }

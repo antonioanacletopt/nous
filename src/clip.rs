@@ -1,9 +1,9 @@
-// 5.9: escrever texto no clipboard — a selecao por arrastar da TUI
-// copia o que o user VIU (a alternate screen + a captura do rato
-// tiraram a selecao nativa do terminal; a leitura ja existia no
-// sentido oposto: tui::ler_clipboard). FFI Win32 nativa, zero
-// dependencias, instantaneo (sem processo filho, sem temp file).
-// Fail-soft: em erro o caller mostra a mensagem de estado.
+// 5.9: write text to the clipboard — the TUI's drag selection
+// copies what the user SAW (the alternate screen + mouse capture
+// removed the terminal's native selection; reading already existed
+// in the opposite direction: tui::read_clipboard). Native Win32 FFI,
+// zero dependencies, instant (no child process, no temp file).
+// Fail-soft: on error the caller shows the status message.
 
 use anyhow::Result;
 
@@ -28,18 +28,18 @@ mod win {
     }
 }
 
-/// copia texto para o clipboard (UTF-16, CF_UNICODETEXT). No
-/// sucesso a memoria passa a ser do clipboard (nao se liberta);
-/// nas falhas tudo o que foi alocado e libertado
-pub fn set_text(texto: &str) -> Result<()> {
-    if texto.is_empty() {
+/// Copies text to the clipboard (UTF-16, CF_UNICODETEXT). On
+/// success the memory becomes the clipboard's (not freed);
+/// on failure everything that was allocated is freed.
+pub fn set_text(text: &str) -> Result<()> {
+    if text.is_empty() {
         anyhow::bail!("sem texto para copiar");
     }
     #[cfg(windows)]
     {
         const CF_UNICODETEXT: u32 = 13;
         const GMEM_MOVEABLE: u32 = 2;
-        let data: Vec<u16> = texto
+        let data: Vec<u16> = text
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -61,10 +61,10 @@ pub fn set_text(texto: &str) -> Result<()> {
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u16, data.len());
             win::GlobalUnlock(h);
-            let posto = !win::SetClipboardData(CF_UNICODETEXT, h).is_null();
+            let posted = !win::SetClipboardData(CF_UNICODETEXT, h).is_null();
             win::CloseClipboard();
-            if !posto {
-                // so na falha a memoria continua nossa
+            if !posted {
+                // only on failure the memory stays ours
                 win::GlobalFree(h);
                 anyhow::bail!("clipboard: o sistema rejeitou o texto");
             }
@@ -73,7 +73,7 @@ pub fn set_text(texto: &str) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = texto;
+        let _ = text;
         anyhow::bail!("clipboard: apenas Windows nesta versao");
     }
 }

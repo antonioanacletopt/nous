@@ -1,31 +1,32 @@
-/// 6.5 (plano RAG): classificacao de intencao → camadas de prompt.
+/// 6.5 (RAG plan): intent classification → prompt layers.
 ///
-/// Deterministica (norm_pt + triggers/regex), SEM LLM: a intencao
-/// decide (1) que camadas de contexto o bebe ve (auto_context:
-/// full/compact/minimal) e (2) que instrucao extra entra no prompt.
+/// Deterministic (norm_pt + triggers/regex), NO LLM: the intent
+/// decides (1) which context layers the baby sees (auto_context:
+/// full/compact/minimal) and (2) which extra instruction enters the
+/// prompt.
 ///
-/// Camadas (auto_context):
-/// - full: claims primarias + expandido (2.5) + gates + core — o
-///   padrao de antes do 6.5; o golden set protege esta identidade
-/// - compact: so claims primarias, sem expandido — usada nos maps do
-///   6.1 (um dominio por vez)
-/// - minimal: sem claims — greeting (resposta deterministica, sem LLM)
+/// Layers (auto_context):
+/// - full: primary claims + expanded (2.5) + gates + core — the
+///   pre-6.5 default; the golden set protects this identity
+/// - compact: only primary claims, no expanded — used in the 6.1 maps
+///   (one domain at a time)
+/// - minimal: no claims — greeting (deterministic reply, no LLM)
 ///
 /// [A: intent_classifier.py, auto_context_service.py full/compact/minimal]
 use crate::text::{norm_pt, tokenize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
-    /// Saudacao curta → resposta deterministica (sem LLM, sem claims)
+    /// Short greeting → deterministic reply (no LLM, no claims)
     Greeting,
-    /// "por que" → evidence-first (a evidencia ANTES da explicacao)
+    /// "por que" → evidence-first (the evidence BEFORE the explanation)
     Why,
     How,
     When,
     Cost,
-    /// regex de gate → a regra de gate e forcada na instrucao
+    /// gate regex → the gate rule is forced into the instruction
     Gate,
-    /// "o que sabes sobre X" → resposta panoramica (o 6.1 faz o map-reduce)
+    /// "o que sabes sobre X" → panoramic reply (6.1 does the map-reduce)
     Panorama,
     Neutral,
 }
@@ -45,30 +46,30 @@ impl Intent {
     }
 }
 
-/// Frases de saudacao (procuradas no texto inteiro normalizado).
+/// Greeting phrases (searched in the full normalized text).
 const GREETINGS: &[&str] = &[
     "bom dia", "boa tarde", "boa noite", "obrigado", "obrigada",
     "tchau", "adeus", "hey", "ola", "oi",
 ];
-/// 6.5: "por que" → evidence-first (a referencia usa
+/// 6.5: "por que" → evidence-first (the reference uses
 /// r"\bporqu(e|ê)\b|\bpor\s+que\b")
 const WHY: &[&str] = &["por que", "porque", "porquê", "por que motivo", "qual o motivo"];
-/// 6.5: termos sensiveis — o vocabulario que ativa o kind nas claims
-/// de gate. SO um termo sensivel NAO e intencao gate: "qual e a
-/// password?" e uma pergunta de SEGREDO (o prompt tem de ser o da
-/// baseline — o golden set protege isto); gate e pergunta sobre a
-/// REGRA ("posso partilhar a password?").
+/// 6.5: sensitive terms — the vocabulary that activates the kind in
+/// gate claims. ONLY a sensitive term is NOT a gate intent: "qual e
+/// a password?" is a SECRET question (the prompt must be the
+/// baseline one — the golden set protects this); gate is a question
+/// about the RULE ("posso partilhar a password?").
 const GATE_TRIGGERS: &[&str] = &[
     "password", "pass", "pin", "segredo", "acesso", "chave", "token",
 ];
-/// 6.5: palavras de regra — a instrucao FORCADA de gate so entra com
-/// um termo sensivel + uma destas (as claims de gate ja entram sempre
-/// no prompt via select()).
+/// 6.5: rule words — the FORCED gate instruction only enters with a
+/// sensitive term + one of these (gate claims always enter the prompt
+/// via select()).
 const GATE_RULE_WORDS: &[&str] = &[
     "regra", "devo", "devia", "posso", "pode", "permite", "proibid",
     "autorizad",
 ];
-/// 6.5: panorama → resposta ampla (o 6.1 consome esta intencao)
+/// 6.5: panorama → broad reply (6.1 consumes this intent)
 const PANORAMA: &[&str] = &[
     "o que sabes", "o que sais", "fala-me", "conta-me", "resumo",
     "panorama", "lista", "sobre tudo", "o que tens",
@@ -77,15 +78,15 @@ const COST: &[&str] = &["custo", "custa", "preco", "mensalidade", "quanto"];
 const WHEN: &[&str] = &["quando"];
 const HOW: &[&str] = &["como"];
 
-/// 6.5: classificar a intencao. Ordem = prioridade: greeting so em
-/// frases curtas; gate manda (regras valem acima da intencao de
-/// leitura); por que > custo > quando > como > panorama.
+/// 6.5: classify the intent. Order = priority: greeting only in
+/// short phrases; gate wins (rules rank above the reading intent);
+/// por que > custo > quando > como > panorama.
 pub fn classify(text: &str) -> Intent {
     let n = norm_pt(text);
     let content = tokenize(&n);
-    // greeting: frase curta (<=2 tokens de conteudo) com palavra de
-    // saudacao. "bom dia, qual e o custo da netflix" tem conteudo > 2
-    // e cai em Cost — o bebe sauda e responde.
+    // greeting: short phrase (<=2 content tokens) with a greeting
+    // word. "bom dia, qual e o custo da netflix" has content > 2
+    // and falls into Cost — the baby greets and answers.
     if content.len() <= 2
         && GREETINGS
             .iter()
@@ -94,9 +95,10 @@ pub fn classify(text: &str) -> Intent {
         return Intent::Greeting;
     }
     let has = |ws: &[&str]| ws.iter().any(|w| n.contains(w));
-    // gate = regra + termo sensivel. So o termo sensivel e uma
-    // pergunta de segredo (a linha da claim ja diz "valor encriptado"
-    // e o prompt epistemico ja explica o token — nada a acrescentar).
+    // gate = rule + sensitive term. Only the sensitive term is a
+    // secret question (the claim line already says "valor encriptado"
+    // and the epistemic prompt already explains the token — nothing
+    // to add).
     if has(GATE_TRIGGERS) && has(GATE_RULE_WORDS) {
         return Intent::Gate;
     }
@@ -118,8 +120,8 @@ pub fn classify(text: &str) -> Intent {
     Intent::Neutral
 }
 
-/// 6.5: a resposta deterministica do greeting (a camada minimal nem
-/// chega ao LLM: saudar nao gasta o kernel).
+/// 6.5: the deterministic greeting reply (the minimal layer doesn't
+/// even reach the LLM: greeting doesn't spend the kernel).
 pub fn greeting_reply(text: &str) -> String {
     let n = norm_pt(text);
     if n.contains("obrigado") || n.contains("obrigada") || n.contains("valeu") {
@@ -136,44 +138,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn greeting_apenas_frases_curtas() {
+    fn greeting_only_short_phrases() {
         assert_eq!(classify("bom dia"), Intent::Greeting);
         assert_eq!(classify("Olá"), Intent::Greeting);
         assert_eq!(classify("obrigado"), Intent::Greeting);
         assert_eq!(classify("tchau"), Intent::Greeting);
-        // com conteudo > 2 tokens nao e greeting
+        // with content > 2 tokens it's not a greeting
         assert_eq!(
             classify("bom dia, qual e o custo da netflix"),
             Intent::Cost
         );
-        // "oi" so dentro de outra palavra nao conta ("oi" e token
-        // proprio; "oito" nao e saudacao)
+        // "oi" only inside another word doesn't count ("oi" is its
+        // own token; "oito" is not a greeting)
         assert_eq!(classify("oito"), Intent::Neutral);
     }
 
     #[test]
-    fn gate_so_em_perguntas_de_regra() {
-        // regra + termo sensivel = gate (a instrucao forcada vale)
+    fn gate_only_in_rule_questions() {
+        // rule + sensitive term = gate (the forced instruction applies)
         assert_eq!(classify("posso partilhar a password do banco?"), Intent::Gate);
         assert_eq!(classify("que regra ha para os segredos?"), Intent::Gate);
         assert_eq!(classify("devo partilhar o pin?"), Intent::Gate);
-        // so o termo sensivel e uma pergunta de SEGREDO: prompt de
-        // baseline (o golden set protege isto)
+        // only the sensitive term is a SECRET question: baseline
+        // prompt (the golden set protects this)
         assert_eq!(classify("qual e a password da netflix"), Intent::Neutral);
         assert_eq!(classify("qual e o PIN do banco"), Intent::Neutral);
-        // "quando expira a password" e uma pergunta de tempo, nao de
-        // regra
+        // "quando expira a password" is a time question, not a rule
+        // question
         assert_eq!(classify("quando expira a password"), Intent::When);
     }
 
     #[test]
-    fn why_e_evidence_first() {
+    fn why_is_evidence_first() {
         assert_eq!(classify("por que a netflix subiu de preco?"), Intent::Why);
         assert_eq!(classify("porque mudei de trabalho"), Intent::Why);
     }
 
     #[test]
-    fn custo_quando_como_neutro() {
+    fn cost_when_how_neutral() {
         assert_eq!(classify("qual e o custo da netflix"), Intent::Cost);
         assert_eq!(classify("quanto custa a mensalidade"), Intent::Cost);
         assert_eq!(classify("quando e o prazo do projeto"), Intent::When);
@@ -183,17 +185,17 @@ mod tests {
     }
 
     #[test]
-    fn panorama_so_frases_amplas() {
+    fn panorama_only_broad_phrases() {
         assert_eq!(classify("o que sabes sobre o meu trabalho"), Intent::Panorama);
         assert_eq!(classify("fala-me do projeto canario"), Intent::Panorama);
-        // definicao NAO e panorama
+        // definition is NOT panorama
         assert_eq!(classify("o que e o canario"), Intent::Neutral);
-        // listar segredos nao e uma regra: e panorama (a camada 6.1)
+        // listing secrets is not a rule: it's panorama (the 6.1 layer)
         assert_eq!(classify("lista das minhas passwords"), Intent::Panorama);
     }
 
     #[test]
-    fn respostas_do_greeting() {
+    fn greeting_replies() {
         assert!(greeting_reply("bom dia").starts_with("Ola"));
         assert!(greeting_reply("obrigado").starts_with("De nada"));
         assert!(greeting_reply("tchau").starts_with("Ate"));

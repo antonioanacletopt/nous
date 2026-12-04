@@ -1,20 +1,22 @@
-/// Fase 7 (plano RAG): migracao deterministica da camada de
-/// conhecimento do RAG (Neo4j) para o grafo do Nous. Zero LLM: o
-/// export chega como JSON (Cypher -> API HTTP do Neo4j) e o mapeamento
-/// e regra fixa por label/ktype. Fidelidade total — o 8B nao toca no
-/// transporte (re-extrair meses de destilado era perder ouro).
+/// Phase 7 (RAG plan): deterministic migration of the RAG knowledge
+/// layer (Neo4j) into the Nous graph. Zero LLM: the export arrives as
+/// JSON (Cypher -> Neo4j HTTP API) and the mapping is a fixed rule per
+/// label/ktype. Full fidelity — the 8B never touches the transport
+/// (re-extracting months of distilled material would be losing gold).
 ///
-/// Fontes: "neo4j-rag" (reliability 0.9) para o destilado; "user"
-/// (1.0) so para regras com origem user (o dono e a fonte da regra).
+/// Sources: "neo4j-rag" (reliability 0.9) for the distilled material;
+/// "user" (1.0) only for rules with user origin (the owner is the
+/// source of the rule).
 ///
-/// O que NAO migra (por design, documentado no log-discussao):
-/// - indice de codigo (CodeChunk, CodeFunction, CodeModule, File, ...)
-///   ~129k nos: derivavel (reindexa-se dos ficheiros quando precisar)
-/// - conversas cruas (OpencodeMessage, RawMessage) ~91k nos: vivem na
-///   base local do OpenCode
-/// - telemetria (ModelOutcome, TestRun, ...) ~10k nos: nao e memoria
-/// - o unico :Secret (Fernet): a chave e derivada de passphrase do
-///   user que nao viaja no export; o dono pode re-regista-lo no vault
+/// What is NOT migrated (by design, documented in log-discussao):
+/// - code index (CodeChunk, CodeFunction, CodeModule, File, ...)
+///   ~129k nodes: derivable (reindex from the files when needed)
+/// - raw conversations (OpencodeMessage, RawMessage) ~91k nodes: they
+///   live in the OpenCode local database
+/// - telemetry (ModelOutcome, TestRun, ...) ~10k nodes: not memory
+/// - the only :Secret (Fernet): the key is derived from the user's
+///   passphrase, which does not travel in the export; the owner can
+///   re-register it in the vault
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -24,18 +26,18 @@ use crate::entities;
 use crate::graph::{ClaimDraft, Graph};
 use crate::text::norm_pt;
 
-/// a fonte da migracao (reliability 0.9: destilado de meses, mas
-/// produzido por um sistema, nao dito pelo dono)
+/// the migration source (reliability 0.9: months of distilled material,
+/// but produced by a system, not stated by the owner)
 pub const SOURCE_NAME: &str = "neo4j-rag";
 pub const SOURCE_RELIABILITY: f64 = 0.9;
-/// 7: tamanho minimo (chars) para o texto virar claim — abaixo disso e
-/// so um nome (vai para a tabela de entidades 6.3, nao para o grafo)
+/// 7: minimum size (chars) for the text to become a claim — below that
+/// it is just a name (goes to the 6.3 entity table, not to the graph)
 const MIN_TEXT_LEN: usize = 20;
 
-/// 7: um no do export (labels + propriedades, sem o vetor de embed).
-/// `props` chega OU como objeto JSON OU como string JSON serializada
-/// (o export PowerShell serializa OrderedHashtable para string para
-/// evitar ambiguidade de casing no PS7).
+/// 7: a node of the export (labels + properties, without the embed
+/// vector). `props` arrives EITHER as a JSON object OR as a serialized
+/// JSON string (the PowerShell export serializes OrderedHashtable to a
+/// string to avoid casing ambiguity in PS7).
 #[derive(Deserialize)]
 pub struct ExportNode {
     pub labels: Vec<String>,
@@ -53,14 +55,14 @@ fn de_props<'de, D: serde::Deserializer<'de>>(d: D) -> Result<serde_json::Value,
     }
 }
 
-/// 7: par SUPERSEDES do Neo4j (winner = o no mais novo, que manda)
+/// 7: SUPERSEDES pair from Neo4j (winner = the newer node, which wins)
 #[derive(Deserialize)]
 pub struct SupPair {
     pub winner: String,
     pub loser: String,
 }
 
-/// 7: nome de entidade/feature (alimenta a tabela 6.3)
+/// 7: entity/feature name (feeds the 6.3 table)
 #[derive(Deserialize)]
 pub struct EntName {
     pub name: String,
@@ -69,7 +71,7 @@ pub struct EntName {
     pub project: String,
 }
 
-/// 7: o resultado de mapear um no do export para uma claim
+/// 7: the result of mapping an export node to a claim
 pub struct Mapped {
     pub text: String,
     pub kind: String,
@@ -89,10 +91,10 @@ fn prop_str(p: &serde_json::Value, k: &str) -> String {
     }
 }
 
-/// lista de steps do export (ex.: "steps" dos playbooks) -> texto
-/// unico. No Neo4j a propriedade chega OU como array OU como string
-/// com JSON serializado (a API HTTP devolve os dois formatos consoante
-/// o no) — os dois caminhos.
+/// list of steps from the export (e.g. playbooks' "steps") -> a single
+/// text. In Neo4j the property arrives EITHER as an array OR as a
+/// string with serialized JSON (the HTTP API returns both formats
+/// depending on the node) — both paths handled.
 fn prop_steps(p: &serde_json::Value, k: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(v) = p.get(k) {
@@ -115,9 +117,9 @@ fn prop_steps(p: &serde_json::Value, k: &str) -> String {
         .join(" | ")
 }
 
-/// 7: data ISO ("2026-06-16T21:15:57.887353+01:00") -> unix. Ignora a
-/// fracao e o timezone (aproximacao consistente — o que importa e a
-/// ordem no dedupe). 0 se nao parsear.
+/// 7: ISO date ("2026-06-16T21:15:57.887353+01:00") -> unix. Ignores
+/// the fraction and the timezone (consistent approximation — what
+/// matters is the order in dedupe). 0 if it does not parse.
 pub fn iso_to_unix(s: &str) -> i64 {
     let b = s.as_bytes();
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
@@ -150,7 +152,7 @@ pub fn iso_to_unix(s: &str) -> i64 {
     days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se
 }
 
-/// dias desde a epoch (Gregoriana proleptica, algoritmo de Hinnant)
+/// days since the epoch (proleptic Gregorian, Hinnant's algorithm)
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -160,8 +162,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// 7: mapear um no do export para uma claim (None = nao vira claim:
-/// sem texto util ou flag desativada). Deterministico.
+/// 7: map an export node to a claim (None = does not become a claim:
+/// no useful text or flag disabled). Deterministic.
 pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> {
     let has = |l: &str| labels.iter().any(|x| x == l);
     let content = prop_str(props, "content");
@@ -181,7 +183,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
         || has("ProjectPreference")
         || has("LearnedPreference");
 
-    // instrucao desativada nao e conhecimento (flag morta no RAG)
+    // a disabled instruction is not knowledge (dead flag in the RAG)
     if has("SystemInstruction")
         && props
             .get("enabled")
@@ -191,7 +193,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
         return None;
     }
 
-    // texto por tipo (do mais especifico ao generico)
+    // text by type (from most specific to generic)
     let text = if has("GateRule") {
         let cond = prop_str(props, "condition");
         let eff = prop_str(props, "effect");
@@ -202,8 +204,8 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
         }
         t
     } else if is_pref {
-        // SEMPRE com a key (o topic da preferencia — "search.engine:
-        // DuckDuckGo without API key" e pesquisavel; o valor so, nao)
+        // ALWAYS with the key (the preference topic — "search.engine:
+        // DuckDuckGo without API key" is searchable; the value alone, is not)
         if !key.is_empty() && !value.is_empty() {
             format!("{key}: {value}")
         } else if !value.is_empty() {
@@ -212,8 +214,8 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
             description
         }
     } else if has("TwoTierContent") {
-        // 8: conteudo de duas camadas (o Atlantic usa este label)
-        // properties: title, tier1 (resumo), tier2 (detalhe), project_id
+        // 8: two-tier content (Atlantic uses this label)
+        // properties: title, tier1 (summary), tier2 (detail), project_id
         let tier1 = prop_str(props, "tier1");
         let tier2 = prop_str(props, "tier2");
         if !title.is_empty() && !tier1.is_empty() {
@@ -228,7 +230,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
             title
         }
     } else if has("OpencodeSession") {
-        // 8: sessoes do OpenCode (historico de trabalho por projeto)
+        // 8: OpenCode sessions (work history per project)
         // properties: id, project_id, started_at, summary, key_decisions
         let summary = prop_str(props, "summary");
         let decisions = prop_str(props, "key_decisions");
@@ -242,7 +244,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
             name
         }
     } else if has("CommunityReport") {
-        // 8: relatorios das comunidades (agrupamentos semanticos)
+        // 8: community reports (semantic groupings)
         // properties: community_id, title, summary, member_count
         let summary = prop_str(props, "summary");
         if !title.is_empty() && !summary.is_empty() {
@@ -253,7 +255,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
             title
         }
     } else if has("Assumption") {
-        // 8: pressupostos (ADR) — properties: content, status
+        // 8: assumptions (ADR) — properties: content, status
         let status = prop_str(props, "status");
         if !content.is_empty() {
             if !status.is_empty() {
@@ -265,7 +267,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
             description
         }
     } else if has("ProjectConvention") {
-        // 8: convencoes de projeto — properties: name, description, project_id
+        // 8: project conventions — properties: name, description, project_id
         if !name.is_empty() && !description.is_empty() {
             format!("{name}: {description}")
         } else if !description.is_empty() {
@@ -274,7 +276,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
             name
         }
     } else if has("Lesson") {
-        // 8: lições (Learning + Lesson) — properties: content, topic
+        // 8: lessons (Learning + Lesson) — properties: content, topic
         if !content.is_empty() {
             content
         } else {
@@ -301,7 +303,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
         if d.len() >= MIN_TEXT_LEN {
             format!("{name}: {d}")
         } else {
-            String::new() // so nome -> entidade 6.3, nao claim
+            String::new() // name only -> 6.3 entity, not a claim
         }
     } else if has("Routine") || has("KnowledgeItem") {
         let extra = if has("KnowledgeItem") { note } else { description };
@@ -319,8 +321,9 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
             format!("{name}: {description}")
         }
     } else {
-        // Document/Playbook: o corpo e o array "steps" (o nome so
-        // fica abaixo do MIN_TEXT_LEN e so ele seria migar lixo)
+        // Document/Playbook: the body is the "steps" array (the name
+        // alone stays below MIN_TEXT_LEN and migrating just it would
+        // be migrating junk)
         let steps = prop_steps(props, "steps");
         if !name.is_empty() && !steps.is_empty() {
             format!("{name}: {steps}")
@@ -333,9 +336,9 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
         return None;
     }
 
-    // kind: so regras GERAIS de origem user viram gate ativo (as
-    // verificadas entram no prompt de todo ask — 38 regras de projeto
-    // ali afogariam o bebe); o resto e conhecimento recuperavel
+    // kind: only GENERAL user-origin rules become active gates (the
+    // verified ones go into every ask's prompt — 38 project rules
+    // there would drown the baby); the rest is retrievable knowledge
     let is_rule_node = has("TaskRule") || has("GateRule");
     let user_origin = origin == "user";
     let kind = if is_rule_node
@@ -349,13 +352,13 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
     } else if has("SystemInstruction") || ktype == "preference" || is_pref {
         "preference".to_string()
     } else if has("TwoTierContent") || has("OpencodeSession") || has("CommunityReport") {
-        // 8: conhecimento de projeto (conteudo, sessoes, relatorios)
+        // 8: project knowledge (content, sessions, reports)
         "fact".to_string()
     } else if has("Assumption") {
-        // 8: pressupostos sao decisoes (ou viram falsas)
+        // 8: assumptions are decisions (or they turn out false)
         "decision".to_string()
     } else if has("ProjectConvention") || has("Lesson") {
-        // 8: convencoes e lições sao preferencias/estilos
+        // 8: conventions and lessons are preferences/styles
         "preference".to_string()
     } else {
         "fact".to_string()
@@ -371,7 +374,7 @@ pub fn map_node(labels: &[String], props: &serde_json::Value) -> Option<Mapped> 
         project_id
     };
 
-    // attrs: rastro da origem (para auditoria e possivel re-processo)
+    // attrs: provenance trail (for auditing and possible re-processing)
     let mut a = serde_json::Map::new();
     for (k, v) in [
         ("neo4j_id", prop_str(props, "id")),
@@ -421,13 +424,13 @@ pub struct Report {
     pub facts: usize,
 }
 
-/// 7: correr a migracao (o daemon tem de estar PARADO — escritor
-/// unico). Idempotente: re-executar o mesmo export nao duplica —
-/// dedupe por texto normalizado DENTRO do lote + 8: contra o grafo
-/// existente (por origem neo4j_id e por texto; a liçao da
-/// re-importacao 2026-11-26, que duplicou 5.4k claims porque so havia
-/// o dedupe do lote). Texto da mesma origem mudado entre exports =
-/// versao: cria a nova e supersede a antiga.
+/// 7: run the migration (the daemon must be STOPPED — single writer).
+/// Idempotent: re-running the same export does not duplicate — dedupe
+/// by normalized text WITHIN the batch + 8: against the existing graph
+/// (by origin neo4j_id and by text; the lesson of the 2026-11-26
+/// re-importation, which duplicated 5.4k claims because only the batch
+/// dedupe existed). Text of the same origin changed between exports =
+/// version: creates the new one and supersedes the old one.
 pub fn run(
     graph: &Graph,
     nodes: &[ExportNode],
@@ -442,7 +445,7 @@ pub fn run(
         graph.add_source("user", "o proprio user", 1.0)?;
     }
 
-    // mapear + dedupe por texto normalizado (ganha o mais recente)
+    // map + dedupe by normalized text (the most recent wins)
     let mut by_text: HashMap<String, (i64, Mapped)> = HashMap::new();
     let mut skipped = 0usize;
     let mut mapped = 0usize;
@@ -468,12 +471,13 @@ pub fn run(
         skipped_no_text: skipped,
         ..Default::default()
     };
-    // 8: IDEMPOTENCIA ENTRE EXECUCOES (liçao da re-importacao
-    // 2026-11-26: 5.4k duplicados — o dedupe acima so ve o lote e o
-    // migrate escreve direto no grafo, fora do dedupe do sono).
-    // Indicial as claims ja existentes por origem (neo4j_id) e por
-    // texto: re-correr o mesmo export nao cria nada de novo.
-    // (claim_id, texto_normalizado, estado)
+    // 8: IDEMPOTENCY ACROSS RUNS (lesson of the 2026-11-26
+    // re-importation: 5.4k duplicates — the dedupe above only sees the
+    // batch and the migrate writes directly into the graph, outside the
+    // sleep dedupe).
+    // Index the existing claims by origin (neo4j_id) and by text:
+    // re-running the same export creates nothing new.
+    // (claim_id, normalized_text, state)
     let mut existing_by_nid: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let mut existing_texts: HashSet<String> = HashSet::new();
     for c in &graph.list_claims(100_000)? {
@@ -487,9 +491,10 @@ pub fn run(
         }
     }
     for (_, (_t, m)) in by_text.into_iter() {
-        // 8: a mesma origem ou o mesmo texto ja estao no grafo -> nao
-        // recriar. Origem existe mas o texto mudou -> versao: cria a
-        // nova e supersede a antiga (a mesma semantica do Neo4j)
+        // 8: the same origin or the same text is already in the graph
+        // -> do not recreate. Origin exists but the text changed ->
+        // version: create the new one and supersede the old one (the
+        // same semantics as Neo4j)
         let ntext = norm_pt(&m.text);
         let group = existing_by_nid.get(&m.neo4j_id).cloned();
         if let Some(g) = &group {
@@ -531,8 +536,8 @@ pub fn run(
                 }
             }
         }
-        // o indice acompanha (uma segunda entrada do mesmo nid no
-        // MESMO lote nao pode criar dois vencedores)
+        // the index keeps up (a second entry with the same nid in the
+        // SAME batch cannot create two winners)
         existing_by_nid
             .entry(m.neo4j_id.clone())
             .or_default()
@@ -548,20 +553,20 @@ pub fn run(
     }
     rep.deduped = mapped - rep.created;
 
-    // supersedes do Neo4j: o perdedor fica superseded (nunca apagado).
-    // Guarda: so se o VENCEDOR tambem migrou como claim — se o mais
-    // novo foi so nome (Feature sem descricao -> entidade 6.3), o
-    // perdedor continua a ser a melhor versao do conhecimento e fica
-    // verified
+    // supersedes from Neo4j: the loser becomes superseded (never
+    // deleted). Guard: only if the WINNER also migrated as a claim —
+    // if the newer one was name only (Feature without description ->
+    // 6.3 entity), the loser keeps being the best version of the
+    // knowledge and stays verified
     for p in supers {
         if !id_map.contains_key(&p.winner) {
             continue;
         }
         if let Some(loser_id) = id_map.get(&p.loser) {
             graph.update_claim(loser_id, Some("superseded"), None)?;
-            // a aresta completa a linhagem (lint: dangling_superseded
-            // so marca quando a aresta falta; convention da casa:
-            // nova -> antiga)
+            // the edge completes the lineage (lint: dangling_superseded
+            // only marks when the edge is missing; house convention:
+            // new -> old)
             if let Some(winner_id) = id_map.get(&p.winner) {
                 if winner_id != loser_id {
                     graph.add_edge(
@@ -576,8 +581,8 @@ pub fn run(
         }
     }
 
-    // 6.3: a tabela de entidades cresce com os nomes exportados
-    // (canonica = norm_pt; o grow trata MERGE/dedupe)
+    // 6.3: the entity table grows with the exported names
+    // (canonical = norm_pt; grow handles MERGE/dedupe)
     let table = crate::entities::EntityTable::open(data_dir);
     let mut ents = table.load().unwrap_or_default();
     let before = ents.len();
@@ -606,10 +611,10 @@ mod tests {
     }
 
     #[test]
-    fn iso_to_unix_casos_base() {
+    fn iso_to_unix_base_cases() {
         assert_eq!(iso_to_unix("1970-01-01T00:00:00"), 0);
         assert_eq!(iso_to_unix("1970-01-01T00:00:00.123456+00:00"), 0);
-        // 2026-01-01 = 1767225600 (verificado contra o epoch civil)
+        // 2026-01-01 = 1767225600 (verified against the civil epoch)
         assert_eq!(iso_to_unix("2026-01-01T00:00:00Z"), 1_767_225_600);
         assert_eq!(iso_to_unix("2026-01-01T01:00:00+00:00"), 1_767_225_600 + 3600);
         assert_eq!(iso_to_unix("lixo"), 0);
@@ -617,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn learning_ktype_decision_vira_decision() {
+    fn learning_ktype_decision_becomes_decision() {
         let n = node(
             &["Learning"],
             serde_json::json!({
@@ -635,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn regra_global_de_user_vira_gate() {
+    fn global_user_rule_becomes_gate() {
         let n = node(
             &["TaskRule"],
             serde_json::json!({
@@ -648,7 +653,7 @@ mod tests {
         assert_eq!(m.kind, "gate");
         assert_eq!(m.source, "user");
         assert_eq!(m.domain, "geral");
-        // regra com escopo de projeto nao e gate ativo (e conhecimento)
+        // a rule with project scope is not an active gate (it is knowledge)
         let n2 = node(
             &["TaskRule"],
             serde_json::json!({
@@ -663,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn feature_so_nome_nao_vira_claim() {
+    fn feature_name_only_is_not_a_claim() {
         let n = node(
             &["Feature"],
             serde_json::json!({"id": "f1", "name": "opencode::ui", "project_id": "rag"}),
@@ -683,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn instrucao_desativada_nao_migra() {
+    fn disabled_instruction_is_not_migrated() {
         let n = node(
             &["SystemInstruction"],
             serde_json::json!({
@@ -692,7 +697,7 @@ mod tests {
             }),
         );
         assert!(map_node(&n.labels, &n.props).is_none());
-        // ativa -> preference (como o user quer o output/trabalho)
+        // active -> preference (how the user wants output/work)
         let n2 = node(
             &["SystemInstruction"],
             serde_json::json!({
@@ -705,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn community_report_e_preference() {
+    fn community_report_and_preference() {
         let n = node(
             &["CommunityReport"],
             serde_json::json!({
@@ -725,14 +730,13 @@ mod tests {
         );
         let mp = map_node(&p.labels, &p.props).unwrap();
         assert_eq!(mp.kind, "preference");
-        // a key (topic) nunca se perde, qualquer que seja o tamanho
-        // do valor
+        // the key (topic) is never lost, whatever the size of the value
         assert_eq!(mp.text, "cloak.api.sem_roles: Sem roles no CAMP: nao aplicar permissoes locais.");
     }
 
     #[test]
-    fn document_steps_vira_claim() {
-        // array direto
+    fn document_steps_become_a_claim() {
+        // direct array
         let n = node(
             &["Document"],
             serde_json::json!({
@@ -746,7 +750,7 @@ mod tests {
             "pre-deploy: Review all changes | Run full test suite without warnings"
         );
         assert_eq!(m.kind, "fact");
-        // string com JSON serializado (o formato real do export do Neo4j)
+        // string with serialized JSON (the real format of the Neo4j export)
         let n3 = node(
             &["Playbook"],
             serde_json::json!({
@@ -756,13 +760,13 @@ mod tests {
         );
         let m3 = map_node(&n3.labels, &n3.props).unwrap();
         assert_eq!(m3.text, "code-review: Check diff for dead code | Run the linter");
-        // sem steps: o nome curto so nao chega (e skip, como antes)
+        // no steps: the short name alone does not make it (skipped, as before)
         let n2 = node(&["Document"], serde_json::json!({"id": "d2", "name": "pre-deploy"}));
         assert!(map_node(&n2.labels, &n2.props).is_none());
     }
 
     #[test]
-    fn run_dedup_e_supersede_em_grafo_temp() {
+    fn run_dedup_and_supersede_in_temp_graph() {
         let dir = std::env::temp_dir().join(format!("migrate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         let g = Graph::open(&dir.join("g.rl").to_string_lossy()).unwrap();
@@ -770,25 +774,25 @@ mod tests {
             node(&["Learning"], serde_json::json!({
                 "id": "a", "content": "O user adora o sabor chocolate", "created_at": "2026-01-01T00:00:00"
             })),
-            // duplicado (mesmo texto normalizado) mas MAIS ANTIGO
+            // duplicate (same normalized text) but OLDER
             node(&["Learning"], serde_json::json!({
                 "id": "b", "content": "o user ADORA o sabor CHOCOLATE", "created_at": "2025-01-01T00:00:00"
             })),
-            // duplicado mas mais recente -> este fica
+            // duplicate but more recent -> this one stays
             node(&["Learning"], serde_json::json!({
                 "id": "c", "content": "O user adora o sabor chocolate", "created_at": "2026-06-01T00:00:00"
             })),
-            // o perdedor do supersede (e o c, o mais recente do texto)
+            // the loser of the supersede (c is the most recent of the text)
             node(&["Learning"], serde_json::json!({
                 "id": "d", "content": "Versao antiga da informacao que foi substituida por outra.",
                 "created_at": "2026-05-01T00:00:00"
             })),
-            // sem texto util -> skip
+            // no useful text -> skip
             node(&["Feature"], serde_json::json!({ "id": "e", "name": "curto" })),
         ];
-        // winner "c" migrou (e o mais recente do texto) -> "d" fica
-        // superseded; o 2o par tem winner ausente do grafo (so nome)
-        // -> nao toca no loser
+        // winner "c" migrated (the most recent of the text) -> "d"
+        // becomes superseded; the 2nd pair has a winner absent from the
+        // graph (name only) -> does not touch the loser
         let supers = vec![
             SupPair {
                 winner: "c".to_string(),
@@ -801,23 +805,23 @@ mod tests {
         ];
         let ents = vec![
             EntName { name: "push_service.push_service".into(), project: "".into() },
-            EntName { name: "x".into(), project: "".into() }, // curto demais
+            EntName { name: "x".into(), project: "".into() }, // too short
         ];
         let rep = run(&g, &nodes, &supers, &ents, &dir).unwrap();
         assert_eq!(rep.nodes, 5);
         assert_eq!(rep.created, 2); // (a/b -> c) + d
-        assert_eq!(rep.deduped, 2); // a e b caem no dedupe do c
+        assert_eq!(rep.deduped, 2); // a and b fall in c's dedupe
         assert_eq!(rep.skipped_no_text, 1);
         assert_eq!(rep.superseded, 1);
         assert_eq!(rep.entities_added, 1);
-        // o perdedor ficou superseded (verificar pelo attrs neo4j_id)
+        // the loser became superseded (verify via the neo4j_id attr)
         let claims = g.list_claims(100).unwrap();
         let loser = claims
             .iter()
             .find(|c| c.attrs.contains("\"neo4j_id\":\"d\""));
         assert!(loser.is_some(), "claim d nao encontrada");
         assert_eq!(loser.unwrap().status, "superseded");
-        // a aresta SUPERSEDES liga a vencedora (c) a perdedora (d)
+        // the SUPERSEDES edge links the winner (c) to the loser (d)
         let sup = g.directed_links("SUPERSEDES").unwrap();
         assert_eq!(sup.len(), 1);
         let by_neo = |n: &str| {
@@ -833,10 +837,10 @@ mod tests {
     }
 
     #[test]
-    fn run_e_idempotente_entre_execucoes() {
-        // liçao da re-importacao 2026-11-26: re-correr o mesmo export
-        // nao pode duplicar (diretorio proprio — os testes correm em
-        // paralelo e o teste anterior apaga o dele)
+    fn run_is_idempotent_between_runs() {
+        // lesson of the 2026-11-26 re-importation: re-running the same
+        // export must not duplicate (own directory — tests run in
+        // parallel and the previous test deletes its own)
         let dir = std::env::temp_dir().join(format!("migrate-idem-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         let g = Graph::open(&dir.join("idem.rl").to_string_lossy()).unwrap();
@@ -850,13 +854,13 @@ mod tests {
         ];
         let rep1 = run(&g, &nodes, &[], &[], &dir).unwrap();
         assert_eq!(rep1.created, 2);
-        // mesmo export de novo: nao cria nada
+        // same export again: creates nothing
         let rep2 = run(&g, &nodes, &[], &[], &dir).unwrap();
         assert_eq!(rep2.created, 0);
         assert_eq!(rep2.deduped, 2);
         assert_eq!(g.list_claims(100).unwrap().len(), 2);
-        // o texto da mesma ORIGEM mudou entre exports -> versao: cria a
-        // nova e supersede a antiga
+        // the text of the same ORIGIN changed between exports ->
+        // version: create the new one and supersede the old one
         let nodes_v2 = vec![node(
             &["Learning"],
             serde_json::json!({

@@ -1,29 +1,29 @@
-/// Dedupe do grafo (manutencao).
+/// Dedupe of the graph (maintenance).
 ///
-/// Causa raiz do problema: re-executar a migracao (migrate) criou as
-/// mesmas claims de novo — o dedupe do migrate e DENTRO do lote e o
-/// migrate escreve direto no grafo (o dedupe do sono so ve o RAW).
-/// Medido 2026-11-27: 17.890 claims, 5.367 grupos partilhavam o mesmo
-/// neo4j_id (30% do grafo redundante): 5.130 duplicados puros (mesmo
-/// texto) + 237 versoes (texto mudou no re-import).
+/// Root cause of the problem: re-running the migration (migrate) created the
+/// same claims again — the migration's dedupe is INSIDE the batch and the
+/// migration writes straight into the graph (the sleep dedupe only sees the RAW).
+/// Measured 2026-11-27: 17,890 claims, 5,367 groups shared the same
+/// neo4j_id (30% of the graph redundant): 5,130 pure duplicates (same
+/// text) + 237 versions (text changed on the re-import).
 ///
-/// Regras (deterministico, zero LLM, idempotente — re-correr num grafo
-/// limpo nao muda nada):
-/// - grupos com o mesmo neo4j_id (o atributo da origem da migracao):
-///   - MESMO texto normalizado = duplicado puro: apaga-se tudo menos
-///     o mais ANTIGO (created, depois id) — fica o id estavel
-///   - texto DIFERENTE = versoes: a mais recente fica; as mais antigas
-///     ficam superseded (supersede = antigo mas verdadeiro) + aresta
-///     SUPERSEDES (nova -> antiga, a convencao da casa)
-/// - o "mantido" e preferencialmente um claim VIVO (verified/doxa):
-///   se o user marcou a antiga false e a nova vive, a nova fica
-/// - claims SEM neo4j_id nunca sao tocadas (claims nativas; o dedupe
-///   delas e papel do sono via RAW)
-/// - kind=secret nunca e tocado por esta ferramenta (operacao
-///   irreversivel reservada a `nous forget`, com o cofre)
+/// Rules (deterministic, zero LLM, idempotent — re-running on a clean
+/// graph changes nothing):
+/// - groups with the same neo4j_id (the migration's origin attribute):
+///   - SAME normalized text = pure duplicate: delete everything but
+///     the OLDEST (created, then id) — a stable id is left behind
+///   - DIFFERENT text = versions: the newest stays; the older ones
+///     become superseded (superseded = old but true) + edge
+///     SUPERSEDES (new -> old, the house convention)
+/// - the "kept" one is preferably a LIVE claim (verified/doxa):
+///   if the user marked the old one false and the new one lives, the new one stays
+/// - claims WITHOUT neo4j_id are never touched (native claims; the dedupe
+///   of them is the sleep's job via the RAW)
+/// - kind=secret is never touched by this tool (irreversible
+///   operation reserved for `nous forget`, with the vault)
 ///
-/// Dry-run: o relatorio sem escrita. O daemon tem de estar PARADO
-/// (escritor unico, como a migrate).
+/// Dry-run: the report without writing. The daemon has to be STOPPED
+/// (single writer, like the migrate).
 
 use std::collections::HashMap;
 
@@ -35,27 +35,27 @@ use crate::text::norm_pt;
 #[derive(Default, Debug)]
 pub struct DedupeReport {
     pub total: usize,
-    /// grupos com mesmo neo4j_id e >1 claim
+    /// groups with the same neo4j_id and >1 claim
     pub groups: usize,
-    /// grupos com texto identico (duplicados puros)
+    /// groups with identical text (pure duplicates)
     pub pure: usize,
-    /// claims apagadas
+    /// deleted claims
     pub deleted: usize,
-    /// grupos com texto diferente (versoes)
+    /// groups with different text (versions)
     pub versioned: usize,
-    /// claims marcadas superseded
+    /// claims marked superseded
     pub superseded: usize,
-    /// grupos ignorados (contem kind=secret)
+    /// groups ignored (contain kind=secret)
     pub skipped_secret: usize,
 }
 
-/// neo4j_id do atributo da migracao (None = claim nativa ou attrs sem
-/// parse — fail-soft, como o resto do sistema)
+/// neo4j_id from the migration's attribute (None = native claim or
+/// unparsed attrs — fail-soft, like the rest of the system)
 fn nid_of(c: &crate::graph::Claim) -> Option<String> {
     crate::graph::claim_attr(c, "neo4j_id")
 }
 
-/// a parte numerica do id (c12345 -> 12345) — tie-break deterministico
+/// the numeric part of the id (c12345 -> 12345) — deterministic tie-break
 fn id_num(id: &str) -> u64 {
     id.trim_start_matches('c')
         .parse::<u64>()
@@ -66,7 +66,7 @@ fn is_alive(c: &crate::graph::Claim) -> bool {
     c.status == "verified" || c.status == "doxa"
 }
 
-/// Correr o dedupe (ver o cabecalho do modulo pelas regras).
+/// Run the dedupe (see the module header for the rules).
 pub fn run(graph: &Graph, dry_run: bool) -> Result<DedupeReport> {
     let claims = graph.list_claims(100_000)?;
     let mut by_nid: HashMap<String, Vec<usize>> = HashMap::new();
@@ -88,26 +88,26 @@ pub fn run(graph: &Graph, dry_run: bool) -> Result<DedupeReport> {
             continue;
         }
         rep.groups += 1;
-        // texto normalizado (a mesma chave do dedupe da migracao e dos
-        // evals — maiusculas/acentos nao distinguem versoes)
+        // normalized text (the same key as the migration's dedupe and the
+        // evals — case/accents do not distinguish versions)
         let first = norm_pt(&claims[idxs[0]].text);
         let pure = idxs
             .iter()
             .all(|i| norm_pt(&claims[*i].text) == first);
-        // ordem cronologica (created, depois id) — o mais antigo anda
-        // primeiro, o mais recente no fim
+        // chronological order (created, then id) — the oldest goes
+        // first, the newest at the end
         let mut order: Vec<usize> = idxs.clone();
         order.sort_by_key(|i| (claims[*i].created, id_num(&claims[*i].id)));
-        // o mantido: puro = o mais antigo VIVO (ou o mais antigo);
-        // versoes = o mais recente VIVO (ou o mais recente)
+        // the kept one: pure = the oldest LIVE (or the oldest);
+        // versions = the newest LIVE (or the newest)
         let live: Vec<usize> = order.iter().copied().filter(|i| is_alive(&claims[*i])).collect();
         let keep = if pure {
             live.first().copied().unwrap_or(order[0])
         } else {
             live.last().copied().unwrap_or(*order.last().unwrap())
         };
-        // as acoes, decididas ANTES de escrever (o dry-run e o apply
-        // contam exatamente o mesmo)
+        // the actions, decided BEFORE writing (the dry-run and the apply
+        // count exactly the same)
         let mut to_delete = 0usize;
         let mut to_supersede = 0usize;
         for i in order.iter().copied().filter(|i| *i != keep) {
@@ -131,8 +131,8 @@ pub fn run(graph: &Graph, dry_run: bool) -> Result<DedupeReport> {
                 rep.deleted += 1;
             } else if is_alive(&claims[i]) {
                 graph.update_claim(&id, Some("superseded"), None)?;
-                // a aresta completa a linhagem (lint: dangling_
-                // superseded so marca quando a aresta falta)
+                // the edge completes the lineage (lint: dangling_
+                // superseded only flags when the edge is missing)
                 graph.add_edge(
                     &claims[keep].id,
                     &id,
@@ -152,8 +152,8 @@ pub fn run(graph: &Graph, dry_run: bool) -> Result<DedupeReport> {
 mod tests {
     use super::*;
 
-    /// a ordem "antiga/recente" dos testes vem da ordem dos
-    /// create_claim (created = now_ts; empate quebra pelo id)
+    /// the "old/new" ordering of the tests comes from the order of the
+    /// create_claim calls (created = now_ts; ties broken by the id)
     fn draft(text: &str, attrs: &str) -> crate::graph::ClaimDraft {
         crate::graph::ClaimDraft {
             text: text.to_string(),
@@ -168,27 +168,27 @@ mod tests {
         }
     }
 
-    /// grafo temp com ficheiro proprio por teste (os testes correm em
-    /// paralelo no mesmo processo)
-    fn temp_graph(nome: &str) -> Graph {
+    /// temp graph with its own file per test (tests run in parallel in
+    /// the same process)
+    fn temp_graph(name: &str) -> Graph {
         let dir = std::env::temp_dir().join(format!("dedupe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
-        Graph::open(&dir.join(nome).to_string_lossy()).unwrap()
+        Graph::open(&dir.join(name).to_string_lossy()).unwrap()
     }
 
     #[test]
-    fn dedupe_puro_mantem_o_mais_antigo() {
+    fn dedupe_pure_keeps_the_oldest() {
         let g = temp_graph("g1.rl");
         let a1 = draft("O user mora em Lisboa.", r#"{"neo4j_id":"n1"}"#);
         let a2 = draft("O user mora em Lisboa.", r#"{"neo4j_id":"n1"}"#);
         let solo = draft("A mensalidade e 13,99 EUR.", r#"{"neo4j_id":"n2"}"#);
-        let nativa = draft("Nota sem origem importada.", "{}");
+        let native = draft("Nota sem origem importada.", "{}");
         g.create_claim("c1", &a1).unwrap();
         g.create_claim("c2", &a2).unwrap();
         g.create_claim("c3", &solo).unwrap();
-        g.create_claim("c4", &nativa).unwrap();
+        g.create_claim("c4", &native).unwrap();
 
-        // dry-run: relatorio sem escrita
+        // dry-run: report without writing
         let dry = run(&g, true).unwrap();
         assert_eq!((dry.groups, dry.pure, dry.deleted, dry.versioned, dry.superseded), (1, 1, 1, 0, 0));
         assert_eq!(g.list_claims(100).unwrap().len(), 4);
@@ -196,18 +196,18 @@ mod tests {
         let rep = run(&g, false).unwrap();
         assert_eq!((rep.groups, rep.pure, rep.deleted, rep.versioned, rep.superseded), (1, 1, 1, 0, 0));
         let ids: Vec<String> = g.list_claims(100).unwrap().iter().map(|c| c.id.clone()).collect();
-        assert!(ids.contains(&"c1".to_string())); // o mais antigo fica
-        assert!(!ids.contains(&"c2".to_string())); // o duplicado sai
-        assert!(ids.contains(&"c3".to_string())); // solo intocado
-        assert!(ids.contains(&"c4".to_string())); // nativa intocada
+        assert!(ids.contains(&"c1".to_string())); // the oldest stays
+        assert!(!ids.contains(&"c2".to_string())); // the duplicate goes
+        assert!(ids.contains(&"c3".to_string())); // the solo one untouched
+        assert!(ids.contains(&"c4".to_string())); // the native one untouched
 
-        // idempotente: re-correr nao muda nada
+        // idempotent: re-running changes nothing
         let rep2 = run(&g, false).unwrap();
         assert_eq!((rep2.groups, rep2.deleted, rep2.superseded), (0, 0, 0));
     }
 
     #[test]
-    fn dedupe_versoes_mantem_a_mais_recente_e_supersede_a_linhagem() {
+    fn dedupe_versions_keeps_the_newest_and_supersedes_the_lineage() {
         let g = temp_graph("g2.rl");
         let v1 = draft("O user usa a ferramenta X.", r#"{"neo4j_id":"n1"}"#);
         let v2 = draft("O user usa a ferramenta Y (mudou em 2026).", r#"{"neo4j_id":"n1"}"#);
@@ -218,15 +218,15 @@ mod tests {
         assert_eq!((rep.versioned, rep.superseded, rep.deleted), (1, 1, 0));
         let c1 = g.claim("c1").unwrap().unwrap();
         let c2 = g.claim("c2").unwrap().unwrap();
-        assert_eq!(c1.status, "superseded"); // a antiga nunca se apaga
-        assert_eq!(c2.status, "verified"); // a recente manda
-        // a linhagem ficou (nova -> antiga)
+        assert_eq!(c1.status, "superseded"); // the old one is never deleted
+        assert_eq!(c2.status, "verified"); // the newest rules
+        // the lineage remained (new -> old)
         let sup = g.directed_links("SUPERSEDES").unwrap();
         assert!(sup.contains(&("c2".to_string(), "c1".to_string())));
     }
 
     #[test]
-    fn dedupe_nunca_toca_secrets() {
+    fn dedupe_never_touches_secrets() {
         let g = temp_graph("g3.rl");
         let d = crate::graph::ClaimDraft {
             kind: "secret".to_string(),

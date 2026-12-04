@@ -1,49 +1,48 @@
-/// Fase 4 (plano RAG): loop de aprendizagem — feedback do user, error
-/// log e injeccao deterministica de erros recentes antes de cada
-/// resposta.
+/// Phase 4 (RAG plan): learning loop — user feedback, error
+/// log and deterministic injection of recent errors before each
+/// response.
 ///
-/// - 4.1: o feedback e o artefacto primario (no no grafo, idempotente
-///   por ask); o error log e o golden automatico sao hooks fail-soft
-///   (a sua falha nunca quebra o feedback primario)
+/// - 4.1: feedback is the primary artifact (node in the graph, idempotent
+///   per ask); the error log and the automatic golden are fail-soft
+///   hooks (their failure never breaks the primary feedback)
 /// - 4.2: "## REGRAS DE TRABALHO" + "## ERROS RECENTES - NAO REPETIR"
-///   (os 5 erros mais recentes, seleccao por token-match score >= 6,
-///   cada um <= 240 chars) — a injecao e deterministica e so cresce
-///   com rejeicoes reais: com o log vazio o prompt fica identico
-/// - 4.3: rejeicao/edicao com correcao vira amostra golden
-///   (proibidas da resposta errada, esperadas da correcao do user);
-///   o conjunto cresce com o uso (decisao do user, ronda 31)
+///   (the 5 most recent errors, selection by token-match score >= 6,
+///   each <= 240 chars) — the injection is deterministic and only grows
+///   with real rejections: with an empty log the prompt stays identical
+/// - 4.3: rejection/edit with correction becomes a golden sample
+///   (forbidden from the wrong answer, expected from the user's correction);
+///   the set grows with use (user decision, round 31)
 ///
-/// Invariavel de segredos: o ask log guarda a resposta COM O TOKEN
-/// (nunca o valor) — o mesmo contrato do RAW.
+/// Secret invariant: the ask log stores the answer WITH THE TOKEN
+/// (never the value) — the same contract as RAW.
 use crate::evals::Sample;
 use crate::text::{norm_pt, tokenize};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// 4.2: score de match (rule_match): soma dos comprimentos dos tokens
-/// da pergunta (>=4 chars, sem stopwords) que aparecem no texto. Uma
-/// palavra de dominio solida (>=6) e suficiente; as palavras comuns
-/// ficam de fora.
+/// 4.2: match score (rule_match): sum of the lengths of the question
+/// tokens (>=4 chars, no stopwords) that appear in the text. One
+/// solid domain word (>=6) is enough; common words stay out.
 pub const MATCH_MIN: u32 = 6;
-/// 4.2: quantos erros recentes entram na seleccao
+/// 4.2: how many recent errors enter the selection
 pub const ERRORS_RECENT: usize = 5;
-/// 4.2: teto de chars por linha de erro no prompt
+/// 4.2: char cap per error line in the prompt
 pub const ERROR_LINE_MAX: usize = 240;
-/// rotacao do ask log (o feedback so precisa dos asks recentes)
+/// ask log rotation (feedback only needs the recent asks)
 pub const ASK_KEEP: usize = 2000;
-/// rotacao do error log
+/// error log rotation
 pub const ERROR_KEEP: usize = 500;
 
-// ----- 4.1: ask log (pergunta + resposta de cada ask real) -----
+// ----- 4.1: ask log (question + answer of each real ask) -----
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AskRecord {
     pub id: String,
     pub ts: i64,
-    // alias: ask_log.jsonl de builds antigas usa o nome pt
+    // alias: ask_log.jsonl from old builds uses the pt name
     #[serde(alias = "pergunta")]
     pub question: String,
-    /// resposta COM O TOKEN [[SEGREDO:cID]] (nunca o valor)
+    /// answer WITH THE TOKEN [[SEGREDO:cID]] (never the value)
     #[serde(alias = "resposta")]
     pub answer: String,
     pub status: String,
@@ -63,8 +62,8 @@ impl AskLog {
         jsonl_push(&self.path, &serde_json::to_string(r)?, ASK_KEEP)
     }
 
-    /// o registo por id (o mais recente primeiro; o log e rotacionado,
-    /// por isso um ask antigo pode simplesmente ja nao estar aqui)
+    /// the record by id (most recent first; the log is rotated,
+    /// so an old ask may simply no longer be here)
     pub fn lookup(&self, id: &str) -> Option<AskRecord> {
         let text = std::fs::read_to_string(&self.path).ok()?;
         for line in text.lines().rev() {
@@ -81,19 +80,19 @@ impl AskLog {
     }
 }
 
-// ----- 4.1: error log (rejeicao com correcao = erro registado) -----
+// ----- 4.1: error log (rejection with correction = error recorded) -----
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ErrorEntry {
-    /// = ask_id: chave idempotente (um ask nunca loga duas vezes)
+    /// = ask_id: idempotent key (an ask never logs twice)
     pub key: String,
     pub ts: i64,
-    // alias: error log de builds antigas usa o nome pt
+    // alias: error log from old builds uses the pt name
     #[serde(alias = "pergunta")]
     pub question: String,
-    /// as palavras do user (motivo da rejeicao ou texto da edicao) —
-    /// e o que entra no prompt; a resposta errada NUNCA e citada
-    /// (o 8B pode parafrasea-la e o termo proibido voltaria)
+    /// the user's words (rejection reason or edit text) —
+    /// this is what enters the prompt; the wrong answer is NEVER cited
+    /// (the 8B could paraphrase it and the forbidden term would come back)
     #[serde(alias = "correcao")]
     pub correction: String,
 }
@@ -107,9 +106,9 @@ impl ErrorLog {
         Self { path }
     }
 
-    /// append idempotente por key. Devolve false se ja existia
-    /// (o hook nunca duplica; fail-soft: erro de disco nao quebra o
-    /// feedback primario, quem chama trata o Result).
+    /// idempotent append by key. Returns false if it already existed
+    /// (the hook never duplicates; fail-soft: a disk error does not break
+    /// the primary feedback, the caller handles the Result).
     pub fn append(&self, e: &ErrorEntry) -> std::io::Result<bool> {
         if self.has_key(&e.key) {
             return Ok(false);
@@ -118,8 +117,8 @@ impl ErrorLog {
         Ok(true)
     }
 
-    /// os `limit` mais recentes primeiro (a seleccao do 4.2 parte dos
-    /// ultimos 5 e depois filtra por token-match)
+    /// the most recent `limit` first (4.2's selection starts from
+    /// the last 5 and then filters by token-match)
     pub fn recent(&self, limit: usize) -> Vec<ErrorEntry> {
         let Ok(text) = std::fs::read_to_string(&self.path) else {
             return Vec::new();
@@ -157,8 +156,8 @@ impl ErrorLog {
     }
 }
 
-/// append a uma jsonl com rotacao (mantem os KEEP mais recentes) e
-/// escrita atomica (tmp + rename, como o raw.rs).
+/// append to a jsonl with rotation (keeps the most recent KEEP) and
+/// atomic write (tmp + rename, like raw.rs).
 fn jsonl_push(path: &Path, line: &str, keep: usize) -> std::io::Result<()> {
     let mut lines: Vec<String> = Vec::new();
     if path.exists() {
@@ -191,12 +190,12 @@ fn jsonl_push(path: &Path, line: &str, keep: usize) -> std::io::Result<()> {
     Ok(())
 }
 
-// ----- 4.2: a injecao deterministica -----
+// ----- 4.2: the deterministic injection -----
 
-/// 4.2: bloco de regras de trabalho + erros recentes para o prompt.
-/// `rules`: os gates ativos (texto); `errors`: ja ordenados do mais
-/// recente ao mais antigo (recent(ERRORS_RECENT)). Devolve "" quando
-/// nao ha nada para injetar — o prompt fica identico ao sem o bloco.
+/// 4.2: working rules block + recent errors for the prompt.
+/// `rules`: the active gates (text); `errors`: already ordered from
+/// most recent to oldest (recent(ERRORS_RECENT)). Returns "" when
+/// there is nothing to inject — the prompt stays identical to without the block.
 pub fn working_block(question: &str, rules: &[String], errors: &[ErrorEntry]) -> String {
     let mut out = String::new();
     if !rules.is_empty() {
@@ -210,8 +209,8 @@ aprendidos pelo bebe; segue-os como absolutos):\n",
             out.push('\n');
         }
     }
-    // so os erros que batem com a pergunta (token-match >= 6): injetar
-    // um erro de outro tema e ruido, nao correcao
+    // only the errors that match the question (token-match >= 6): injecting
+    // an error from another topic is noise, not correction
     let mut matched: Vec<&ErrorEntry> = Vec::new();
     for e in errors {
         if match_score(question, &e.question) >= MATCH_MIN
@@ -250,10 +249,10 @@ pub fn match_score(query: &str, hay: &str) -> u32 {
     s
 }
 
-// ----- 4.3: erro -> amostra golden automatica -----
+// ----- 4.3: error -> automatic golden sample -----
 
-/// retirar spans [[...]] (tokens de segredo): um token nao e facto e
-/// nunca vira termo proibido.
+/// strip [[...]] spans (secret tokens): a token is not a fact and
+/// never becomes a forbidden term.
 pub fn strip_tokens(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     let mut chars = t.chars().peekable();
@@ -273,10 +272,10 @@ pub fn strip_tokens(t: &str) -> String {
     out
 }
 
-/// spans de numero no texto (ex.: "13,99", "2025"): as unidades mais
-/// distintivas do facto. O tokenize quebrava-os em pedacos ("13",
-/// "99") que perdem o sentido — o eval compara por substring, por
-/// isso o span inteiro e o termo certo.
+/// number spans in the text (e.g. "13,99", "2025"): the most
+/// distinctive units of the fact. Tokenize was breaking them into
+/// pieces ("13", "99") that lose the meaning — the eval compares by
+/// substring, so the whole span is the right term.
 pub fn number_spans(text: &str) -> Vec<String> {
     let n = norm_pt(text);
     let chars: Vec<char> = n.chars().collect();
@@ -305,9 +304,9 @@ pub fn number_spans(text: &str) -> Vec<String> {
     out
 }
 
-/// termos de conteudo: spans de numero primeiro (os mais distintivos)
-/// + tokens unicos (>=3 chars) mais comprimos primeiro (o mais
-/// especifico), ordem original em empate.
+/// content terms: number spans first (the most distinctive)
+/// + unique tokens (>=3 chars) longest first (the most
+/// specific), original order on ties.
 pub fn key_terms(text: &str, cap: usize) -> Vec<String> {
     let out: Vec<String> = number_spans(text);
     let toks = tokenize(text);
@@ -326,9 +325,9 @@ pub fn key_terms(text: &str, cap: usize) -> Vec<String> {
     res
 }
 
-/// termos proibidos da resposta errada: os termos de conteudo que NAO
-/// sao da propria pergunta (as palavras da pergunta nao sao
-/// alucinacao). `answer` ja deve ter os spans de token retirados.
+/// forbidden terms of the wrong answer: the content terms that are NOT
+/// from the question itself (the question's words are not
+/// hallucination). `answer` should already have the token spans stripped.
 pub fn forbidden_terms(answer: &str, question: &str, cap: usize) -> Vec<String> {
     let qtok: Vec<String> = tokenize(question);
     let qnums = number_spans(question);
@@ -347,34 +346,34 @@ pub fn forbidden_terms(answer: &str, question: &str, cap: usize) -> Vec<String> 
     out
 }
 
-/// 4.3: a rejeicao/edicao vira amostra golden. `correcao` e as
-/// palavras do user (texto da edicao ou motivo da rejeicao). Sem
-/// correcao nao ha amostra (nada a aprender de uma rejeicao sem
-/// direcao).
-pub fn golden_sample(record: &AskRecord, correcao: &str) -> Option<Sample> {
-    let correcao = correcao.trim();
-    if correcao.is_empty() {
+/// 4.3: rejection/edit becomes a golden sample. `correction` is the
+/// user's words (edit text or rejection reason). Without a correction
+/// there is no sample (nothing to learn from a rejection without
+/// direction).
+pub fn golden_sample(record: &AskRecord, correction: &str) -> Option<Sample> {
+    let correction = correction.trim();
+    if correction.is_empty() {
         return None;
     }
-    let esperadas = key_terms(correcao, 5);
-    // a correcao do user e a ground truth: um termo dela nao pode ser
-    // "proibido" na resposta certa
-    let mut proibidas = forbidden_terms(&strip_tokens(&record.answer), &record.question, 5);
-    proibidas.retain(|t| !esperadas.contains(t));
+    let expected = key_terms(correction, 5);
+    // the user's correction is the ground truth: one of its terms cannot be
+    // "forbidden" in the right answer
+    let mut forbidden = forbidden_terms(&strip_tokens(&record.answer), &record.question, 5);
+    forbidden.retain(|t| !expected.contains(t));
     Some(Sample {
         id: format!("f-{}", record.id),
         question: record.question.clone(),
-        expected: esperadas,
-        forbidden: proibidas,
-        // o user corrigiu para "nao sei" (a resposta certa e abster-se)
-        expect_dont_know: norm_pt(correcao).starts_with("nao sei"),
+        expected: expected,
+        forbidden: forbidden,
+        // the user corrected to "nao sei" (the right answer is to abstain)
+        expect_dont_know: norm_pt(correction).starts_with("nao sei"),
         claim: None,
         secret: None,
     })
 }
 
-/// upsert por id em data/golden.json (escrita atomica; o eval le o
-/// ficheiro no inicio de cada corrida, sem colisao).
+/// upsert by id in data/golden.json (atomic write; the eval reads the
+/// file at the start of each run, no collision).
 pub fn upsert_golden(path: &Path, s: &Sample) -> std::io::Result<()> {
     let mut samples: Vec<Sample> = std::fs::read_to_string(path)
         .ok()
@@ -424,17 +423,16 @@ mod tests {
     }
 
     #[test]
-    fn match_score_palavra_solidas_passa() {
+    fn match_score_solid_words_passes() {
         assert!(match_score("Qual e o custo mensal da Netflix?", "custo netflix") >= MATCH_MIN);
-        // so palavras curtas/comuns: nao chega
+        // only short/common words: not enough
         assert!(match_score("Ola tudo bem?", "custo netflix mensal") < MATCH_MIN);
     }
 
     #[test]
-    fn key_terms_numero_e_comprimos_com_cap() {
+    fn key_terms_numbers_and_longest_with_cap() {
         let t = key_terms("o preco novo da netflix e 15,99 euros desde fevereiro", 3);
-        // o span de numero (o facto) e o primeiro; depois o mais
-        // comprimo
+        // the number span (the fact) is first; then the longest
         assert_eq!(t[0], "15,99");
         assert_eq!(t[1], "fevereiro");
         assert!(t.contains(&"netflix".to_string()));
@@ -442,49 +440,49 @@ mod tests {
     }
 
     #[test]
-    fn number_spans_intactos_e_sem_pontuacao_final() {
+    fn number_spans_intact_and_no_trailing_punctuation() {
         let s = number_spans("custo 13,99 EUR desde 2025. ate 5");
         assert_eq!(s, vec!["13,99".to_string(), "2025".to_string()]);
     }
 
     #[test]
-    fn strip_tokens_retira_o_segredo() {
+    fn strip_tokens_removes_the_secret() {
         let s = strip_tokens("A password e [[SEGREDO:c61]] e o resto fica.");
         assert!(!s.contains("SEGREDO"));
         assert!(s.contains("password"));
     }
 
     #[test]
-    fn golden_sample_proibidas_e_esperadas() {
+    fn golden_sample_forbidden_and_expected() {
         let r = record();
         let s = golden_sample(&r, "o custo e 15,99 EUR desde janeiro").unwrap();
         assert_eq!(s.id, "f-r42");
-        // os factos da correcao (o numero e a data) entram nas esperadas
+        // the correction's facts (the number and the date) enter the expected
         assert!(s.expected.iter().any(|t| t == "15,99"));
         assert!(s.expected.iter().any(|t| t == "janeiro"));
-        // os factos da resposta errada (o numero antigo e a data
-        // antiga) entram nas proibidas
+        // the wrong answer's facts (the old number and the old date)
+        // enter the forbidden
         assert!(s.forbidden.iter().any(|t| t == "13,99"));
         assert!(s.forbidden.iter().any(|t| t == "2025"));
-        // a correcao e a ground truth: nenhum termo dela e proibido
+        // the correction is the ground truth: none of its terms is forbidden
         assert!(s
             .forbidden
             .iter()
             .all(|t| !s.expected.contains(t)));
         assert!(!s.expect_dont_know);
-        // sem correcao nao ha amostra
+        // without correction there is no sample
         assert!(golden_sample(&r, "  ").is_none());
     }
 
     #[test]
-    fn golden_sample_nao_sei() {
+    fn golden_sample_dont_know() {
         let r = record();
         let s = golden_sample(&r, "nao sei, isso nao e da tua memoria").unwrap();
         assert!(s.expect_dont_know);
     }
 
     #[test]
-    fn upsert_golden_idempotente() {
+    fn upsert_golden_idempotent() {
         let d = tmp_dir("up");
         let p = d.join("golden.json");
         std::fs::write(&p, "[{\"id\":\"g-x\",\"pergunta\":\"q\"}]").unwrap();
@@ -497,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn ask_log_append_lookup_rotacao() {
+    fn ask_log_append_lookup_rotation() {
         let d = tmp_dir("ask");
         let log = AskLog::open(d.join("ask_log.jsonl"));
         for i in 0..(ASK_KEEP + 5) {
@@ -511,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn error_log_idempotente_e_recente() {
+    fn error_log_idempotent_and_recent() {
         let d = tmp_dir("err");
         let log = ErrorLog::open(d.join("error_log.jsonl"));
         let e1 = ErrorEntry { key: "r1".into(), ts: 1, question: "p1".into(), correction: "c1".into() };
@@ -526,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn working_block_vazio_sem_erros() {
+    fn working_block_empty_without_errors() {
         let b = working_block("qual e o custo da netflix?", &["responde curto".to_string()], &[]);
         assert!(b.contains("## REGRAS DE TRABALHO"));
         assert!(!b.contains("ERROS RECENTES"), "sem erros nao ha seccao de erros");
@@ -534,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn working_block_somente_erros_que_batem() {
+    fn working_block_only_matching_errors() {
         let errs = vec![
             ErrorEntry { key: "r1".into(), ts: 1, question: "qual e o custo da netflix".into(), correction: "15,99".into() },
             ErrorEntry { key: "r2".into(), ts: 2, question: "quem e o fundadod da microsoft".into(), correction: "bill".into() },

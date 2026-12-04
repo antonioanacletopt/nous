@@ -1,10 +1,10 @@
-/// Nous - prototipo P5 do projeto Modelo Bebe
+/// Nous - P5 prototype of the Modelo Bebe project
 ///
-/// Loop central (v3 + v6) sem tocar ainda nos pesos:
-///   ingest  -> RAW (log de append)
-///   sleep   -> extrair, classificar, contradizer, guardar o falso
-///   ask     -> conversa epistemica (LLM de bancada + grafo)
-///   stats   -> as medicoes do prototipo
+/// Central loop (v3 + v6) without touching the weights yet:
+///   ingest  -> RAW (append log)
+///   sleep   -> extract, classify, contradict, preserve the false ones
+///   ask     -> epistemic conversation (bench LLM + graph)
+///   stats   -> the prototype's measurements
 mod actionpol;
 mod agentes;
 mod anscache;
@@ -69,9 +69,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Criar grafo, RAW e metricas
+    /// Create the graph, RAW and metrics
     Init,
-    /// Registar uma fonte com o seu score de fiabilidade (0..1)
+    /// Register a source with its reliability score (0..1)
     AddSource {
         name: String,
         #[arg(long)]
@@ -79,95 +79,95 @@ enum Cmd {
         #[arg(long, default_value_t = 0.5)]
         reliability: f64,
     },
-    /// Colocar texto no buffer RAW (ou ler do stdin)
+    /// Put text in the RAW buffer (or read from stdin)
     Ingest {
         #[arg(long)]
         source: String,
         #[arg(long)]
         text: Option<String>,
-        /// v8 (passo 2): contexto de onde vem o texto
-        /// (ex.: "projeto 'AI - Studies'")
+        /// v8 (step 2): context of where the text comes from
+        /// (e.g.: "project 'AI - Studies'")
         #[arg(long)]
         context: Option<String>,
     },
-    /// Processar o RAW pendente (extrair, classificar, marcar falsos)
+    /// Process the pending RAW (extract, classify, mark the false ones)
     Sleep,
-    /// Listar claims do grafo
+    /// List the graph's claims
     Claims {
         #[arg(long)]
         status: Option<String>,
     },
-    /// Ver uma claim por id (texto completo, mesmo fora dos primeiros
-    /// 1000 da lista)
+    /// View a claim by id (full text, even outside the first
+    /// 1000 of the list)
     Claim { id: String },
-    /// Apagar uma claim do grafo (limpeza manual do user)
+    /// Delete a claim from the graph (manual cleanup by the user)
     Forget { id: String },
-    /// Dedupe do grafo por origem (neo4j_id da migracao): duplicados
-    /// puros sao apagados (fica o mais antigo), versoes ficam
-    /// superseded (fica a mais recente). Idempotente, zero LLM. O
-    /// daemon tem de estar parado (escritor unico)
+    /// Graph dedupe by origin (neo4j_id from the migration): pure
+    /// duplicates are deleted (the oldest stays), versions become
+    /// superseded (the most recent stays). Idempotent, zero LLM. The
+    /// daemon must be stopped (single writer)
     Dedupe {
-        /// so o relatorio, sem escrever
+        /// report only, no writing
         #[arg(long)]
         dry_run: bool,
     },
-    /// Mudar o estado de uma claim (correcao manual; ex.: restaurar
-    /// uma superseded que o sono marcou por engano)
+    /// Change a claim's status (manual correction; e.g.: restore a
+    /// superseded one that sleep marked by mistake)
     SetStatus { id: String, status: String },
-    /// Criar uma claim diretamente no grafo (curadoria manual do
-    /// user, deterministica, zero LLM — o complemento de forget/
-    /// set-status, que so apagavam/mudavam). Ex.: consolidar uma
-    /// regra do user que a extracao do sono tinha fragmentado. O
-    /// daemon tem de estar parado (escritor unico); depois do add,
-    /// correr `embed-warm` para a claim ter vetor na via semantica
+    /// Create a claim directly in the graph (manual curation by the
+    /// user, deterministic, zero LLM — the complement of forget/
+    /// set-status, which only deleted/changed). E.g.: consolidate a
+    /// user rule that sleep's extraction had fragmented. The
+    /// daemon must be stopped (single writer); after the add,
+    /// run `embed-warm` so the claim has a vector on the semantic path
     #[command(name = "claim-add")]
     ClaimAdd {
-        /// o texto da claim
+        /// the claim's text
         text: String,
-        /// dominio (default "geral" = transversal a projetos)
+        /// domain (default "geral" = cross-cutting across projects)
         #[arg(long, default_value = "geral")]
         domain: String,
-        /// tipo (fact|preference|decision|lesson|cost); default
-        /// "preference" (regra/estilo do user)
+        /// type (fact|preference|decision|lesson|cost); default
+        /// "preference" (user's rule/style)
         #[arg(long, default_value = "preference")]
         kind: String,
-        /// fonte (default "user" — a palavra do dono)
+        /// source (default "user" — the owner's word)
         #[arg(long, default_value = "user")]
         source: String,
-        /// estado (default "verified" = entra no ranking ja)
+        /// status (default "verified" = enters the ranking right away)
         #[arg(long, default_value = "verified")]
         status: String,
-        /// score 0..1 (default 1.0 — a palavra do user e maxima)
+        /// score 0..1 (default 1.0 — the user's word is maximal)
         #[arg(long, default_value_t = 1.0)]
         score: f64,
-        /// atributos (JSON; default "{}") — para registos que o
-        /// sistema procura por marcador (ex.: o registo de
-        /// identidade, attrs {"tipo":"identidade","username":"..."})
+        /// attributes (JSON; default "{}") — for records that the
+        /// system looks up by marker (e.g.: the identity
+        /// record, attrs {"tipo":"identidade","username":"..."})
         #[arg(long, default_value = "{}")]
         attrs: String,
     },
-    /// Ver as ligacoes de uma claim (ambos os sentidos, qualquer tipo)
+    /// View a claim's relations (both directions, any type)
     Relates { id: String },
-    /// Listar segredos (metadada so - o valor nunca e mostrado)
+    /// List secrets (metadata only - the value is never shown)
     Secrets {
         #[arg(long)]
         status: Option<String>,
     },
-    /// Rotacionar um segredo: valor novo + SUPERSEDES (deterministico,
-    /// sem LLM). A antiga fica superseded e continua descifravel
-    /// para perguntas ao passado (v8: duas temporalidades)
+    /// Rotate a secret: new value + SUPERSEDES (deterministic,
+    /// no LLM). The old one becomes superseded and stays decryptable
+    /// for questions about the past (v8: two temporalities)
     #[command(name = "secret-rotate")]
     SecretRotate { id: String, new: String },
-    /// Destruir o valor de um segredo no cofre (a claim permanece; o
-    /// valor ja nao e recuperavel - "revogado")
+    /// Destroy a secret's value in the vault (the claim remains; the
+    /// value is no longer recoverable - "revoked")
     #[command(name = "secret-revoke")]
     SecretRevoke { id: String },
-    /// 6.7: a passphrase mestra do cofre:
-    /// status | enable | unlock | rotate (a passphrase vai em
-    /// --passphrase). enable e a transicao unica aleatorio ->
-    /// passphrase (com o daemon parado): cria o salt no grafo e
-    /// re-encrypta tudo. Apos isso o daemon arranca BLOQUEADO e a
-    /// sessao de 30min abre com unlock
+    /// 6.7: the vault's master passphrase:
+    /// status | enable | unlock | rotate (the passphrase goes in
+    /// --passphrase). enable is the one-way transition random ->
+    /// passphrase (with the daemon stopped): creates the salt in the graph
+    /// and re-encrypts everything. After that the daemon starts LOCKED
+    /// and the 30min session opens with unlock
     #[command(name = "vault")]
     Vault {
         /// status | enable | unlock | rotate
@@ -175,115 +175,117 @@ enum Cmd {
         #[arg(long)]
         passphrase: Option<String>,
     },
-    /// 7: warmup da cache de embeds (o daemon corre em fio a fundo;
-    /// retomavel — o que ja subiu salta)
+    /// 7: warmup of the embeds cache (the daemon runs in a background
+    /// thread; resumable — what already went up is skipped)
     EmbedWarm,
-    /// 7: migrar a camada de conhecimento do RAG (Neo4j) para este
-    /// grafo: <path> e a pasta do export (neo4j_nodes.json,
-    /// neo4j_supersedes.json, neo4j_entities.json). O daemon tem de
-    /// estar parado (escritor unico). Deterministico, zero LLM
+    /// 7: migrate the RAG knowledge layer (Neo4j) into this
+    /// graph: <path> is the export folder (neo4j_nodes.json,
+    /// neo4j_supersedes.json, neo4j_entities.json). The daemon must be
+    /// stopped (single writer). Deterministic, zero LLM
     Migrate { path: String },
-    /// Ver os gates (v5): nivel 1 no config, nivel 2 no grafo
+    /// View the gates (v5): level 1 in config, level 2 in the graph
     Gates,
-    /// build 2 (g): a politica de acao — as excecoes no grafo (o que
-    /// fica auto-aprovado). Por defeito TUDO pede autorizacao; as
-    /// excecoes crescem so com o "sempre" no momento da aprovar
+    /// build 2 (g): the action policy — the exceptions in the graph
+    /// (what stays auto-approved). By default EVERYTHING asks for
+    /// authorization; exceptions only grow via the "sempre" (always)
+    /// at approval time
     Rules,
-    /// build 3: a lista de modelos do upstream a fresco (GET /models
-    /// do provider, renovacao forcada) + capacidades declaradas +
-    /// metricas por modelo (sucesso, falhas, latencia, breaker)
+    /// build 3: the upstream's model list fresh (GET /models
+    /// from the provider, forced refresh) + declared capabilities +
+    /// per-model metrics (success, failures, latency, breaker)
     Models,
-    /// build 4: instalador por user (sem administradores): copia o
-    /// exe para %LOCALAPPDATA%\Programs\nous, junta o diretorio ao
-    /// PATH do user, cria o config default em %LOCALAPPDATA%\Nous
-    /// (de ./config.toml ou config.example.toml) e regista o
-    /// auto-arranque do daemon no logon (Task Scheduler; o daemon
-    /// tem a guarda "ja ha um = sai"). Depois: `nous` funciona de
-    /// qualquer diretorio (sem argumentos = o chat)
+    /// build 4: per-user installer (no administrators): copies the
+    /// exe to %LOCALAPPDATA%\Programs\nous, adds the directory to the
+    /// user's PATH, creates the default config in %LOCALAPPDATA%\Nous
+    /// (from ./config.toml or config.example.toml) and registers the
+    /// daemon's auto-start on logon (Task Scheduler; the daemon
+    /// has the guard "one already exists = exit"). After that: `nous`
+    /// works from any directory (no arguments = the chat)
     Install,
-    /// Adicionar um gate do nivel 2 (regra de comportamento que o
-    /// bebe segue; pode acrescentar, nunca relaxa o nivel 1).
-    /// 4.5: nasce PROPOSED (fora do prompt) ate `gate-approve`
+    /// Add a level 2 gate (behavior rule that the
+    /// bebe follows; can add, never relaxes level 1).
+    /// 4.5: born PROPOSED (outside the prompt) until `gate-approve`
     #[command(name = "gate-add")]
     GateAdd {
         text: String,
-        /// passar a guarda anti-duplicado
+        /// bypass the anti-duplicate guard
         #[arg(long)]
         force: bool,
     },
-    /// 4.5: aprovar um gate proposed (passa a verified e entra no
-    /// prompt do bebe)
+    /// 4.5: approve a proposed gate (becomes verified and enters
+    /// the bebe's prompt)
     #[command(name = "gate-approve")]
     GateApprove { id: String },
-    /// 4.5: corrigir um gate — nova versao; a antiga fica
-    /// superseded (nunca apagada)
+    /// 4.5: correct a gate — new version; the old one becomes
+    /// superseded (never deleted)
     #[command(name = "gate-fix")]
     GateFix { id: String, text: String },
-    /// 4.1: feedback num ask (a chave e o "nous_ask_id" da resposta):
-    /// accept | reject | edit. reject/edit com --reason ou --edited
-    /// viram error log + amostra golden (4.2/4.3)
+    /// 4.1: feedback on an ask (the key is the response's "nous_ask_id"):
+    /// accept | reject | edit. reject/edit with --reason or --edited
+    /// become an error log + a golden sample (4.2/4.3)
     #[command(name = "feedback")]
     Feedback {
         ask_id: String,
         /// accept | reject | edit
         action: String,
-        /// motivo da rejeicao (palavras do user; entra no prompt)
+        /// reason for the rejection (the user's words; enters the prompt)
         #[arg(long)]
         reason: Option<String>,
-        /// texto da correcao (action=edit)
+        /// correction text (action=edit)
         #[arg(long)]
         edited: Option<String>,
     },
-    /// 4.4: contradicoes abertas (pares CONTRADICTS) — "qual manda?"
+    /// 4.4: open contradictions (CONTRADICTS pairs) — "which one rules?"
     Conflicts,
-    /// 4.4: resolver uma contradicao (o user escolhe o vencedor; o
-    /// perdedor fica superseded, nunca apagado)
+    /// 4.4: resolve a contradiction (the user picks the winner; the
+    /// loser becomes superseded, never deleted)
     Arbitrate {
         winner: String,
         loser: String,
         #[arg(long)]
         motivo: Option<String>,
     },
-    /// Listar as fontes registadas (com o score de fiabilidade 0..1
-    /// que as claims novas herdam no sono)
+    /// List the registered sources (with the 0..1 reliability score
+    /// that new claims inherit during sleep)
     Sources,
-    /// Ver as metricas do prototipo
+    /// View the prototype's metrics
     Stats,
-    /// Lint do grafo a zero LLM (3.5, plano RAG): ciclos de
-    /// supersedes, flags obsoletas, provenancia orfa + decaimento
-    /// reversivel (3.6). Com a casa a correr mostra o ultimo
-    /// relatorio (o sono corre o lint no fim); sem a casa, corre
-    /// agora
+    /// Graph lint at zero LLM (3.5, RAG plan): supersedes cycles,
+    /// obsolete flags, orphaned provenance + reversible decay
+    /// (3.6). With the house running it shows the last
+    /// report (sleep runs the lint at the end); without the house, it
+    /// runs now
     Lint,
-    /// Correr o eval do golden set (fase 1, plano RAG): medicao da
-    /// acuracia, um ask real por amostra. So funciona com a casa
-    /// a correr (o eval e medicao, nao conversacao)
+    /// Run the golden set eval (phase 1, RAG plan): accuracy
+    /// measurement, one real ask per sample. Only works with the
+    /// house running (the eval is measurement, not conversation)
     Eval,
-    /// 6.2: o bloco de memoria core (sempre primeiro no prompt):
+    /// 6.2: the core memory block (always first in the prompt):
     /// show | set | replace | rollback
     Core {
         /// show | set | replace | rollback
         op: String,
-        /// texto completo (op=set; teto 2000 chars)
+        /// full text (op=set; cap 2000 chars)
         #[arg(long)]
         text: Option<String>,
-        /// substring a substituir (op=replace; tem de ser UNICA)
+        /// substring to replace (op=replace; must be UNIQUE)
         #[arg(long)]
         old: Option<String>,
-        /// texto da substituicao (op=replace)
+        /// replacement text (op=replace)
         #[arg(long)]
         new: Option<String>,
     },
-    /// A casa (P6): daemon residente com API local e sono autonomo
+    /// The house (P6): resident daemon with local API and autonomous sleep
     Daemon,
-    /// pista B: REPL interativo — o agente na cara do user, em
-    /// qualquer diretorio (CWD -> projeto). Texto + acoes (comando
-    /// com autorizacao, canvas, browser); o daemon e o executor
+    /// track B: interactive REPL — the agent face-to-face with the
+    /// user, in any directory (CWD -> project). Text + actions
+    /// (command with authorization, canvas, browser); the daemon is
+    /// the executor
     Chat,
 }
 
-/// A casa esta a correr? Se sim, a CLI opera ATRAVES da API: o store do
-/// grafo tem escritor unico (o daemon), por isso o CLI nao o pode abrir.
+/// Is the house running? If so, the CLI operates THROUGH the API: the
+/// graph store has a single writer (the daemon), so the CLI cannot open it.
 fn daemon_base(cfg: &config::Config) -> Option<String> {
     let base = format!("http://localhost:{}", cfg.api.port);
     let ok = reqwest::blocking::get(format!("{base}/health"))
@@ -297,8 +299,8 @@ fn daemon_base(cfg: &config::Config) -> Option<String> {
     }
 }
 
-/// pista B: POST JSON na casa (rotas nativas do REPL). Timeout largo:
-/// um ask real leva 15-25s no 8B.
+/// track B: POST JSON to the house (the REPL's native routes). Wide
+/// timeout: a real ask takes 15-25s on the 8B.
 fn post_json(base: &str, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
     let v: serde_json::Value = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(180))
@@ -311,11 +313,11 @@ fn post_json(base: &str, path: &str, body: &serde_json::Value) -> Result<serde_j
     Ok(v)
 }
 
-/// build 5.14: POST tolerante ao 4xx do daemon — o corpo de erro
-/// ({"error": ...}) e devolvido como valor, para o cliente mostrar a
-/// mensagem do daemon (ficheiro nao encontrado, teto, uso) em vez do
-/// erro generico do reqwest
-fn post_json_suave(
+/// build 5.14: POST tolerant of the daemon's 4xx — the error body
+/// ({"error": ...}) is returned as the value, so the client can show
+/// the daemon's message (file not found, cap, usage) instead of the
+/// generic reqwest error
+fn post_json_soft(
     base: &str,
     path: &str,
     body: &serde_json::Value,
@@ -340,7 +342,7 @@ fn post_json_suave(
     })
 }
 
-/// build 5.7: GET simples (a listagem das ferramentas do kernel)
+/// build 5.7: simple GET (the listing of the kernel's tools)
 fn get_json(base: &str, path: &str) -> Result<serde_json::Value> {
     let v: serde_json::Value = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -352,10 +354,10 @@ fn get_json(base: &str, path: &str) -> Result<serde_json::Value> {
     Ok(v)
 }
 
-/// 5.10 (A4/B): o rid de um ask, gerado pelo CLIENTE. O TUI precisa
-/// dele para o Esc (/v1/cancel) e para o diff/revert depois. O
-/// formato e o que o daemon aceita (so alfanumerico + _ -)
-fn novo_rid() -> String {
+/// 5.10 (A4/B): the rid of an ask, generated by the CLIENT. The TUI
+/// needs it for Esc (/v1/cancel) and for the diff/revert later. The
+/// format is what the daemon accepts (only alphanumeric + _ -)
+fn new_rid() -> String {
     format!(
         "t{}",
         std::time::SystemTime::now()
@@ -365,9 +367,9 @@ fn novo_rid() -> String {
     )
 }
 
-/// pista B: CWD -> projeto — sobe a arvore ate um marcador
-/// deterministico (zero LLM). Devolve (nome, marcador); vazio se
-/// nenhum. O nome e o diretorio da raiz do projeto.
+/// track B: CWD -> project — climbs the tree up to a deterministic
+/// marker (zero LLM). Returns (name, marker); empty if
+/// none. The name is the project root's directory.
 fn detect_project(cwd: &std::path::Path) -> (String, String) {
     const MARKERS: [&str; 6] = [
         ".git",
@@ -379,16 +381,16 @@ fn detect_project(cwd: &std::path::Path) -> (String, String) {
     ];
     let mut dir: Option<&std::path::Path> = Some(cwd);
     while let Some(d) = dir {
-        let nome = d
+        let name = d
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         for m in MARKERS {
             if d.join(m).exists() {
-                return (nome, m.to_string());
+                return (name, m.to_string());
             }
         }
-        let tem_sln = d
+        let has_sln = d
             .read_dir()
             .map(|mut r| {
                 r.any(|e| {
@@ -399,17 +401,17 @@ fn detect_project(cwd: &std::path::Path) -> (String, String) {
                 })
             })
             .unwrap_or(false);
-        if tem_sln {
-            return (nome, "sln".to_string());
+        if has_sln {
+            return (name, "sln".to_string());
         }
         dir = d.parent();
     }
     (String::new(), String::new())
 }
 
-/// pista B: comando do user no REPL — a cara da politica (g): por
-/// DEFECTO o Nous pede autorizacao antes de agir. No autorizado =
-/// nada e executado (nem o daemon e consultado).
+/// track B: user command in the REPL — the face of the policy (g):
+/// by DEFAULT the Nous asks for authorization before acting. Not
+/// authorized = nothing is executed (not even the daemon is consulted).
 fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
     if cmd.is_empty() {
         face.line(face::Tone::Meta, "uso: ! <comando>");
@@ -434,7 +436,7 @@ fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
     )?;
     if v.get("ok") == Some(&serde_json::json!(true)) {
         face.line(face::Tone::Output, v["saida"].as_str().unwrap_or(""));
-        linha_exit(face, v["exit"].as_i64().unwrap_or(-1));
+        line_exit(face, v["exit"].as_i64().unwrap_or(-1));
     } else if v.get("ok") == Some(&serde_json::json!(false)) {
         face.line(face::Tone::Output, v["saida"].as_str().unwrap_or(""));
     } else {
@@ -449,8 +451,8 @@ fn cmd_action(base: &str, face: &mut dyn face::Face, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// build 5: a linha [exit N] — verde em 0, vermelho no resto
-fn linha_exit(face: &mut dyn face::Face, exit: i64) {
+/// build 5: the [exit N] line — green at 0, red otherwise
+fn line_exit(face: &mut dyn face::Face, exit: i64) {
     let s = format!("[exit {exit}]");
     if exit == 0 {
         face.line(face::Tone::Ok, &s);
@@ -459,59 +461,61 @@ fn linha_exit(face: &mut dyn face::Face, exit: i64) {
     }
 }
 
-/// build 2: o loop de agente no REPL — o Nous recebe a tarefa e
-/// decide os comandos (1 chamada ao kernel por passo, no daemon);
-/// a politica de acao vale em cada um: por defeito pedir (s=uma
-/// vez, sempre, N=recusar). O "sempre" cria a excecao no grafo
-/// (claim action-rule, visivel com `nous rules`); o recusado volta
-/// ao transcript e o 8B adapta-se. Teto de passos = guarda
-/// anti doom-loop.
+/// build 2: the agent loop in the REPL — the Nous receives the task
+/// and decides the commands (1 call to the kernel per step, in the
+/// daemon); the action policy applies to each one: by default ask
+/// (s=once, sempre, N=refuse). The "sempre" creates the exception
+/// in the graph (action-rule claim, visible with `nous rules`); the
+/// refused one goes back to the transcript and the 8B adapts. Step
+/// cap = guard against doom-loop.
 fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> Result<()> {
     const MAX_STEPS: usize = 5;
-    // o comando corre ONDE O USER ESTA (o REPL e "em qualquer
-    // diretorio"); vazio = CWD do daemon
+    // the command runs WHERE THE USER IS (the REPL is "in any
+    // directory"); empty = the daemon's CWD
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let mut task = task.to_string();
-    'tentativa: loop {
-        let mut passos: Vec<serde_json::Value> = Vec::new();
+    'attempt: loop {
+        let mut steps: Vec<serde_json::Value> = Vec::new();
         face.line(
             face::Tone::Title,
             &format!("tarefa: {task} (max {MAX_STEPS} passos)"),
         );
-        for passo in 1..=MAX_STEPS {
+        for step in 1..=MAX_STEPS {
         face.thinking("a pensar");
         let v = post_json(
             base,
             "/v1/agent/step",
-            &serde_json::json!({"tarefa": &task, "ctx": ctx, "passos": &passos}),
+            &serde_json::json!({"tarefa": &task, "ctx": ctx, "passos": &steps}),
         )?;
         face.stop_thinking();
-        let tipo = v["tipo"].as_str().unwrap_or("fim");
-        if tipo == "fim" {
+        let kind = v["tipo"].as_str().unwrap_or("fim");
+        if kind == "fim" {
             let ans = v["resposta"].as_str().unwrap_or("").to_string();
             if !ans.trim().is_empty() {
                 face.line(face::Tone::Body, &ans);
             }
-            // build 3: o painel de revisao so responde nas tarefas
-            // pesadas com execucao (o daemon decide); o painel so
-            // mostra as duvidas — a ultima palavra e do user
-            match review_final_word(base, face, &task, &passos, &ans)? {
-                ReviewWord::Aceitar | ReviewWord::Abandonar => return Ok(()),
-                ReviewWord::OutraVia(duvidas) => {
+            // build 3: the review panel only answers on heavy tasks
+            // with execution (the daemon decides); the panel only
+            // shows the doubts — the last word is the user's
+            match review_final_word(base, face, &task, &steps, &ans)? {
+                ReviewWord::Accept | ReviewWord::Abandon => return Ok(()),
+                ReviewWord::AnotherWay(doubts) => {
                     task = format!(
                         "{task}\n\nO painel de revisao tem duvidas \
 (sao tu que dás a ultima palavra; responde as duvidas uma a uma): \
-{duvidas}"
+{duvidas}",
+                        task = task,
+                        duvidas = doubts
                     );
-                    continue 'tentativa;
+                    continue 'attempt;
                 }
             }
         }
-        // consulta de memoria: o grafo responde (leitura, sem
-        // autorizacao); o par pergunta/resposta vai ao transcript
-        if tipo == "memoria" {
+        // memory query: the graph responds (read, no
+        // authorization); the question/answer pair goes to the transcript
+        if kind == "memoria" {
             let q = v["pergunta"].as_str().unwrap_or("").to_string();
             let r = v["resposta"].as_str().unwrap_or("").to_string();
             face.line(face::Tone::Memory, &format!("[memoria] {q}"));
@@ -521,7 +525,7 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
             if s.chars().count() > cap {
                 s = s.chars().take(cap).collect::<String>() + "...";
             }
-            passos.push(serde_json::json!({
+            steps.push(serde_json::json!({
                 "cmd": q, "memoria": true, "aprovado": true, "saida": s
             }));
             continue;
@@ -533,31 +537,31 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         }
         face.line(
             face::Tone::Meta,
-            &format!("passo {passo}/{MAX_STEPS} — o Nous quer executar:"),
+            &format!("passo {passo}/{MAX_STEPS} — o Nous quer executar:", passo = step),
         );
         face.line(face::Tone::Title, &cmd);
-        let pol: serde_json::Value =
+        let policy: serde_json::Value =
             post_json(base, "/v1/policy", &serde_json::json!({"cmd": cmd, "cwd": cwd}))?;
-        // build 4: guard de backup — comando destrutivo ganha a
-        // sugestao; o user decide (o sistema faz / eu faco / nao
-        // agora). Nunca bloqueia: o "nao agora" segue o comando
-        // (a autorizacao em si e a pergunta seguinte)
-        if let Some(b) = pol.get("backup") {
+        // build 4: backup guard — a destructive command gets the
+        // suggestion; the user decides (the system does it / I do it /
+        // not now). Never blocks: "not now" lets the command proceed
+        // (the authorization itself is the next question)
+        if let Some(b) = policy.get("backup") {
             backup_dialog(base, face, &cmd, &cwd, b)?;
         }
-        let mut aprovado = pol["autorizado"].as_bool().unwrap_or(false);
-        if aprovado {
+        let mut approved = policy["autorizado"].as_bool().unwrap_or(false);
+        if approved {
             face.line(
                 face::Tone::Meta,
                 &format!(
                     "(auto-aprovado pela regra {} no grafo)",
-                    pol["regra"].as_str().unwrap_or("?")
+                    policy["regra"].as_str().unwrap_or("?")
                 ),
             );
         } else {
             let resp = face.question("autorizar? (s=uma vez, sempre, N=recusar) ")?;
             match resp.to_lowercase().as_str() {
-                "s" | "sim" | "y" | "yes" => aprovado = true,
+                "s" | "sim" | "y" | "yes" => approved = true,
                 "sempre" | "a" | "always" => {
                     let r = post_json(
                         base,
@@ -572,7 +576,7 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                                 r["id"].as_str().unwrap_or("?")
                             ),
                         );
-                        aprovado = true;
+                        approved = true;
                     } else {
                         face.line(
                             face::Tone::Warning,
@@ -581,7 +585,7 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                                 r["error"].as_str().unwrap_or("duplicado")
                             ),
                         );
-                        aprovado = true;
+                        approved = true;
                     }
                 }
                 _ => {
@@ -589,7 +593,7 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
                         face::Tone::Meta,
                         "recusado — o Nous adapta-se (o passo fica no transcript)",
                     );
-                    passos.push(serde_json::json!({"cmd": cmd, "aprovado": false}));
+                    steps.push(serde_json::json!({"cmd": cmd, "aprovado": false}));
                     continue;
                 }
             }
@@ -597,22 +601,22 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
         let r = post_json(
             base,
             "/v1/run",
-            &serde_json::json!({"cmd": cmd, "approved": aprovado, "cwd": cwd}),
+            &serde_json::json!({"cmd": cmd, "approved": approved, "cwd": cwd}),
         )?;
-        let saida = r["saida"].as_str().unwrap_or("").to_string();
+        let output = r["saida"].as_str().unwrap_or("").to_string();
         let exit = r["exit"].as_i64().unwrap_or(-1);
-        if !saida.is_empty() {
-            face.line(face::Tone::Output, &saida);
+        if !output.is_empty() {
+            face.line(face::Tone::Output, &output);
         }
-        linha_exit(face, exit);
-        // o cap do transcript (daemon::AGENT_SAIDA_CAP) vale no
-        // prompt; o REPL so guarda o que o daemon vai usar
+        line_exit(face, exit);
+        // the transcript cap (daemon::AGENT_OUTPUT_CAP) applies to the
+        // prompt; the REPL only keeps what the daemon will use
         let cap = crate::daemon::AGENT_OUTPUT_CAP;
-        let mut s = saida;
+        let mut s = output;
         if s.chars().count() > cap {
             s = s.chars().take(cap).collect::<String>() + "...";
         }
-        passos.push(serde_json::json!({
+        steps.push(serde_json::json!({
             "cmd": cmd, "aprovado": true, "exit": exit, "saida": s
         }));
         }
@@ -624,33 +628,33 @@ fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> R
     }
 }
 
-/// build 3: a palavra final do user apos o painel de revisao. O
-/// painel NUNCA corrige em silencio (o user e quem da a ultima
-/// palavra): mostra as duvidas e pergunta — aceitar, reexecutar com
-/// as duvidas ("outra via") ou abandonar. Sem review (tarefa leve,
-/// sem revisor sadio) = aceitar, sem pergunta
+/// build 3: the user's final word after the review panel. The
+/// panel NEVER corrects silently (the user is the one who gives the
+/// last word): it shows the doubts and asks — accept, re-run with
+/// the doubts ("outra via") or abandon. No review (light task,
+/// no healthy reviewer) = accept, no question
 enum ReviewWord {
-    Aceitar,
-    OutraVia(String),
-    Abandonar,
+    Accept,
+    AnotherWay(String),
+    Abandon,
 }
 
 fn review_final_word(
     base: &str,
     face: &mut dyn face::Face,
     task: &str,
-    passos: &[serde_json::Value],
+    steps: &[serde_json::Value],
     ans: &str,
 ) -> Result<ReviewWord> {
     face.thinking("o painel a rever");
     let rv: serde_json::Value = post_json(
         base,
         "/v1/agent/review",
-        &serde_json::json!({"tarefa": task, "passos": passos, "resposta": ans}),
+        &serde_json::json!({"tarefa": task, "passos": steps, "resposta": ans}),
     )?;
     face.stop_thinking();
     if rv["review"].as_bool() != Some(true) {
-        return Ok(ReviewWord::Aceitar);
+        return Ok(ReviewWord::Accept);
     }
     face.line(
         face::Tone::Review,
@@ -659,7 +663,7 @@ fn review_final_word(
             rv["revisores"].as_array().map(|a| a.len()).unwrap_or(0)
         ),
     );
-    let mut duvidas: Vec<String> = Vec::new();
+    let mut doubts: Vec<String> = Vec::new();
     if let Some(res) = rv["resultados"].as_array() {
         for r in res {
             let m = r["modelo"].as_str().unwrap_or("?");
@@ -670,14 +674,14 @@ fn review_final_word(
                 for p in d {
                     let p = p.as_str().unwrap_or("").to_string();
                     face.line(face::Tone::Review, &format!("{m}: {p}"));
-                    duvidas.push(p);
+                    doubts.push(p);
                 }
             }
         }
     }
-    if duvidas.is_empty() {
+    if doubts.is_empty() {
         face.line(face::Tone::Meta, "(nenhuma duvida — a resposta fica)");
-        return Ok(ReviewWord::Aceitar);
+        return Ok(ReviewWord::Accept);
     }
     loop {
         let r = face.question(
@@ -685,20 +689,20 @@ fn review_final_word(
 duvidas / abandonar): ",
         )?;
         match r.to_lowercase().as_str() {
-            "" | "aceitar" | "a" => return Ok(ReviewWord::Aceitar),
-            "outra via" | "v" => return Ok(ReviewWord::OutraVia(duvidas.join("; "))),
-            "abandonar" | "b" | "n" => return Ok(ReviewWord::Abandonar),
+            "" | "aceitar" | "a" => return Ok(ReviewWord::Accept),
+            "outra via" | "v" => return Ok(ReviewWord::AnotherWay(doubts.join("; "))),
+            "abandonar" | "b" | "n" => return Ok(ReviewWord::Abandon),
             _ => face.line(face::Tone::Meta, "(usa aceitar, outra via ou abandonar)"),
         }
     }
 }
 
-/// build 4: a sugestao do guard de backup (gate nivel 2 do user:
-/// "o sistema pode sugerir e depois eu é que digo"). Opcoes:
-/// 1 = o sistema faz (/v1/backup: commit no git ou copia para
-/// temp), 2 = o user faz (o REPL espera o Enter), 3 = nao agora
-/// (segue sem backup). Nunca bloqueia: ha sempre a saida 3 e a
-/// falha do backup avisa e segue
+/// build 4: the backup guard's suggestion (the user's level 2 gate:
+/// "the system may suggest and then I am the one who says").
+/// Options: 1 = the system does it (/v1/backup: commit in git or
+/// copy to temp), 2 = the user does it (the REPL waits for Enter),
+/// 3 = not now (proceeds without backup). Never blocks: exit 3 is
+/// always there and a backup failure warns and continues
 fn backup_dialog(
     base: &str,
     face: &mut dyn face::Face,
@@ -773,25 +777,25 @@ fn backup_dialog(
     }
 }
 
-/// build 4: instalador por user (sem administradores). O desenho:
-/// tudo em %LOCALAPPDATA% (o lar per-user do Windows) — o exe em
-/// Programs\nous, o config e os dados em Nous\. O auto-arranque e a
-/// task "NousDaemon" no logon; o daemon tem a guarda propria
-/// (ja ha um a escutar = sai limpo), portanto a task nunca duplica
-/// a casa
+/// build 4: per-user installer (no administrators). The design:
+/// everything in %LOCALAPPDATA% (Windows' per-user home) — the exe
+/// in Programs\nous, the config and the data in Nous\. The auto-start
+/// is the "NousDaemon" task on logon; the daemon has its own guard
+/// (one is already listening = exit cleanly), so the task never
+/// duplicates the house
 fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
     let exe_dir = exe.parent().context("caminho do exe atual desconhecido")?;
 
-    // 1. o exe para %LOCALAPPDATA%\Programs\nous
+    // 1. the exe to %LOCALAPPDATA%\Programs\nous
     let dest_dir =
         config::installed_exe_dir().context("LOCALAPPDATA nao definido (so Windows)")?;
     std::fs::create_dir_all(&dest_dir)?;
     let dest_exe = dest_dir.join("nous.exe");
     if dest_exe != exe {
         if dest_exe.exists() {
-            // daemon a correr a partir daqui = exe bloqueado: o
-            // Windows permite apagar o exe em uso; a copia vai por cima
+            // daemon running from here = locked exe: Windows allows
+            // deleting an in-use exe; the copy goes on top
             std::fs::remove_file(&dest_exe).ok();
         }
         std::fs::copy(&exe, &dest_exe)
@@ -799,9 +803,9 @@ fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
     }
     println!("exe:    {} (instalado/actualizado)", dest_exe.display());
 
-    // 2. o config default para %LOCALAPPDATA%\Nous\config.toml
-    //    (so se ainda nao existir: o instalado e do user, nunca se
-    //    pisa sem pedir)
+    // 2. the default config to %LOCALAPPDATA%\Nous\config.toml
+    //    (only if it does not exist yet: the installed one is the
+    //    user's, never overwrite without asking)
     let home =
         config::installed_home().context("LOCALAPPDATA nao definido (so Windows)")?;
     std::fs::create_dir_all(&home)?;
@@ -829,12 +833,13 @@ num diretorio com config.toml ou config.example.toml",
         println!("config: {} (ja existe — nao tocado)", dest_cfg.display());
     }
 
-    // 2b. os dados: JUNCTION para a fonte real (uma unica fonte de
-    //     verdade — o grafo, o RAW e a cache nunca se duplicam nem
-    //     se orphaam; o daemon instalado ve o mesmo grafo do dev).
-    //     Se o lar instalado ja tem um data proprio, nao se toca
-    // o alvo do junction tem de ser ABSOLUTO (um alvo relativo e
-    // ambiguo; o link vive noutro sitio)
+    // 2b. the data: a JUNCTION to the real source (a single source
+    //     of truth — the graph, the RAW and the cache are never
+    //     duplicated nor orphaned; the installed daemon sees the
+    //     same graph as dev). If the installed home already has its
+    //     own data, don't touch it
+    // The junction target must be ABSOLUTE (a relative target is
+    // ambiguous; the link lives elsewhere)
     let data_abs = if data.is_absolute() {
         data.to_path_buf()
     } else {
@@ -865,7 +870,7 @@ comecara com dados novos (repara a mao: mklink /J)"
         }
     }
 
-    // 3. o PATH do user (idempotente; valido nos terminais novos)
+    // 3. the user's PATH (idempotent; valid in new terminals)
     let dir_s = dest_dir.to_string_lossy().replace('\'', "");
     let pwsh_cmd = format!(
         r#"$d='{dir}'; $p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $p) {{ $p='' }}; if ($p -split ';' -notcontains $d) {{ [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $d), 'User') }}"#,
@@ -879,12 +884,12 @@ comecara com dados novos (repara a mao: mklink /J)"
     }
     println!("path:   {dir_s} no PATH do user (terminais novos)");
 
-    // 4. o auto-arranque no logon: o .bat na pasta Startup do user
-    //    (o mecanismo per-user standard do Windows, sem
-    //    administradores — o schtasks /sc onlogon pede elevacao).
-    //    O CWD do .bat e a pasta Startup; o fallback do config
-    //    cobre qualquer CWD. O daemon tem a guarda propria, logo o
-    //    arranque no logon nunca duplica a casa
+    // 4. the auto-start on logon: the .bat in the user's Startup
+    //    folder (Windows' standard per-user mechanism, no
+    //    administrators — schtasks /sc onlogon requires elevation).
+    //    The .bat's CWD is the Startup folder; the config fallback
+    //    covers any CWD. The daemon has its own guard, so the logon
+    //    start never duplicates the house
     let startup = std::env::var_os("APPDATA")
         .map(|a| PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"))
         .context("APPDATA nao definido (so Windows)")?;
@@ -894,7 +899,7 @@ comecara com dados novos (repara a mao: mklink /J)"
     std::fs::write(&bat, &content)?;
     println!("arranque: {} (no logon; o daemon sai se ja ha um)", bat.display());
 
-    // 5. arrancar o daemon agora, se a casa nao estiver habitada
+    // 5. start the daemon now, if the house is not inhabited
     let probe = format!("http://127.0.0.1:{}/v1/stats", cfg.api.port);
     if reqwest::blocking::get(&probe)
         .and_then(|r| r.error_for_status())
@@ -917,8 +922,8 @@ valer, para o antigo e roda `nous daemon`",
     Ok(())
 }
 
-/// pista B: canvas sob demanda — a superficie visual do agente
-/// (o daemon gera o HTML com o nome do user e abre o browser).
+/// track B: canvas on demand — the agent's visual surface
+/// (the daemon generates the HTML with the user's name and opens the browser).
 fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()> {
     let v = post_json(base, "/v1/canvas", &serde_json::json!({ "msg": msg }))?;
     if v.get("ok") == Some(&serde_json::json!(true)) {
@@ -932,10 +937,11 @@ fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()>
     Ok(())
 }
 
-/// build 5.6: web <url> — a web como fonte da memoria. O daemon
-/// (que tem internet; o kernel nao) busca a pagina, extrai o
-/// texto e guarda no grafo como claims [fonte: web]. A pergunta
-/// sobre o tema e respondida a partir da memoria.
+/// build 5.6: web <url> — the web as a memory source. The daemon
+/// (which has internet; the kernel does not) fetches the page,
+/// extracts the text and stores it in the graph as claims
+/// [fonte: web]. The question about the topic is answered from
+/// memory.
 fn web_action(base: &str, face: &mut dyn face::Face, url: &str) -> Result<()> {
     face.thinking("a buscar a pagina");
     let v = post_json(base, "/v1/web", &serde_json::json!({ "url": url }))?;
@@ -960,13 +966,13 @@ posso responder sobre ela",
     Ok(())
 }
 
-/// build 5.14: memoria <ficheiro .md> / memoria (listagem) — o
-/// ficheiro local como fonte da memoria. O daemon le o ficheiro e
-/// guarda no grafo como claims [fonte: ficheiro] c/ hash para a
-/// frescura; re-executar no mesmo ficheiro sem mudancas = 0 claims
-/// novas, mudou = re-ingesta + supersede
-fn memoria_action(base: &str, face: &mut dyn face::Face, resto: &str) -> Result<()> {
-    if resto.is_empty() {
+/// build 5.14: memoria <file .md> / memoria (listing) — the
+/// local file as a memory source. The daemon reads the file and
+/// stores it in the graph as claims [fonte: ficheiro] with a hash
+/// for freshness; re-running on the same file without changes = 0
+/// new claims, it changed = re-ingest + supersede
+fn memory_action(base: &str, face: &mut dyn face::Face, rest: &str) -> Result<()> {
+    if rest.is_empty() {
         face.thinking("a listar os ficheiros na memoria");
         let v = get_json(base, "/v1/memoria/ficheiros")?;
         face.stop_thinking();
@@ -998,10 +1004,10 @@ para ingerir)",
         }
         return Ok(());
     }
-    let cam = resto.trim_matches('"').to_string();
+    let path = rest.trim_matches('"').to_string();
     face.thinking("a ler o ficheiro para a memoria");
     let v =
-        post_json_suave(base, "/v1/memoria/ficheiro", &serde_json::json!({"caminho": cam}))?;
+        post_json_soft(base, "/v1/memoria/ficheiro", &serde_json::json!({"caminho": path}))?;
     face.stop_thinking();
     if let Some(e) = v["error"].as_str() {
         face.line(face::Tone::Error, &format!("memoria: {e}"));
@@ -1030,10 +1036,10 @@ memoria ({} pedaco(s))",
     Ok(())
 }
 
-/// build 5.7: listar as ferramentas do kernel (GET /v1/tools) — as
-/// builtin (sempre) + as dos servidores MCP e o estado de cada
-/// servidor. E a porta de verificacao do "o user ligou um MCP e o
-/// Nous reconheceu".
+/// build 5.7: list the kernel's tools (GET /v1/tools) — the
+/// builtin (always) + those of the MCP servers and the state of
+/// each server. It is the verification door for "the user connected
+/// an MCP and the Nous recognized it".
 fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     let v = get_json(base, "/v1/tools")?;
     match v["ferramentas"].as_array() {
@@ -1051,7 +1057,7 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
         }
         _ => face.line(face::Tone::Meta, "(sem ferramentas)"),
     }
-    // o estado dos servidores MCP (vazio = nenhum declarado)
+    // the state of the MCP servers (empty = none declared)
     if let Some(ms) = v["mcp"].as_array() {
         if ms.is_empty() {
             face.line(
@@ -1060,7 +1066,7 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
             );
         } else {
             for m in ms {
-                let estado = if m["ativo"].as_bool().unwrap_or(false) {
+                let state = if m["ativo"].as_bool().unwrap_or(false) {
                     "ativo"
                 } else {
                     "caido"
@@ -1071,7 +1077,7 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
                         "mcp {}: {} ferramenta(s), {}",
                         m["nome"].as_str().unwrap_or("?"),
                         m["ferramentas"].as_u64().unwrap_or(0),
-                        estado
+                        state
                     ),
                 );
             }
@@ -1080,79 +1086,79 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     Ok(())
 }
 
-/// pista B: pergunta do REPL — ask nativo (status + resposta). A
-/// conversa fica no RAW (o sono consolida depois).
-/// build 5.4: deteccao de caminhos de imagem na entrada (funcao
-/// pura). O user cola ou arrasta o caminho de um screenshot; o
-/// token e um candidato se terminar numa extensao de imagem
-/// conhecida (com algo antes do ponto). URLs nao sao caminhos
-/// locais (fora de ambito: so ficheiros). O filtro final e a
-/// EXISTENCIA em imagens_de — o texto que so parece caminho
-/// (ex.: "a extensao .png") fica no lugar
+/// track B: REPL question — native ask (status + answer). The
+/// conversation stays in the RAW (sleep consolidates it later).
+/// build 5.4: detection of image paths in the input (pure
+/// function). The user pastes or drags the path of a screenshot; a
+/// token is a candidate if it ends in a known image extension
+/// (with something before the dot). URLs are not local paths
+/// (out of scope: files only). The final filter is
+/// EXISTENCE in images_from — text that only looks like a path
+/// (e.g.: "a extensao .png") stays in place
 const IMG_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 
-fn eh_caminho_imagem(t: &str) -> bool {
+fn is_image_path(t: &str) -> bool {
     let tl = t.to_lowercase();
     if tl.starts_with("http://") || tl.starts_with("https://") {
         return false;
     }
     match tl.rsplit_once('.') {
-        Some((antes, ext)) => !antes.is_empty() && IMG_EXTS.contains(&ext),
+        Some((prefix, ext)) => !prefix.is_empty() && IMG_EXTS.contains(&ext),
         None => false,
     }
 }
 
-/// tokeniza respeitando as aspas duplas (o Windows Terminal
-/// arranca o caminho com aspas quando tem espacos)
-fn candidatos_imagem(input: &str) -> Vec<String> {
+/// tokenizes respecting double quotes (Windows Terminal
+/// drags the path quoted when it has spaces)
+fn image_candidates(input: &str) -> Vec<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut out = Vec::new();
-    // build 5.6.1: o terminal cola o caminho SEM aspas; com
-    // espacos ("AI - Studies") a tokenizacao de baixo parte-o em
-    // pedacos que ja nao parecem caminho. Regra simples: dentro de
-    // cada linha, o sufixo que comeca numa unidade (X:\) ou UNC
-    // (\\) e termina numa extensao de imagem E o caminho inteiro
+    // build 5.6.1: the terminal pastes the path WITHOUT quotes;
+    // with spaces ("AI - Studies") the tokenization below splits it
+    // into pieces that no longer look like a path. Simple rule:
+    // within each line, the suffix that starts at a drive unit (X:\)
+    // or UNC (\\) and ends in an image extension IS the whole path
     for line in input.lines() {
         let l = line.trim_end();
         let c: Vec<char> = l.chars().collect();
         let mut j = 0;
         while j < c.len() {
-            let unida = (c[j] == '\\' && j + 1 < c.len() && c[j + 1] == '\\')
+            let is_unit = (c[j] == '\\' && j + 1 < c.len() && c[j + 1] == '\\')
                 || (c[j].is_ascii_alphabetic()
                     && j + 2 < c.len()
                     && c[j + 1] == ':'
                     && c[j + 2] == '\\');
-            if unida {
-                let resto: String = l[j..].to_string();
-                // o caminho pode ser seguido de texto na mesma
-                // linha: o candidato e o prefixo mais longo que
-                // termina numa extensao conhecida em fronteira de
-                // palavra (espaco, aspa ou fim)
-                let mut melhor: Option<String> = None;
+            if is_unit {
+                let rest: String = l[j..].to_string();
+                // the path may be followed by text on the same
+                // line: the candidate is the longest prefix that
+                // ends in a known extension at a word
+                // boundary (space, quote or end)
+                let mut best: Option<String> = None;
                 for ext in IMG_EXTS {
                     let m = format!(".{ext}");
-                    if let Some(pos) = resto.rfind(&m) {
-                        let fim = pos + m.len();
-                        let fronteira = resto[fim..]
+                    if let Some(pos) = rest.rfind(&m) {
+                        let end = pos + m.len();
+                        let boundary = rest[end..]
                             .chars()
                             .next()
                             .map(|ch| ch.is_whitespace() || ch == '"')
                             .unwrap_or(true);
-                        if fronteira {
-                            let cand = resto[..fim].to_string();
-                            if eh_caminho_imagem(&cand)
-                                && melhor
+                        if boundary {
+                            let candidate = rest[..end].to_string();
+                            if is_image_path(&candidate)
+                                && best
                                     .as_ref()
-                                    .map(|x| x.len() < cand.len())
+                                    .map(|x| x.len() < candidate.len())
                                     .unwrap_or(true)
                             {
-                                melhor = Some(cand);
+                                best = Some(candidate);
                             }
                         }
                     }
                 }
-                if let Some(cand) = melhor {
-                    out.push(cand);
+                if let Some(candidate) = best {
+                    out.push(candidate);
                 }
                 break;
             }
@@ -1182,13 +1188,13 @@ fn candidatos_imagem(input: &str) -> Vec<String> {
             }
         }
         let tok: String = chars[start..i].iter().collect();
-        let limpo = tok.trim_matches('"').to_string();
-        if eh_caminho_imagem(&limpo) {
-            out.push(limpo);
+        let clean = tok.trim_matches('"').to_string();
+        if is_image_path(&clean) {
+            out.push(clean);
         }
     }
-    // as duas vias (junta + tokenizada) podem apanhar o mesmo
-    // caminho: manter a ordem e tirar repetidos
+    // the two ways (joined + tokenized) may catch the same
+    // path: keep the order and drop duplicates
     let mut v = Vec::new();
     for x in out {
         if !v.contains(&x) {
@@ -1198,15 +1204,15 @@ fn candidatos_imagem(input: &str) -> Vec<String> {
     v
 }
 
-/// build 5.4: separa a entrada em (texto limpo, caminhos de
-/// imagem validos). O caminho so sai do texto se o ficheiro EXISTE
-/// (relativos resolvem no CWD do user; absolutos como estao). Sem
-/// texto restante = pergunta de defeito (o user so arrancou a
-/// imagem)
-fn imagens_de(cwd: &Path, input: &str) -> (String, Vec<String>) {
-    let mut texto = input.to_string();
+/// build 5.4: splits the input into (clean text, valid image
+/// paths). A path only leaves the text if the file EXISTS
+/// (relative ones resolve in the user's CWD; absolute ones as-is).
+/// No remaining text = default question (the user only dragged the
+/// image)
+fn images_from(cwd: &Path, input: &str) -> (String, Vec<String>) {
+    let mut text = input.to_string();
     let mut ok: Vec<String> = Vec::new();
-    for c in candidatos_imagem(input) {
+    for c in image_candidates(input) {
         let p = if Path::new(&c).is_absolute() {
             PathBuf::from(&c)
         } else {
@@ -1214,37 +1220,38 @@ fn imagens_de(cwd: &Path, input: &str) -> (String, Vec<String>) {
         };
         if p.is_file() {
             ok.push(p.to_string_lossy().to_string());
-            // tira o caminho do texto (a primeira ocorrencia)
-            if let Some(pos) = texto.find(&c) {
-                let mut novo = String::new();
-                novo.push_str(&texto[..pos]);
-                novo.push(' ');
-                novo.push_str(&texto[pos + c.len()..]);
-                texto = novo;
+            // removes the path from the text (the first occurrence)
+            if let Some(pos) = text.find(&c) {
+                let mut updated = String::new();
+                updated.push_str(&text[..pos]);
+                updated.push(' ');
+                updated.push_str(&text[pos + c.len()..]);
+                text = updated;
             }
         }
     }
     if !ok.is_empty() {
-        // as aspas do caminho arrancado deixaram restos isolados
-        texto = texto.replace('"', " ");
+        // the quotes of the dragged path left isolated leftovers
+        text = text.replace('"', " ");
     }
-    let texto: String = texto.split_whitespace().collect::<Vec<_>>().join(" ");
-    let question = if texto.trim().is_empty() {
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let question = if text.trim().is_empty() {
         "analisa esta imagem".to_string()
     } else {
-        texto
+        text
     };
     (question, ok)
 }
 
-/// 5.10 (B): o ask EM STREAM (JSON lines do /v1/ask-stream). Os
-/// deltas do texto vao para a face A MEDIDA que chegam; os eventos
-/// de tool aparecem como linhas meta; um pedido de auth (shell)
-/// bloqueia no face.pergunta e a resposta volta por /v1/auth.
-/// Devolve o payload final (o evento "f"). Qualquer falha (rede,
-/// HTTP, stream cortado sem "f") = Err — o caller cai no caminho
-/// bufferizado (o stream e um acrescimo, nao uma dependencia).
-/// O `rid` e do caller (o corpo ja o tem; o Esc do TUI usa-o)
+/// 5.10 (B): the ask IN STREAM (JSON lines from /v1/ask-stream).
+/// The text deltas go to the face AS they arrive; tool events
+/// appear as meta lines; an auth request (shell) blocks at
+/// face.pergunta and the answer comes back via /v1/auth.
+/// Returns the final payload (the "f" event). Any failure (network,
+/// HTTP, stream cut off without "f") = Err — the caller falls back
+/// to the buffered path (the stream is an addition, not a
+/// dependency). The `rid` is from the caller (the body already has
+/// it; the TUI's Esc uses it)
 fn ask_stream(
     base: &str,
     face: &mut dyn face::Face,
@@ -1252,26 +1259,26 @@ fn ask_stream(
     rid: &str,
 ) -> Result<serde_json::Value> {
     face.stream_rid(Some(rid));
-    let b = body.clone(); // ja tem o rid (o caller colocou)
-    // (payload final, texto parcial) — payload None = o stream
-    // falhou antes do "f" (o caller cai no bufferizado)
-    let (payload, acum) = (|| -> (Option<serde_json::Value>, String) {
-        let mut acum = String::new();
+    let b = body.clone(); // already has the rid (the caller set it)
+    // (final payload, partial text) — payload None = the stream
+    // failed before the "f" (the caller falls back to buffered)
+    let (payload, acc) = (|| -> (Option<serde_json::Value>, String) {
+        let mut acc = String::new();
         let client = match reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
-            // SEM timeout total: o stream vive ate a resposta
-            // terminar (o Esc corta no daemon, nao aqui)
+            // NO total timeout: the stream lives until the answer
+            // ends (Esc cuts it in the daemon, not here)
             .build()
         {
             Ok(c) => c,
-            Err(_) => return (None, acum),
+            Err(_) => return (None, acc),
         };
         let resp = match client.post(format!("{base}/v1/ask-stream")).json(&b).send() {
             Ok(r) => r,
-            Err(_) => return (None, acum),
+            Err(_) => return (None, acc),
         };
         if !resp.status().is_success() {
-            return (None, acum);
+            return (None, acc);
         }
         use std::io::BufRead;
         let mut reader = std::io::BufReader::new(resp);
@@ -1280,10 +1287,10 @@ fn ask_stream(
             line.clear();
             let n = match reader.read_line(&mut line) {
                 Ok(n) => n,
-                Err(_) => return (None, acum),
+                Err(_) => return (None, acc),
             };
             if n == 0 {
-                return (None, acum);
+                return (None, acc);
             }
             let line = line.trim();
             if line.is_empty() {
@@ -1294,74 +1301,76 @@ fn ask_stream(
             match ev.get("t").and_then(|t| t.as_str()) {
                 Some("d") => {
                     if let Some(s) = ev.get("s").and_then(|s| s.as_str()) {
-                        acum.push_str(s);
+                        acc.push_str(s);
                         face.delta(s);
                     }
                 }
                 Some("tool") => {
                     if let Some(nm) = ev.get("name").and_then(|n| n.as_str()) {
-                        // 5.11 (S7): o alvo (o ficheiro/comando)
-                        // quando o daemon o envia — o user ve o que
-                        // o agente esta a fazer
-                        let alvo = ev
+                        // 5.11 (S7): the target (the file/command)
+                        // when the daemon sends it — the user sees
+                        // what the agent is doing
+                        let target = ev
                             .get("alvo")
                             .and_then(|a| a.as_str())
                             .unwrap_or("");
-                        let s = if alvo.is_empty() {
+                        let s = if target.is_empty() {
                             format!("[ferramenta: {nm}]")
                         } else {
-                            format!("[ferramenta: {nm} {alvo}]")
+                            format!("[ferramenta: {nm} {alvo}]", alvo = target)
                         };
                         face.line(face::Tone::Meta, &s);
                     }
                 }
-                // 5.12 (P1.1): um processo em segundo plano mudou de
-                // estado (arrancado / terminou / morto) — a linha
-                // meta da TUI (o user ve o build a correr/terminar)
+                // 5.12 (P1.1): a background process changed
+                // state (started / finished / killed) — the meta
+                // line in the TUI (the user sees the build running/finishing)
                 Some("proc") => {
                     let id = ev.get("id").and_then(|i| i.as_str()).unwrap_or("");
-                    let est = ev.get("estado").and_then(|e| e.as_str()).unwrap_or("");
-                    if !id.is_empty() && !est.is_empty() {
+                    let state = ev.get("estado").and_then(|e| e.as_str()).unwrap_or("");
+                    if !id.is_empty() && !state.is_empty() {
                         let cmd = ev
                             .get("cmd")
                             .and_then(|c| c.as_str())
                             .unwrap_or("");
-                        let s = if est == "arrancado" && !cmd.is_empty() {
+                        let s = if state == "arrancado" && !cmd.is_empty() {
                             format!("[processo: {id} a correr: {cmd}]")
                         } else {
-                            let cod = ev.get("codigo").and_then(|c| c.as_i64());
+                            let code = ev.get("codigo").and_then(|c| c.as_i64());
                             format!(
                                 "[processo: {id} {est} (exit {})]",
-                                cod.unwrap_or(-1)
+                                code.unwrap_or(-1),
+                                id = id,
+                                est = state
                             )
                         };
                         face.line(face::Tone::Meta, &s);
                     }
                 }
-                // 5.12 (P1.4): um sub-agente arrancou/terminou — a
-                // linha meta da TUI (o trabalho interno do sub e
-                // invisivel; o resumo volta no resultado da tool)
+                // 5.12 (P1.4): a sub-agent started/finished — the
+                // meta line in the TUI (the sub's internal work is
+                // invisible; the summary comes back in the tool result)
                 Some("subagente") => {
-                    let tipo = ev.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
-                    let est = ev.get("estado").and_then(|e| e.as_str()).unwrap_or("");
-                    if !tipo.is_empty() && !est.is_empty() {
-                        let ped = ev
+                    let kind = ev.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+                    let state = ev.get("estado").and_then(|e| e.as_str()).unwrap_or("");
+                    if !kind.is_empty() && !state.is_empty() {
+                        let request = ev
                             .get("pedido")
                             .and_then(|p| p.as_str())
                             .unwrap_or("");
-                        let s = if est == "arrancado" && !ped.is_empty() {
-                            format!("[subagente {tipo}: {ped}]")
+                        let s = if state == "arrancado" && !request.is_empty() {
+                            format!("[subagente {tipo}: {ped}]", tipo = kind, ped = request)
                         } else {
-                            format!("[subagente {tipo}: {est}]")
+                            format!("[subagente {tipo}: {est}]", tipo = kind, est = state)
                         };
                         face.line(face::Tone::Meta, &s);
                     }
                 }
-                // 5.12 (P1.2): o plano da conversa mudou (a tool do
-                // agente) — o bloco fixo da TUI (a cara de texto
-                // desenha as linhas)
+                // 5.12 (P1.2): the conversation plan changed (the
+                // agent's tool) — the TUI's fixed block (the text
+                // face draws the lines)
                 Some("todo") => {
-                    let tarefas: Vec<(String, String)> = ev
+                    let tasks: Vec<(String, String)> = ev
                         .get("tarefas")
                         .and_then(|t| t.as_array())
                         .map(|arr| {
@@ -1375,19 +1384,19 @@ fn ask_stream(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    face.todo(&tarefas);
+                    face.todo(&tasks);
                 }
-                // 5.12 (P2.5): a review de edicoes (opcional) — o
-                // diff no ecran (a cor da TUI pelo signo) e a
-                // pergunta s/n; a resposta volta pelo /v1/auth (o
-                // MESMO endpoint da shell, o id e unico)
+                // 5.12 (P2.5): the edit review (optional) — the
+                // diff on the screen (the TUI's color by sign) and
+                // the s/n question; the answer comes back via /v1/auth
+                // (the SAME endpoint as the shell, the id is unique)
                 Some("revisao") => {
                     let id = ev
                         .get("id")
                         .and_then(|i| i.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let ficheiro = ev
+                    let file = ev
                         .get("ficheiro")
                         .and_then(|f| f.as_str())
                         .unwrap_or("")
@@ -1399,7 +1408,7 @@ fn ask_stream(
                         .to_string();
                     face.line(
                         face::Tone::Title,
-                        &format!("[review] {ficheiro}"),
+                        &format!("[review] {ficheiro}", ficheiro = file),
                     );
                     for l in diff.lines() {
                         face.line(face::Tone::Diff, l);
@@ -1429,14 +1438,15 @@ fn ask_stream(
                         .and_then(|c| c.as_str())
                         .unwrap_or("")
                         .to_string();
-                    // 5.13 (T2): o user escolhe a ESCOPO da
-                    // autorizacao (o Nous so informava quando o
-                    // stream caia — corrigido)
-                    // 5.13 (fix, MEDIDO): so no rodape o prompt era
-                    // facil perder no stream (o user nao o viu; o
-                    // Enter por hábito recuava o comando em 2s). A
-                    // pergunta tambem vai para a AREA DE MENSAGENS,
-                    // o mesmo padrao da review (P2.5)
+                    // 5.13 (T2): the user chooses the SCOPE of the
+                    // authorization (the Nous only informed when the
+                    // stream fell — fixed)
+                    // 5.13 (fix, MEASURED): only in the footer the
+                    // prompt was easy to lose in the stream (the
+                    // user did not see it; the habitual Enter
+                    // backed out the command in 2s). The question
+                    // also goes to the MESSAGE AREA, the same
+                    // pattern as the review (P2.5)
                     face.line(
                         face::Tone::Title,
                         &format!("[shell] autorizacao pedida: `{cmd}`"),
@@ -1464,19 +1474,19 @@ fn ask_stream(
                         .get("payload")
                         .cloned()
                         .unwrap_or_else(|| serde_json::json!({}));
-                    // o texto final e autoritativo (segredos
-                    // resolvidos): substitui o em stream. Sem
-                    // resposta (erro/cancelado): finalize o
-                    // parcial (o user ve ate onde chegou)
+                    // the final text is authoritative (secrets
+                    // resolved): it replaces the one in stream. No
+                    // answer (error/cancelled): finalize the
+                    // partial (the user sees how far it got)
                     match payload.get("resposta").and_then(|r| r.as_str()) {
                         Some(ans) => face.delta_end(ans),
                         None => {
-                            if !acum.is_empty() {
-                                face.delta_end(&acum);
+                            if !acc.is_empty() {
+                                face.delta_end(&acc);
                             }
                         }
                     }
-                    return (Some(payload), acum);
+                    return (Some(payload), acc);
                 }
                 _ => {}
             }
@@ -1486,11 +1496,11 @@ fn ask_stream(
     match payload {
         Some(p) => Ok(p),
         None => {
-            // o stream caiu antes do fim: finalize o parcial (se
-            // houve) para nao contaminar a proxima mensagem e devolve
-            // o erro (o caller cai no bufferizado)
-            if !acum.is_empty() {
-                face.delta_end(&acum);
+            // the stream fell before the end: finalize the partial
+            // (if any) so as not to contaminate the next message,
+            // and return the error (the caller falls back to buffered)
+            if !acc.is_empty() {
+                face.delta_end(&acc);
             }
             anyhow::bail!("o stream caiu (sem evento final)")
         }
@@ -1502,32 +1512,32 @@ fn repl_ask(
     face: &mut dyn face::Face,
     ctx: &str,
     line: &str,
-    imagens: &[String],
+    images: &[String],
     cwd: &std::path::Path,
     rid: &str,
-    agente: Option<&str>,
+    agent: Option<&str>,
 ) -> Result<()> {
     face.thinking("a pensar");
     let mut body = serde_json::json!({ "pergunta": line, "ctx": ctx });
-    if !imagens.is_empty() {
-        body["imagens"] = serde_json::json!(imagens);
+    if !images.is_empty() {
+        body["imagens"] = serde_json::json!(images);
     }
-    // 5.12 (P2.4): o agente da conversa (instrucoes + modelo +
-    // tools no lugar do padrao de coding agent)
-    if let Some(a) = agente {
+    // 5.12 (P2.4): the conversation's agent (instructions + model +
+    // tools in place of the default coding agent)
+    if let Some(a) = agent {
         body["agente"] = serde_json::json!(a);
     }
-    // 5.10: o CWD do user (as tools de ficheiro/shell operam aqui e
-    // o bloco <env> do prompt tambem o usa); o rid e nosso (Esc =
-    // cancel; diff/revert depois); o snap pede o snapshot CoW (A4)
+    // 5.10: the user's CWD (the file/shell tools operate here and
+    // the prompt's <env> block also uses it); the rid is ours (Esc =
+    // cancel; diff/revert later); snap requests the CoW snapshot (A4)
     body["cwd"] = serde_json::json!(cwd.display().to_string());
     body["rid"] = serde_json::json!(rid);
     body["snap"] = serde_json::json!(true);
-    // 5.10 (B): o chat vai em stream (o modelo fala a chegar; o Esc
-    // cancela). Qualquer falha = o caminho bufferizado (byte a byte
-    // o de antes). Visao segue bufferizada (o upstream de imagem
-    // nao e o do stream)
-    let (v, streamed) = if imagens.is_empty() {
+    // 5.10 (B): the chat goes in stream (the model speaks as it
+    // arrives; Esc cancels). Any failure = the buffered path (byte
+    // for byte the old one). Vision stays buffered (the image
+    // upstream is not the one from the stream)
+    let (v, streamed) = if images.is_empty() {
         match ask_stream(base, face, &body, rid) {
             Ok(p) => (p, true),
             Err(_) => (post_json(base, "/v1/ask", &body)?, false),
@@ -1543,14 +1553,14 @@ fn repl_ask(
                     face.line(face::Tone::Warning, &format!("[status: {st}]"));
                 }
             }
-            // build 5.8: qual cerebro respondeu (o daemon decide:
-            // local / upstream:modelo / visao:modelo) — a
-            // transparencia do proxy dos agentes, agora no chat
+            // build 5.8: which brain answered (the daemon decides:
+            // local / upstream:modelo / visao:modelo) — the
+            // transparency of the agents' proxy, now in the chat
             if let Some(cb) = v["cerebro"].as_str() {
                 face.line(face::Tone::Meta, &format!("[cerebro: {cb}]"));
             }
-            // no stream a resposta ja saiu (o DeltaFim final
-            // substituiu o parcial) — so o bufferizado a mostra
+            // in stream the answer already went out (the final
+            // DeltaFim replaced the partial) — only buffered shows it
             if !streamed {
                 face.line(face::Tone::Body, ans);
             }
@@ -1563,9 +1573,9 @@ fn repl_ask(
     Ok(())
 }
 
-/// 5.10 (A4): `diff` — mostrar o que o ultimo ask mudou (snapshot
-/// vs disco). A TUI colore por linha (Tomo::Diff); a cara de texto
-/// mostra o texto tal qual (o prefixo +/- ja carrega o sentido)
+/// 5.10 (A4): `diff` — show what the last ask changed (snapshot
+/// vs disk). The TUI colors per line (Tomo::Diff); the text face
+/// shows the text as-is (the +/- prefix already carries the meaning)
 fn diff_action(
     base: &str,
     face: &mut dyn face::Face,
@@ -1596,16 +1606,19 @@ fn diff_action(
     if let Some(fs) = v.get("ficheiros").and_then(|f| f.as_array()) {
         for f in fs {
             let path = f["path"].as_str().unwrap_or("?");
-            let mais = f["mais"].as_u64().unwrap_or(0);
-            let menos = f["menos"].as_u64().unwrap_or(0);
-            // 5.11 (S6): ficheiro CRIADO pelo ask (o revert apaga-o)
-            let novo = f["novo"].as_bool().unwrap_or(false);
+            let added = f["mais"].as_u64().unwrap_or(0);
+            let removed = f["menos"].as_u64().unwrap_or(0);
+            // 5.11 (S6): file CREATED by the ask (revert deletes it)
+            let is_new = f["novo"].as_bool().unwrap_or(false);
             total += 1;
             face.line(
                 face::Tone::Title,
                 &format!(
                     "{path}  (+{mais} -{menos}){}",
-                    if novo { "  [novo: revert apaga]" } else { "" }
+                    if is_new { "  [novo: revert apaga]" } else { "" },
+                    path = path,
+                    mais = added,
+                    menos = removed
                 ),
             );
             if let Some(txt) = f["texto"].as_str() {
@@ -1626,8 +1639,8 @@ fn diff_action(
     Ok(())
 }
 
-/// 5.10 (A4): `revert` — desfazer as mudancas do ultimo ask (restauro
-/// os snapshots para o disco e apago o diretorio do rid)
+/// 5.10 (A4): `revert` — undo the last ask's changes (restore the
+/// snapshots to disk and delete the rid's directory)
 fn revert_action(
     base: &str,
     face: &mut dyn face::Face,
@@ -1655,31 +1668,31 @@ fn revert_action(
         return Ok(());
     }
     if let Some(rest) = v.get("restaurados").and_then(|r| r.as_array()) {
-        let nomes: Vec<&str> =
+        let names: Vec<&str> =
             rest.iter().filter_map(|x| x.as_str()).collect();
-        if !nomes.is_empty() {
+        if !names.is_empty() {
             face.line(
                 face::Tone::Ok,
-                &format!("restaurado(s): {}", nomes.join(", ")),
+                &format!("restaurado(s): {}", names.join(", ")),
             );
         }
     }
-    // 5.11 (S6): as criacoes do ask foram apagadas pelo revert
+    // 5.11 (S6): the ask's creations were deleted by the revert
     if let Some(ap) = v.get("apagados").and_then(|a| a.as_array()) {
-        let nomes: Vec<&str> = ap.iter().filter_map(|x| x.as_str()).collect();
-        if !nomes.is_empty() {
+        let names: Vec<&str> = ap.iter().filter_map(|x| x.as_str()).collect();
+        if !names.is_empty() {
             face.line(
                 face::Tone::Ok,
-                &format!("apagado(s) (criacoes do ask): {}", nomes.join(", ")),
+                &format!("apagado(s) (criacoes do ask): {}", names.join(", ")),
             );
         }
     }
     Ok(())
 }
 
-/// 5.12 (P1.1): `processos` — a tabela dos processos em segundo
-/// plano (o daemon guarda-os; o comando "matar <id>" para-os)
-fn processos_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
+/// 5.12 (P1.1): `processos` — the table of background processes
+/// (the daemon keeps them; the "matar <id>" command stops them)
+fn processes_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     let v = post_json(base, "/v1/proc", &serde_json::json!({}))?;
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
         face.line(face::Tone::Error, &format!("processos: {err}"));
@@ -1707,52 +1720,61 @@ fn processos_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     Ok(())
 }
 
-/// build 5: a cara de texto — o REPL de sempre, para pipe, ssh,
-/// log e como fallback quando a TUI nao corre. A logica nao vive
-/// aqui: vive em conversa() (o cerebro), partilhada com a TUI.
+/// build 5: the text face — the REPL of always, for pipe, ssh,
+/// log and as a fallback when the TUI does not run. The logic does
+/// not live here: it lives in conversation() (the brain), shared
+/// with the TUI.
 fn repl(base: &str) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let (projeto, marker) = detect_project(&cwd);
+    let (project, marker) = detect_project(&cwd);
     let ctx = format!(
         "CLI interativa (REPL). CWD: {}{}",
         cwd.display(),
-        if projeto.is_empty() {
+        if project.is_empty() {
             String::new()
         } else {
-            format!(". Projeto atual: {projeto} (detetado por {marker})")
+            format!(
+                ". Projeto atual: {projeto} (detetado por {marker})",
+                projeto = project,
+                marker = marker
+            )
         }
     );
     println!("nous — somos tu e a memoria");
     println!("estamos em: {}", cwd.display());
-    if projeto.is_empty() {
+    if project.is_empty() {
         println!("projeto: (nenhum marcador neste diretorio)");
     } else {
-        println!("projeto: {projeto} (por {marker})");
+        println!(
+            "projeto: {projeto} (por {marker})",
+            projeto = project,
+            marker = marker
+        );
     }
     println!("ajuda para os comandos; a conversa fica no grafo.");
     let mut face = face::Text;
-    conversa(base, &mut face, &ctx, &cwd)
+    conversation(base, &mut face, &ctx, &cwd)
 }
 
-const AJUDA: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const HELP: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
 
-/// build 5: o cerebro da conversa — a unica logica, usada pelas
-/// duas caras (o texto e a TUI). A entrada e a saida passam pela
-/// face; o daemon continua a ser o executor de tudo.
-/// build 5.4: cwd entra para resolver os caminhos de imagem
-/// relativos (o user esta aqui; o daemon pode estar em qualquer
-/// CWD)
-fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Result<()> {
-    // 5.10 (A4): o rid do ultimo ask (os comandos diff/revert
-    // apontam para ele; o user ve o que o Nous mudou e desfaz)
+/// build 5: the conversation's brain — the single logic, used by
+/// the two faces (text and TUI). The input and the output pass
+/// through the face; the daemon continues to be the executor of
+/// everything.
+/// build 5.4: cwd comes in to resolve relative image paths
+/// (the user is here; the daemon may be in any CWD)
+fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Result<()> {
+    // 5.10 (A4): the rid of the last ask (the diff/revert commands
+    // point to it; the user sees what the Nous changed and undoes)
     let mut last_rid: Option<String> = None;
-    // 5.12 (P2.4): o agente da conversa (None = o coding agent
-    // padrao; /agente <nome> troca, /agente none volta)
-    let mut agente_atual: Option<String> = None;
+    // 5.12 (P2.4): the conversation's agent (None = the default
+    // coding agent; /agente <name> switches, /agente none goes back)
+    let mut current_agent: Option<String> = None;
     loop {
         let line = match face.pending_input()? {
             Some(l) => l,
-            None => break, // EOF (a cara de texto: Ctrl+D)
+            None => break, // EOF (text face: Ctrl+D)
         };
         if line.is_empty() {
             continue;
@@ -1760,18 +1782,18 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
         match line.as_str() {
             "sair" | "exit" | "quit" | "q" => break,
             "ajuda" | "help" | "?" => {
-                face.line(face::Tone::Meta, AJUDA);
-                // 5.12 (P2.3): os comandos personalizados
-                // disponiveis (projeto + casa; o projeto vence)
-                for (nome, cam) in comandos::list(cwd) {
+                face.line(face::Tone::Meta, HELP);
+                // 5.12 (P2.3): the available custom commands
+                // (project + house; the project wins)
+                for (name, path) in comandos::list(cwd) {
                     face.line(
                         face::Tone::Meta,
-                        &format!("/{}  ({})", nome, cam.display()),
+                        &format!("/{}  ({})", name, path.display()),
                     );
                 }
                 continue;
             }
-            // 5.10 (A4): ver o que o ultimo ask mudou / desfazer
+            // 5.10 (A4): see what the last ask changed / undo
             "diff" => {
                 diff_action(base, face, cwd, last_rid.as_deref())?;
                 continue;
@@ -1780,14 +1802,14 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                 revert_action(base, face, cwd, last_rid.as_deref())?;
                 continue;
             }
-            // 5.12 (P1.1): os processos em segundo plano
+            // 5.12 (P1.1): the background processes
             "processos" | "proc" => {
-                processos_action(base, face)?;
+                processes_action(base, face)?;
                 continue;
             }
             _ => {}
         }
-        // 5.12 (P1.1): matar um processo em segundo plano
+        // 5.12 (P1.1): kill a background process
         if let Some(id) = line.strip_prefix("matar ") {
             let id = id.trim();
             if id.is_empty() {
@@ -1802,13 +1824,13 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             }
             continue;
         }
-        // acoes diretas do user (o user as pediu = estao autorizadas)
+        // direct user actions (the user asked for them = they are authorized)
         if let Some(cmd) = line.strip_prefix('!') {
             cmd_action(base, face, cmd.trim())?;
             continue;
         }
-        // build 2: tarefa para o loop de agente — o Nous decide os
-        // comandos; a politica vale em cada um (por defeito pede)
+        // build 2: task for the agent loop — the Nous decides the
+        // commands; the policy applies to each one (by default asks)
         if let Some(task) = line.strip_prefix('@') {
             let task = task.trim();
             if task.is_empty() {
@@ -1841,8 +1863,8 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             }
             continue;
         }
-        // build 5.6: a web como fonte da memoria — o daemon busca
-        // a pagina e guarda no grafo; depois a memoria responde
+        // build 5.6: the web as a memory source — the daemon fetches
+        // the page and stores it in the graph; then memory answers
         if let Some(u) = line.strip_prefix("web ") {
             let url = u.trim();
             if url.is_empty() {
@@ -1855,79 +1877,82 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
             }
             continue;
         }
-        // build 5.14: o ficheiro local como fonte da memoria.
-        // `memoria` = lista; `memoria <ficheiro .md>` = ingesta. So
-        // intercepta se o argumento acabar em .md (senao a linha e
-        // uma pergunta normal ao modelo — zero surpresa, a
-        // disciplina dos comandos personalizados)
+        // build 5.14: the local file as a memory source.
+        // `memoria` = list; `memoria <ficheiro .md>` = ingest. Only
+        // intercepts if the argument ends in .md (otherwise the
+        // line is a normal question to the model — zero surprise,
+        // the discipline of the custom commands)
         if line == "memoria" || line.starts_with("memoria ") {
-            let resto = line["memoria".len()..].trim().to_string();
-            if resto.is_empty() || resto.to_lowercase().ends_with(".md") {
-                memoria_action(base, face, &resto)?;
+            let rest = line["memoria".len()..].trim().to_string();
+            if rest.is_empty() || rest.to_lowercase().ends_with(".md") {
+                memory_action(base, face, &rest)?;
                 continue;
             }
         }
-        // build 5.7: as ferramentas do kernel (builtin + MCP) — o
-        // user ve o que o Nous tem a sua disposicao (e o estado dos
-        // servidores MCP; o 'reconhecer' dos servers e medivel)
+        // build 5.7: the kernel's tools (builtin + MCP) — the
+        // user sees what the Nous has at its disposal (and the
+        // state of the MCP servers; the "recognize" of the servers
+        // is measurable)
         if line == "tools" {
             tools_action(base, face)?;
             continue;
         }
-        // 5.12 (P2.4): /agente — o agente da conversa (sem nome =
-        // a lista; none = voltar ao coding agent padrao)
+        // 5.12 (P2.4): /agente — the conversation's agent (no name =
+        // the list; none = go back to the default coding agent)
         if let Some(rest) = line.strip_prefix("/agente") {
-            agente_action(face, cwd, rest, &mut agente_atual);
+            agent_action(face, cwd, rest, &mut current_agent);
             continue;
         }
-        // 5.13 (nova sessao): /novo — a conversa deste projeto
-        // recomeca (o daemon marca o inicio da sessao; as trocas
-        // anteriores saem do contexto e do restauro da TUI). A
-        // memoria (o grafo) nao e tocada
+        // 5.13 (new session): /novo — this project's conversation
+        // restarts (the daemon marks the session start; the previous
+        // exchanges leave the context and the TUI restore). The
+        // memory (the graph) is not touched
         if line == "/novo" {
-            sessao_nova_action(base, face, cwd);
+            new_session_action(base, face, cwd);
             continue;
         }
-        // 5.12 (P2.3): comandos personalizados /nome [args] — o
-        // corpo do .md vira o pedido ($ARGUMENTOS = os argumentos;
-        // o projeto vence a casa). Nome invalido = a linha vai ao
-        // modelo como pergunta normal (zero surpresa)
+        // 5.12 (P2.3): custom commands /nome [args] — the
+        // body of the .md becomes the request ($ARGUMENTOS = the
+        // arguments; the project beats the house). Invalid name =
+        // the line goes to the model as a normal question (zero
+        // surprise)
         if let Some(rest) = line.strip_prefix('/') {
             if !rest.starts_with('/') {
-                let mut partes = rest.splitn(2, ' ');
-                let nome = partes.next().unwrap_or("").trim().to_lowercase();
-                let args = partes.next().unwrap_or("").trim();
-                if comandos::valid_name(&nome) {
-                    match comandos::find(cwd, &nome) {
-                        Some((corpo, cam)) => {
-                            let expandido = comandos::expand(&corpo, args);
+                let mut parts = rest.splitn(2, ' ');
+                let name = parts.next().unwrap_or("").trim().to_lowercase();
+                let args = parts.next().unwrap_or("").trim();
+                if comandos::valid_name(&name) {
+                    match comandos::find(cwd, &name) {
+                        Some((body, path)) => {
+                            let expanded = comandos::expand(&body, args);
                             face.line(
                                 face::Tone::Meta,
-                                &format!("[comando /{nome}: {}]", cam.display()),
+                                &format!("[comando /{nome}: {}]", path.display(), nome = name),
                             );
-                            let rid = novo_rid();
+                            let rid = new_rid();
                             last_rid = Some(rid.clone());
                             repl_ask(
                                 base,
                                 face,
                                 ctx,
-                                &expandido,
+                                &expanded,
                                 &[],
                                 cwd,
                                 &rid,
-                                agente_atual.as_deref(),
+                                current_agent.as_deref(),
                             )?;
                         }
                         None => {
-                            let (proj, casa) = comandos::dirs(cwd);
+                            let (proj, home) = comandos::dirs(cwd);
                             face.line(
                                 face::Tone::Meta,
                                 &format!(
                                     "comando '/{nome}' nao existe (procura em {} e {})",
                                     proj.display(),
-                                    casa
+                                    home
                                         .map(|c| c.display().to_string())
-                                        .unwrap_or_else(|| "nenhum (sem dir de user)".into())
+                                        .unwrap_or_else(|| "nenhum (sem dir de user)".into()),
+                                    nome = name
                                 ),
                             );
                         }
@@ -1936,61 +1961,61 @@ fn conversa(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) -> Res
                 }
             }
         }
-        // build 5.4: a linha pode ter caminhos de imagem (colados ou
-        // arrastados). Separa em texto + caminhos validos; o texto
-        // limpo vai ao modelo e os caminhos ao daemon (que le e
-        // codifica). Uma linha com imagem NAO e saudação nem
-        // comando: e visao. Sem imagem = o caminho exato de antes
-        let (question, imgs) = imagens_de(cwd, &line);
+        // build 5.4: the line may have image paths (pasted or
+        // dragged). Splits into text + valid paths; the clean
+        // text goes to the model and the paths to the daemon (which
+        // reads and encodes). A line with an image is NOT a
+        // greeting nor a command: it is vision. No image = the
+        // exact path of before
+        let (question, imgs) = images_from(cwd, &line);
         if !imgs.is_empty() {
             face.line(
                 face::Tone::Meta,
                 &format!("a enviar {} imagem(ns) ao modelo de visao", imgs.len()),
             );
-            let rid = novo_rid();
+            let rid = new_rid();
             last_rid = Some(rid.clone());
-            repl_ask(base, face, ctx, &question, &imgs, cwd, &rid, agente_atual.as_deref())?;
+            repl_ask(base, face, ctx, &question, &imgs, cwd, &rid, current_agent.as_deref())?;
             continue;
         }
-        // saudação: o cenario de aceitacao ("ola" -> canvas com um
-        // sorriso). O ask e deterministico (sem LLM) e deixa a
-        // conversa no RAW; o canvas so em saudação (nao em tchau
-        // nem em obrigado).
+        // greeting: the acceptance scenario ("ola" -> canvas with
+        // a smile). The ask is deterministic (no LLM) and leaves
+        // the conversation in the RAW; the canvas only on greeting
+        // (not on tchau nor on obrigado).
         if intent::classify(&line) == intent::Intent::Greeting {
-            let rid = novo_rid();
+            let rid = new_rid();
             last_rid = Some(rid.clone());
-            repl_ask(base, face, ctx, &line, &[], cwd, &rid, agente_atual.as_deref())?;
+            repl_ask(base, face, ctx, &line, &[], cwd, &rid, current_agent.as_deref())?;
             let n = crate::text::norm_pt(&line);
-            let despedida = n.contains("tchau") || n.contains("adeus");
-            let agradecimento =
-                n.contains("obrigado") || n.contains("obrigada") || n.contains("valeu");
-            if !despedida && !agradecimento {
+            let farewell = n.contains("tchau") || n.contains("adeus");
+            let thanks = n.contains("obrigado") || n.contains("obrigada") || n.contains("valeu");
+            if !farewell && !thanks {
                 canvas_action(base, face, "Em que te posso ajudar?")?;
             }
             continue;
         }
-        let rid = novo_rid();
+        let rid = new_rid();
         last_rid = Some(rid.clone());
-        repl_ask(base, face, ctx, &line, &[], cwd, &rid, agente_atual.as_deref())?;
+        repl_ask(base, face, ctx, &line, &[], cwd, &rid, current_agent.as_deref())?;
     }
     face.line(face::Tone::Meta, "ate a proxima.");
     Ok(())
 }
 
-/// 5.12 (P2.4): o comando /agente — sem nome = a lista dos
-/// disponiveis (projeto + casa) + o atual; /agente <nome> troca o
-/// agente da conversa (instrucoes + modelo + subset de tools);
-/// /agente none volta ao coding agent padrao
-fn agente_action(
+/// 5.12 (P2.4): the /agente command — no name = the list of the
+/// available ones (project + house) + the current one; /agente <name>
+/// switches the conversation's agent (instructions + model + subset
+/// of tools); /agente none goes back to the default coding agent
+fn agent_action(
     face: &mut dyn face::Face,
     cwd: &Path,
     rest: &str,
-    atual: &mut Option<String>,
+    current: &mut Option<String>,
 ) {
-    let nome = rest.trim();
-    if nome.is_empty() {
-        let lista = agentes::list(cwd);
-        if lista.is_empty() {
+    let name = rest.trim();
+    if name.is_empty() {
+        let list = agentes::list(cwd);
+        if list.is_empty() {
             face.line(
                 face::Tone::Meta,
                 "sem agentes personalizados (ficheiros .md em .nous\\agents \
@@ -1998,7 +2023,7 @@ fn agente_action(
  usar, /agente none para voltar ao padrao)",
             );
         } else {
-            for a in &lista {
+            for a in &list {
                 face.line(
                     face::Tone::Meta,
                     &format!(
@@ -2022,19 +2047,19 @@ fn agente_action(
             face::Tone::Meta,
             &format!(
                 "agente atual: {}",
-                atual.as_deref().unwrap_or("padrao (coding agent)")
+                current.as_deref().unwrap_or("padrao (coding agent)")
             ),
         );
         return;
     }
-    if nome == "none" || nome == "padrao" {
-        *atual = None;
+    if name == "none" || name == "padrao" {
+        *current = None;
         face.line(face::Tone::Ok, "agente: voltou ao padrao (coding agent)");
         return;
     }
-    match agentes::find(cwd, nome) {
+    match agentes::find(cwd, name) {
         Some(a) => {
-            *atual = Some(a.name.clone());
+            *current = Some(a.name.clone());
             let tools_s = if a.tools.is_empty() {
                 "todas".to_string()
             } else {
@@ -2057,21 +2082,23 @@ fn agente_action(
                 face::Tone::Meta,
                 &format!(
                     "agente '{nome}' nao encontrado (.nous\\agents do \
-projeto + %LOCALAPPDATA%\\Nous\\agents; /agente para a lista)"
+projeto + %LOCALAPPDATA%\\Nous\\agents; /agente para a lista)",
+                    nome = name
                 ),
             );
         }
     }
 }
 
-/// 5.13 (nova sessao): o comando /novo — a conversa deste projeto
-/// recomeca. O daemon grava o marcador de inicio da sessao (por
-/// CWD: so esta conversa recomeca); as trocas anteriores saem do
-/// contexto do modelo e do restauro da TUI. A memoria (o grafo)
-/// NAO e tocada — a sessao e a conversa, a memoria e o grafo. A
-/// area limpa ANTES da confirmacao (o Limpar da TUI apaga tudo o
-/// que vier antes)
-fn sessao_nova_action(base: &str, face: &mut dyn face::Face, cwd: &Path) {
+/// 5.13 (new session): the /novo command — this project's
+/// conversation restarts. The daemon writes the session start
+/// marker (by CWD: only this conversation restarts); the previous
+/// exchanges leave the model's context and the TUI restore. The
+/// memory (the graph) is NOT touched — the session is the
+/// conversation, the memory is the graph. The area clears BEFORE
+/// the confirmation (the TUI's Limpar deletes everything that
+/// comes before)
+fn new_session_action(base: &str, face: &mut dyn face::Face, cwd: &Path) {
     match post_json(
         base,
         "/v1/sessao/nova",
@@ -2090,35 +2117,37 @@ ficou na memoria; /novo de novo para recomecar outra vez)",
 }
 
 fn main() -> Result<()> {
-    // build 4: `nous` sem argumentos = o chat (a cara do user). O
-    // clap nao aceita default no subcommand; o pre-processamento so
-    // no caso exato de zero argumentos (flags nunca disparam)
+    // build 4: `nous` with no arguments = the chat (the user's face).
+    // clap does not accept a default on the subcommand; the
+    // pre-processing only in the exact case of zero arguments (flags
+    // never trigger)
     let mut args: Vec<String> = std::env::args().collect();
     if args.len() == 1 {
         args.push("chat".to_string());
     }
     let cli = Cli::parse_from(args);
     let cfg = config::Config::load(&cli.config)?;
-    // build 4: guarda contra arranque duplicado do daemon — e TEM
-    // de ser antes de abrir o grafo: a segunda abertura morre no
-    // storage lock (erro enganoso) e, pior, MEDIDO: com sonda unica
-    // no destino, o 2o daemon nao via o 1o a bindar e as duas casas
-    // correram ao mesmo tempo. O auto-arranque no logon e o cenario
-    // real: o .bat do Startup pode correr com a casa ja a ligar
+    // build 4: guard against a duplicated daemon start — and it
+    // MUST be before opening the graph: the second opening dies on
+    // the storage lock (misleading error) and, worse, MEASURED:
+    // with a single probe on the destination, the 2nd daemon did
+    // not see the 1st binding and the two houses ran at the same
+    // time. The auto-start on logon is the real scenario: the
+    // Startup .bat may run with the house already coming up
     if matches!(cli.cmd, Cmd::Daemon) {
         let probe = format!("http://127.0.0.1:{}/v1/stats", cfg.api.port);
-        let mut ocupada = false;
+        let mut occupied = false;
         for _ in 0..15 {
             if reqwest::blocking::get(&probe)
                 .and_then(|r| r.error_for_status())
                 .is_ok()
             {
-                ocupada = true;
+                occupied = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        if ocupada {
+        if occupied {
             println!(
                 "ja ha um daemon a escutar na porta {} — a casa esta \
 habitada; a sair.",
@@ -2127,8 +2156,8 @@ habitada; a sair.",
             return Ok(());
         }
     }
-    // data_dir relativo = relativo ao ficheiro do config (nao ao CWD),
-    // para o executavel funcionar de qualquer sitio
+    // relative data_dir = relative to the config file (not the CWD),
+    // so the executable works from any location
     let mut data = cfg.data_dir.clone();
     if !data.is_absolute() {
         if let Some(parent) = std::path::Path::new(&cli.config).parent() {
@@ -2140,14 +2169,15 @@ habitada; a sair.",
     std::fs::create_dir_all(&data)?;
     let raw = raw::RawLog::open(data.join("raw.jsonl"));
     let mpath = data.join("metrics.json");
-    // A casa a correr = ela tem o store (escritor unico). A CLI so abre
-    // o grafo para comandos que O precisam e que a casa nao faz pela
-    // API (add-source, forget, daemon); os outros passam pela API.
+    // The house running = it holds the store (single writer). The CLI
+    // only opens the graph for commands that need it and that the
+    // house does not do via the API (add-source, forget, daemon);
+    // the others go through the API.
     let house = daemon_base(&cfg);
     let graph: Option<graph::Graph> = match &cli.cmd {
-        // o eval e so medicao (nao abre o grafo; corre dentro da
-        // casa); o install nao abre o grafo (a casa pode estar
-        // habitada: o .rl fica locked)
+        // the eval is measurement only (does not open the graph; it
+        // runs inside the house); the install does not open the
+        // graph (the house may be inhabited: the .rl would be locked)
         Cmd::Init | Cmd::Ingest { .. } | Cmd::Eval | Cmd::Install => None,
         Cmd::Daemon
         | Cmd::AddSource { .. }
@@ -2168,11 +2198,12 @@ habitada; a sair.",
             }
         }
     };
-    // v8: cofre de segredos (chave criada no primeiro uso). 6.7: se a
-    // passphrase mestra esta ativa (a claim vault-salt existe no
-    // grafo), o processo abre BLOQUEADO (fail-closed): o daemon so
-    // desbloqueia com `nous vault unlock --passphrase <pp>` (sessao de
-    // 30min) e a CLI falha alto em vez de descifrar com chave errada.
+    // v8: secret vault (key created on first use). 6.7: if the
+    // master passphrase is active (the vault-salt claim exists in
+    // the graph), the process opens LOCKED (fail-closed): the daemon
+    // only unlocks with `nous vault unlock --passphrase <pp>` (a
+    // 30min session) and the CLI fails loudly instead of decrypting
+    // with the wrong key.
     let vault = match &graph {
         Some(g) if secrets::SecretStore::read_salt(g).is_some() => {
             secrets::SecretStore::open_locked(&data)?
@@ -2212,10 +2243,11 @@ habitada; a sair.",
         }
         Cmd::Sleep => {
             if let Some(base) = daemon_base(&cfg) {
-                // a casa dorme em fio a fundo e responde logo (202);
-                // o CLI segue o sono pelo /v1/stats ate ao fim.
-                // O ts do ultimo sono e lido ANTES do POST: o sono
-                // novo (ou o ja em curso) sempre tera ts mais alto.
+                // the house sleeps in a background thread and answers
+                // right away (202); the CLI follows the sleep via
+                // /v1/stats until the end. The ts of the last sleep
+                // is read BEFORE the POST: the new sleep (or the one
+                // already in progress) will always have a higher ts.
                 let stats_client = reqwest::blocking::Client::builder()
                     .timeout(std::time::Duration::from_secs(30))
                     .build()?;
@@ -2238,10 +2270,10 @@ habitada; a sair.",
                     return Ok(());
                 }
                 println!("o bebe foi dormir; a acompanhar...");
-                // max ~30min: 180 sondagens a 10s. Termina quando o
-                // ultimo_sono e mais novo que o de antes do POST OU
-                // quando o buffer esvaziou sem sono em curso (cobertura
-                // para a corrida em que o sono termina antes da 1ª sondagem)
+                // max ~30min: 180 probes at 10s. Ends when ultimo_sono
+                // is newer than the one before the POST OR when the
+                // buffer emptied without a sleep in progress (coverage
+                // for the race where the sleep ends before the 1st probe)
                 let mut done: Option<serde_json::Value> = None;
                 for _ in 0..180 {
                     std::thread::sleep(std::time::Duration::from_secs(10));
@@ -2262,8 +2294,8 @@ habitada; a sair.",
                     Some(l) => l,
                     None => anyhow::bail!("timeout: 30min a esperar pelo sono"),
                 };
-                if let Some(erro) = ls["erro"].as_str() {
-                    anyhow::bail!("o sono falhou: {erro}");
+                if let Some(err) = ls["erro"].as_str() {
+                    anyhow::bail!("o sono falhou: {erro}", erro = err);
                 }
                 println!(
                     "sono (via a casa): {} entradas | {} claims extraidas | {} criadas | {} consolidadas | {} suportadas | {} contradicoes | {} marcadas falsas | {} segredos | {} ligacoes | {} substituidas",
@@ -2288,8 +2320,9 @@ habitada; a sair.",
             let gates = gates::Gates::from_config(&cfg.gates);
             gates.check_startup(&cfg.llm.base_url)?;
             let mut m = metrics::Metrics::load(&mpath);
-            // fase 1: fora da casa, o sono nao regista telemetria
-            // (tracker vazio = nunca "instavel"); so serve a CLI
+            // phase 1: outside the house, sleep does not record
+            // telemetry (empty tracker = never "unstable"); it only
+            // serves the CLI
             let ops = telemetry::OpTracker::new();
             let rep = sleep::run(
                 &cfg,
@@ -2335,8 +2368,8 @@ habitada; a sair.",
                 .as_ref()
                 .expect("grafo nao aberto (a casa esta a correr?)");
             let claims = g.list_claims(10000)?;
-            // linha detalhada (sensibilidade + criado/atualizado);
-            // so o prompt do LLM usa a versao magra
+            // detailed line (sensitivity + created/updated); only the
+            // LLM prompt uses the lean version
             for c in claims
                 .into_iter()
                 .filter(|c| status.as_deref().map(|s| c.status == s).unwrap_or(true))
@@ -2345,7 +2378,7 @@ habitada; a sair.",
             }
         }
         Cmd::Claim { id } => {
-            // uma claim por id (a lista so alcancos as mais recentes)
+            // a claim by id (the list only reaches the most recent)
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
                     reqwest::blocking::get(format!("{base}/v1/claims?id={id}"))?
@@ -2404,7 +2437,7 @@ habitada; a sair.",
                 anyhow::bail!("claim '{id}' nao existe");
             }
             g.delete_claim(&id)?;
-            // se era um segredo, o valor nao fica orphanado no cofre
+            // if it was a secret, the value does not get orphaned in the vault
             vault.delete(&id).ok();
             println!("claim '{id}' apagada do grafo.");
         }
@@ -2521,8 +2554,8 @@ habitada; a sair.",
             if old.kind != "secret" {
                 anyhow::bail!("a claim '{id}' nao e um segredo (tipo: {})", old.kind);
             }
-            // rotacao deterministica (sem LLM): nova claim com a mesma
-            // metadada + valor novo + SUPERSEDES (nova -> antiga)
+            // deterministic rotation (no LLM): new claim with the same
+            // metadata + new value + SUPERSEDES (new -> old)
             let nid = g.next_claim_id()?;
             let draft = graph::ClaimDraft {
                 text: old.text.clone(),
@@ -2536,7 +2569,7 @@ habitada; a sair.",
                 event_time: raw::now_ts() as i64,
             };
             g.create_claim(&nid, &draft)?;
-            // 6.7: o escopo (dominio) do segredo antigo segue para o novo
+            // 6.7: the scope (domain) of the old secret carries over to the new one
             vault.store_scoped(&nid, &old.domain, &new)?;
             g.add_edge(&nid, &id, "SUPERSEDES", "rotacao de segredo (valor novo substitui o antigo)")?;
             g.update_claim(&id, Some("superseded"), None)?;
@@ -2631,7 +2664,7 @@ depois: nous vault enable --passphrase <pp>"
                 }
                 "rotate" => {
                     if let Some(base) = daemon_base(&cfg) {
-                        // a casa re-encrypta (escritor unico do cofre)
+                        // the house re-encrypts (single writer of the vault)
                         let v: serde_json::Value = reqwest::blocking::Client::new()
                             .post(format!("{base}/v1/vault/rotate"))
                             .json(&serde_json::json!({
@@ -2696,7 +2729,7 @@ depois: nous vault enable --passphrase <pp>"
                 &std::fs::read_to_string(dir.join("neo4j_nodes.json"))
                     .map_err(|e| anyhow::anyhow!("neo4j_nodes.json: {e}"))?,
             )?;
-            // supersedes e entidades sao opcionais (export parcial)
+            // supersedes and entities are optional (partial export)
             let read_opt = |name: &str| -> String {
                 std::fs::read_to_string(dir.join(name)).unwrap_or_default()
             };
@@ -2715,8 +2748,8 @@ depois: nous vault enable --passphrase <pp>"
             );
         }
         Cmd::Dedupe { dry_run } => {
-            // o dry-run so le (pode correr com o daemon no ar); o
-            // apply escreve (escritor unico — como a migrate)
+            // the dry-run only reads (may run with the daemon up);
+            // the apply writes (single writer — like the migrate)
             if !dry_run && house.is_some() {
                 anyhow::bail!(
                     "daemon a correr: para-o antes do dedupe (escritor \
@@ -2768,13 +2801,13 @@ depois: nous vault enable --passphrase <pp>"
                     println!("  (nenhum) - adicionar com: nous gate-add <regra>");
                 }
                 for g in &l2 {
-                    let est = g["estado"].as_str().unwrap_or("?");
-                    let estado = match est {
+                    let st = g["estado"].as_str().unwrap_or("?");
+                    let state = match st {
                         "doxa" => "proposed (fora do prompt)",
                         "verified" => "ATIVO (no prompt)",
                         other => other,
                     };
-                    println!("  - [{}] {} {}", g["id"].as_str().unwrap_or("?"), estado, g["texto"].as_str().unwrap_or(""));
+                    println!("  - [{}] {} {}", g["id"].as_str().unwrap_or("?"), state, g["texto"].as_str().unwrap_or(""));
                 }
                 return Ok(());
             }
@@ -2796,12 +2829,12 @@ depois: nous vault enable --passphrase <pp>"
                 println!("  (nenhum) - adicionar com: nous gate-add <regra>");
             }
             for c in l2 {
-                let estado = match c.status.as_str() {
+                let state = match c.status.as_str() {
                     "doxa" => "proposed (fora do prompt)",
                     "verified" => "ATIVO (no prompt)",
                     other => other,
                 };
-                println!("  - [{}] {} {}", c.id, estado, c.text);
+                println!("  - [{}] {} {}", c.id, state, c.text);
             }
         }
         Cmd::Rules => {
@@ -2908,8 +2941,8 @@ depois: nous vault enable --passphrase <pp>"
                 println!("aprovar com: nous gate-approve {}", v["id"]);
                 return Ok(());
             }
-            // 4.5: nasce proposed (doxa) — so a aprovacao explicita
-            // (gate-approve) o torna ativo no prompt
+            // 4.5: born proposed (doxa) — only the explicit approval
+            // (gate-approve) makes it active in the prompt
             let g = graph
                 .as_ref()
                 .expect("grafo nao aberto (a casa esta a correr?)");
@@ -2971,8 +3004,8 @@ depois: nous vault enable --passphrase <pp>"
                 println!("feedback {} guardado no ask {ask_id}.", v["action"]);
                 return Ok(());
             }
-            // sem a casa: o mesmo caminho, localmente (os ficheiros
-            // do loop de aprendizagem estao no data_dir)
+            // without the house: the same path, locally (the files
+            // of the learning loop are in the data_dir)
             let g = graph
                 .as_ref()
                 .expect("grafo nao aberto (a casa esta a correr?)");
@@ -3025,15 +3058,15 @@ depois: nous vault enable --passphrase <pp>"
                     .collect();
                 taskrules::on_accept(g, &gids).ok();
             }
-            let correcao = if action == "edit" { edited.as_str() } else { reason.as_str() };
-            if action != "accept" && !correcao.trim().is_empty() {
+            let correction = if action == "edit" { edited.as_str() } else { reason.as_str() };
+            if action != "accept" && !correction.trim().is_empty() {
                 error_log.append(&feedback::ErrorEntry {
                     key: ask_id.clone(),
                     ts,
                     question: record.question.clone(),
-                    correction: correcao.trim().to_string(),
+                    correction: correction.trim().to_string(),
                 }).ok();
-                if let Some(s) = feedback::golden_sample(&record, correcao) {
+                if let Some(s) = feedback::golden_sample(&record, correction) {
                     feedback::upsert_golden(&data.join("golden.json"), &s).ok();
                     println!("amostra golden {} criada (4.3: o conjunto cresce com o uso).", s.id);
                 }
@@ -3046,12 +3079,12 @@ depois: nous vault enable --passphrase <pp>"
                     reqwest::blocking::get(format!("{base}/v1/conflicts"))?
                         .error_for_status()?
                         .json()?;
-                let abertos = v["abertos"].as_array().cloned().unwrap_or_default();
-                if abertos.is_empty() {
+                let open = v["abertos"].as_array().cloned().unwrap_or_default();
+                if open.is_empty() {
                     println!("sem contradicoes abertas.");
                     return Ok(());
                 }
-                for p in &abertos {
+                for p in &open {
                     println!("{}", p["pergunta"].as_str().unwrap_or(""));
                     println!("  A: [{}] {} ({}, score {})", p["a"]["id"], p["a"]["texto"], p["a"]["fonte"], p["a"]["score"]);
                     println!("  B: [{}] {} ({}, score {})", p["b"]["id"], p["b"]["texto"], p["b"]["fonte"], p["b"]["score"]);
@@ -3146,7 +3179,7 @@ depois: nous vault enable --passphrase <pp>"
             println!("segredos guardados: {}", m.secrets);
             println!("ligacoes criadas:   {}", m.related);
             println!("substituidas:       {}", m.superseded);
-            // aviso (P6): buffer por dormir ha demasiado tempo
+            // warning (P6): buffer waiting to sleep for too long
             let cursor = g.meta_value("raw_cursor")?;
             let pending = raw_total.saturating_sub(cursor as u64);
             let last_sleep = g.meta_value("last_sleep_ts")?;
@@ -3162,8 +3195,8 @@ depois: nous vault enable --passphrase <pp>"
         }
         Cmd::Lint => {
             if let Some(base) = daemon_base(&cfg) {
-                // a casa e a escritora do grafo: o lint corre no fim
-                // de cada sono; aqui mostra-se o ultimo relatorio
+                // the house is the graph's writer: the lint runs at the
+                // end of each sleep; here the last report is shown
                 let v: serde_json::Value = reqwest::blocking::get(format!("{base}/v1/lint"))?
                     .error_for_status()?
                     .json()?;
@@ -3186,8 +3219,8 @@ depois: nous vault enable --passphrase <pp>"
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()?;
-            // o ts do ultimo eval antes do POST: a corrida nova (ou a ja
-            // em curso) sempre tera ts mais alto
+            // the ts of the last eval before the POST: the new run (or
+            // the one already in progress) will always have a higher ts
             let prev_ts = client
                 .get(format!("{base}/v1/evals/stats"))
                 .send()
@@ -3202,7 +3235,7 @@ depois: nous vault enable --passphrase <pp>"
             } else {
                 println!("eval arrancado (cada amostra e um ask real, ~15-25s); a acompanhar...");
             }
-            // max ~20min: 120 sondagens a 10s
+            // max ~20min: 120 probes at 10s
             let mut done: Option<serde_json::Value> = None;
             for _ in 0..120 {
                 std::thread::sleep(std::time::Duration::from_secs(10));
@@ -3222,8 +3255,8 @@ depois: nous vault enable --passphrase <pp>"
                 Some(r) => r,
                 None => anyhow::bail!("timeout: 20min a esperar pelo eval"),
             };
-            if let Some(erro) = r["erro"].as_str() {
-                anyhow::bail!("o eval falhou: {erro}");
+            if let Some(err) = r["erro"].as_str() {
+                anyhow::bail!("o eval falhou: {erro}", erro = err);
             }
             println!(
                 "eval: {}/{} amostras passaram (pass rate {:.1}%, media {:.2}, recall medio {:.2})",
@@ -3240,7 +3273,7 @@ depois: nous vault enable --passphrase <pp>"
                     s["id"].as_str().unwrap_or("?"),
                     s["overall"].as_f64().unwrap_or(0.0),
                     s["recall"].as_f64().unwrap_or(0.0),
-                    // lenient: runs antigos no grafo usam a chave pt
+                    // lenient: old runs in the graph use the pt key
                     s.get("dont_know")
                         .or_else(|| s.get("naosei"))
                         .and_then(|x| x.as_f64())
@@ -3249,9 +3282,9 @@ depois: nous vault enable --passphrase <pp>"
             }
         }
         Cmd::Core { op, text, old, new } => {
-            // 6.2: bloco de memoria core. Escrita: so o daemon (o
-            // sono tambem escreve no reabastecimento — escritor
-            // unico); sem a casa, a CLI toca no ficheiro diretamente.
+            // 6.2: core memory block. Writing: only the daemon (the
+            // sleep also writes on the restock — single writer);
+            // without the house, the CLI touches the file directly.
             if op == "show" {
                 if let Some(base) = daemon_base(&cfg) {
                     let v: serde_json::Value =
@@ -3315,26 +3348,27 @@ depois: nous vault enable --passphrase <pp>"
             }
         }
         Cmd::Install => {
-            // build 4: o instalador (nao toca o grafo: a casa pode
-            // estar habitada ou a ser instalada pela primeira vez)
+            // build 4: the installer (does not touch the graph: the
+            // house may be inhabited or being installed for the first
+            // time)
             run_install(&cfg, &data)?;
         }
         Cmd::Chat => {
-            // pista B: o chat opera ATRAVES da casa (o daemon e o
-            // escritor unico do grafo e o executor das acoes).
-            // build 5: duas caras — a TUI quando ha terminal de
-            // verdade (o user esta na frente); a cara de texto no
-            // resto (pipe, ssh, log). A TUI falha a arrancar =
-            // queda limpa para o texto
+            // track B: the chat operates THROUGH the house (the daemon
+            // is the single writer of the graph and the executor of
+            // the actions). build 5: two faces — the TUI when there
+            // is a real terminal (the user is in front); the text
+            // face for the rest (pipe, ssh, log). The TUI fails to
+            // start = clean fallback to text
             let base = daemon_base(&cfg).ok_or_else(|| {
                 anyhow::anyhow!("a casa nao esta a correr: arranca o `nous daemon` primeiro")
             })?;
             use std::io::IsTerminal;
             if std::io::stdout().is_terminal() {
                 let cwd = std::env::current_dir().unwrap_or_default();
-                let (projeto, marker) = detect_project(&cwd);
+                let (project, marker) = detect_project(&cwd);
                 if let Err(e) =
-                    tui::run(&base, &cwd.display().to_string(), &projeto, &marker)
+                    tui::run(&base, &cwd.display().to_string(), &project, &marker)
                 {
                     println!("(TUI: {e} — a cair para o modo texto)");
                     repl(&base)?;
@@ -3344,10 +3378,11 @@ depois: nous vault enable --passphrase <pp>"
             }
         }
         Cmd::Daemon => {
-            // build 4: a guarda contra arranque duplicado vive no
-            // main, ANTES da abertura do grafo (uma segunda abertura
-            // morre no storage lock com erro enganoso; MEDIDO: duas
-            // casas a correr ao mesmo tempo com sonda unica)
+            // build 4: the guard against a duplicated start lives in
+            // main, BEFORE the opening of the graph (a second opening
+            // dies on the storage lock with a misleading error;
+            // MEASURED: two houses running at the same time with a
+            // single probe)
             let g = graph.expect("daemon precisa do grafo");
             let llm = llm::Llm::new(
                 &cfg.llm.base_url,
@@ -3364,9 +3399,9 @@ depois: nous vault enable --passphrase <pp>"
     Ok(())
 }
 
-/// 6.2: mostrar o bloco de memoria core (API e CLI direta usam a
-/// mesma forma)
-fn print_core_view(text: &str, versao: u64) {
+/// 6.2: show the core memory block (the API and the direct CLI use
+/// the same shape)
+fn print_core_view(text: &str, version: u64) {
     if text.is_empty() {
         println!(
             "(bloco vazio - o sono reabastece com as claims de score \
@@ -3374,12 +3409,12 @@ mais alto, ou: nous core set --text <texto>)"
         );
         return;
     }
-    println!("versao: {versao}");
+    println!("versao: {versao}", versao = version);
     println!("{text}");
 }
 
-/// 3.5 (plano RAG): mostrar o relatorio de lint (JSON igual ao que
-/// fica em data/lint.jsonl e no GET /v1/lint)
+/// 3.5 (RAG plan): show the lint report (JSON identical to what
+/// stays in data/lint.jsonl and in the GET /v1/lint)
 fn print_lint_report(v: &serde_json::Value) {
     println!(
         "lint: {} claims | {} issues | {} contradicoes abertas | {} rebaixadas | {} deadline vencidas",
@@ -3418,117 +3453,119 @@ fn print_lint_report(v: &serde_json::Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidatos_imagem, detect_project, imagens_de};
+    use super::{image_candidates, detect_project, images_from};
 
-    /// dir temporario unico com os ficheiros dados
-    fn tmp_proj(nome: &str, ficheiros: &[&str]) -> std::path::PathBuf {
+    /// unique temp dir with the given files
+    fn tmp_project(name: &str, files: &[&str]) -> std::path::PathBuf {
         let base = std::env::temp_dir().join(format!(
             "nous_repl_test_{}_{nome}",
-            std::process::id()
+            std::process::id(),
+            nome = name
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        for f in ficheiros {
+        for f in files {
             std::fs::write(base.join(f), "").unwrap();
         }
         base
     }
 
     #[test]
-    fn detect_project_acha_o_cargotoml() {
-        let dir = tmp_proj("cargo", &["Cargo.toml"]);
-        let (nome, marker) = detect_project(&dir);
-        assert!(nome.ends_with("_cargo"), "nome errado: {nome}");
+    fn detect_project_finds_cargotoml() {
+        let dir = tmp_project("cargo", &["Cargo.toml"]);
+        let (name, marker) = detect_project(&dir);
+        assert!(name.ends_with("_cargo"), "nome errado: {nome}", nome = name);
         assert_eq!(marker, "Cargo.toml");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn detect_project_sobe_para_a_raiz_do_projeto() {
-        // o CWD pode ser um subdiretorio; a deteccao sobe ate o
-        // marcador (a raiz do projeto)
-        let dir = tmp_proj("sobe", &["Cargo.toml"]);
+    fn detect_project_climbs_to_project_root() {
+        // the CWD may be a subdirectory; the detection climbs up to
+        // the marker (the project root)
+        let dir = tmp_project("sobe", &["Cargo.toml"]);
         let sub = dir.join("src").join("modules");
         std::fs::create_dir_all(&sub).unwrap();
-        let (nome, marker) = detect_project(&sub);
+        let (name, marker) = detect_project(&sub);
         assert_eq!(marker, "Cargo.toml");
-        // o nome e o da raiz (onde vive o marcador), nao do CWD
-        assert!(nome.ends_with("sobe"), "nome errado: {nome}");
+        // the name is the one from the root (where the marker lives), not the CWD's
+        assert!(name.ends_with("sobe"), "nome errado: {nome}", nome = name);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn detect_project_sem_marcador_devolve_vazio() {
-        let dir = tmp_proj("vazio", &["leia-me.txt"]);
-        let (nome, marker) = detect_project(&dir);
-        assert!(nome.is_empty(), "nao deveria achar projeto: {nome}");
+    fn detect_project_no_marker_returns_empty() {
+        let dir = tmp_project("vazio", &["leia-me.txt"]);
+        let (name, marker) = detect_project(&dir);
+        assert!(name.is_empty(), "nao deveria achar projeto: {nome}", nome = name);
         assert!(marker.is_empty(), "nao deveria achar marcador: {marker}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ===== build 5.4: deteccao de caminhos de imagem =====
+    // ===== build 5.4: image path detection =====
 
     #[test]
-    fn candidatos_reconhece_extensoes_e_ignora_o_resto() {
+    fn image_candidates_recognizes_extensions_and_ignores_the_rest() {
         assert_eq!(
-            candidatos_imagem("analisa C:\\a\\b\\erro.png"),
+            image_candidates("analisa C:\\a\\b\\erro.png"),
             vec!["C:\\a\\b\\erro.png".to_string()]
         );
-        // extensao maiuscula: o mesmo caminho
+        // uppercase extension: the same path
         assert_eq!(
-            candidatos_imagem("olha foto.JPG"),
+            image_candidates("olha foto.JPG"),
             vec!["foto.JPG".to_string()]
         );
-        // sem extensao de imagem: nenhum
-        assert!(candidatos_imagem("ver o ficheiro C:\\a\\b\\x.txt").is_empty());
-        // URL nao e caminho local
-        assert!(candidatos_imagem("ver https://x.com/a.png").is_empty());
-        // ".png" so (nada antes do ponto): nao e caminho
-        assert!(candidatos_imagem("a extensao .png").is_empty());
-        // sem imagem: vazio
-        assert!(candidatos_imagem("ola como estas").is_empty());
+        // no image extension: none
+        assert!(image_candidates("ver o ficheiro C:\\a\\b\\x.txt").is_empty());
+        // a URL is not a local path
+        assert!(image_candidates("ver https://x.com/a.png").is_empty());
+        // ".png" alone (nothing before the dot): not a path
+        assert!(image_candidates("a extensao .png").is_empty());
+        // no image: empty
+        assert!(image_candidates("ola como estas").is_empty());
     }
 
     #[test]
-    fn candidatos_respeita_as_aspas_do_arrastar() {
-        // o Windows Terminal arranca o caminho com espacos
+    fn image_candidates_respects_the_drag_quotes() {
+        // Windows Terminal drags the path with spaces
         assert_eq!(
-            candidatos_imagem(r#"olha "C:\meu dir\foto.png" aqui"#),
+            image_candidates(r#"olha "C:\meu dir\foto.png" aqui"#),
             vec!["C:\\meu dir\\foto.png".to_string()]
         );
-        // build 5.6.1: sem aspas e com espacos — o terminal cola o
-        // caminho cru; a via "junta" apanha o inteiro (o resto so
-        // conta se existir — o filtro de imagens_de e que protege)
+        // build 5.6.1: no quotes and with spaces — the terminal
+        // pastes the raw path; the "joined" way catches the whole
+        // (the rest only counts if it exists — the filter of
+        // images_from is what protects)
         assert_eq!(
-            candidatos_imagem("ver C:\\a b\\x.png"),
+            image_candidates("ver C:\\a b\\x.png"),
             vec!["C:\\a b\\x.png".to_string(), "b\\x.png".to_string()]
         );
     }
 
     #[test]
-    fn imagens_de_separa_texto_e_caminhos_validos() {
-        let d = tmp_proj("img", &["erro.png", "nota.txt"]);
-        // caminho absoluto que existe: sai do texto, entra na lista
+    fn images_from_separates_text_and_valid_paths() {
+        let d = tmp_project("img", &["erro.png", "nota.txt"]);
+        // absolute path that exists: leaves the text, enters the list
         let p = d.join("erro.png").to_string_lossy().to_string();
-        let (q, imgs) = imagens_de(&d, &format!("analisa {p} por favor"));
+        let (q, imgs) = images_from(&d, &format!("analisa {p} por favor"));
         assert_eq!(q, "analisa por favor");
         assert_eq!(imgs, vec![p.clone()]);
-        // relativo ao CWD: resolve
-        let (q2, imgs2) = imagens_de(&d, "olha erro.png");
+        // relative to the CWD: resolves
+        let (q2, imgs2) = images_from(&d, "olha erro.png");
         assert_eq!(q2, "olha");
         assert_eq!(imgs2, vec![d.join("erro.png").to_string_lossy().to_string()]);
-        // caminho que NAO existe: fica no texto (nao inventamos)
-        let (q3, imgs3) = imagens_de(&d, "ver C:\\nao\\existe.png ok");
+        // path that does NOT exist: stays in the text (we do not invent)
+        let (q3, imgs3) = images_from(&d, "ver C:\\nao\\existe.png ok");
         assert_eq!(q3, "ver C:\\nao\\existe.png ok");
         assert!(imgs3.is_empty());
-        // so a imagem: pergunta de defeito
-        let (q4, _i4) = imagens_de(&d, &p);
+        // only the image: default question
+        let (q4, _i4) = images_from(&d, &p);
         assert_eq!(q4, "analisa esta imagem");
-        // build 5.6.1: caminho colado SEM aspas e COM espacos
-        // (o paste do terminal): o inteiro e a imagem
+        // build 5.6.1: path pasted WITHOUT quotes and WITH spaces
+        // (the terminal's paste): the whole is the image
         let fp = d.join("meu shot.png");
         std::fs::write(&fp, b"x").unwrap();
-        let (q5, i5) = imagens_de(&d, &format!("olha {} pf", fp.to_string_lossy()));
+        let (q5, i5) = images_from(&d, &format!("olha {} pf", fp.to_string_lossy()));
         assert_eq!(i5, vec![fp.to_string_lossy().to_string()]);
         assert_eq!(q5, "olha pf");
         let _ = std::fs::remove_dir_all(&d);

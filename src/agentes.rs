@@ -1,38 +1,38 @@
-/// 5.12 (P2.4): agentes personalizados — os agent files do
-/// opencode, na casa do Nous. Ficheiros .md com frontmatter
-/// opcional (modelo, tools) + o CORPO = as instrucoes do agente.
-/// A casa e %LOCALAPPDATA%\Nous\agents\*.md; o projeto e
-/// <cwd>\.nous\agents\*.md (o projeto tem precedencia — o mesmo
-/// criterio dos comandos e dos AGENTS.md).
+/// 5.12 (P2.4): custom agents — the opencode agent files,
+/// in the Nous home. .md files with optional frontmatter
+/// (modelo, tools) + the BODY = the agent's instructions.
+/// Home is %LOCALAPPDATA%\Nous\agents\*.md; the project is
+/// <cwd>\.nous\agents\*.md (the project wins — the same
+/// criterion as commands and AGENTS.md).
 ///
-/// Formato do ficheiro:
+/// File format:
 ///   ---
 ///   modelo: gpt-4o-mini
 ///   tools: ficheiro_ler, ficheiro_procurar, ficheiro_glob
 ///   ---
-///   Instrucoes do agente (o corpo vai no system no lugar do
-///   CODING_AGENT; o resto do system nao muda)
+///   Agent instructions (the body goes in the system in place of
+///   CODING_AGENT; the rest of the system is unchanged)
 ///
-/// Sem frontmatter = so instrucoes (o router escolhe o modelo, as
-/// tools sao o conjunto completo). Chaves desconhecidas no
-/// frontmatter sao ignoradas (fail-soft: um typo nao mata o agente)
+/// No frontmatter = instructions only (the router picks the model,
+/// tools are the full set). Unknown keys in the frontmatter are
+/// ignored (fail-soft: a typo doesn't kill the agent)
 use std::path::{Path, PathBuf};
 
-/// a definicao de um agente (parseada, pronta a usar)
+/// an agent definition (parsed, ready to use)
 pub struct AgentDef {
     pub name: String,
-    /// frontmatter "modelo:" (None = o router decide, como o padrao)
+    /// frontmatter "modelo:" (None = the router decides, like the default)
     pub model: Option<String>,
-    /// frontmatter "tools:" (vazio = o conjunto completo)
+    /// frontmatter "tools:" (empty = the full set)
     pub tools: Vec<String>,
-    /// o corpo (as instrucoes que vao no system)
+    /// the body (the instructions that go in the system)
     pub instructions: String,
-    /// onde foi encontrado: "projeto" | "casa"
+    /// where it was found: "projeto" | "casa"
     pub origin: String,
 }
 
-/// o nome do ficheiro e o nome do agente (mesmas regras do
-/// comando: 1..=32 chars de [a-z0-9_-])
+/// the file name is the agent name (same rules as commands:
+/// 1..=32 chars of [a-z0-9_-])
 pub fn valid_name(n: &str) -> bool {
     (1..=32).contains(&n.chars().count())
         && n
@@ -40,29 +40,29 @@ pub fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// o diretorio "casa" dos agentes (%LOCALAPPDATA%\Nous\agents)
+/// the agents' "home" directory (%LOCALAPPDATA%\Nous\agents)
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Nous").join("agents"))
 }
 
-/// parse do ficheiro (puro, testavel): frontmatter opcional entre
-/// linhas "---" (modelo:, tools:) + o corpo = instrucoes. Sem
-/// corpo = None (um agente sem instrucoes nao serve)
-pub fn parse(nome: &str, texto: &str, origem: &str) -> Option<AgentDef> {
-    let mut modelo: Option<String> = None;
+/// file parsing (pure, testable): optional frontmatter between
+/// "---" lines (modelo:, tools:) + body = instructions. No
+/// body = None (an agent without instructions is useless)
+pub fn parse(name: &str, text: &str, origin: &str) -> Option<AgentDef> {
+    let mut model: Option<String> = None;
     let mut tools: Vec<String> = Vec::new();
-    let mut corpo = texto.to_string();
-    let linhas: Vec<&str> = texto.lines().collect();
-    if linhas.first().is_some_and(|l| l.trim() == "---") && linhas.len() >= 3 {
-        if let Some(fim) = linhas[1..].iter().position(|l| l.trim() == "---") {
-            for l in &linhas[1..=fim] {
+    let mut body = text.to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.first().is_some_and(|l| l.trim() == "---") && lines.len() >= 3 {
+        if let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
+            for l in &lines[1..=end] {
                 if let Some((k, v)) = l.split_once(':') {
                     match k.trim().to_lowercase().as_str() {
                         "modelo" => {
                             let m = v.trim();
                             if !m.is_empty() {
-                                modelo = Some(m.to_string());
+                                model = Some(m.to_string());
                             }
                         }
                         "tools" => {
@@ -72,45 +72,45 @@ pub fn parse(nome: &str, texto: &str, origem: &str) -> Option<AgentDef> {
                                 .filter(|t| !t.is_empty())
                                 .collect();
                         }
-                        _ => {} // chave desconhecida: ignorar (fail-soft)
+                        _ => {} // unknown key: ignore (fail-soft)
                     }
                 }
             }
-            // a linha de fecho "---" esta no indice original fim+1
-            // (fim e relativo a linhas[1..]): o corpo vem depois dela
-            corpo = linhas[fim + 2..].join("\n");
+            // the closing "---" line is at original index end+1
+            // (end is relative to lines[1..]): the body comes after it
+            body = lines[end + 2..].join("\n");
         }
     }
-    let instrucoes = corpo.trim().to_string();
-    if instrucoes.is_empty() {
+    let instructions = body.trim().to_string();
+    if instructions.is_empty() {
         return None;
     }
     Some(AgentDef {
-        name: nome.to_string(),
-        model: modelo,
+        name: name.to_string(),
+        model,
         tools,
-        instructions: instrucoes,
-        origin: origem.to_string(),
+        instructions,
+        origin: origin.to_string(),
     })
 }
 
-/// achar um agente pelo nome (o nome e o nome do ficheiro sem o
-/// .md). O projeto tem precedencia sobre a casa; sem instrucoes =
-/// nao existe. Puro (testavel: a casa e passada)
-pub fn find_in(cwd: &Path, casa: Option<&Path>, nome: &str) -> Option<AgentDef> {
-    if !valid_name(nome) {
+/// find an agent by name (the name is the file name without the
+/// .md). The project takes precedence over the home; no
+/// instructions = not found. Pure (testable: home is passed in)
+pub fn find_in(cwd: &Path, home: Option<&Path>, name: &str) -> Option<AgentDef> {
+    if !valid_name(name) {
         return None;
     }
-    let dirs = [Some(cwd.join(".nous").join("agents")), casa.map(PathBuf::from)];
-    let origens = ["projeto", "casa"];
+    let dirs = [Some(cwd.join(".nous").join("agents")), home.map(PathBuf::from)];
+    let origins = ["projeto", "casa"];
     for (i, d) in dirs
         .into_iter()
         .enumerate()
         .filter_map(|(i, d)| d.map(|d| (i, d)))
     {
-        let p = d.join(format!("{nome}.md"));
+        let p = d.join(format!("{name}.md"));
         if let Ok(t) = std::fs::read_to_string(&p) {
-            if let Some(a) = parse(nome, &t, origens[i]) {
+            if let Some(a) = parse(name, &t, origins[i]) {
                 return Some(a);
             }
         }
@@ -118,16 +118,16 @@ pub fn find_in(cwd: &Path, casa: Option<&Path>, nome: &str) -> Option<AgentDef> 
     None
 }
 
-/// a versao com a casa real do ambiente
-pub fn find(cwd: &Path, nome: &str) -> Option<AgentDef> {
-    find_in(cwd, home_dir().as_deref(), nome)
+/// the version with the real environment home
+pub fn find(cwd: &Path, name: &str) -> Option<AgentDef> {
+    find_in(cwd, home_dir().as_deref(), name)
 }
 
-/// a lista de agentes disponiveis (para o /agente sem nome):
-/// projeto + casa, sem duplicados (o projeto vence na colisao)
+/// the list of available agents (for the nameless /agente):
+/// project + home, no duplicates (the project wins on collision)
 pub fn list(cwd: &Path) -> Vec<AgentDef> {
     let mut out: Vec<AgentDef> = Vec::new();
-    for (d, origem) in [
+    for (d, origin) in [
         (Some(cwd.join(".nous").join("agents")), "projeto"),
         (home_dir(), "casa"),
     ]
@@ -142,16 +142,16 @@ pub fn list(cwd: &Path) -> Vec<AgentDef> {
             if p.extension().and_then(|x| x.to_str()) != Some("md") {
                 continue;
             }
-            let nome = p
+            let name = p
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if !valid_name(&nome) || out.iter().any(|a| a.name == nome) {
+            if !valid_name(&name) || out.iter().any(|a| a.name == name) {
                 continue;
             }
             if let Ok(t) = std::fs::read_to_string(&p) {
-                if let Some(a) = parse(&nome, &t, origem) {
+                if let Some(a) = parse(&name, &t, origin) {
                     out.push(a);
                 }
             }
@@ -160,9 +160,9 @@ pub fn list(cwd: &Path) -> Vec<AgentDef> {
     out
 }
 
-/// as tools do agente sobre o conjunto (puro, testavel): subset
-/// vazio = tudo; nomes que nao existem sao ignorados (fail-soft: o
-/// typo num tool nao mata o agente, so nao o tem)
+/// the agent's tools over the full set (pure, testable): empty
+/// subset = all; names that don't exist are ignored (fail-soft: a
+/// typo on a tool doesn't kill the agent, it just doesn't have it)
 pub fn filter_tools(subset: &[String], defs: &Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     if subset.is_empty() {
         return defs.clone();
@@ -199,19 +199,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_faz_o_frontmatter_e_o_corpo() {
+    fn parse_frontmatter_and_body() {
         let txt = "---\nmodelo: gpt-4o-mini\ntools: ficheiro_ler, ficheiro_glob\noutra: x\n---\nSeja um revisor: so leitura, sem mudar nada.\n";
         let a = parse("revisor", txt, "casa").unwrap();
         assert_eq!(a.model.as_deref(), Some("gpt-4o-mini"));
         assert_eq!(a.tools, vec!["ficheiro_ler", "ficheiro_glob"]);
         assert_eq!(a.instructions, "Seja um revisor: so leitura, sem mudar nada.");
         assert_eq!(a.origin, "casa");
-        // chave desconhecida ignorada (fail-soft)
+        // unknown key ignored (fail-soft)
         assert!(a.name == "revisor");
     }
 
     #[test]
-    fn parse_sem_frontmatter_e_so_instrucoes() {
+    fn parse_no_frontmatter_only_instructions() {
         let a = parse("x", "apenas instrucoes\nna mais nada", "projeto").unwrap();
         assert_eq!(a.model, None);
         assert!(a.tools.is_empty());
@@ -219,23 +219,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_sem_corpo_e_nulo() {
-        // so frontmatter, sem corpo = agente sem instrucoes
+    fn parse_no_body_is_none() {
+        // frontmatter only, no body = agent without instructions
         assert!(parse("x", "---\nmodelo: m\n---\n", "casa").is_none());
-        // ficheiro vazio
+        // empty file
         assert!(parse("x", "", "casa").is_none());
-        // "---" na 1a linha mas sem fechar = so corpo (sem
-        // frontmatter reconhecido) e o corpo e o que fica depois do
-        // trim — o conteudo todo menos a linha "---"? NAO: sem o
-        // fecho, o texto inteiro e corpo; o trim nao corta nada de
-        // relevante (a linha "---" no inicio faria parte do corpo)
+        // "---" on the 1st line but unclosed = body only (no
+        // recognized frontmatter) and the body is what's left after
+        // the trim — the whole content minus the "---" line? NO:
+        // without the closing, the entire text is the body; the trim
+        // doesn't cut anything relevant (the leading "---" line would
+        // be part of the body)
         let a = parse("x", "---\nmodelo: m\nso texto", "casa").unwrap();
         assert!(a.model.is_none());
         assert!(a.instructions.contains("so texto"));
     }
 
     #[test]
-    fn nome_valido_como_os_comandos() {
+    fn valid_name_like_commands() {
         assert!(valid_name("revisor"));
         assert!(valid_name("a-b_c"));
         assert!(!valid_name(""));
@@ -244,51 +245,51 @@ mod tests {
     }
 
     #[test]
-    fn achar_em_o_projeto_tem_precendencia() {
+    fn find_in_project_takes_precedence() {
         let proj = dir();
-        let casa = dir();
+        let home = dir();
         let _ = std::fs::create_dir_all(proj.join(".nous").join("agents"));
-        let _ = std::fs::create_dir_all(&casa);
-        std::fs::write(casa.join("revisor.md"), "da CASA\n").unwrap();
-        let a = find_in(&proj, Some(&casa), "revisor").unwrap();
+        let _ = std::fs::create_dir_all(&home);
+        std::fs::write(home.join("revisor.md"), "da CASA\n").unwrap();
+        let a = find_in(&proj, Some(&home), "revisor").unwrap();
         assert_eq!(a.origin, "casa");
         std::fs::write(
             proj.join(".nous").join("agents").join("revisor.md"),
             "---\ntools: ficheiro_ler\n---\ndo PROJETO\n",
         )
         .unwrap();
-        let a = find_in(&proj, Some(&casa), "revisor").unwrap();
+        let a = find_in(&proj, Some(&home), "revisor").unwrap();
         assert_eq!(a.origin, "projeto");
         assert_eq!(a.tools, vec!["ficheiro_ler"]);
         assert_eq!(a.instructions, "do PROJETO");
-        // inexistente
-        assert!(find_in(&proj, Some(&casa), "nada").is_none());
-        // nome invalido
-        assert!(find_in(&proj, Some(&casa), "Nada").is_none());
+        // nonexistent
+        assert!(find_in(&proj, Some(&home), "nada").is_none());
+        // invalid name
+        assert!(find_in(&proj, Some(&home), "Nada").is_none());
         let _ = std::fs::remove_dir_all(&proj);
-        let _ = std::fs::remove_dir_all(&casa);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn tools_filtrar_por_nome() {
+    fn tools_filter_by_name() {
         let defs = vec![
             json!({"function": {"name": "a"}}),
             json!({"function": {"name": "b"}}),
             json!({"function": {"name": "c"}}),
         ];
-        // subset vazio = tudo
+        // empty subset = all
         assert_eq!(filter_tools(&[], &defs).len(), 3);
-        // subset filtra
+        // subset filters
         let f = filter_tools(&["b".to_string(), "a".to_string()], &defs);
-        let nomes: Vec<&str> = f
+        let names: Vec<&str> = f
             .iter()
             .map(|d| d["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(nomes, vec!["a", "b"]);
-        // typo ignorado (o existente fica)
+        assert_eq!(names, vec!["a", "b"]);
+        // typo ignored (the existing one stays)
         let f = filter_tools(&["b".to_string(), "zzz".to_string()], &defs);
         assert_eq!(f.len(), 1);
-        // tudo typo = vazio (o agente fica sem tools, so texto)
+        // all typo = empty (the agent is left without tools, text only)
         assert!(filter_tools(&["zzz".to_string()], &defs).is_empty());
     }
 }

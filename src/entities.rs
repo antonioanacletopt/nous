@@ -1,33 +1,33 @@
-/// 6.3 (plano RAG): normalizacao de entidades + tabela de alias.
+/// 6.3 (RAG plan): entity normalization + alias table.
 ///
-/// O 8B e inconsistente com os nomes de entidades (o dominio das
-/// claims e texto livre do modelo): "Netflix" / "netflix" / "Servico
-/// de streaming Netflix". A tabela mappa o vocabulario real do user
-/// para UM nome canonico:
-/// - canonica = minusculas + sem acentos + colapso de pontuacao
-///   (norm_pt + tudo que nao e alfanumerico vira espaco unico)
-/// - MERGE na canonica: duas formas de superficie com a mesma
-///   canonica nunca criam duas entidades
-/// - a tabela e semeada com o vocabulario real (os dominios que
-///   existem no grafo) e cresce no sono (regras deterministicas,
-///   conservadoras: alias automatico so por conteudo de palavras
-///   com o lado curto >= 2 tokens)
+/// The 8B is inconsistent with entity names (the domain of
+/// claims is free model text): "Netflix" / "netflix" / "Servico
+/// de streaming Netflix". The table maps the user's real
+/// vocabulary to ONE canonical name:
+/// - canonical = lowercase + no accents + punctuation collapse
+///   (norm_pt + everything that is not alphanumeric becomes a single space)
+/// - MERGE on the canonical: two surface forms with the same
+///   canonical never create two entities
+/// - the table is seeded with the real vocabulary (the domains that
+///   exist in the graph) and grows during sleep (deterministic,
+///   conservative rules: automatic alias only by word content
+///   with the short side >= 2 tokens)
 ///
-/// Consumidores: retrieval (o dominio resolvido + os alias entram no
-/// texto pesquisavel), 6.1 (sumarios de dominio precisam de grupos
-/// estaveis) e 6.7 (escopo do vault por dominio).
+/// Consumers: retrieval (the resolved domain + the aliases enter the
+/// searchable text), 6.1 (domain summaries need stable groups)
+/// and 6.7 (vault scope per domain).
 ///
-/// Ficheiro: data/entities.json (fora do grafo: e vocabulario,
-/// nao facto).
+/// File: data/entities.json (outside the graph: it is vocabulary,
+/// not a fact).
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::text::norm_pt;
 
-/// Uma entidade: o nome canonico + as formas de superficie que o
-/// user (e o 8B) ja usou para ela. Os alias ficam guardados ja
-/// normalizados (a mesma canonica da chave).
+/// An entity: the canonical name + the surface forms the
+/// user (and the 8B) has already used for it. Aliases are stored
+/// already normalized (the same canonical as the key).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Entity {
     pub canonical: String,
@@ -37,9 +37,9 @@ pub struct Entity {
     pub ts: i64,
 }
 
-/// 6.3: a forma canonica de um nome. Menos o que o norm_pt ja faz
-/// (minúsculas + acentos): a pontuacao colapsa para espaco unico.
-/// "Sérvice-NETFLIX_2" -> "service netflix 2".
+/// 6.3: the canonical form of a name. On top of what norm_pt already
+/// does (lowercase + accents): punctuation collapses to a single
+/// space. "Sérvice-NETFLIX_2" -> "service netflix 2".
 pub fn canonical(s: &str) -> String {
     let n = norm_pt(s);
     let mut out = String::with_capacity(n.len());
@@ -54,15 +54,15 @@ pub fn canonical(s: &str) -> String {
         }
     }
     if out.ends_with(' ') {
-        out.pop(); // espacos a fechar nao contam
+        out.pop(); // trailing spaces don't count
     }
     out
 }
 
-/// 6.3: resolver um nome de superficie para o canonico. Com a
-/// tabela vazia devolve a propria canonica (comportamento identico
-/// ao de antes do 6.3 para nomes ja limpos — o golden set protege
-/// essa invariante).
+/// 6.3: resolve a surface name to the canonical. With the
+/// empty table it returns its own canonical (behavior identical
+/// to pre-6.3 for already-clean names — the golden set protects
+/// that invariant).
 pub fn resolve(ents: &[Entity], name: &str) -> String {
     let c = canonical(name);
     if c.is_empty() {
@@ -81,27 +81,27 @@ pub fn resolve(ents: &[Entity], name: &str) -> String {
     c
 }
 
-/// 6.3: garantir que o nome existe na tabela (MERGE na canonica) e
-/// devolve o canonico a usar. Crescimento conservador:
-/// - forma ja conhecida (canonica ou alias) -> registar a nova forma
-/// - uma forma nova que CONTEM todas as palavras de um canonico
-///   existente (e o lado curto tem >= 2 palavras) -> vira alias
-///   desse canonico (ex.: "projeto canario" + "canario azul" NAO
-///   ligam; "canario azul" + "canario azul 2026" ligam)
-/// - caso contrario -> nova entidade com a propria canonica
+/// 6.3: ensure the name exists in the table (MERGE on the
+/// canonical) and return the canonical to use. Conservative growth:
+/// - already-known form (canonical or alias) -> register the new form
+/// - a new form that CONTAINS all the words of an existing
+///   canonical (and the short side has >= 2 words) -> becomes an
+///   alias of that canonical (e.g.: "projeto canario" + "canario azul"
+///   do NOT link; "canario azul" + "canario azul 2026" do link)
+/// - otherwise -> new entity with its own canonical
 pub fn grow(ents: &mut Vec<Entity>, name: &str, ts: i64) -> String {
     let c = canonical(name);
     if c.is_empty() {
         return String::new();
     }
-    // 1. forma ja conhecida
+    // 1. already-known form
     if let Some(e) = ents.iter_mut().find(|e| e.canonical == c) {
         return e.canonical.clone();
     }
     if let Some(e) = ents.iter_mut().find(|e| e.aliases.iter().any(|a| *a == c)) {
         return e.canonical.clone();
     }
-    // 2. alias automatico: conteudo de palavras, lado curto >= 2
+    // 2. automatic alias: word content, short side >= 2
     let new_tokens: Vec<&str> = c.split(' ').collect();
     if new_tokens.len() >= 2 {
         for e in ents.iter_mut() {
@@ -119,7 +119,7 @@ pub fn grow(ents: &mut Vec<Entity>, name: &str, ts: i64) -> String {
             }
         }
     }
-    // 3. nova entidade
+    // 3. new entity
     ents.push(Entity {
         canonical: c.clone(),
         aliases: Vec::new(),
@@ -128,10 +128,10 @@ pub fn grow(ents: &mut Vec<Entity>, name: &str, ts: i64) -> String {
     c
 }
 
-/// 6.3: alias explicito (API / user): liga `alias_name` a
-/// `canonical_name`, criando a entidade se ainda nao existir.
-/// Diferente do grow conservador: NAO depende de conteudo de
-/// palavras — o user sabe que sao a mesma coisa.
+/// 6.3: explicit alias (API / user): links `alias_name` to
+/// `canonical_name`, creating the entity if it does not exist yet.
+/// Unlike the conservative grow: it does NOT depend on word
+/// content — the user knows they are the same thing.
 pub fn add_alias(
     ents: &mut Vec<Entity>,
     canonical_name: &str,
@@ -160,7 +160,7 @@ pub fn add_alias(
     c
 }
 
-/// 6.3: semear a tabela com os dominios do grafo (idempotente).
+/// 6.3: seed the table with the graph's domains (idempotent).
 pub fn seed(ents: &mut Vec<Entity>, domains: &[String], ts: i64) -> usize {
     let mut seen: Vec<String> = Vec::new();
     let before = ents.len();
@@ -174,7 +174,7 @@ pub fn seed(ents: &mut Vec<Entity>, domains: &[String], ts: i64) -> usize {
     ents.len().saturating_sub(before)
 }
 
-/// O ficheiro da tabela (o daemon e o unico escritor, como o core).
+/// The table's file (the daemon is the only writer, like the core).
 #[derive(Clone)]
 pub struct EntityTable {
     path: std::path::PathBuf,
@@ -209,23 +209,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonica_colapsa_pontuacao_e_acentos() {
+    fn canonical_collapses_punctuation_and_accents() {
         assert_eq!(canonical("Sérvice-NETFLIX_2"), "service netflix 2");
         assert_eq!(canonical("  a  b..c  "), "a b c");
         assert_eq!(canonical("Câmara-de-Contas"), "camara de contas");
         assert_eq!(canonical(""), "");
-        // 2026 carrega (numero e dado, como no tokenize)
+        // 2026 survives (the number is data, as in tokenize)
         assert_eq!(canonical("Canário 2026"), "canario 2026");
     }
 
     #[test]
-    fn resolve_com_tabela_vazia_e_a_propria_canonica() {
+    fn resolve_with_empty_table_is_the_own_canonical() {
         assert_eq!(resolve(&[], "Netflix"), "netflix");
         assert_eq!(resolve(&[], "Sérvice-2"), "service 2");
     }
 
     #[test]
-    fn resolve_por_canonica_e_por_alias() {
+    fn resolve_by_canonical_and_by_alias() {
         let ents = vec![Entity {
             canonical: "canario azul".into(),
             aliases: vec!["canario azul 2026".into()],
@@ -233,12 +233,12 @@ mod tests {
         }];
         assert_eq!(resolve(&ents, "Canário Azul"), "canario azul");
         assert_eq!(resolve(&ents, "canário-azul 2026"), "canario azul");
-        // desconhecido cai na propria canonica
+        // unknown falls back to its own canonical
         assert_eq!(resolve(&ents, "outro"), "outro");
     }
 
     #[test]
-    fn grow_e_idempotente_e_merge_na_canonica() {
+    fn grow_is_idempotent_and_merges_on_canonical() {
         let mut ents = Vec::new();
         assert_eq!(grow(&mut ents, "Netflix", 1), "netflix");
         assert_eq!(grow(&mut ents, "NETFLIX", 2), "netflix");
@@ -248,21 +248,21 @@ mod tests {
     }
 
     #[test]
-    fn grow_alias_automatico_somente_conservador() {
+    fn grow_auto_alias_only_conservative() {
         let mut ents = Vec::new();
         grow(&mut ents, "canario azul", 1);
-        // conteudo de palavras com o lado curto >= 2 tokens -> alias
+        // word content with the short side >= 2 tokens -> alias
         assert_eq!(grow(&mut ents, "canario azul 2026", 2), "canario azul");
-        // lado curto com 1 token -> NAO liga (evita "ai" -> "ai xxx")
+        // short side with 1 token -> does NOT link (avoids "ai" -> "ai xxx")
         let mut e2 = Vec::new();
         grow(&mut e2, "netflix", 1);
         assert_eq!(grow(&mut e2, "servico netflix", 2), "servico netflix");
-        // conjuntos disjuntos -> nao liga
+        // disjoint sets -> no link
         assert_eq!(grow(&mut e2, "projeto canario", 3), "projeto canario");
     }
 
     #[test]
-    fn add_alias_explicito_cria_e_liga() {
+    fn add_alias_explicit_creates_and_links() {
         let mut ents = Vec::new();
         assert_eq!(
             add_alias(&mut ents, "Canário Azul", "canario", 1),
@@ -270,24 +270,24 @@ mod tests {
         );
         assert_eq!(ents.len(), 1);
         assert_eq!(ents[0].aliases, vec!["canario".to_string()]);
-        // idempotente (o alias nao duplica)
+        // idempotent (the alias does not duplicate)
         add_alias(&mut ents, "canario azul", "CANÁRIO", 2);
         assert_eq!(ents[0].aliases.len(), 1);
-        // alias igual a canonica nao entra
+        // alias equal to the canonical does not enter
         add_alias(&mut ents, "canario azul", "canário-azul", 3);
         assert_eq!(ents[0].aliases.len(), 1);
-        // ligar a um canonico novo que nao existe cria a entidade
+        // linking to a new canonical that does not exist creates the entity
         assert_eq!(add_alias(&mut ents, "Netflix", "streaming", 4), "netflix");
         assert_eq!(ents.len(), 2);
     }
 
     #[test]
-    fn seed_e_idempotente() {
+    fn seed_is_idempotent() {
         let mut ents = Vec::new();
         let domains = vec![
             "Netflix".into(),
             "trabalho".into(),
-            "netflix".into(), // duplicado por canonica
+            "netflix".into(), // duplicate by canonical
         ];
         let n1 = seed(&mut ents, &domains, 1);
         let n2 = seed(&mut ents, &domains, 2);
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn tabela_ficheiro_roundtrip() {
+    fn table_file_roundtrip() {
         let d = std::env::temp_dir().join(format!(
             "entities-test-{}",
             std::process::id()

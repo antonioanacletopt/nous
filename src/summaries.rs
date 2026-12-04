@@ -1,24 +1,24 @@
-/// 6.1 (plano RAG): resumos de dominio + respostas panoramicas por
+/// 6.1 (RAG plan): domain summaries + panoramic answers via
 /// map-reduce.
 ///
-/// O padrao vem das comunidades do RAG (community_service +
-/// community_summarizer + global_search_service), adaptado: a
-/// "comunidade" do bebe e o DOMINIO das claims (6.3: canonico).
+/// The pattern comes from the RAG communities (community_service +
+/// community_summarizer + global_search_service), adapted: the
+/// baby's "community" is the DOMAIN of the claims (6.3: canonical).
 ///
-/// Resumos de dominio (worker no sono):
-/// - data/domain_summaries.json: dominio -> resumo
-/// - cap 500 chars; TTL 7 dias; refresh a cada >=5 claims novas ou
-///   quando a geracao do dominio muda (qualquer alteracao de claim)
-/// - minimo 2 claims (resumir 1 claim e copiar a claim)
-/// - fail-soft: falha do LLM guarda o resumo antigo
+/// Domain summaries (sleep worker):
+/// - data/domain_summaries.json: domain -> summary
+/// - cap 500 chars; 7-day TTL; refresh at every >=5 new claims or
+///   when the domain's generation changes (any claim change)
+/// - minimum 2 claims (summarizing 1 claim is just copying it)
+/// - fail-soft: LLM failure keeps the old summary
 ///
-/// Resposta panoramica (ask com intencao panorama, 6.5):
-/// - MAP: top 4 dominios por relevancia contra a pergunta; cada um
-///   numa chamada propria (stage "panorama"), no maximo 150 palavras,
-///   sentinela literal "sem relacao"
-/// - REDUCE: 1 chamada, no maximo 400 palavras, prefixo de grounding
+/// Panoramic answer (ask with panorama intent, 6.5):
+/// - MAP: top 4 domains by relevance against the question; each one
+///   in its own call (stage "panorama"), max 150 words,
+///   literal sentinel "sem relacao"
+/// - REDUCE: 1 call, max 400 words, grounding prefix
 ///   "Com base na minha memoria:"
-/// - total bounded: <=5 chamadas do kernel
+/// - total bounded: <=5 kernel calls
 ///
 /// [A: community_service, community_summarizer, global_search_service]
 use anyhow::Result;
@@ -32,35 +32,35 @@ use crate::llm::Llm;
 use crate::retrieval::score_question;
 use crate::secrets::SecretStore;
 
-/// 6.1: teto do resumo (chars) — a referencia truncava a 500.
+/// 6.1: summary cap (chars) — the reference truncated at 500.
 pub const SUMMARY_MAX_CHARS: usize = 500;
-/// 6.1: TTL do resumo em cache (7 dias, como a referencia).
+/// 6.1: TTL of the cached summary (7 days, like the reference).
 pub const SUMMARY_TTL_SECS: i64 = 604_800;
-/// 6.1: refresh a cada N claims novas no dominio.
+/// 6.1: refresh every N new claims in the domain.
 pub const SUMMARY_REFRESH_DELTA: u32 = 5;
-/// 6.1: minimo de claims para o dominio merecer resumo.
+/// 6.1: minimum number of claims for a domain to deserve a summary.
 pub const SUMMARY_MIN_CLAIMS: usize = 2;
-/// 6.1: maximo de dominios por resposta panoramica (a referencia usa 4).
+/// 6.1: max domains per panoramic answer (the reference uses 4).
 pub const PANORAMA_MAX_DOMAINS: usize = 4;
-/// 6.1: sentinela literal do map — o reduce nao a ve.
+/// 6.1: literal sentinel of the map — the reduce never sees it.
 pub const PANORAMA_SENTINEL: &str = "sem relacao";
-/// 6.1: linhas de claims por map (o contexto do 8B e 4096 tokens;
-/// o map tem de caber com folga para pensar + responder).
+/// 6.1: claim lines per map (the 8B context is 4096 tokens;
+/// the map must fit with room to spare to think + answer).
 pub const PANORAMA_CLAIM_LINES: usize = 12;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct DomainSummary {
-    /// 6.3: o dominio canonico
+    /// 6.3: the canonical domain
     pub domain: String,
     pub summary: String,
-    /// quantas claims tinha o dominio quando o resumo foi gerado
+    /// how many claims the domain had when the summary was generated
     pub claims_count: u32,
-    /// fingerprint das claims do dominio (reaproveita a do 6.4)
+    /// fingerprint of the domain's claims (reuses the one from 6.4)
     pub gen: String,
     pub ts: i64,
 }
 
-/// O ficheiro dos resumos (o sono e o unico escritor, como o core).
+/// The summaries file (sleep is the only writer, like the core).
 pub struct SummaryStore {
     path: std::path::PathBuf,
 }
@@ -89,8 +89,8 @@ impl SummaryStore {
     }
 }
 
-/// 6.1: as claims vivas (as mesmas regras do retrieval: sem gates,
-/// sem false/superseded/deprecated).
+/// 6.1: the living claims (same rules as retrieval: no gates,
+/// no false/superseded/deprecated).
 pub fn alive_claims(claims: &[Claim]) -> Vec<Claim> {
     claims
         .iter()
@@ -104,7 +104,7 @@ pub fn alive_claims(claims: &[Claim]) -> Vec<Claim> {
         .collect()
 }
 
-/// 6.1: agrupar as claims vivas pelo dominio canonico (6.3).
+/// 6.1: group the living claims by canonical domain (6.3).
 pub fn by_domain(claims: &[Claim], ents: &[Entity]) -> BTreeMap<String, Vec<Claim>> {
     let mut map: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
     for c in alive_claims(claims) {
@@ -114,11 +114,11 @@ pub fn by_domain(claims: &[Claim], ents: &[Entity]) -> BTreeMap<String, Vec<Clai
     map
 }
 
-/// 6.1: o resumo precisa de atualizacao?
-/// - sem resumo -> sim (com >=2 claims)
-/// - TTL vencido (7 dias) -> sim
-/// - geracao diferente (qualquer alteracao de claim no dominio) -> sim
-/// - >=5 claims novas desde o ultimo resumo -> sim
+/// 6.1: does the summary need a refresh?
+/// - no summary -> yes (with >=2 claims)
+/// - TTL expired (7 days) -> yes
+/// - different generation (any claim change in the domain) -> yes
+/// - >=5 new claims since the last summary -> yes
 pub fn needs_refresh(
     cur: Option<&DomainSummary>,
     count: usize,
@@ -138,8 +138,8 @@ pub fn needs_refresh(
     }
 }
 
-/// 6.1: gerar (ou regenerar) o resumo de UM dominio (1 chamada do
-/// kernel, contract no-thinking — e uma chamada pequena).
+/// 6.1: generate (or regenerate) the summary of ONE domain (1 kernel
+/// call, contract no-thinking — it is a small call).
 fn summarize_one(
     llm: &Llm,
     domain: &str,
@@ -163,9 +163,9 @@ claims, o que se sabe sobre o dominio '{}':\n{}",
     Ok(text)
 }
 
-/// 6.1: worker do sono — percorre os dominios e atualiza os resumos
-/// que precisam. Fail-soft por dominio: uma falha guarda o antigo e
-/// segue. Devolve o numero de resumos atualizados.
+/// 6.1: sleep worker — walks the domains and refreshes the summaries
+/// that need it. Fail-soft per domain: one failure keeps the old one
+/// and goes on. Returns the number of summaries refreshed.
 pub fn refresh_summaries(
     llm: &Llm,
     store: &SummaryStore,
@@ -178,17 +178,17 @@ pub fn refresh_summaries(
     let mut list = store.load()?;
     let mut updated = 0usize;
     for (domain, dclaims) in by_domain(claims, ents) {
-        // os resumos nao passam pela via semantica: namespace fixo
-        // (o modelo de embed nao invalida um resumo); o template e o
-        // marcador do proprio prompt de resumo (mudar o prompt do
-        // resumo invalida os resumos antigos)
+        // summaries do not go through the semantic path: fixed
+        // namespace (the embed model does not invalidate a summary);
+        // the template is the marker of the summary prompt itself
+        // (changing the summary prompt invalidates the old summaries)
         let gen = crate::anscache::fingerprint(&dclaims, "sumarios", "panorama-v1", "");
         let cur = list.iter().find(|s| s.domain == domain);
         if !needs_refresh(cur, dclaims.len(), &gen, crate::raw::now_ts()) {
             continue;
         }
         let lines: Vec<String> = dclaims.iter().map(|c| claim_line(c)).collect();
-        // 5.4: o ritmo minimo entre chamadas vale tambem aqui
+        // 5.4: the minimum pace between calls applies here too
         pace.wait();
         match summarize_one(llm, &domain, &lines, rid) {
             Ok(summary) => {
@@ -214,12 +214,12 @@ o antigo): {e}"
     Ok(updated)
 }
 
-/// 6.1: resposta panoramica (intencao panorama, 6.5).
+/// 6.1: panoramic answer (panorama intent, 6.5).
 ///
-/// MAP (<=4 dominios): a pergunta contra as claims de cada dominio;
-/// o que nao tem relacao responde a sentinela "sem relacao" e e
-/// descartado. REDUCE (1 chamada): as notas relacionadas viram a
-/// resposta, com o prefixo de grounding. Devolve (resposta,
+/// MAP (<=4 domains): the question against each domain's claims;
+/// what has no relation answers the sentinel "sem relacao" and is
+/// discarded. REDUCE (1 call): the related notes become the
+/// answer, with the grounding prefix. Returns (answer,
 /// claim_ids, prompt_chars, status).
 pub fn panorama(
     llm: &Llm,
@@ -231,8 +231,8 @@ pub fn panorama(
     log: &dyn Fn(&str),
 ) -> (String, Vec<String>, u64, String) {
     let groups = by_domain(claims, ents);
-    // ranking dos dominios: a relacao maxima das claims do dominio
-    // contra a pergunta (o mesmo scoring do retrieval)
+    // domain ranking: the max relation of the domain's claims
+    // against the question (the same scoring as retrieval)
     let mut scored: Vec<(f64, String, Vec<Claim>)> = Vec::new();
     for (domain, dclaims) in groups {
         let rel = score_question(user_text, &dclaims, ents)
@@ -270,8 +270,8 @@ relacao com a pergunta, responde exactamente: sem relacao";
             "Pergunta: {user_text}\nDominio: {domain}\nClaims:\n{}",
             lines.join("\n")
         );
-        // invariavel dos segredos: o map tem o mesmo redact do ask
-        // principal (o valor do segredo nunca entra no contexto)
+        // secrets invariant: the map has the same redact as the
+        // main ask (the secret's value never enters the context)
         let user_r = match secrets.redact(&user) {
             Ok(r) => r,
             Err(e) => {
@@ -286,7 +286,7 @@ relacao com a pergunta, responde exactamente: sem relacao";
             Ok(out) => {
                 let t = out.text.trim();
                 if t.to_lowercase().contains(PANORAMA_SENTINEL) {
-                    continue; // a sentinela descarta o dominio
+                    continue; // the sentinel discards the domain
                 }
                 if !t.is_empty() {
                     for c in dclaims {
@@ -310,7 +310,7 @@ relacao com a pergunta).".to_string(),
             "panorama_empty".to_string(),
         );
     }
-    // REDUCE: as notas viram a resposta (1 chamada, <=400 palavras)
+    // REDUCE: the notes become the answer (1 call, <=400 words)
     let reduce_system = "Tu es o bebe do user. Responde em \
 portugues (pt-PT), de forma concisa (maximo 400 palavras), a \
 partir APENAS das notas fornecidas. Comeca a resposta por: Com \
@@ -327,7 +327,7 @@ base na minha memoria:";
     match llm.chat("panorama", rid, reduce_system, &reduce_user, true) {
         Ok(out) => {
             let mut text = out.text.trim().to_string();
-            // prefixo de grounding garantido (o 8B nem sempre obedece)
+            // guaranteed grounding prefix (the 8B does not always comply)
             let low = text.to_lowercase();
             if !low.starts_with("com base na minha memoria") {
                 text = format!("Com base na minha memoria: {text}");
@@ -335,8 +335,8 @@ base na minha memoria:";
             (text, claim_ids, prompt_chars, "panorama".to_string())
         }
         Err(e) => {
-            // o reduce morreu: devolve as notas cruas (melhor do que
-            // nada; as chamadas de mapa ja gastaram o kernel)
+            // the reduce died: return the raw notes (better than
+            // nothing; the map calls already spent the kernel)
             let text = format!(
                 "Com base na minha memoria: {}",
                 notes
@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn by_domain_usa_o_canonico_6_3() {
+    fn by_domain_uses_canonical_6_3() {
         let ents = vec![Entity {
             canonical: "canario azul".into(),
             aliases: vec!["canario".into()],
@@ -386,14 +386,14 @@ mod tests {
             claim("c4", "Gate de trabalho", "trabalho", "verified", 4),
         ];
         let map = by_domain(&claims, &ents);
-        // c3 (false) e c4 (dominio trabalho, kind fact — entra)
+        // c3 (false) and c4 (domain trabalho, kind fact — counts in)
         assert_eq!(map.get("canario azul").map(|v| v.len()), Some(2));
         assert_eq!(map.get("trabalho").map(|v| v.len()), Some(1));
-        assert!(!map.contains_key("canario")); // alias fundiu no canonico
+        assert!(!map.contains_key("canario")); // alias merged into the canonical
     }
 
     #[test]
-    fn needs_refresh_segue_as_regras() {
+    fn needs_refresh_follows_the_rules() {
         let now = 1_000_000;
         let cur = DomainSummary {
             domain: "x".into(),
@@ -402,17 +402,17 @@ mod tests {
             gen: "gen1".into(),
             ts: now - 1000,
         };
-        // 1 claim: nunca merece resumo
+        // 1 claim: never deserves a summary
         assert!(!needs_refresh(Some(&cur), 1, "gen1", now));
-        // sem resumo: sim
+        // no summary: yes
         assert!(needs_refresh(None, 2, "gen1", now));
-        // tudo igual: nao
+        // all the same: no
         assert!(!needs_refresh(Some(&cur), 10, "gen1", now));
-        // TTL vencido: sim
+        // TTL expired: yes
         assert!(needs_refresh(Some(&cur), 10, "gen1", now + SUMMARY_TTL_SECS + 1));
-        // geracao mudou: sim
+        // generation changed: yes
         assert!(needs_refresh(Some(&cur), 10, "gen2", now));
-        // >=5 novas: sim; 4 novas: nao
+        // >=5 new: yes; 4 new: no
         assert!(needs_refresh(Some(&cur), 15, "gen1", now));
         assert!(!needs_refresh(Some(&cur), 14, "gen1", now));
     }
@@ -438,8 +438,8 @@ mod tests {
     }
 
     #[test]
-    fn panorama_sem_memoria_e_abstincao() {
-        // sem LLM: o grupo vazio -> abstincao antes de qualquer chamada
+    fn panorama_no_memory_is_abstention() {
+        // no LLM: empty group -> abstention before any call
         let claims = vec![claim(
             "c1",
             "O user mora em Lisboa",

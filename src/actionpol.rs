@@ -1,18 +1,19 @@
-/// build 2 (g): politica de acao — por DEFECTO tudo pede
-/// autorizacao; as excecoes vivem no grafo.
+/// build 2 (g): action policy — by DEFAULT everything asks for
+/// authorization; the exceptions live in the graph.
 ///
-/// - excecao = claim kind="action-rule" (dominio "acoes"); so o
-///   status "verified" conta. Nao ha caminho de inferencia: a
-///   excecao nasce do "S=sempre" do user no momento da aprovar
-///   (a palavra do dono, a mesma disciplina do taskrules: regras
-///   de comportamento sao aprovadas por humano, nao inferidas)
-/// - matching deterministico em codigo (zero LLM): igual
-///   normalizado ou prefixo com fronteira de palavra. A regra
-///   "git status" cobre "git status --short" mas nunca "git
-///   statusx"; a regra "del" nunca cobre "delete"
-/// - o default (sem regra) e pedir. A excecao e a desviacao e a
-///   desviacao tem de ser visivel (claim no grafo; auditar com
-///   `nous rules` / `nous claim <id>`, retirar com `nous forget`)
+/// - exception = claim kind="action-rule" (domain "acoes"); only
+///   the "verified" status counts. There is no inference path: the
+///   exception is born from the user's "S=always" at the moment of
+///   approval (the owner's word, the same discipline as taskrules:
+///   behavior rules are approved by a human, never inferred)
+/// - deterministic matching in code (zero LLM): normalized
+///   equality or prefix with word boundary. The rule
+///   "git status" covers "git status --short" but never "git
+///   statusx"; the rule "del" never covers "delete"
+/// - the default (no rule) is to ask. The exception is the
+///   deviation and the deviation must be visible (claim in the
+///   graph; audit with `nous rules` / `nous claim <id>`, remove
+///   with `nous forget`)
 use crate::graph::{Claim, ClaimDraft, Graph};
 use crate::raw::now_ts;
 use crate::text::norm_pt;
@@ -21,15 +22,15 @@ use anyhow::{anyhow, Result};
 pub const KIND: &str = "action-rule";
 pub const DOMAIN: &str = "acoes";
 
-/// a excecao viva (verified) que casa com o comando; None =
-/// pedido so e "por defeito pede" (o caller pergunta ao user)
+/// the live exception (verified) that matches the command; None =
+/// a plain request, i.e. "asks by default" (the caller asks the user)
 pub fn match_rule(g: &Graph, cmd: &str) -> Result<Option<Claim>> {
     let c = norm_pt(cmd);
     if c.is_empty() {
         return Ok(None);
     }
-    // o grafo inteiro: as regras podem ter nascido ha semanas
-    // (o ask faz o mesmo scan em cada pergunta; sem LLM)
+    // the whole graph: the rules may have been born weeks ago
+    // (the ask does the same scan on every question; no LLM)
     for r in g.list_claims(100_000)? {
         if r.kind != KIND || r.status != "verified" {
             continue;
@@ -38,9 +39,9 @@ pub fn match_rule(g: &Graph, cmd: &str) -> Result<Option<Claim>> {
         if rule.is_empty() {
             continue;
         }
-        // igual normalizado OU prefixo com fronteira de palavra
-        // (regra + espaco): "del" nao casa com "delete" porque
-        // apos o "del" vem "e", nao espaco
+        // normalized equality OR prefix with word boundary
+        // (rule + space): "del" does not match "delete" because
+        // after the "del" comes "e", not a space
         if c == rule || c.starts_with(&format!("{rule} ")) {
             return Ok(Some(r));
         }
@@ -48,10 +49,10 @@ pub fn match_rule(g: &Graph, cmd: &str) -> Result<Option<Claim>> {
     Ok(None)
 }
 
-/// aprovar "sempre" no momento = excecao explícita: nasce
-/// verified (a aprovacao e o ato do user, nao uma proposta a
-/// confirmar de novo). A guarda anti-duplicado (partilhada com o
-/// taskrules, generalizada por kind) bloqueia a menos que force.
+/// approving "always" at the moment = explicit exception: born
+/// verified (the approval is the user's act, not a proposal to
+/// confirm again). The duplicate guard (shared with taskrules,
+/// generalized by kind) blocks unless force.
 pub fn remember(g: &Graph, cmd: &str, force: bool) -> Result<Claim> {
     let cmd = cmd.trim();
     if cmd.is_empty() {
@@ -83,13 +84,15 @@ pub fn remember(g: &Graph, cmd: &str, force: bool) -> Result<Claim> {
     Ok(g.claim(&id)?.ok_or_else(|| anyhow!("regra nao ficou criada"))?)
 }
 
-/// build 4: comando DESTRUTIVO (guard de backup; a regra e o gate
-/// nivel 2 do user: o sistema SUGERE o backup e o user decide —
-/// sistema faz / user faz / nao agora; nunca bloqueia).
-/// Deterministico, zero LLM. Apanha o verbo no 1o token (del, rd,
-/// rmdir, drop, truncate), os git perigosos, os verbos PowerShell
-/// (remove-item, format-) e a redirect de sobrescricao. ">>" e
-/// apensar (nao destrutivo); "2>&1" e ">>" nao contam
+/// build 4: DESTRUCTIVE command (backup guard; the rule is the
+/// user's level 2 gate: the system SUGGESTS the backup and the
+/// user decides — system does / user does / not now; never
+/// blocks).
+/// Deterministic, zero LLM. Catches the verb in the 1st token
+/// (del, rd, rmdir, drop, truncate), the dangerous git ones, the
+/// PowerShell verbs (remove-item, format-) and the overwrite
+/// redirect. ">>" is append (not destructive); "2>&1" and ">>"
+/// do not count
 pub fn is_destructive(cmd: &str) -> bool {
     let c = norm_pt(cmd);
     if c.is_empty() {
@@ -100,11 +103,11 @@ pub fn is_destructive(cmd: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim_matches(|ch| matches!(ch, '"' | '\'' | '`'));
-    const VERBOS: [&str; 5] = ["del", "rd", "rmdir", "drop", "truncate"];
-    if VERBOS.contains(&first) {
+    const VERBS: [&str; 5] = ["del", "rd", "rmdir", "drop", "truncate"];
+    if VERBS.contains(&first) {
         return true;
     }
-    const FRASES: [&str; 6] = [
+    const PHRASES: [&str; 6] = [
         "remove-item",
         "format-",
         "git reset --hard",
@@ -112,11 +115,11 @@ pub fn is_destructive(cmd: &str) -> bool {
         "git push --force",
         "git push -f",
     ];
-    if FRASES.iter().any(|f| c.contains(f)) {
+    if PHRASES.iter().any(|f| c.contains(f)) {
         return true;
     }
-    // sobrescricao: token isolado ">" ou token que COMECA por ">"
-    // e nao e ">>" (apensar nao destrui o ficheiro)
+    // overwrite: isolated token ">" or token that STARTS with ">"
+    // and is not ">>" (append does not destroy the file)
     c.split_whitespace().any(|t| {
         let b = t.as_bytes();
         b.first() == Some(&b'>') && (t == ">" || (b.len() > 1 && b.get(1) != Some(&b'>')))
@@ -142,22 +145,22 @@ mod tests {
     }
 
     #[test]
-    fn matching_igual_e_prefixo_com_fronteira() {
+    fn matching_equal_and_prefix_with_boundary() {
         let (d, g) = temp_graph();
         let r = remember(&g, "git status", false).unwrap();
-        // igual (normalizado: maiusculas/acentos nao importam)
+        // equal (normalized: case/accents don't matter)
         assert!(matches!(&match_rule(&g, "git status").unwrap(), Some(c) if c.id == r.id));
         assert!(matches!(&match_rule(&g, "GIT STATUS").unwrap(), Some(c) if c.id == r.id));
-        // prefixo com fronteira de palavra
+        // prefix with word boundary
         assert!(match_rule(&g, "git status --short").unwrap().is_some());
-        // fronteira de palavra: "git statusx" NAO casa
+        // word boundary: "git statusx" does NOT match
         assert!(match_rule(&g, "git statusx").unwrap().is_none());
         std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn regra_curta_nunca_cobre_token_mais_longo() {
-        // o caso que o prefixo ingenuo apanhava: "del" vs "delete"
+    fn short_rule_never_covers_longer_token() {
+        // the case the naive prefix caught: "del" vs "delete"
         let (d, g) = temp_graph();
         remember(&g, "del", false).unwrap();
         assert!(match_rule(&g, "del").unwrap().is_some());
@@ -168,37 +171,37 @@ mod tests {
     }
 
     #[test]
-    fn destrutivo_apanha_os_padroes_da_regra() {
-        // verbos no 1o token (cmd e PowerShell, minusculas)
+    fn destructive_catches_the_rule_patterns() {
+        // verbs in the 1st token (cmd and PowerShell, lowercase)
         assert!(is_destructive("del arquivo.txt"));
         assert!(is_destructive("RD /S /Q old"));
         assert!(is_destructive("rmdir old"));
         assert!(is_destructive("DROP TABLE usuarios"));
         assert!(is_destructive("truncate db.sqlite"));
-        // verbos PowerShell
+        // PowerShell verbs
         assert!(is_destructive("Remove-Item .\\build -Recurse"));
         assert!(is_destructive("Format-Volume -DriveLetter D"));
-        // git perigosos
+        // dangerous git
         assert!(is_destructive("git reset --hard HEAD~1"));
         assert!(is_destructive("git clean -fd"));
         assert!(is_destructive("git push --force origin main"));
         assert!(is_destructive("git push -f"));
-        // sobrescricao
+        // overwrite
         assert!(is_destructive("echo ola > notas.txt"));
         assert!(is_destructive("cat a.txt > b.txt"));
-        // quotes no 1o token
+        // quotes in the 1st token
         assert!(is_destructive("\"del\" arquivo.txt"));
     }
 
     #[test]
-    fn destrutivo_nao_apalha_com_inofensivo() {
-        // fronteira de token: "del" dentro de outra palavra nao conta
+    fn destructive_does_not_flag_harmless() {
+        // token boundary: "del" inside another word does not count
         assert!(!is_destructive("delete-me.txt existe?"));
         assert!(!is_destructive("dir src"));
         assert!(!is_destructive("git status --porcelain"));
         assert!(!is_destructive("git push origin main"));
         assert!(!is_destructive("git commit -m \"fix\""));
-        // apensar nao e sobrescrever; 2>&1 nao e ficheiro
+        // append is not overwrite; 2>&1 is not a file
         assert!(!is_destructive("echo ola >> log.txt"));
         assert!(!is_destructive("cmd 2>&1"));
         assert!(!is_destructive("git log -p"));
@@ -206,15 +209,15 @@ mod tests {
     }
 
     #[test]
-    fn so_verified_conta_e_guarda_anti_duplicado() {
+    fn only_verified_counts_and_duplicate_guard() {
         let (d, g) = temp_graph();
         remember(&g, "dir src", false).unwrap();
-        // duplicado (igual normalizado) bloqueia
+        // duplicate (normalized equal) blocks
         let dup = remember(&g, "DIR src", false);
         assert!(dup.is_err(), "a guarda anti-duplicado tem de bloquear");
-        // force passa
+        // force passes through
         let f = remember(&g, "DIR src", true).unwrap();
-        // uma regra em estado morto nao autoriza
+        // a rule in dead state does not authorize
         g.update_claim(&f.id, Some("superseded"), None).unwrap();
         assert!(match_rule(&g, "dir src\\sub").unwrap().is_none());
         std::fs::remove_dir_all(&d).ok();

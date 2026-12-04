@@ -1,21 +1,21 @@
-/// 4.4 (plano RAG): contradicao -> arbitragem do user.
+/// 4.4 (RAG plan): contradiction -> user arbitration.
 ///
-/// Scan deterministico dos pares CONTRADICTS abertos (ningum dos dois
-/// lados em estado morto) e a resolucao interativa: o user escolhe o
-/// vencedor; o vencedor fica origin=user com confianca >= 0.9, o
-/// perdedor fica superseded (NUNCA apagado — Nota 5), a aresta e
-/// marcada como resolvida com winner/by/motivo e a decisao e
-/// registada como claim (memoria do que foi decidido e por que).
+/// Deterministic scan of open CONTRADICTS pairs (neither side in a
+/// dead state) and the interactive resolution: the user picks the
+/// winner; the winner gets source=user with confidence >= 0.9, the
+/// loser becomes superseded (NEVER deleted — Nota 5), the edge is
+/// marked resolved with winner/by/reason and the decision is
+/// recorded as a claim (memory of what was decided and why).
 ///
-/// Zero LLM: e o sinal de acuracia mais forte que existe (o user a
-/// dizer qual dos dois factos manda), por isso nao passa por
-/// inferencia.
+/// Zero LLM: this is the strongest accuracy signal that exists (the
+/// user saying which of the two facts wins), so it does not go
+/// through inference.
 use crate::graph::{Claim, ClaimDraft, Graph};
 use crate::raw::now_ts;
 use anyhow::{anyhow, Result};
 
-/// estados em que o lado de uma contradicao ja "morreu": o par deixa
-/// de ser aberto (o lint trata-os como stale_conflict, info)
+/// states in which a side of a contradiction is already "dead": the
+/// pair stops being open (the lint treats them as stale_conflict, info)
 const DEAD: &[&str] = &["false", "superseded", "deprecated"];
 
 #[derive(Debug, Clone)]
@@ -24,7 +24,7 @@ pub struct OpenPair {
     pub b: Claim,
 }
 
-/// pares CONTRADICTS abertos, como perguntas para o user.
+/// open CONTRADICTS pairs, as questions for the user.
 pub fn open_pairs(g: &Graph) -> Result<Vec<OpenPair>> {
     let claims = g.list_claims(100_000)?;
     let by_id: std::collections::HashMap<&str, &Claim> =
@@ -42,7 +42,7 @@ pub fn open_pairs(g: &Graph) -> Result<Vec<OpenPair>> {
     Ok(out)
 }
 
-/// a pergunta do user para o par ("«A» contradiz «B» — qual manda?")
+/// the user question for the pair ("«A» contradiz «B» — qual manda?")
 pub fn question(p: &OpenPair) -> String {
     let short = |c: &Claim| -> String {
         c.text.split_whitespace().take(12).collect::<Vec<_>>().join(" ")
@@ -50,13 +50,13 @@ pub fn question(p: &OpenPair) -> String {
     format!("«{}» contradiz «{}» — qual manda?", short(&p.a), short(&p.b))
 }
 
-/// 4.4: o user escolhe o vencedor. Operacao completa e atomica o
-/// possivel (o daemon e o escritor unico):
-/// - vencedor: verified, score >= 0.9, source "user" (o original fica
-///   em attrs.original_source)
-/// - perdedor: superseded (nunca apagado)
-/// - aresta: resolved + winner + by + motivo + ts
-/// - decisao: claim kind=decision ligada as duas (memoria)
+/// 4.4: the user picks the winner. Complete and as atomic as
+/// possible (the daemon is the sole writer):
+/// - winner: verified, score >= 0.9, source "user" (the original stays
+///   in attrs.original_source)
+/// - loser: superseded (never deleted)
+/// - edge: resolved + winner + by + reason + ts
+/// - decision: claim kind=decision linked to both (memory)
 pub fn resolve(
     g: &Graph,
     winner_id: &str,
@@ -77,12 +77,12 @@ pub fn resolve(
         anyhow::bail!("o perdedor '{loser_id}' ja esta em estado morto ({})", l.status);
     }
     let ts = now_ts();
-    // a aresta tem de existir (o par e aberto) — sem ela nao ha
-    // contradicao para resolver
+    // the edge must exist (the pair is open) — without it there is no
+    // contradiction to resolve
     if !g.resolve_contradicts_edge(&w.id, &l.id, &w.id, by, reason, ts)? {
         anyhow::bail!("sem aresta CONTRADICTS entre {winner_id} e {loser_id}");
     }
-    // vencedor: origem user + confianca da arbitragem (>= 0.9)
+    // winner: source user + arbitration confidence (>= 0.9)
     let mut attrs: serde_json::Value =
         serde_json::from_str(&w.attrs).unwrap_or(serde_json::json!({}));
     if !attrs.is_object() {
@@ -92,13 +92,14 @@ pub fn resolve(
     g.update_claim(&w.id, Some("verified"), Some(w.score.max(0.9)))?;
     g.set_claim_attrs(&w.id, &attrs.to_string())?;
     if w.source != "user" {
-        // o source muda para "user" (a arbitragem do user e a origem
-        // mais forte); a fiabilidade do fonte original ja foi usada
+        // the source changes to "user" (user arbitration is the
+        // strongest origin); the original source's reliability has
+        // already been used
         g.set_claim_source(&w.id, "user")?;
     }
-    // perdedor: superseded (o registro fica; nunca se apaga)
+    // loser: superseded (the record stays; never deleted)
     g.update_claim(&l.id, Some("superseded"), None)?;
-    // decisao registada como memoria (kind=decision, ligada as duas)
+    // decision recorded as memory (kind=decision, linked to both)
     let did = g.next_claim_id()?;
     let draft = ClaimDraft {
         text: format!(
@@ -158,18 +159,18 @@ mod tests {
     }
 
     #[test]
-    fn pares_abertos_e_resolucao() {
+    fn open_pairs_and_resolution() {
         let (d, g) = temp_graph();
         let a = g.next_claim_id().unwrap();
         let b = g.next_claim_id().unwrap();
         g.create_claim(&a, &draft("O custo mensal e 13,99 EUR", 0.9)).unwrap();
         g.create_claim(&b, &draft("O custo mensal e 15,99 EUR", 0.9)).unwrap();
         g.add_edge(&a, &b, "CONTRADICTS", "custos diferentes").unwrap();
-        // par aberto (ningum em estado morto)
+        // open pair (neither in a dead state)
         let pairs = open_pairs(&g).unwrap();
         assert_eq!(pairs.len(), 1);
         assert!(question(&pairs[0]).contains("qual manda?"));
-        // o user escolhe o vencedor
+        // the user picks the winner
         let dec = resolve(&g, &a, &b, "o user confirmou 13,99", "user").unwrap();
         assert_eq!(dec.kind, "decision", "a decisao fica registada como memoria");
         let w = g.claim(&a).unwrap().unwrap();
@@ -178,13 +179,13 @@ mod tests {
         assert_eq!(w.source, "user");
         let l = g.claim(&b).unwrap().unwrap();
         assert_eq!(l.status, "superseded", "o perdedor nunca e apagado");
-        // o par deixa de estar aberto
+        // the pair stops being open
         assert!(open_pairs(&g).unwrap().is_empty());
         std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn resolver_sem_aresta_falha() {
+    fn resolve_without_edge_fails() {
         let (d, g) = temp_graph();
         let a = g.next_claim_id().unwrap();
         let b = g.next_claim_id().unwrap();

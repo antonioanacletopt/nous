@@ -1,17 +1,17 @@
-/// Fase 5 (plano RAG): guardrails mecanicos — zero LLM.
+/// Phase 5 (RAG plan): mechanical guardrails — zero LLM.
 ///
-/// - 5.1 CircuitBreaker: maquina de estados por operacao (extract /
-///   classify / answer / embed). N falhas seguidas (inclui timeouts e
-///   respostas vazias) -> aberto por um cooldown -> 1 probe
-///   (half-open). O travamento silencioso do Ollama deixa de ser
-///   misterio e passa a ser evento contado (aberturas totais).
-///   Aberto -> o sleep salta a fase LLM (adiamento) e os asks degradam
-///   para grafo + "Nao sei" com flag visivel.
-/// - 5.3 DoomLoop: janela de 5 assinaturas, limiar 3, hash do INPUT
-///   COMPLETO (liçao F6 do RAG: assinar so uma whitelist deu falsos
-///   positivos). Chamada identica 3x na janela -> detetado.
-/// - 5.4 Pace: intervalo minimo entre chamadas LLM dentro de um sono
-///   (token bucket simplificado: 1 token, refill = o intervalo).
+/// - 5.1 CircuitBreaker: state machine per operation (extract /
+///   classify / answer / embed). N consecutive failures (including
+///   timeouts and empty responses) -> open for a cooldown -> 1 probe
+///   (half-open). Ollama's silent hang stops being a mystery and
+///   becomes a counted event (total openings).
+///   Open -> sleep skips the LLM phase (deferral) and asks degrade
+///   to graph + "I don't know" with a visible flag.
+/// - 5.3 DoomLoop: window of 5 signatures, threshold 3, hash of the
+///   FULL INPUT (RAG lesson F6: signing only a whitelist produced
+///   false positives). Identical call 3x within the window -> detected.
+/// - 5.4 Pace: minimum interval between LLM calls inside one sleep
+///   (simplified token bucket: 1 token, refill = the interval).
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -19,13 +19,13 @@ use std::time::{Duration, Instant};
 
 use crate::telemetry::now_ms;
 
-/// 5.1: limiar de falhas seguidas antes de abrir
+/// 5.1: threshold of consecutive failures before opening
 pub const BREAKER_THRESHOLD: u32 = 5;
-/// 5.1: cooldown do estado aberto (segundos)
+/// 5.1: cooldown of the open state (seconds)
 pub const BREAKER_COOLDOWN_SECS: u64 = 30;
-/// 5.3: janela de assinaturas observadas
+/// 5.3: window of observed signatures
 pub const DOOM_WINDOW: usize = 5;
-/// 5.3: quantas vezes a mesma assinatura na janela deteta o loop
+/// 5.3: how many times the same signature in the window detects the loop
 pub const DOOM_THRESHOLD: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,19 +49,20 @@ impl BreakerState {
 struct Stage {
     consecutive: u32,
     state: BreakerState,
-    /// quando entrou em Open (para o cooldown)
+    /// when it entered Open (for the cooldown)
     opened_at_ms: i64,
 }
 
 #[derive(Debug)]
 struct BreakerInner {
     stages: std::collections::BTreeMap<String, Stage>,
-    /// 5.1: o travamento silencioso passa a ser evento contado
+    /// 5.1: the silent hang becomes a counted event
     opens_total: u64,
 }
 
-/// 5.1: circuit breaker por operacao (thread-safe: o daemon partilha o
-/// mesmo Llm — e o mesmo breaker — entre a porta HTTP, o sono e o eval).
+/// 5.1: circuit breaker per operation (thread-safe: the daemon shares
+/// the same Llm — and the same breaker — between the HTTP port, sleep
+/// and eval).
 pub struct CircuitBreaker {
     threshold: u32,
     cooldown: Duration,
@@ -88,11 +89,11 @@ impl CircuitBreaker {
         })
     }
 
-    /// Verificacao ANTES da chamada. Devolve false se rejeita (aberto e
-    /// o cooldown ainda nao expirou) — a chamada nem sai (fail fast, sem
-    /// esperar por uma dependencia degradada). Se o cooldown expirou,
-    /// passa a HalfOpen e deixa passar UMA probe: sucesso fecha, falha
-    /// reabre (de novo com cooldown completo).
+    /// Check BEFORE the call. Returns false if rejected (open and
+    /// the cooldown has not expired yet) — the call never goes out
+    /// (fail fast, without waiting on a degraded dependency). If the
+    /// cooldown expired, moves to HalfOpen and lets ONE probe pass:
+    /// success closes, failure reopens (again with a full cooldown).
     pub fn allow(&self, stage: &str) -> bool {
         let mut m = self.inner.lock().unwrap();
         let s = self.stage(&mut m, stage);
@@ -111,7 +112,7 @@ impl CircuitBreaker {
         }
     }
 
-    /// So leitura (para /health e o adiar do sono) — sem efeitos.
+    /// Read-only (for /health and sleep deferral) — no side effects.
     pub fn is_open(&self, stage: &str) -> bool {
         let m = self.inner.lock().unwrap();
         m.stages
@@ -142,13 +143,13 @@ impl CircuitBreaker {
         self.inner.lock().unwrap().opens_total
     }
 
-    /// O estado de cada operacao conhecida (para o /v1/stats)
+    /// The state of each known operation (for /v1/stats)
     pub fn all_states(&self) -> Vec<(String, BreakerState)> {
         let m = self.inner.lock().unwrap();
         m.stages.iter().map(|(k, s)| (k.clone(), s.state)).collect()
     }
 
-    /// Estagas com o breaker aberto (para o /v1/stats e o /health)
+    /// Stages with the breaker open (for /v1/stats and /health)
     pub fn open_stages(&self) -> Vec<String> {
         let m = self.inner.lock().unwrap();
         m.stages
@@ -159,10 +160,10 @@ impl CircuitBreaker {
     }
 }
 
-/// 5.3: detetor de doom-loop. Assinatura = hash do input COMPLETO da
-/// chamada (stage + system + user): a lição do RAG (F6) e que assinar
-/// so um subconjunto de campos deu falsos positivos — a chamada e a
-/// chamada inteira.
+/// 5.3: doom-loop detector. Signature = hash of the FULL input of
+/// the call (stage + system + user): the RAG lesson (F6) is that
+/// signing only a subset of fields produced false positives — the
+/// call is the whole call.
 pub fn call_signature(stage: &str, system: &str, user: &str) -> String {
     let mut h = Sha256::new();
     h.update(stage.as_bytes());
@@ -178,8 +179,8 @@ pub fn call_signature(stage: &str, system: &str, user: &str) -> String {
     s
 }
 
-/// 5.3: janela deslizante de assinaturas por arene de chamadas
-/// (thread-safe: o sono e a porta HTTP usam o mesmo Llm).
+/// 5.3: sliding window of signatures per call arena
+/// (thread-safe: sleep and the HTTP port use the same Llm).
 pub struct DoomLoop {
     inner: Mutex<VecDeque<String>>,
 }
@@ -191,10 +192,10 @@ impl DoomLoop {
         }
     }
 
-    /// Regista a assinatura e devolve true se forma doom-loop: a mesma
-    /// chamada identica DOOM_THRESHOLD vezes dentro da janela de
-    /// DOOM_WINDOW (o 8B em loop, ou o sono a re-classificar o mesmo
-    /// chunk ate ao fim dos tempos).
+    /// Records the signature and returns true if it forms a doom-loop:
+    /// the same identical call DOOM_THRESHOLD times within the window
+    /// of DOOM_WINDOW (the 8B looping, or sleep re-classifying the
+    /// same chunk until the end of time).
     pub fn record(&self, signature: &str) -> bool {
         let mut w = self.inner.lock().unwrap();
         w.push_back(signature.to_string());
@@ -212,11 +213,11 @@ impl Default for DoomLoop {
     }
 }
 
-/// 5.4: ritmo minimo entre chamadas dentro de uma corrida (sono).
-/// Token bucket simplificado: 1 token, refill no intervalo — o efeito
-/// e um intervalo minimo entre duas chamadas seguidas. Com o kernel
-/// local a ~10-15s por chamada, o pacing so acorda em rajadas
-/// anormais (e para isso que existe).
+/// 5.4: minimum pace between calls inside one run (sleep).
+/// Simplified token bucket: 1 token, refill at the interval — the
+/// effect is a minimum interval between two consecutive calls. With
+/// the local kernel at ~10-15s per call, pacing only kicks in on
+/// abnormal bursts (and that is what it exists for).
 pub struct Pace {
     min_interval: Duration,
     last: Option<Instant>,
@@ -230,8 +231,8 @@ impl Pace {
         }
     }
 
-    /// Espera o intervalo minimo desde a ultima chamada (a primeira
-    /// nao espera).
+    /// Waits the minimum interval since the last call (the first one
+    /// does not wait).
     pub fn wait(&mut self) {
         if let Some(t) = self.last {
             let elapsed = t.elapsed();
@@ -256,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn breaker_fica_fechado_ate_o_limiar() {
+    fn breaker_stays_closed_until_threshold() {
         let b = CircuitBreaker::new(3, 1);
         for _ in 0..2 {
             b.on_failure("extract");
@@ -266,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn breaker_abre_no_limiar_e_rejeita_no_cooldown() {
+    fn breaker_opens_at_threshold_and_rejects_during_cooldown() {
         let b = CircuitBreaker::new(3, 60);
         for _ in 0..3 {
             b.on_failure("extract");
@@ -275,7 +276,7 @@ mod tests {
         assert!(!b.allow("extract"));
         assert!(b.is_open("extract"));
         assert_eq!(b.opens_total(), 1);
-        // o sucesso antes do limiar reseta o contador de seguidas
+        // a success before the threshold resets the consecutive counter
         let b2 = CircuitBreaker::new(3, 60);
         b2.on_failure("x");
         b2.on_failure("x");
@@ -285,19 +286,19 @@ mod tests {
     }
 
     #[test]
-    fn half_open_deixa_uma_probe_e_fecha_no_sucesso() {
+    fn half_open_allows_one_probe_and_closes_on_success() {
         let b = CircuitBreaker::new(2, 1);
         b.on_failure("a");
         b.on_failure("a");
         assert!(b.is_open("a"));
         std::thread::sleep(Duration::from_millis(1100));
-        // cooldown expirou: a verificacao passa a probe (half-open)
+        // cooldown expired: the check lets the probe through (half-open)
         assert!(b.allow("a"));
         assert_eq!(st(&b, "a"), BreakerState::HalfOpen);
         b.on_success("a");
         assert_eq!(st(&b, "a"), BreakerState::Closed);
         assert!(!b.is_open("a"));
-        // e a falha da probe reabre
+        // and a probe failure reopens
         let b2 = CircuitBreaker::new(2, 1);
         b2.on_failure("a");
         b2.on_failure("a");
@@ -309,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn estagas_sao_independentes() {
+    fn stages_are_independent() {
         let b = CircuitBreaker::new(2, 60);
         b.on_failure("extract");
         b.on_failure("extract");
@@ -319,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn signature_cobre_o_input_completo() {
+    fn signature_covers_the_full_input() {
         let a = call_signature("extract", "sistema", "usuario");
         let b = call_signature("extract", "sistema", "usuario");
         let c = call_signature("extract", "sistema", "usuario!");
@@ -331,43 +332,43 @@ mod tests {
     }
 
     #[test]
-    fn doom_loop_detecta_3_na_janela_5() {
+    fn doom_loop_detects_3_in_window_5() {
         let d = DoomLoop::new();
         assert!(!d.record("x"));
         assert!(!d.record("y"));
-        // x, y, x -> 2 x na janela: ainda nao
+        // x, y, x -> 2 x in the window: not yet
         assert!(!d.record("x"));
         assert!(!d.record("z"));
-        // janela: y, x, z, ... entra x -> x, z, x, x? conta exato
+        // window: y, x, z, ... x enters -> x, z, x, x? counts exactly
         assert!(d.record("x"));
     }
 
     #[test]
-    fn doom_loop_janela_limta_a_memoria() {
+    fn doom_loop_window_bounds_memory() {
         let d = DoomLoop::new();
-        // 2 x, depois 5 sinais diferentes empurram a janela
+        // 2 x, then 5 different signals push the window
         d.record("x");
         d.record("x");
         for i in 0..DOOM_WINDOW {
             let c = (b'a' + i as u8) as char;
             d.record(&format!("sinal-{c}"));
         }
-        // a janela (5) so tem sinais diferentes
+        // the window (5) only has different signals
         assert!(!d.record("x"));
     }
 
     #[test]
-    fn pace_mantem_o_intervalo_minimo() {
+    fn pace_keeps_the_min_interval() {
         let mut p = Pace::new(0.3);
         p.wait();
         p.wait();
-        // duas waits seguidas com intervalo 0.3s: a segunda espera
+        // two waits back to back with a 0.3s interval: the second waits
         let mut p2 = Pace::new(0.3);
         p2.wait();
         let t = Instant::now();
         p2.wait();
         assert!(t.elapsed() >= Duration::from_millis(280));
-        // intervalo zero nao bloqueia
+        // zero interval does not block
         let mut p3 = Pace::new(0.0);
         let t3 = Instant::now();
         p3.wait();

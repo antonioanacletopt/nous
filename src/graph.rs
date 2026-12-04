@@ -1,5 +1,6 @@
-/// O grafo fica atraz de uma interface fina (P2): se o Relate falhar no
-/// prototipo, troca-se o engine aqui sem tocar no resto do sistema.
+/// The graph sits behind a thin interface (P2): if Relate fails in the
+/// prototype, the engine is swapped here without touching the rest of the
+/// system.
 use anyhow::{anyhow, Result};
 use relate::{Database, Value};
 use std::collections::BTreeMap;
@@ -23,22 +24,22 @@ pub struct Claim {
     pub source: String,
     pub created: i64,
     pub updated: i64,
-    // ----- v8: conhecimento classificado dinamicamente -----
-    /// contexto: nome de projeto, "pessoal", "familia", nome de pessoa, "geral"
+    // ----- v8: dynamically classified knowledge -----
+    /// context: project name, "pessoal", "familia", a person's name, "geral"
     pub domain: String,
     /// fact | decision | event | secret | preference | account | cost | deadline
     pub kind: String,
     /// public | personal | secret
     pub sensitivity: String,
-    /// JSON de atributos (ex.: {"servico":"Netflix","custo_mensal":"13,99 EUR"})
+    /// JSON of attributes (e.g. {"servico":"Netflix","custo_mensal":"13,99 EUR"})
     pub attrs: String,
-    /// quando o facto aconteceu / a decisao foi tomada (0 = desconhecido)
+    /// when the fact happened / the decision was made (0 = unknown)
     pub event_time: i64,
 }
 
-/// Ler um atributo JSON da claim (fail-soft: attrs sem parse ou sem a
-/// chave -> None). E a unica porta de leitura dos attrs — o dedupe
-/// (neo4j_id) e a migracao idempotente precisam do mesmo acesso.
+/// Read a JSON attribute of the claim (fail-soft: unparseable attrs or
+/// missing key -> None). This is the only read path for attrs — the dedupe
+/// (neo4j_id) and the idempotent migration need the same access.
 pub fn claim_attr(c: &Claim, key: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(&c.attrs).ok()?;
     v.get(key)?
@@ -47,7 +48,7 @@ pub fn claim_attr(c: &Claim, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// 4.1: feedback do user num ask (no no grafo; idempotente por ask).
+/// 4.1: user feedback on an ask (node in the graph; idempotent per ask).
 #[derive(Debug, Clone)]
 pub struct Feedback {
     pub id: String,
@@ -58,7 +59,7 @@ pub struct Feedback {
     pub edited: String,
 }
 
-/// Rascunho de claim para criar (v8: campos da categorizacao dinamica).
+/// Draft claim to create (v8: fields of the dynamic categorization).
 #[derive(Debug, Clone, Default)]
 pub struct ClaimDraft {
     pub text: String,
@@ -72,8 +73,8 @@ pub struct ClaimDraft {
     pub event_time: i64,
 }
 
-/// Como a claim e mostrada no contexto do LLM. Segredos: NUNCA o valor
-/// (ele nem existe aqui - fica em secrets.enc), apenas a metadada.
+/// How the claim is shown in the LLM context. Secrets: NEVER the value
+/// (it does not even exist here - it stays in secrets.enc), only the metadata.
 pub fn claim_line(c: &Claim) -> String {
     let mut line = format!(
         "[{}] [{}] [score {:.2}] [fonte: {}] [dominio: {}] [tipo: {}]",
@@ -93,11 +94,11 @@ pub fn claim_line(c: &Claim) -> String {
     line
 }
 
-/// A claim para o user (CLI/API): a linha do prompt mais a
-/// sensibilidade e os tempos do grafo (quando o bebe a aprendeu e
-/// quando a ultima vez que a tocou). O prompt do LLM continua a usar
-/// a `claim_line` magra — estes campos nao ajudam o modelo e custam
-/// tokens em cada ask.
+/// The claim for the user (CLI/API): the prompt line plus the
+/// sensitivity and the graph times (when the baby learned it and
+/// the last time it touched it). The LLM prompt keeps using
+/// the slim `claim_line` — these fields do not help the model and cost
+/// tokens on every ask.
 pub fn claim_line_full(c: &Claim) -> String {
     let mut line = claim_line(c);
     line.push_str(&format!(" [sens: {}]", c.sensitivity));
@@ -114,17 +115,17 @@ pub struct Graph {
     db: Database,
 }
 
-fn s(v: &str) -> Value {
+fn str_val(v: &str) -> Value {
     Value::String(v.into())
 }
-fn f64(v: f64) -> Value {
+fn float_val(v: f64) -> Value {
     Value::Float(v)
 }
-fn i64(v: i64) -> Value {
+fn int_val(v: i64) -> Value {
     Value::Int(v)
 }
 
-fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+fn to_params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }
 
@@ -137,7 +138,7 @@ fn parse_claim(r: &[Value]) -> Option<Claim> {
         source: r[4].as_string().map(|x| x.to_string()).unwrap_or_default(),
         created: r[5].as_int().unwrap_or(0),
         updated: r[6].as_int().unwrap_or(0),
-        // v8: claims antigas nao tem estas props - valores por defeito
+        // v8: old claims do not have these props - default values
         domain: r.get(7).and_then(|v| v.as_string()).map(|x| x.to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| "geral".into()),
         kind: r.get(8).and_then(|v| v.as_string()).map(|x| x.to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| "fact".into()),
         sensitivity: r.get(9).and_then(|v| v.as_string()).map(|x| x.to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| "personal".into()),
@@ -159,13 +160,13 @@ impl Graph {
             let r = conn
                 .query_with_params(
                     "MATCH (m:Meta {key: $k}) RETURN m.value AS v",
-                    params(&[("k", s(key))]),
+                    to_params(&[("k", str_val(key))]),
                 )
                 .map_err(|e| anyhow!("graph: {e}"))?;
             if r.rows.is_empty() {
                 conn.query_with_params(
                     "CREATE (m:Meta {key: $k, value: 0})",
-                    params(&[("k", s(key))]),
+                    to_params(&[("k", str_val(key))]),
                 )
                 .map_err(|e| anyhow!("graph: {e}"))?;
             }
@@ -178,33 +179,33 @@ impl Graph {
         let r = if p.is_empty() {
             conn.query(cypher).map_err(|e| anyhow!("graph: {e}"))?
         } else {
-            conn.query_with_params(cypher, params(p)).map_err(|e| anyhow!("graph: {e}"))?
+            conn.query_with_params(cypher, to_params(p)).map_err(|e| anyhow!("graph: {e}"))?
         };
         Ok(r.rows)
     }
 
-    // ----- meta (contadores, cursor do RAW) -----
+    // ----- meta (counters, RAW cursor) -----
 
     pub fn meta_value(&self, key: &str) -> Result<i64> {
-        let rows = self.run("MATCH (m:Meta {key: $k}) RETURN m.value AS v", &[("k", s(key))])?;
+        let rows = self.run("MATCH (m:Meta {key: $k}) RETURN m.value AS v", &[("k", str_val(key))])?;
         Ok(rows.first().and_then(|r| r[0].as_int()).unwrap_or(0))
     }
 
     pub fn set_meta(&self, key: &str, value: i64) -> Result<()> {
         self.run(
             "MATCH (m:Meta {key: $k}) SET m.value = $v",
-            &[("k", s(key)), ("v", i64(value))],
+            &[("k", str_val(key)), ("v", int_val(value))],
         )?;
         Ok(())
     }
 
-    // ----- fontes -----
+    // ----- sources -----
 
     pub fn add_source(&self, name: &str, domain: &str, reliability: f64) -> Result<()> {
-        self.run("MATCH (s:Source {name: $n}) DETACH DELETE s", &[("n", s(name))])?;
+        self.run("MATCH (s:Source {name: $n}) DETACH DELETE s", &[("n", str_val(name))])?;
         self.run(
             "CREATE (s:Source {name: $n, domain: $d, reliability: $r})",
-            &[("n", s(name)), ("d", s(domain)), ("r", f64(reliability))],
+            &[("n", str_val(name)), ("d", str_val(domain)), ("r", float_val(reliability))],
         )?;
         Ok(())
     }
@@ -212,7 +213,7 @@ impl Graph {
     pub fn source_reliability(&self, name: &str) -> Option<f64> {
         self.run(
             "MATCH (s:Source {name: $n}) RETURN s.reliability AS r",
-            &[("n", s(name))],
+            &[("n", str_val(name))],
         )
         .ok()
         .and_then(|rows| rows.first().and_then(|r| r[0].as_number()))
@@ -243,15 +244,15 @@ impl Graph {
         Ok(format!("c{seq}"))
     }
 
-    /// v8: cria a claim com a categorizacao dinamica (dominio, tipo,
-    /// sensibilidade, atributos, tempo do evento).
+    /// v8: creates the claim with the dynamic categorization (domain, kind,
+    /// sensitivity, attributes, event time).
     pub fn create_claim(&self, id: &str, d: &ClaimDraft) -> Result<()> {
         let now = now_ts();
-        // garante que a fonte existe (reliability padrao 0.5)
+        // ensure the source exists (default reliability 0.5)
         if self.source_reliability(&d.source).is_none() {
             self.run(
                 "CREATE (s:Source {name: $n, domain: 'desconhecido', reliability: 0.5})",
-                &[("n", s(&d.source))],
+                &[("n", str_val(&d.source))],
             )?;
         }
         self.run(
@@ -259,23 +260,23 @@ impl Graph {
              source: $s, created: $c, updated: $u, domain: $do, kind: $k, \
              sens: $se, attrs: $a, event_time: $et})",
             &[
-                ("id", s(id)),
-                ("t", s(&d.text)),
-                ("st", s(&d.status)),
-                ("sc", f64(d.score)),
-                ("s", s(&d.source)),
-                ("c", i64(now)),
-                ("u", i64(now)),
-                ("do", s(&d.domain)),
-                ("k", s(&d.kind)),
-                ("se", s(&d.sensitivity)),
-                ("a", s(&d.attrs)),
-                ("et", i64(d.event_time)),
+                ("id", str_val(id)),
+                ("t", str_val(&d.text)),
+                ("st", str_val(&d.status)),
+                ("sc", float_val(d.score)),
+                ("s", str_val(&d.source)),
+                ("c", int_val(now)),
+                ("u", int_val(now)),
+                ("do", str_val(&d.domain)),
+                ("k", str_val(&d.kind)),
+                ("se", str_val(&d.sensitivity)),
+                ("a", str_val(&d.attrs)),
+                ("et", int_val(d.event_time)),
             ],
         )?;
         self.run(
             "MATCH (cl:Claim {id: $id}), (s:Source {name: $s}) CREATE (cl)-[:SOURCED_FROM]->(s)",
-            &[("id", s(id)), ("s", s(&d.source))],
+            &[("id", str_val(id)), ("s", str_val(&d.source))],
         )?;
         Ok(())
     }
@@ -283,19 +284,18 @@ impl Graph {
     pub fn claim(&self, id: &str) -> Result<Option<Claim>> {
         let rows = self.run(
             &format!("MATCH (cl:Claim {{id: $id}}) {CLAIM_PROJ}"),
-            &[("id", s(id))],
+            &[("id", str_val(id))],
         )?;
         Ok(rows.first().map(|r| parse_claim(r)).flatten())
     }
 
-    /// pista B: o registo de identidade do user — a claim verified
-    /// marcada com o atributo "identidade". A chave e o marcador do
-    /// atributo, NAO o username (medido no grafo real: o username
-    /// aparece em dezenas de claims como caminho de ficheiro, e a
-    /// procura por texto era ambigua — a c1874, um script md->pdf,
-    /// ganhava a LIMIT 1). O alias username -> nome vive no registo
-    /// (conhecimento no grafo, nao codigo): o user edita a claim
-    /// para mudar o nome, zero rebuild.
+    /// Lead B: the user's identity record — the verified claim
+    /// marked with the "identidade" attribute. The key is the attribute
+    /// marker, NOT the username (measured on the real graph: the username
+    /// appears in dozens of claims as a file path, and the text search was
+    /// ambiguous — c1874, a md->pdf script, won the LIMIT 1). The alias
+    /// username -> name lives in the record (knowledge in the graph, not
+    /// code): the user edits the claim to change the name, zero rebuild.
     pub fn identity_claim(&self) -> Result<Option<Claim>> {
         let rows = self.run(
             &format!(
@@ -308,18 +308,18 @@ impl Graph {
     }
 
     pub fn list_claims(&self, limit: usize) -> Result<Vec<Claim>> {
-        // 7: ordem deterministica (mais recentes primeiro) — com as
-        // 10k claims da migracao o take(limit) e significativo e
-        // reprodutivel (antes a ordem do grafo era arbitraria)
+        // 7: deterministic order (most recent first) — with the
+        // 10k claims from the migration the take(limit) is significant and
+        // reproducible (before, the graph order was arbitrary)
         let rows = self.run(
             &format!(
                 "MATCH (cl:Claim) {CLAIM_PROJ} ORDER BY cl.event_time DESC, cl.id ASC"
             ),
             &[],
         )?;
-        // 6.7: claims de infra (kind "vault", ex.: vault-salt) ficam
-        // fora da memoria pesquisavel; a leitura direta (claim(id))
-        // continua a funcionar para quem as geriu
+        // 6.7: infra claims (kind "vault", e.g. vault-salt) stay
+        // out of the searchable memory; the direct read (claim(id))
+        // keeps working for whoever managed them
         Ok(rows
             .into_iter()
             .filter_map(|r| parse_claim(&r))
@@ -328,25 +328,25 @@ impl Graph {
             .collect())
     }
 
-    /// Apagar uma claim (e as suas arestas). Operacao de limpeza do user;
-    /// o "falso" nunca se apaga sozinho - fica como registo (v3).
+    /// Delete a claim (and its edges). A user cleanup operation;
+    /// "false" never deletes itself - it stays as a record (v3).
     pub fn delete_claim(&self, id: &str) -> Result<()> {
-        self.run("MATCH (cl:Claim {id: $id}) DETACH DELETE cl", &[("id", s(id))])?;
+        self.run("MATCH (cl:Claim {id: $id}) DETACH DELETE cl", &[("id", str_val(id))])?;
         Ok(())
     }
 
-    /// 3.6: substituir os atributos (o decaimento guarda prev_score +
-    /// auto_demoted aqui; a reafirmacao retira-os no bump).
+    /// 3.6: replace the attributes (decay stores prev_score +
+    /// auto_demoted here; reaffirmation removes them on the bump).
     pub fn set_claim_attrs(&self, id: &str, attrs: &str) -> Result<()> {
         self.run(
             "MATCH (cl:Claim {id: $id}) SET cl.attrs = $a, cl.updated = $u",
-            &[("id", s(id)), ("a", s(attrs)), ("u", i64(now_ts()))],
+            &[("id", str_val(id)), ("a", str_val(attrs)), ("u", int_val(now_ts()))],
         )?;
         Ok(())
     }
 
-    /// 3.5: arestas dirigidas de um tipo (ex.: SUPERSEDES, from=nova,
-    /// to=antiga) — o lint precisa da direccao para detetar ciclos.
+    /// 3.5: directed edges of a kind (e.g. SUPERSEDES, from=new,
+    /// to=old) — the lint needs the direction to detect cycles.
     pub fn directed_links(&self, kind: &str) -> Result<Vec<(String, String)>> {
         let rows = self.run(
             &format!("MATCH (a:Claim)-[r:{kind}]->(b:Claim) RETURN a.id AS a, b.id AS b"),
@@ -363,7 +363,7 @@ impl Graph {
             .collect())
     }
 
-    /// 3.5: pares (sem repetir) de um tipo de aresta, a.id < b.id.
+    /// 3.5: (non-duplicated) pairs of an edge kind, a.id < b.id.
     pub fn undirected_pairs(&self, kind: &str) -> Result<Vec<(String, String)>> {
         let rows = self.run(
             &format!(
@@ -388,25 +388,25 @@ impl Graph {
         if let Some(st) = status {
             self.run(
                 "MATCH (cl:Claim {id: $id}) SET cl.status = $st, cl.updated = $u",
-                &[("id", s(id)), ("st", s(st)), ("u", i64(now))],
+                &[("id", str_val(id)), ("st", str_val(st)), ("u", int_val(now))],
             )?;
         }
         if let Some(sc) = score {
             self.run(
                 "MATCH (cl:Claim {id: $id}) SET cl.score = $sc, cl.updated = $u",
-                &[("id", s(id)), ("sc", f64(sc)), ("u", i64(now))],
+                &[("id", str_val(id)), ("sc", float_val(sc)), ("u", int_val(now))],
             )?;
         }
         Ok(())
     }
 
-    /// Ligacoes de uma claim (ambos os sentidos, qualquer tipo).
-    /// Devolve (outro_id, tipo_da_aresta, motivo).
+    /// Links of a claim (both directions, any kind).
+    /// Returns (other_id, edge_kind, reason).
     pub fn relations(&self, id: &str) -> Result<Vec<(String, String, String)>> {
         let rows = self.run(
             "MATCH (a:Claim)-[r]-(b:Claim {id: $id}) \
              RETURN a.id AS o, type(r) AS k, r.reason AS rr",
-            &[("id", s(id))],
+            &[("id", str_val(id))],
         )?;
         Ok(rows
             .into_iter()
@@ -419,7 +419,7 @@ impl Graph {
             .collect())
     }
 
-    /// Relacoes: SUPPORTS, CONTRADICTS, RELATED_TO (SUPERSEDES no passo 5)
+    /// Relations: SUPPORTS, CONTRADICTS, RELATED_TO (SUPERSEDES in step 5)
     pub fn add_edge(&self, from: &str, to: &str, kind: &str, reason: &str) -> Result<()> {
         let now = now_ts();
         let cypher = format!(
@@ -428,7 +428,7 @@ impl Graph {
         );
         self.run(
             &cypher,
-            &[("a", s(from)), ("b", s(to)), ("r", s(reason)), ("ts", i64(now))],
+            &[("a", str_val(from)), ("b", str_val(to)), ("r", str_val(reason)), ("ts", int_val(now))],
         )?;
         Ok(())
     }
@@ -441,15 +441,15 @@ impl Graph {
     pub fn count_by_status(&self, status: &str) -> Result<i64> {
         let rows = self.run(
             "MATCH (cl:Claim {status: $s}) RETURN count(cl) AS n",
-            &[("s", s(status))],
+            &[("s", str_val(status))],
         )?;
         Ok(rows.first().and_then(|r| r[0].as_int()).unwrap_or(0))
     }
 
-    // ----- fase 4: feedback do user (4.1) -----
+    // ----- phase 4: user feedback (4.1) -----
 
-    /// 4.1: idempotente por ask — o mesmo ask_id atualiza em vez de
-    /// duplicar (o user pode mudar de ideia e reenviar o feedback).
+    /// 4.1: idempotent per ask — the same ask_id updates instead of
+    /// duplicating (the user can change their mind and resend the feedback).
     pub fn store_feedback(
         &self,
         id: &str,
@@ -461,18 +461,18 @@ impl Graph {
     ) -> Result<()> {
         let rows = self.run(
             "MATCH (f:Feedback {ask_id: $a}) RETURN f.id AS i",
-            &[("a", s(ask_id))],
+            &[("a", str_val(ask_id))],
         )?;
         if let Some(fid) = rows.first().and_then(|r| r[0].as_string()) {
             self.run(
                 "MATCH (f:Feedback {id: $i}) SET f.ts = $ts, f.action = $ac, \
                  f.reason = $r, f.edited = $e",
                 &[
-                    ("i", s(fid)),
-                    ("ts", i64(ts)),
-                    ("ac", s(action)),
-                    ("r", s(reason)),
-                    ("e", s(edited)),
+                    ("i", str_val(fid)),
+                    ("ts", int_val(ts)),
+                    ("ac", str_val(action)),
+                    ("r", str_val(reason)),
+                    ("e", str_val(edited)),
                 ],
             )?;
             return Ok(());
@@ -481,12 +481,12 @@ impl Graph {
             "CREATE (f:Feedback {id: $i, ask_id: $a, ts: $ts, action: $ac, \
              reason: $r, edited: $e})",
             &[
-                ("i", s(id)),
-                ("a", s(ask_id)),
-                ("ts", i64(ts)),
-                ("ac", s(action)),
-                ("r", s(reason)),
-                ("e", s(edited)),
+                ("i", str_val(id)),
+                ("a", str_val(ask_id)),
+                ("ts", int_val(ts)),
+                ("ac", str_val(action)),
+                ("r", str_val(reason)),
+                ("e", str_val(edited)),
             ],
         )?;
         Ok(())
@@ -496,7 +496,7 @@ impl Graph {
         let rows = self.run(
             "MATCH (f:Feedback {ask_id: $a}) RETURN f.id AS i, f.ts AS t, \
              f.action AS ac, f.reason AS r, f.edited AS e",
-            &[("a", s(ask_id))],
+            &[("a", str_val(ask_id))],
         )?;
         Ok(rows.first().map(|r| Feedback {
             id: r.get(0).and_then(|v| v.as_string()).unwrap_or_default().to_string(),
@@ -508,8 +508,8 @@ impl Graph {
         }))
     }
 
-    /// os mais recentes primeiro (a ordenacao em Rust — o Relate e
-    /// conservador)
+    /// most recent first (sorting in Rust — Relate is
+    /// conservative)
     pub fn list_feedback(&self, limit: usize) -> Result<Vec<Feedback>> {
         let rows = self.run(
             "MATCH (f:Feedback) RETURN f.id AS i, f.ask_id AS a, f.ts AS t, \
@@ -534,44 +534,44 @@ impl Graph {
         Ok(out)
     }
 
-    /// 4.4: mudar a fonte de uma claim (a arbitragem do user passa a
-    /// ser a origem; a fonte original fica em attrs.original_source).
+    /// 4.4: change the source of a claim (the user's arbitration becomes
+    /// the origin; the original source stays in attrs.original_source).
     pub fn set_claim_source(&self, id: &str, source: &str) -> Result<()> {
         self.run(
             "MATCH (cl:Claim {id: $id}) SET cl.source = $src, cl.updated = $u",
             &[
-                ("id", s(id)),
-                ("src", s(source)),
-                ("u", i64(now_ts())),
+                ("id", str_val(id)),
+                ("src", str_val(source)),
+                ("u", int_val(now_ts())),
             ],
         )?;
         Ok(())
     }
 
-    /// 4.1: endurecer/amolecer uma fonte consoante o resultado do
-    /// feedback (clampa 0..1). O "user" nao se ajusta: e a origem da
-    /// arbitragem, nao uma fonte com score.
+    /// 4.1: harden/soften a source according to the feedback
+    /// outcome (clamped 0..1). "user" is never adjusted: it is the origin
+    /// of arbitration, not a source with a score.
     pub fn set_source_reliability(&self, name: &str, value: f64) -> Result<()> {
         let v = value.clamp(0.0, 1.0);
         self.run(
             "MATCH (s:Source {name: $n}) SET s.reliability = $r",
-            &[("n", s(name)), ("r", f64(v))],
+            &[("n", str_val(name)), ("r", float_val(v))],
         )?;
         Ok(())
     }
 
-    // ----- fase 4: arbitragem de contradicoes (4.4) -----
+    // ----- phase 4: contradiction arbitration (4.4) -----
 
-    /// 4.4: marcar a aresta CONTRADICTS (qualquer direccao) como
-    /// resolvida, com o vencedor e o registo da decisao do user.
-    /// Devolve false se a aresta nao existe.
+    /// 4.4: mark the CONTRADICTS edge (either direction) as
+    /// resolved, with the winner and the record of the user's decision.
+    /// Returns false if the edge does not exist.
     pub fn resolve_contradicts_edge(
         &self,
         a: &str,
         b: &str,
         winner: &str,
         by: &str,
-        motivo: &str,
+        reason: &str,
         ts: i64,
     ) -> Result<bool> {
         let rows = self.run(
@@ -580,22 +580,22 @@ impl Graph {
              r.motivo = $m, r.resolved_ts = $ts \
              RETURN count(r) AS n",
             &[
-                ("a", s(a)),
-                ("b", s(b)),
-                ("w", s(winner)),
-                ("by", s(by)),
-                ("m", s(motivo)),
-                ("ts", i64(ts)),
+                ("a", str_val(a)),
+                ("b", str_val(b)),
+                ("w", str_val(winner)),
+                ("by", str_val(by)),
+                ("m", str_val(reason)),
+                ("ts", int_val(ts)),
             ],
         )?;
         Ok(rows.first().and_then(|r| r[0].as_int()).unwrap_or(0) > 0)
     }
 
-    // ----- fase 1: evals (no EvalRun; "acuracia ao longo do tempo"
-    //           passa a ser uma consulta, nao memoria) -----
+    // ----- phase 1: evals (EvalRun node; "accuracy over time"
+    //           becomes a query, not memory) -----
 
-    /// Guardar o resultado de uma corrida do eval (mantem os 20 mais
-    /// recentes; a ordenacao faz-se em Rust — o Relate e conservador).
+    /// Store the result of an eval run (keeps the 20 most
+    /// recent; sorting is done in Rust — Relate is conservative).
     pub fn store_eval_run(
         &self,
         ts: i64,
@@ -610,13 +610,13 @@ impl Graph {
             "CREATE (e:EvalRun {id: $id, ts: $ts, passed: $p, total: $t, \
              pass_rate: $pr, avg_overall: $ao, payload: $pl})",
             &[
-                ("id", s(&id)),
-                ("ts", i64(ts)),
-                ("p", i64(passed)),
-                ("t", i64(total)),
-                ("pr", f64(pass_rate)),
-                ("ao", f64(avg_overall)),
-                ("pl", s(payload)),
+                ("id", str_val(&id)),
+                ("ts", int_val(ts)),
+                ("p", int_val(passed)),
+                ("t", int_val(total)),
+                ("pr", float_val(pass_rate)),
+                ("ao", float_val(avg_overall)),
+                ("pl", str_val(payload)),
             ],
         )?;
         let all = self.run("MATCH (e:EvalRun) RETURN e.id AS i, e.ts AS t", &[])?;
@@ -631,12 +631,12 @@ impl Graph {
             .collect();
         runs.sort_by_key(|x| x.1);
         for (oid, _) in runs.iter().take(runs.len().saturating_sub(20)) {
-            self.run("MATCH (e:EvalRun {id: $id}) DETACH DELETE e", &[("id", s(oid))]).ok();
+            self.run("MATCH (e:EvalRun {id: $id}) DETACH DELETE e", &[("id", str_val(oid))]).ok();
         }
         Ok(())
     }
 
-    /// As corridas mais recentes primeiro: (id, ts, passed, total,
+    /// Most recent runs first: (id, ts, passed, total,
     /// pass_rate, avg_overall)
     pub fn list_eval_runs(&self, limit: usize) -> Result<Vec<(String, i64, i64, i64, f64, f64)>> {
         let rows = self.run(

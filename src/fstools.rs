@@ -1,51 +1,51 @@
-/// BUILD 5.10 (A2): as ferramentas de ficheiros do coding agent —
-/// o user e developer (80% codigo) e o agente tem de VER e MUDAR o
-/// codigo dele.
+/// BUILD 5.10 (A2): the file tools of the coding agent —
+/// the user is a developer (80% code) and the agent has to SEE and
+/// CHANGE that code.
 ///
-/// Design (o mesmo dos tools builtin, simples e robusto):
-/// - functions puras sobre o filesystem, testaveis sem rede
-/// - `base` e o CWD do CHAMADOR (o user trabalha aqui; o daemon pode
-///   estar em qualquer CWD). Caminhos relativos resolvem contra `base`
-/// - o erro e TEXTO para o modelo (o loop continua; o modelo pode
-///   corrigir o caminho ou a chamada)
-/// - tudo bounded (linhas, bytes, ficheiros, matches): o resultado
-///   entra no prompt da ronda seguinte e nao e um dump
+/// Design (same as the builtin tools: simple and robust):
+/// - pure functions over the filesystem, testable without network
+/// - `base` is the CALLER's CWD (the user works here; the daemon may
+///   be in any CWD). Relative paths resolve against `base`
+/// - errors are TEXT for the model (the loop continues; the model can
+///   fix the path or the call)
+/// - everything bounded (lines, bytes, files, matches): the result
+///   goes into the next round's prompt, it is not a dump
 use std::path::{Path, PathBuf};
 
-/// leitura: teto de linhas devolvidas por chamada (o modelo pede
-/// o resto com offset/limit — o mesmo criterio do read do opencode)
+/// read: cap of lines returned per call (the model asks for
+/// the rest with offset/limit — same criteria as opencode's read)
 pub const READ_MAX_LINES: usize = 2000;
-/// leitura/grep: teto de bytes de um ficheiro (acima disso e binario
-/// ou gigante; o user nao quer que o agente le um .git inteiro).
-/// 5.12 (P1.4): MEDIDO — o teto antigo (512KB) deixava o agente CEGO
-/// ao proprio daemon.rs (542KB): o grep saltava o ficheiro em
-/// silencio e o modelo concluia que os simbolos nao existiam. Um
-/// ficheiro de codigo de 4MB ja e anormal; o read pagina (2000
-/// linhas por chamada), por isso ler ate 4MB em memoria e barato
+/// read/grep: cap of bytes of a file (above that it is binary
+/// or huge; the user does not want the agent reading a whole .git).
+/// 5.12 (P1.4): MEASURED — the old cap (512KB) left the agent BLIND
+/// to its own daemon.rs (542KB): the grep skipped the file
+/// silently and the model concluded the symbols did not exist. A
+/// 4MB code file is already abnormal; read pages (2000
+/// lines per call), so reading up to 4MB in memory is cheap
 pub const READ_MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// grep: teto de linhas de resultado (o modelo refina o padrao)
+/// grep: cap of result lines (the model refines the pattern)
 pub const GREP_MAX_LINES: usize = 100;
-/// grep: teto de chars por linha no resultado (a linha fica legivel)
+/// grep: cap of chars per line in the result (the line stays legible)
 pub const GREP_LINE_CAP: usize = 200;
-/// grep/glob: teto de ficheiros varridos (bounded: nao escanear a
-/// maquina inteira)
+/// grep/glob: cap of files scanned (bounded: do not scan the
+/// whole machine)
 pub const WALK_MAX_FILES: usize = 5000;
-/// glob: teto de matches devolvidos (um padrao largo nao devolve 10k)
+/// glob: cap of matches returned (a broad pattern does not return 10k)
 pub const GLOB_MAX_MATCHES: usize = 200;
 
-/// os diretorios que o grep/glob NAO varre (ruidosos e sem valor
-/// para o user: dependencias, artefactos, o proprio git)
+/// the directories grep/glob does NOT walk (noisy and no value
+/// for the user: dependencies, artifacts, git itself)
 const GREP_SKIP_DIRS: &[&str] = &[
     "node_modules", ".git", "target", "dist", "build", "out", ".venv", "venv",
     "__pycache__",
-    // 5.10 (A4): os snapshots dos asks (nao e codigo do user)
+    // 5.10 (A4): the ask snapshots (not the user's code)
     ".nous",
 ];
 
-/// resolver um caminho contra a `base` (o CWD do chamador).
-/// Absoluto passa tal qual; relativo resolve contra a base. Nao ha
-/// sandbox (a maquina e do user; o shell ja executa qualquer coisa) —
-/// so nao deixamos o CWD vazio virar um erro: vazio = "."
+/// resolve a path against `base` (the caller's CWD).
+/// Absolute passes through as-is; relative resolves against base. There is no
+/// sandbox (the machine is the user's; the shell already runs anything) —
+/// we just do not let an empty CWD turn into an error: empty = "."
 pub fn resolve_path(base: &Path, p: &str) -> PathBuf {
     let t = p.trim();
     let pb = Path::new(if t.is_empty() { "." } else { t });
@@ -56,37 +56,37 @@ pub fn resolve_path(base: &Path, p: &str) -> PathBuf {
     }
 }
 
-/// o texto de um ficheiro, se for texto leível. None = binario,
-/// gigante, inexistente ou erro de leitura (o caller decide o erro)
-fn ler_texto(path: &Path) -> Option<String> {
+/// the text of a file, if it is readable text. None = binary,
+/// huge, missing or read error (the caller decides the error)
+fn read_text(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > READ_MAX_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
     if bytes.iter().take(8192).any(|&b| b == 0) {
-        return None; // NUL nos primeiros 8KB = binario
+        return None; // NUL in the first 8KB = binary
     }
     Some(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// 5.12 (P2.6): o erro de leitura com ORIENTACAO — o erro diz ao
-/// modelo o que fazer a seguir, nao so que falhou (o padrao do
-/// opencode/codex: o erro e a proxima acao). Puro, testavel
-fn ler_erro_caminho(path: &Path) -> String {
+/// 5.12 (P2.6): the read error with GUIDANCE — the error tells the
+/// model what to do next, not just that it failed (the
+/// opencode/codex pattern: the error is the next action). Pure, testable
+fn read_error_path(path: &Path) -> String {
     if !path.exists() {
-        // a dica do glob com o nome do ficheiro: o caminho errado
-        // e a falha classica (o modelo adivinhou o nome)
-        let nome = path
+        // the glob hint with the file name: the wrong path
+        // is the classic failure (the model guessed the name)
+        let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if nome.is_empty() {
+        if name.is_empty() {
             format!("ficheiro nao existe: {}", path.display())
         } else {
             format!(
                 "ficheiro nao existe: {}. Confere o caminho (usa \
-ficheiro_glob, ex.: '**/{nome}')",
+ficheiro_glob, ex.: '**/{name}')",
                 path.display()
             )
         }
@@ -115,16 +115,16 @@ esta tool",
     }
 }
 
-/// A: LER — o ficheiro com prefixo de linha ("N: "), offset/limit
-/// 1-based (o mesmo formato que o agente ja conhece do read). Devolve
-/// (texto, (inicio, fim, total)) para o caller montar o rodape
+/// A: READ — the file with line prefix ("N: "), offset/limit
+/// 1-based (the same format the agent already knows from read). Returns
+/// (text, (start, end, total)) so the caller builds the footer
 pub fn read_file(base: &Path, p: &str, offset: usize, limit: usize) -> Result<String, String> {
     let path = resolve_path(base, p);
-    let texto = match ler_texto(&path) {
+    let text = match read_text(&path) {
         Some(t) => t,
-        None => return Err(ler_erro_caminho(&path)),
+        None => return Err(read_error_path(&path)),
     };
-    let lines: Vec<&str> = texto.lines().collect();
+    let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let off = offset.saturating_sub(1); // 1-based
     if total == 0 {
@@ -137,18 +137,18 @@ pub fn read_file(base: &Path, p: &str, offset: usize, limit: usize) -> Result<St
             total
         ));
     }
-    let lim = if limit == 0 { READ_MAX_LINES } else { limit.min(READ_MAX_LINES) };
-    let fim = (off + lim).min(total);
+    let cap = if limit == 0 { READ_MAX_LINES } else { limit.min(READ_MAX_LINES) };
+    let end = (off + cap).min(total);
     let mut out = String::new();
-    for (i, l) in lines[off..fim].iter().enumerate() {
+    for (i, l) in lines[off..end].iter().enumerate() {
         out.push_str(&format!("{}: {}\n", off + i + 1, l));
     }
-    out.push_str(&format!("(linhas {}-{} de {})\n", off + 1, fim, total));
+    out.push_str(&format!("(linhas {}-{} de {})\n", off + 1, end, total));
     Ok(out)
 }
 
-/// E: ESCREVER — cria os diretores pais e grava (overwrite). O
-/// resultado e curto: o modelo sabe o que fez
+/// E: WRITE — creates the parent directories and writes (overwrite). The
+/// result is short: the model knows what it did
 pub fn write_file(base: &Path, p: &str, content: &str) -> Result<String, String> {
     let path = resolve_path(base, p);
     if let Some(parent) = path.parent() {
@@ -167,11 +167,11 @@ pub fn write_file(base: &Path, p: &str, content: &str) -> Result<String, String>
     ))
 }
 
-/// D: EDITAR — o oldString/newString do opencode. Match EXATO e
-/// UNICO por defeito (a chamada sem contexto suficente e a falha
-/// classica: o modelo erra o indent ou a linha); replaceAll troca
-/// todas. CRLF: se o ficheiro usa \r\n, o old/new alinham a ele
-/// (o match e a gravação ficam na terminacao dominante)
+/// D: EDIT — the oldString/newString of opencode. EXACT and
+/// UNIQUE match by default (a call without enough context is the
+/// classic failure: the model gets the indent or the line wrong); replaceAll swaps
+/// all. CRLF: if the file uses \r\n, old/new align to it
+/// (the match and the write stay on the dominant line ending)
 pub fn edit_file(
     base: &Path,
     p: &str,
@@ -190,7 +190,7 @@ ficheiro_glob, ex.: '**/{}')",
                 .unwrap_or_default()
         ));
     }
-    let texto = match ler_texto(&path) {
+    let text = match read_text(&path) {
         Some(t) => t,
         None => {
             return Err(format!(
@@ -203,15 +203,15 @@ ficheiro_glob, ex.: '**/{}')",
     if old.trim().is_empty() {
         return Err("oldString vazio (nada para localizar)".to_string());
     }
-    let crlf = texto.contains("\r\n");
-    let old_n = if crlf { old.replace('\n', "\r\n") } else { old.to_string() };
-    let new_n = if crlf { new.replace('\n', "\r\n") } else { new.to_string() };
-    if old_n == new_n {
+    let crlf = text.contains("\r\n");
+    let old_norm = if crlf { old.replace('\n', "\r\n") } else { old.to_string() };
+    let new_norm = if crlf { new.replace('\n', "\r\n") } else { new.to_string() };
+    if old_norm == new_norm {
         return Err("oldString e newString sao identicos (nada a mudar)".to_string());
     }
-    let count = texto.matches(&old_n).count();
+    let count = text.matches(&old_norm).count();
     if count == 0 {
-        return Err(editar_erro_nao_encontrado(&texto, &old_n));
+        return Err(edit_error_not_found(&text, &old_norm));
     }
     if count > 1 && !replace_all {
         return Err(format!(
@@ -220,12 +220,12 @@ linhas de volta) ou usa replaceAll=true",
             count
         ));
     }
-    let novo = if replace_all {
-        texto.replace(&old_n, &new_n)
+    let new_text = if replace_all {
+        text.replace(&old_norm, &new_norm)
     } else {
-        texto.replacen(&old_n, &new_n, 1)
+        text.replacen(&old_norm, &new_norm, 1)
     };
-    std::fs::write(&path, novo)
+    std::fs::write(&path, new_text)
         .map_err(|e| format!("nao consigo gravar {} ({e})", path.display()))?;
     Ok(format!(
         "editado {} ({} ocorrencia(s))",
@@ -234,32 +234,32 @@ linhas de volta) ou usa replaceAll=true",
     ))
 }
 
-/// 5.12 (P2.6): o "oldString nao encontrado" com ORIENTACAO — a
-/// procura o trecho mais perto (a primeira linha do oldString no
-/// ficheiro = "mais perto: linha N") e, se nem isso bater, manda o
-/// modelo ler o ficheiro para copiar o texto exato. Puro, testavel
-fn editar_erro_nao_encontrado(texto: &str, old: &str) -> String {
-    let base = "oldString nao encontrado no ficheiro (confirma o texto \
+/// 5.12 (P2.6): the "oldString not found" with GUIDANCE — it
+/// probes the closest hit (the first line of the oldString in the
+/// file = "closer: line N") and, if even that misses, tells the
+/// model to read the file to copy the exact text. Pure, testable
+fn edit_error_not_found(text: &str, old: &str) -> String {
+    let base_msg = "oldString nao encontrado no ficheiro (confirma o texto \
 EXATO, com a indentacao e as linhas certas)";
-    // a primeira linha nao vazia do oldString (o trecho mais
-    // provavel de bater num linha do ficheiro)
-    let primeira = old
+    // the first non-empty line of the oldString (the most
+    // likely fragment to hit a line of the file)
+    let first_line = old
         .lines()
         .map(|l| l.trim().to_string())
         .find(|l| !l.is_empty());
-    match primeira {
+    match first_line {
         Some(p) => {
-            let trecho: String = p.chars().take(120).collect();
-            let line = texto
+            let snippet: String = p.chars().take(120).collect();
+            let line = text
                 .lines()
-                .position(|l| l.trim().contains(&trecho));
+                .position(|l| l.trim().contains(&snippet));
             match line {
                 Some(n) => {
                     let context: String =
-                        texto.lines().nth(n).unwrap_or("").chars().take(160).collect();
-                    // 1-based (o user conta linhas como o ler mostra)
+                        text.lines().nth(n).unwrap_or("").chars().take(160).collect();
+                    // 1-based (the user counts lines as read shows them)
                     format!(
-                        "{base} — mais perto: a linha {} tem \
+                        "{base_msg} — mais perto: a linha {} tem \
 '{context}' (bate com a 1a linha do oldString). Confere o contexto \
 a volta, a indentacao e as quebras; se continuar sem bater, le o \
 ficheiro (ficheiro_ler) para copiar o texto exato",
@@ -267,38 +267,38 @@ ficheiro (ficheiro_ler) para copiar o texto exato",
                     )
                 }
                 None => format!(
-                    "{base} — nenhuma linha do oldString aparece no \
+                    "{base_msg} — nenhuma linha do oldString aparece no \
 ficheiro: le o ficheiro (ficheiro_ler) para copiar o texto exato"
                 ),
             }
         }
-        None => format!("{base} — le o ficheiro (ficheiro_ler) para o ver"),
+        None => format!("{base_msg} — le o ficheiro (ficheiro_ler) para o ver"),
     }
 }
 
-/// as linhas de um ficheiro que contem o padrao (case-insensitive),
-/// "path:linha: texto", ate o cap global (o caller reparte)
-fn grep_ficheiro(path: &Path, padrao: &str, cap: &mut usize) -> String {
+/// the lines of a file that contain the pattern (case-insensitive),
+/// "path:line: text", up to the global cap (the caller splits it)
+fn grep_file(path: &Path, pattern: &str, cap: &mut usize) -> String {
     if *cap <= 0 {
         return String::new();
     }
-    let texto = match ler_texto(path) {
+    let text = match read_text(path) {
         Some(t) => t,
         None => return String::new(),
     };
-    let low_pat = padrao.to_lowercase();
+    let low_pattern = pattern.to_lowercase();
     let mut out = String::new();
-    for (i, l) in texto.lines().enumerate() {
+    for (i, l) in text.lines().enumerate() {
         if *cap <= 0 {
             break;
         }
-        if l.to_lowercase().contains(&low_pat) {
-            let trecho: String = l.chars().take(GREP_LINE_CAP).collect();
+        if l.to_lowercase().contains(&low_pattern) {
+            let snippet: String = l.chars().take(GREP_LINE_CAP).collect();
             out.push_str(&format!(
                 "{}:{}: {}\n",
                 path.display(),
                 i + 1,
-                trecho.trim_end()
+                snippet.trim_end()
             ));
             *cap -= 1;
         }
@@ -306,10 +306,10 @@ fn grep_ficheiro(path: &Path, padrao: &str, cap: &mut usize) -> String {
     out
 }
 
-/// varrer um diretorio recursivo (bounded: WALK_MAX_FILES, sem os
-/// diretorios ruidosos). O callback recebe cada ficheiro
-fn walk(d: &Path, limite: &mut usize, f: &mut impl FnMut(&Path)) {
-    if *limite <= 0 {
+/// walk a directory recursively (bounded: WALK_MAX_FILES, without the
+/// noisy directories). The callback receives each file
+fn walk(d: &Path, limit: &mut usize, f: &mut impl FnMut(&Path)) {
+    if *limit <= 0 {
         return;
     }
     let rd = match std::fs::read_dir(d) {
@@ -317,73 +317,73 @@ fn walk(d: &Path, limite: &mut usize, f: &mut impl FnMut(&Path)) {
         Err(_) => return,
     };
     for e in rd.flatten() {
-        if *limite <= 0 {
+        if *limit <= 0 {
             return;
         }
         let p = e.path();
         if p.is_dir() {
-            let nome = e.file_name().to_string_lossy().to_string();
-            if !GREP_SKIP_DIRS.contains(&nome.as_str()) {
-                walk(&p, limite, f);
+            let name = e.file_name().to_string_lossy().to_string();
+            if !GREP_SKIP_DIRS.contains(&name.as_str()) {
+                walk(&p, limit, f);
             }
         } else if p.is_file() {
-            *limite -= 1;
+            *limit -= 1;
             f(&p);
         }
     }
 }
 
-/// P: PROCURAR (grep) — substring case-insensitive num ficheiro ou
-/// num diretorio (varrido, bounded). `caminho` vazio = a base (o
-/// CWD do user)
-pub fn search_text(base: &Path, padrao: &str, caminho: Option<&str>) -> Result<String, String> {
-    if padrao.trim().is_empty() {
+/// P: SEARCH (grep) — case-insensitive substring in a file or
+/// in a directory (walked, bounded). `path` empty = the base (the
+/// user's CWD)
+pub fn search_text(base: &Path, pattern: &str, path: Option<&str>) -> Result<String, String> {
+    if pattern.trim().is_empty() {
         return Err("padrao de procura vazio".to_string());
     }
-    let alvo = match caminho {
+    let target = match path {
         Some(c) if !c.trim().is_empty() => resolve_path(base, c),
         _ => base.to_path_buf(),
     };
-    if !alvo.exists() {
+    if !target.exists() {
         return Err(format!(
             "caminho nao existe: {}. Confere o caminho (usa \
 ficheiro_glob, ex.: '**/{}')",
-            alvo.display(),
-            alvo.file_name()
+            target.display(),
+            target.file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default()
         ));
     }
     let mut cap = GREP_MAX_LINES;
     let mut out = String::new();
-    if alvo.is_file() {
-        out = grep_ficheiro(&alvo, padrao, &mut cap);
+    if target.is_file() {
+        out = grep_file(&target, pattern, &mut cap);
     } else {
         let mut files = WALK_MAX_FILES;
-        walk(&alvo, &mut files, &mut |f| {
-            out.push_str(&grep_ficheiro(f, padrao, &mut cap));
+        walk(&target, &mut files, &mut |f| {
+            out.push_str(&grep_file(f, pattern, &mut cap));
         });
     }
     if out.trim().is_empty() {
-        // 5.12 (P2.6): sem resultados e tambem orientacao (o
-        // modelo refina em vez de repetir a mesma procura)
+        // 5.12 (P2.6): no results are also guidance (the
+        // model refines instead of repeating the same search)
         Ok(format!(
-            "nenhum resultado para {padrao:?} em {}. A procura e sem \
+            "nenhum resultado para {pattern:?} em {}. A procura e sem \
 distincao de caixa; tenta um trecho mais curto ou confere a grafia",
-            alvo.display()
+            target.display()
         ))
     } else {
         Ok(out)
     }
 }
 
-/// G: GLOB — o padrao de caminhos (*, **, ?) contra a base. Devolve
-/// os caminhos relativos, um por linha, ate GLOB_MAX_MATCHES
-pub fn glob_search(base: &Path, padrao: &str) -> Result<String, String> {
-    if padrao.trim().is_empty() {
+/// G: GLOB — the path pattern (*, **, ?) against the base. Returns
+/// the relative paths, one per line, up to GLOB_MAX_MATCHES
+pub fn glob_search(base: &Path, pattern: &str) -> Result<String, String> {
+    if pattern.trim().is_empty() {
         return Err("padrao glob vazio".to_string());
     }
-    let pats: Vec<String> = padrao
+    let pats: Vec<String> = pattern
         .split(['/', '\\'])
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
@@ -404,10 +404,10 @@ pub fn glob_search(base: &Path, padrao: &str) -> Result<String, String> {
         }
     });
     if matches.is_empty() {
-        // 5.12 (P2.6): sem matches e orientacao (o padrao e a
-        // variavel classica: a pasta pode nao existir)
+        // 5.12 (P2.6): no matches is also guidance (the pattern is the
+        // classic variable: the folder may not exist)
         Ok(format!(
-            "nenhum caminho para {padrao:?} em {}. Confere o padrao \
+            "nenhum caminho para {pattern:?} em {}. Confere o padrao \
 (ex.: 'src/**/*.rs') e que a pasta existe",
             base.display()
         ))
@@ -416,8 +416,8 @@ pub fn glob_search(base: &Path, padrao: &str) -> Result<String, String> {
     }
 }
 
-/// match de glob por segmentos: "**" = zero ou mais segmentos, o
-/// resto e wildcard simples (* = qualquer sequecia, ? = um char)
+/// glob match by segments: "**" = zero or more segments, the
+/// rest is simple wildcards (* = any sequence, ? = one char)
 fn rec_glob(pat: &[String], comps: &[String]) -> bool {
     match (pat.first(), comps.first()) {
         (None, None) => true,
@@ -432,7 +432,7 @@ fn rec_glob(pat: &[String], comps: &[String]) -> bool {
     }
 }
 
-/// um segmento: wildcard (* / ?) sobre o nome do ficheiro/diretorio
+/// one segment: wildcard (* / ?) over the file/directory name
 fn seg_match(pat: &str, name: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let n: Vec<char> = name.chars().collect();
@@ -464,9 +464,9 @@ mod tests {
     use super::*;
 
     fn dir() -> PathBuf {
-        // unico por chamada: os testes correm em paralelo no mesmo
-        // processo e um diretorio partilhado contamina os walks
-        // (um .txt de outro teste bate num glob deste)
+        // unique per call: the tests run in parallel in the same
+        // process and a shared directory contaminates the walks
+        // (a .txt from another test hits a glob of this one)
         static N: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -480,16 +480,16 @@ mod tests {
     }
 
     #[test]
-    fn resolver_junta_relativo_e_passa_absoluto() {
+    fn resolve_joins_relative_and_passes_absolute() {
         let base = Path::new("C:\\proj");
         assert_eq!(resolve_path(base, "src\\a.rs"), PathBuf::from("C:\\proj\\src\\a.rs"));
         assert_eq!(resolve_path(base, "C:\\outro\\b.rs"), PathBuf::from("C:\\outro\\b.rs"));
-        // vazio = a propria base (".")
+        // empty = the base itself (".")
         assert!(resolve_path(base, "").to_string_lossy().contains("proj"));
     }
 
     #[test]
-    fn ler_mostra_linhas_com_prefixo_e_rodape() {
+    fn read_shows_lines_with_prefix_and_footer() {
         let d = dir();
         let p = d.join("a.txt");
         std::fs::write(&p, "alpha\nbravo\ncarola\ndelta\n").unwrap();
@@ -497,7 +497,7 @@ mod tests {
         assert!(out.contains("1: alpha"));
         assert!(out.contains("4: delta"));
         assert!(out.contains("(linhas 1-4 de 4)"));
-        // offset 2, limit 2 = so o meio
+        // offset 2, limit 2 = only the middle
         let out = read_file(&d, "a.txt", 2, 2).unwrap();
         assert!(out.contains("2: bravo"));
         assert!(out.contains("3: carola"));
@@ -506,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn ler_rejeita_inexistente_e_offset_alem() {
+    fn read_rejects_missing_and_offset_beyond_end() {
         let d = dir();
         assert!(read_file(&d, "nao-existe.txt", 1, 0).is_err());
         std::fs::write(d.join("b.txt"), "x\n").unwrap();
@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn escrever_cria_os_pais_e_grava() {
+    fn write_creates_parents_and_saves() {
         let d = dir();
         let out = write_file(&d, "sub\\novo\\c.txt", "ola\n").unwrap();
         assert!(out.contains("gravado"));
@@ -522,69 +522,69 @@ mod tests {
     }
 
     #[test]
-    fn editar_troca_o_unico_e_rejeita_ambiguo() {
+    fn edit_replaces_unique_and_rejects_ambiguous() {
         let d = dir();
         let p = d.join("e.txt");
         std::fs::write(&p, "let a = 1;\nlet b = 2;\nlet a = 3;\n").unwrap();
-        // unico
+        // unique
         edit_file(&d, "e.txt", "let b = 2;", "let b = 20;", false).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("let b = 20;"));
-        // ambiguo (dois "let a =") sem replaceAll = erro
+        // ambiguous (two "let a =") without replaceAll = error
         assert!(edit_file(&d, "e.txt", "let a", "let z", false).is_err());
-        // replaceAll troca tudo
+        // replaceAll swaps everything
         edit_file(&d, "e.txt", "let a", "let z", true).unwrap();
-        let fim = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(fim.matches("let z").count(), 2);
-        assert!(!fim.contains("let a"));
-        // old nao encontrado = erro
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.matches("let z").count(), 2);
+        assert!(!text.contains("let a"));
+        // old not found = error
         assert!(edit_file(&d, "e.txt", "nao-ha", "x", false).is_err());
-        // identico = erro
+        // identical = error
         assert!(edit_file(&d, "e.txt", "let z", "let z", false).is_err());
     }
 
     #[test]
-    fn editar_alinha_o_crlf_do_ficheiro() {
+    fn edit_aligns_file_crlf() {
         let d = dir();
         let p = d.join("c.txt");
         std::fs::write(&p, "linha1\r\nalvo\r\nlinha3\r\n").unwrap();
-        // o old envia \n; o ficheiro e \r\n — tem de bater
+        // the old sends \n; the file is \r\n — it must match
         edit_file(&d, "c.txt", "alvo", "TROCA", false).unwrap();
-        let fim = std::fs::read(&p).unwrap();
-        let s = String::from_utf8_lossy(&fim).to_string();
+        let data = std::fs::read(&p).unwrap();
+        let s = String::from_utf8_lossy(&data).to_string();
         assert!(s.contains("linha1\r\nTROCA\r\nlinha3\r\n"));
     }
 
     #[test]
-    fn procurar_acha_em_ficheiro_e_em_diretorio() {
+    fn search_finds_in_file_and_directory() {
         let d = dir();
         std::fs::write(d.join("x.rs"), "fn main() {\n  // alvo aqui\n}\n").unwrap();
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("sub\\y.rs"), "pub struct Alvo;\n").unwrap();
-        // num ficheiro
+        // in a file
         let out = search_text(&d, "alvo", Some("x.rs")).unwrap();
         assert!(out.contains("x.rs"));
         assert!(out.contains("alvo aqui"));
-        // no diretorio (varre o sub)
+        // in the directory (walks sub)
         let out = search_text(&d, "alvo", None).unwrap();
         assert!(out.contains("x.rs"));
         assert!(out.contains("y.rs"));
-        // sem resultados
+        // no results
         let out = search_text(&d, "zzz-nao-ha", None).unwrap();
         assert!(out.contains("nenhum resultado"));
     }
 
     #[test]
-    fn procurar_acha_em_ficheiro_grande_acima_do_antigo_teto() {
-        // 5.12 (P1.4): regressao do MEDIDO — o teto antigo (512KB)
-        // deixava o grep cego ao daemon.rs (542KB): saltava em
-        // silencio e o modelo concluia que os simbolos nao existiam.
-        // Um ficheiro de ~600KB (acima do teto antigo, abaixo do
-        // novo) tem de ser procuravel
+    fn search_finds_in_large_file_above_old_cap() {
+        // 5.12 (P1.4): regression of the MEASURED — the old cap (512KB)
+        // left the grep blind to daemon.rs (542KB): it skipped
+        // silently and the model concluded the symbols did not exist.
+        // A ~600KB file (above the old cap, below the
+        // new one) must be searchable
         let d = dir();
         let p = d.join("grande.rs");
         let mut s = String::new();
-        // ~600KB de linhas de recheio + o simbolo no fim (o caso do
-        // daemon.rs: o simbolo existe, so que o ficheiro e grande)
+        // ~600KB of filler lines + the symbol at the end (the
+        // daemon.rs case: the symbol exists, only the file is big)
         while s.len() < 600 * 1024 {
             s.push_str("fn recheio() { /* linha de recheio do arquivo */ }\n");
         }
@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn glob_bate_as_padroes() {
+    fn glob_matches_patterns() {
         let d = dir();
         std::fs::create_dir_all(d.join("src\\deeper")).unwrap();
         std::fs::write(d.join("src\\a.rs"), "").unwrap();
@@ -609,33 +609,33 @@ mod tests {
         let out = glob_search(&d, "src/*.rs").unwrap();
         assert!(out.contains("src\\a.rs"));
         assert!(!out.contains("deeper"));
-        // so na raiz; c.txt esta em src = sem match (a mensagem do
-        // "nenhum" ecoa o padrao — o marcador e a prova)
+        // root only; c.txt is in src = no match (the
+        // "none" message echoes the pattern — the marker is the proof)
         let out = glob_search(&d, "*.txt").unwrap();
         assert!(out.contains("nenhum caminho"));
         assert!(glob_search(&d, "src/c.txt").unwrap().contains("c.txt"));
     }
 
-    // --- 5.12 (P2.6): os erros orientam o modelo (a proxima acao) ---
+    // --- 5.12 (P2.6): the errors guide the model (the next action) ---
 
     #[test]
-    fn p26_ler_distingue_as_causas_do_erro() {
+    fn p26_read_distinguishes_error_causes() {
         let d = dir();
-        // inexistente: a dica do glob com o nome do ficheiro
+        // missing: the glob hint with the file name
         let e = read_file(&d, "nao-ha.txt", 1, 0).unwrap_err();
         assert!(e.contains("ficheiro nao existe"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
         assert!(e.contains("**/nao-ha.txt"), "{e}");
-        // diretorio: manda para o glob
+        // directory: sends to the glob
         std::fs::create_dir_all(d.join("sub")).unwrap();
         let e = read_file(&d, "sub", 1, 0).unwrap_err();
         assert!(e.contains("e um diretorio"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
-        // binario (NUL nos primeiros bytes)
+        // binary (NUL in the first bytes)
         std::fs::write(d.join("b.bin"), [0u8, 1, 2, 3]).unwrap();
         let e = read_file(&d, "b.bin", 1, 0).unwrap_err();
         assert!(e.contains("binario"), "{e}");
-        // acima do teto (4MB): manda para o procurar + janelas
+        // above the cap (4MB): sends to search + windows
         std::fs::write(
             d.join("grande.txt"),
             "x".repeat((READ_MAX_BYTES as usize) + 16),
@@ -647,22 +647,22 @@ mod tests {
     }
 
     #[test]
-    fn p26_editar_diz_o_que_fazer_quando_nao_bate() {
+    fn p26_edit_says_what_to_do_when_no_match() {
         let d = dir();
         let p = d.join("e.rs");
-        // inexistente: a dica do glob
+        // missing: the glob hint
         let e = edit_file(&d, "nao-ha.rs", "a", "b", false).unwrap_err();
         assert!(e.contains("ficheiro nao existe"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
-        // oldString sem bater, mas a 1a linha bate numa linha =
-        // "mais perto: a linha N"
+        // oldString does not match, but the 1st line hits a line =
+        // "closer: line N"
         std::fs::write(
             &p,
             "fn main() {\n    let x = 1;\n    // comentario\n}\n",
         )
         .unwrap();
-        // o old INTEIRO nao bate (a 2a linha esta sem a indentacao
-        // certa), mas a 1a linha bate numa linha do ficheiro
+        // the WHOLE old does not match (the 2nd line is without the
+        // right indentation), but the 1st line hits a line of the file
         let e = edit_file(
             &d,
             "e.rs",
@@ -674,11 +674,11 @@ mod tests {
         assert!(e.contains("nao encontrado"), "{e}");
         assert!(e.contains("mais perto"), "{e}");
         assert!(e.contains("linha 2"), "{e}");
-        // nem a 1a linha bate = manda ler o ficheiro
+        // not even the 1st line hits = tells to read the file
         let e = edit_file(&d, "e.rs", "let z = 999;", "y", false).unwrap_err();
         assert!(e.contains("nenhuma linha do oldString"), "{e}");
         assert!(e.contains("ficheiro_ler"), "{e}");
-        // ambiguo: a orientacao ja existia (mais contexto / replaceAll)
+        // ambiguous: the guidance already existed (more context / replaceAll)
         std::fs::write(&p, "let a = 1;\nlet a = 2;\n").unwrap();
         let e = edit_file(&d, "e.rs", "let a", "let b", false).unwrap_err();
         assert!(e.contains("2 vezes"), "{e}");
@@ -686,25 +686,25 @@ mod tests {
     }
 
     #[test]
-    fn p26_procurar_e_glob_orientam_sem_resultados() {
+    fn p26_search_and_glob_guide_when_no_results() {
         let d = dir();
-        // procurar: caminho inexistente = dica do glob
+        // search: missing path = glob hint
         let e = search_text(&d, "x", Some("pasta-nao-ha")).unwrap_err();
         assert!(e.contains("caminho nao existe"), "{e}");
         assert!(e.contains("ficheiro_glob"), "{e}");
-        // procurar: sem resultados = refina (trecho mais curto)
+        // search: no results = refine (shorter fragment)
         std::fs::write(d.join("a.rs"), "fn main() {}\n").unwrap();
         let out = search_text(&d, "zzz-nao-ha", None).unwrap();
         assert!(out.contains("nenhum resultado"), "{out}");
         assert!(out.contains("tenta um trecho mais curto"), "{out}");
-        // glob: sem matches = confere o padrao
+        // glob: no matches = check the pattern
         let out = glob_search(&d, "*.nao-ha").unwrap();
         assert!(out.contains("nenhum caminho"), "{out}");
         assert!(out.contains("Confere o padrao"), "{out}");
     }
 
     #[test]
-    fn seg_match_faz_wildcard() {
+    fn seg_match_does_wildcard() {
         assert!(seg_match("*.rs", "a.rs"));
         assert!(seg_match("*.rs", "ab.rs"));
         assert!(!seg_match("*.rs", "a.txt"));

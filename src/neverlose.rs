@@ -1,18 +1,18 @@
-/// 3.3 (plano RAG): "never-lose" deterministico — classes de padrao
-/// com cotas correm sobre o RAW e JUNTAM-SE a extracao do 8B. Os
-/// modelos pequenos parafraseiam prosa e perdem exatamente o que
-/// importa: numeros, datas, decisoes, constrangimentos, caminhos.
-/// O 8B parafraseia prosa; nunca e dono dos numeros.
+/// 3.3 (RAG plan): "never-lose" deterministic pass — standard classes
+/// with quotas run over the RAW text and MERGE with the 8B
+/// extraction. Small models paraphrase prose and lose exactly what
+/// matters: numbers, dates, decisions, constraints, paths.
+/// The 8B paraphrases prose; it is never the owner of the numbers.
 ///
-/// Invariavel de seguranca: o texto que entra aqui ja passou por
-/// secrets.redact (quem chama garante) — e as frases com token
-/// [[SEGREDO:cID]] sao ignoradas (referencia, nao facto).
+/// Security invariant: text arriving here already went through
+/// secrets.redact (the caller guarantees it) — and sentences with a
+/// [[SEGREDO:cID]] token are ignored (reference, not fact).
 use crate::sleep::Extracted;
 use crate::text::norm_pt;
 use serde_json::json;
 
-/// Cota por classe (um user pode despejar uma lista de precos; o
-/// resto e ruido) e teto total por entrada.
+/// Quota per class (a user may dump a list of prices; the
+/// rest is noise) and total ceiling per input.
 const MAX_PER_CLASS: usize = 5;
 const MAX_TOTAL: usize = 12;
 
@@ -38,7 +38,7 @@ fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Frases (pontos finais; min 8 chars; espacos colapsados).
+/// Sentences (final periods; min 8 chars; spaces collapsed).
 fn sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -64,8 +64,8 @@ fn strip_end(t: &str) -> String {
         .to_string()
 }
 
-/// "13,99" / "15.99" / "32" / "8" — o numero no inicio do token
-/// (parando antes de letras: "32GB" devolve "32").
+/// "13,99" / "15.99" / "32" / "8" — the number at the start of the
+/// token (stopping before letters: "32GB" returns "32").
 fn leading_number(tok: &str) -> Option<String> {
     let mut out = String::new();
     let mut sep = false;
@@ -86,20 +86,20 @@ fn leading_number(tok: &str) -> Option<String> {
     }
 }
 
-/// numero + unidade: "13,99 EUR", "32GB" (fundo), "12%".
+/// number + unit: "13,99 EUR", "32GB" (embedded), "12%".
 fn number_unit_match(sent: &str) -> Option<(String, String)> {
     let toks: Vec<&str> = sent.split_whitespace().collect();
     for (i, tok) in toks.iter().enumerate() {
         let Some(num) = leading_number(tok) else {
             continue;
         };
-        // unidade no mesmo token ("32GB")
+        // unit in the same token ("32GB")
         let rest: String = tok.chars().skip(num.chars().count()).collect();
         let restn = norm_pt(&strip_end(&rest));
         if UNITS.contains(&restn.as_str()) {
             return Some((num, restn.to_uppercase()));
         }
-        // unidade no token seguinte ("13,99 EUR")
+        // unit in the next token ("13,99 EUR")
         if i + 1 < toks.len() {
             let nextn = norm_pt(&strip_end(toks[i + 1]));
             if UNITS.contains(&nextn.as_str()) {
@@ -110,7 +110,7 @@ fn number_unit_match(sent: &str) -> Option<(String, String)> {
     None
 }
 
-/// Data completa (YYYY-MM-DD) ou so o ano (19xx/20xx) na frase.
+/// Full date (YYYY-MM-DD) or just the year (19xx/20xx) in the sentence.
 fn find_date(n: &str) -> Option<String> {
     let b = n.as_bytes();
     let mut i = 0;
@@ -151,8 +151,8 @@ fn has_path(n: &str) -> bool {
     n.contains("://") || n.contains('\\') || n.contains("~/") || n.contains("/home/")
 }
 
-/// Extrair as classes com cota. `text` ja redactado (segredos viram
-/// tokens; frases com token sao ignoradas).
+/// Extract the quota-capped classes. `text` is already redacted
+/// (secrets became tokens; sentences with a token are ignored).
 pub fn extract(text: &str) -> Vec<Extracted> {
     let mut out: Vec<Extracted> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -160,14 +160,15 @@ pub fn extract(text: &str) -> Vec<Extracted> {
         if sent.contains("[[SEGREDO:") {
             continue;
         }
-        // uma pergunta nao e um facto (o 8B parafraseia prosa; o
-        // never-lose so trata de declarativos com sinal concreto)
+        // a question is not a fact (the 8B paraphrases prose; the
+        // never-lose pass only handles declaratives with a concrete
+        // signal)
         if sent.trim_end().ends_with('?') {
             continue;
         }
         let n = norm_pt(&sent);
-        // prioridade: numeros+unidades > datas > decisoes >
-        // constrangimentos > caminhos/contas
+        // priority: numbers+units > dates > decisions >
+        // constraints > paths/accounts
         let item = if let Some((num, unit)) = number_unit_match(&sent) {
             Some(Extracted {
                 text: sent.clone(),
@@ -245,7 +246,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn apanha_numero_com_unidade() {
+    fn catches_number_with_unit() {
         let v = extract("O custo mensal da Netflix passou a ser 13,99 EUR desde janeiro.");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].kind, "fact");
@@ -254,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn apanha_numero_fundo_com_unidade() {
+    fn catches_embedded_number_with_unit() {
         let v = extract("O PC tem 32GB de RAM e uma GPU de 8GB para o trabalho.");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].attributes["valor"], "32");
@@ -262,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn apanha_data_e_prazo() {
+    fn catches_date_and_deadline() {
         let v = extract("O contrato fica ate 2027-03-01, depois renova.");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].kind, "deadline");
@@ -270,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn apanha_ano_solto() {
+    fn catches_standalone_year() {
         let v = extract("A fabricacao do produto comeca apenas em 2027, segundo o anuncio.");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].event_time.as_deref(), Some("2027-01-01"));
@@ -278,28 +279,28 @@ mod tests {
     }
 
     #[test]
-    fn apanha_decisao() {
+    fn catches_decision() {
         let v = extract("Decidi que o projeto vai usar Neo4j para o grafo de memoria.");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].kind, "decision");
     }
 
     #[test]
-    fn apanha_constrangimento() {
+    fn catches_constraint() {
         let v = extract("O kernel nunca pode receber o valor do segredo, so o token.");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].attributes["tipo"], "constrangimento");
     }
 
     #[test]
-    fn apanha_conta_e_caminho() {
+    fn catches_account_and_path() {
         let v = extract("A conta da Netflix e pessoal. O codigo fica em C:\\Users\\dev\\rag.");
         assert!(v.iter().any(|e| e.kind == "account"));
         assert!(v.iter().any(|e| e.kind == "fact"));
     }
 
     #[test]
-    fn frase_com_token_de_segredo_e_ignorada() {
+    fn sentence_with_secret_token_is_ignored() {
         let v = extract(
             "A password nova e [[SEGREDO:c61]], como sempre. O custo e 15,99 EUR ao mes.",
         );
@@ -308,14 +309,14 @@ mod tests {
     }
 
     #[test]
-    fn sem_fatos_nao_extrai() {
+    fn no_facts_no_extraction() {
         let v = extract("Amanha ha reuniao de equipa para falar do roadmap do trimestre.");
         assert!(v.is_empty());
     }
 
     #[test]
-    fn pergunta_com_numero_nao_e_facto() {
-        // uma pergunta sim/nao (ou qualquer pergunta) nunca vira claim
+    fn question_with_number_is_not_a_fact() {
+        // a yes/no question (or any question) never becomes a claim
         let v = extract("O fabrico do produto Y em Munique foi cancelado?");
         assert!(v.is_empty());
         let v = extract("Qual era o preco da Netflix quando comecei a pagar, em 2025?");
@@ -323,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn cota_por_classe() {
+    fn quota_per_class() {
         let mut t = String::new();
         for i in 0..10 {
             t.push_str(&format!("O item numero {i} custa 5 EUR no total. "));

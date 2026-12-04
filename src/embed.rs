@@ -1,21 +1,21 @@
-/// 6.6 (plano RAG): embeddings locais + cache LRU + breaker proprio.
+/// 6.6 (RAG plan): local embeddings + LRU cache + own breaker.
 ///
-/// - modelo: configuravel no config ([guardrails] embed_model) via
-///   Ollama (local, sem nuvem). 7: bge-m3 (multilingue PT-EN — o
-///   nomic era centrado em ingles e a distancia semantica PT pergunta
-///   vs EN claim ficava baixa, medido 0.40-0.70)
-/// - endpoint nativo do Ollama: POST {root}/api/embed
-///   (a raiz e o base_url do LLM sem o sufixo /v1)
-/// - cache: sha256(texto) -> vetor, persistida em data/embeddings.json
-///   (a memoria do bebe muda pouco; re-embedar tudo em cada arranque
-///   gastava o CPU a tolo) — teto LRU de EMBED_CACHE_MAX
-/// - breaker PROPRIo (independente do Llm): o embed morre sem derrubar
-///   o ask (o retrieval faz fallback lexical puro + a flag
-///   embed_attempted diz o que o processo fez)
-/// - timeout 10s por chamada (a referencia usa 10s; o embed e rapido)
+/// - model: configurable in the config ([guardrails] embed_model) via
+///   Ollama (local, no cloud). 7: bge-m3 (multilingual PT-EN — the
+///   nomic was English-centric and the semantic distance of a PT
+///   question vs an EN claim was low, measured 0.40-0.70)
+/// - Ollama's native endpoint: POST {root}/api/embed
+///   (the root is the LLM base_url without the /v1 suffix)
+/// - cache: sha256(text) -> vector, persisted in data/embeddings.json
+///   (the baby's memory changes little; re-embedding everything on
+///   every startup wasted CPU for nothing) — LRU cap of EMBED_CACHE_MAX
+/// - own BREAKER (independent from the Llm): the embed dying does not
+///   take down the ask (retrieval falls back to pure lexical + the
+///   embed_attempted flag says what the process did)
+/// - 10s timeout per call (the reference uses 10s; the embed is fast)
 ///
-/// [A: embedding_service.py, reranker.py — o RRF e o rerank ficam no
-/// retrieval.rs, onde os dois rankings se encontram]
+/// [A: embedding_service.py, reranker.py — the RRF and the rerank live
+/// in retrieval.rs, where the two rankings meet]
 use anyhow::{anyhow, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -27,12 +27,12 @@ use std::time::Duration;
 
 use crate::guardrails::CircuitBreaker;
 
-/// 6.6: dimensao do nomic-embed-text
-/// 7: dimensao esperada por modelo (a troca para bge-m3 tornou a
-/// dimensao um facto do MODELO, nao da biblioteca). 0 = modelo
-/// desconhecido: sem check (o cosine com dimensoes a divergir devolve
-/// 0 e o hibrido cai para o lexical — o fail alto so vale quando a
-/// dimensao e conhecida).
+/// 6.6: dimension of nomic-embed-text
+/// 7: expected dimension per model (the switch to bge-m3 made the
+/// dimension a fact of the MODEL, not of the library). 0 = unknown
+/// model: no check (cosine with diverging dimensions returns 0 and the
+/// hybrid falls back to lexical — failing high is only worth it when
+/// the dimension is known).
 pub fn expected_dim(model: &str) -> usize {
     match model {
         "nomic-embed-text" => 768,
@@ -40,37 +40,39 @@ pub fn expected_dim(model: &str) -> usize {
         _ => 0,
     }
 }
-/// 6.6: teto da cache de embeds. A referencia usa 10000 para o tamanho
-/// do SEU grafo — o teto precisa de ser >= a populacao viva, senao o
-/// LRU corta vetores de claims vivas a cada ask. Medido: com 17.7k
-/// claims vivas e teto 10000, ~43% do grafo fica sem embed; no fuse
-/// essas claims vao com sim=0 e uma claim certa com rel lexical 1.5
-/// afunda abaixo do orcamento (o g02 perdia a preferencia WSL por isto).
-/// 25k cobre o grafo atual (17.8k) com margem de crescimento.
+/// 6.6: cap of the embed cache. The reference uses 10000 for the size
+/// of ITS graph — the cap needs to be >= the live population,
+/// otherwise the LRU cuts vectors of live claims on every ask.
+/// Measured: with 17.7k live claims and cap 10000, ~43% of the graph
+/// stays without an embed; in the fuse those claims go with sim=0 and
+/// one correct claim with lexical rel 1.5 sinks below the budget (g02
+/// was losing the WSL preference because of this).
+/// 25k covers the current graph (17.8k) with room for growth.
 pub const EMBED_CACHE_MAX: usize = 25_000;
-/// 6.6: falhas seguidas que abrem o breaker do embed (a referencia usa 3 —
-/// o embed e oportunistico: abre mais depressa que o LLM)
+/// 6.6: consecutive failures that open the embed breaker (the reference
+/// uses 3 — the embed is opportunistic: it opens faster than the LLM)
 pub const EMBED_FAILURE_THRESHOLD: u32 = 3;
-/// 6.6: cooldown do breaker do embed (segundos)
+/// 6.6: cooldown of the embed breaker (seconds)
 pub const EMBED_COOLDOWN_SECS: u64 = 30;
-/// 6.6: timeout por chamada (segundos). A referencia usa 10s, mas o
-/// reqwest aplica-o a cada CHAMADA (o batch inteiro de claims numa
-/// unica chamada): 60+ textos no Ollama local passam dos 10s e o
-/// fallback lexical so ficaria ativo por timeout, nao por falha.
-/// 60s cobre o batch; o breaker protege contra um Ollama de verdade
-/// avariado.
+/// 6.6: timeout per call (seconds). The reference uses 10s, but
+/// reqwest applies it to each CALL (the whole claims batch in a
+/// single call): 60+ texts on local Ollama pass 10s and the lexical
+/// fallback would only become active by timeout, not by failure.
+/// 60s covers the batch; the breaker protects against a truly
+/// broken Ollama.
 pub const EMBED_TIMEOUT_SECS: u64 = 60;
-/// 7: textos por chamada /api/embed (chunking — um batch de 10k texts
-/// numa chamada unica passava do timeout e o ask inteiro caia para o
-/// lexical por causa de uma avaria transitória)
+/// 7: texts per /api/embed call (chunking — a 10k texts batch in a
+/// single call went past the timeout and the whole ask fell back to
+/// lexical because of a transient outage)
 pub const EMBED_BATCH: usize = 64;
-/// 7: teto de claims SEM cache que um ask embute (bounded): o primeiro
-/// ask depois da migracao nao paga 10k vetores; o warmup enche a cache
-/// sem pressa e os asks seguintes apanham tudo do disco
+/// 7: cap on claims WITHOUT cache that an ask embeds (bounded): the
+/// first ask after the migration does not pay for 10k vectors; the
+/// warmup fills the cache at its own pace and the following asks grab
+/// everything from disk
 pub const EMBED_ASK_TOP: usize = 40;
 
-/// sha256 em hex — a chave da cache (o mesmo padrao do doom-loop e do
-/// fingerprint de geracao).
+/// sha256 in hex — the cache key (the same pattern as the doom-loop
+/// and the generation fingerprint).
 pub fn sha256_hex(s: &str) -> String {
     let mut h = Sha256::new();
     h.update(s.as_bytes());
@@ -78,7 +80,7 @@ pub fn sha256_hex(s: &str) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 6.6: similaridade cosine (0 dimensoes ou normas nulas -> 0).
+/// 6.6: cosine similarity (0 dimensions or null norms -> 0).
 pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
     if a.is_empty() || a.len() != b.len() {
         return 0.0;
@@ -95,9 +97,9 @@ pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
-/// 6.6: parse da resposta do /api/embed — validado (o Ollama devolve
-/// envelopes diferentes por versao; o "travamento silencioso" so se
-/// apanha com validacao, liçao da fase 5).
+/// 6.6: parse of the /api/embed response — validated (Ollama returns
+/// different envelopes per version; the "silent freeze" is only caught
+/// by validation, lesson from phase 5).
 pub fn parse_embed_response(
     v: &serde_json::Value,
     n: usize,
@@ -122,9 +124,9 @@ pub fn parse_embed_response(
                     .ok_or_else(|| anyhow!("embed: componente nao e numero"))
             })
             .collect::<Result<_>>()?;
-        // dimensao errada = modelo errado: falhar alto e mais util do
-        // que um cosine com dimensoes a divergir (so se a dimensao do
-        // modelo e conhecida — expected_dim != 0)
+        // wrong dimension = wrong model: failing high is more useful
+        // than a cosine with diverging dimensions (only if the model
+        // dimension is known — expected_dim != 0)
         if dim != 0 && !v.is_empty() && v.len() != dim {
             anyhow::bail!("embed: dimensao {} (esperado {dim})", v.len());
         }
@@ -133,18 +135,18 @@ pub fn parse_embed_response(
     Ok(out)
 }
 
-/// 6.6: o cliente de embeds (o daemon tem UM, partilhado ask/eval/sono).
+/// 6.6: the embeds client (the daemon has ONE, shared ask/eval/sleep).
 pub struct EmbedClient {
     client: Client,
-    /// raiz do Ollama (sem /v1)
+    /// Ollama root (without /v1)
     base: String,
     pub model: String,
-    /// 7: dimensao esperada dos vetores (expected_dim do modelo)
+    /// 7: expected dimension of the vectors (expected_dim of the model)
     dim: usize,
     breaker: CircuitBreaker,
-    /// a flag embed_attempted: o processo TENTOU pelo menos um embed
-    /// (sucesso ou falha) — o /v1/stats mostra se a via semantica
-    /// esta realmente ativa
+    /// the embed_attempted flag: the process ATTEMPTED at least one
+    /// embed (success or failure) — /v1/stats shows whether the
+    /// semantic path is really active
     attempted: AtomicBool,
 }
 
@@ -168,15 +170,16 @@ impl EmbedClient {
         &self.breaker
     }
 
-    /// a flag embed_attempted (o /v1/stats)
+    /// the embed_attempted flag (/v1/stats)
     pub fn attempted(&self) -> bool {
         self.attempted.load(Ordering::Relaxed)
     }
 
-    /// 6.6: embedar uma lista de textos. 7: em CHUNKS de EMBED_BATCH
-    /// (uma falha no meio nao arrasta o lote inteiro: o caller decide
-    /// se tolera o parcial — o warmup tolera, o ask da pergunta nao).
-    /// O breaker e proprio: aberto -> fail fast sem gastar o timeout.
+    /// 6.6: embed a list of texts. 7: in CHUNKS of EMBED_BATCH
+    /// (a failure midway does not drag down the whole batch: the
+    /// caller decides whether it tolerates the partial — the warmup
+    /// tolerates it, the question ask does not).
+    /// The breaker is its own: open -> fail fast without spending the timeout.
     pub fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f64>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -214,17 +217,17 @@ impl EmbedClient {
     }
 }
 
-/// 6.6: a cache persistida (sha256 -> vetor). O daemon e o unico
-/// escritor; o formato e uma lista [hash, vetor] em ordem de insercao
-/// (a evicao LRU corta pela frente).
+/// 6.6: the persisted cache (sha256 -> vector). The daemon is the only
+/// writer; the format is a list of [hash, vector] in insertion order
+/// (LRU eviction cuts from the front).
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct EmbedCache {
     #[serde(default)]
     pub entries: Vec<(String, Vec<f64>)>,
 }
 
-/// O ficheiro da cache (o daemon e o unico escritor, como o core e a
-/// entities — o struct serializado nao guarda o path)
+/// The cache file (the daemon is the only writer, like core and
+/// entities — the serialized struct does not store the path)
 #[derive(Clone)]
 pub struct EmbedCacheStore {
     path: std::path::PathBuf,
@@ -257,8 +260,9 @@ impl EmbedCacheStore {
     }
 }
 
-/// 6.6: o dado do retrieval hibrido: a embed da pergunta + as embeds
-/// das claims (id -> vetor). Sem este dado o retrieval e lexical puro.
+/// 6.6: the hybrid retrieval data: the question embed + the claims'
+/// embeds (id -> vector). Without this data the retrieval is pure
+/// lexical.
 #[derive(Clone)]
 pub struct HybridData {
     pub qemb: Vec<f64>,
@@ -266,10 +270,11 @@ pub struct HybridData {
     pub now: i64,
 }
 
-/// 6.6: construir o HybridData: cache primeiro, Ollama so no que falta
-/// (batch). Falha -> Err (o caller faz fallback lexical; a cache fica
-/// como estava). `texts`: (claim_id, texto) — quem chama decide o
-/// texto (o mesmo hay do scoring lexical: a comparacao e coerente).
+/// 6.6: build the HybridData: cache first, Ollama only for what is
+/// missing (batch). Failure -> Err (the caller does the lexical
+/// fallback; the cache stays as it was). `texts`: (claim_id, text) —
+/// the caller decides the text (the same haystack as the lexical
+/// scoring: the comparison is coherent).
 pub fn build_hybrid(
     client: &EmbedClient,
     store: &EmbedCacheStore,
@@ -277,15 +282,15 @@ pub fn build_hybrid(
     texts: &[(String, String)],
 ) -> Result<HybridData> {
     let mut cache = store.load()?;
-    // chaves OWNED (String): o mapa tem de sobreviver ao extend/drain
-    // do cache sem manter emprestimos dele
+    // OWNED keys (String): the map has to survive the extend/drain
+    // of the cache without holding borrows of it
     let mut by_hash: HashMap<String, Vec<f64>> =
         HashMap::with_capacity(cache.entries.len());
     for (h, v) in &cache.entries {
         by_hash.insert(h.clone(), v.clone());
     }
     let mut new_entries: Vec<(String, Vec<f64>)> = Vec::new();
-    // a pergunta (1 texto)
+    // the question (1 text)
     let qhash = sha256_hex(question);
     let qemb = match by_hash.get(&qhash) {
         Some(v) => v.clone(),
@@ -300,13 +305,15 @@ pub fn build_hybrid(
             v
         }
     };
-    // as claims (tudo o que falta, BOUNDED 7): um ask nunca embute
-    // mais de EMBED_ASK_TOP claims sem cache — com as 10k claims da
-    // migracao, o primeiro ask nao pode depender do Ollama estar livre
-    // minutos. O que falta a cache e o mais recente (a ordem de texts
-    // e a do list_claims: event_time DESC); o warmup enche o resto.
-    // Fail-soft: um chunk a falhar NAO derruba o hibrido — o que ja
-    // subiu fica na cache e o ranking semantico cobre o embutido.
+    // the claims (everything missing, BOUNDED 7): an ask never embeds
+    // more than EMBED_ASK_TOP claims without cache — with the 10k
+    // claims of the migration, the first ask cannot depend on Ollama
+    // being free for minutes. What is missing from the cache is the
+    // most recent (the order of texts is the one of list_claims:
+    // event_time DESC); the warmup fills the rest.
+    // Fail-soft: a failing chunk does NOT take down the hybrid — what
+    // already went up stays in the cache and the semantic ranking
+    // covers the embedded ones.
     let mut missing: Vec<(String, &str)> = Vec::new();
     for (_id, text) in texts {
         let h = sha256_hex(text);
@@ -328,7 +335,7 @@ pub fn build_hybrid(
     }
     if !new_entries.is_empty() {
         cache.entries.extend(new_entries);
-        // LRU: cortar pela frente (as mais antigas)
+        // LRU: cut from the front (the oldest ones)
         if cache.entries.len() > EMBED_CACHE_MAX {
             let drop = cache.entries.len() - EMBED_CACHE_MAX;
             cache.entries.drain(0..drop);
@@ -350,14 +357,15 @@ pub fn build_hybrid(
     })
 }
 
-/// 7: encher a cache com os embeds do grafo (warmup a fundo). Corre
-/// em fio proprio no daemon (POST /v1/embed-warm) e caminha os textos
-/// por ordens de EMBED_BATCH: o que ja esta na cache salta (retomada
-/// deterministica — re-correr nao re-embute), o que falta embute em
-/// chunks com pausa curta entre eles (o Ollama partilha a maquina com
-/// o kernel 8B). Fail-soft: uma falha para o passeio e devolve o que
-/// ja subiu; a cache no disco fica como estava no ultimo save.
-/// Devolve (embutidos, pendentes).
+/// 7: fill the cache with the graph's embeds (deep warmup). Runs on
+/// its own thread in the daemon (POST /v1/embed-warm) and walks the
+/// texts in batches of EMBED_BATCH: what is already in the cache is
+/// skipped (deterministic resumption — re-running does not
+/// re-embed), what is missing is embedded in chunks with a short
+/// pause between them (Ollama shares the machine with the 8B kernel).
+/// Fail-soft: a failure stops the walk and returns what already went
+/// up; the cache on disk stays as it was at the last save.
+/// Returns (embedded, pending).
 pub fn warmup(
     client: &EmbedClient,
     store: &EmbedCacheStore,
@@ -390,9 +398,9 @@ pub fn warmup(
             cache.entries.push((h.clone(), out[j].clone()));
             done += 1;
         }
-        // teto LRU + save periodico (8 chunks): o ficheiro chega aos
-        // ~25MB com 10k vetores — reescreve-lo a cada batch era I/O
-        // para nada
+        // LRU cap + periodic save (8 chunks): the file reaches
+        // ~25MB with 10k vectors — rewriting it on every batch was
+        // I/O for nothing
         if cache.entries.len() > EMBED_CACHE_MAX {
             let drop = cache.entries.len() - EMBED_CACHE_MAX;
             cache.entries.drain(0..drop);
@@ -413,57 +421,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_hex_e_estavel() {
+    fn sha256_hex_is_stable() {
         assert_eq!(sha256_hex("a").len(), 64);
         assert_eq!(sha256_hex("a"), sha256_hex("a"));
         assert_ne!(sha256_hex("a"), sha256_hex("b"));
     }
 
     #[test]
-    fn cosine_casos_base() {
+    fn cosine_base_cases() {
         assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
         assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-9);
         assert!((cosine(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-9);
-        // dimensoes diferentes ou vazias -> 0 (nunca panics)
+        // different or empty dimensions -> 0 (never panics)
         assert_eq!(cosine(&[], &[]), 0.0);
         assert_eq!(cosine(&[1.0], &[1.0, 2.0]), 0.0);
         assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
     }
 
     #[test]
-    fn parse_valida_o_envelope() {
-        // vetores na dimensao declarada (8) para passar na validacao
+    fn parse_validates_the_envelope() {
+        // vectors in the declared dimension (8) to pass validation
         let a: Vec<f64> = (0..8).map(|i| i as f64 * 0.001).collect();
         let b: Vec<f64> = (0..8).map(|i| 1.0 + i as f64 * 0.001).collect();
         let ok = serde_json::json!({"embeddings": [a.clone(), b.clone()]});
         let v = parse_embed_response(&ok, 2, 8).unwrap();
         assert_eq!(v.len(), 2);
         assert_eq!(v[1], b);
-        // numero de vetores != numero de textos -> erro
+        // number of vectors != number of texts -> error
         assert!(parse_embed_response(&ok, 3, 8).is_err());
-        // sem 'embeddings' -> erro (o envelope malformado da fase 5)
+        // no 'embeddings' -> error (the malformed envelope from phase 5)
         assert!(parse_embed_response(&serde_json::json!({}), 1, 8).is_err());
-        // componente nao numerico -> erro
+        // non-numeric component -> error
         let mut bad: Vec<serde_json::Value> = a.iter().map(|x| serde_json::json!(x)).collect();
         bad.push(serde_json::json!("x"));
         assert!(parse_embed_response(&serde_json::json!({"embeddings": [bad]}), 1, 8).is_err());
-        // dimensao errada = modelo errado -> erro
+        // wrong dimension = wrong model -> error
         let wrong = serde_json::json!({"embeddings": [[1.0, 2.0]]});
         assert!(parse_embed_response(&wrong, 1, 8).is_err());
-        // dimensao desconhecida (0) -> sem check de dimensao
+        // unknown dimension (0) -> no dimension check
         let unknown = serde_json::json!({"embeddings": [[1.0, 2.0]]});
         assert!(parse_embed_response(&unknown, 1, 0).is_ok());
     }
 
     #[test]
-    fn expected_dim_por_modelo() {
+    fn expected_dim_per_model() {
         assert_eq!(expected_dim("nomic-embed-text"), 768);
         assert_eq!(expected_dim("bge-m3"), 1024);
         assert_eq!(expected_dim("modelo-qualquer"), 0);
     }
 
     #[test]
-    fn cache_roundtrip_e_lru() {
+    fn cache_roundtrip_and_lru() {
         let d = std::env::temp_dir().join(format!("embedcache-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
         let store = EmbedCacheStore::open(&d);
@@ -475,47 +483,47 @@ mod tests {
         let back = store.load().unwrap();
         assert_eq!(back.entries.len(), 2);
         assert_eq!(back.entries[1].1, vec![3.0, 4.0]);
-        // evicao: alem do teto corta pela frente
+        // eviction: beyond the cap, cut from the front
         let mut big = EmbedCache::default();
         for i in 0..=EMBED_CACHE_MAX {
             big.entries.push((format!("h{i}"), vec![0.0]));
         }
         big.entries.drain(0..big.entries.len() - EMBED_CACHE_MAX);
         assert_eq!(big.entries.len(), EMBED_CACHE_MAX);
-        assert_eq!(big.entries[0].0, "h1"); // o h0 foi evicado
+        assert_eq!(big.entries[0].0, "h1"); // h0 was evicted
         std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn warmup_fail_soft_e_retomavel() {
+    fn warmup_fail_soft_and_resumable() {
         let d = std::env::temp_dir().join(format!("warmup-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
         let store = EmbedCacheStore::open(&d);
         let client = EmbedClient::new("http://127.0.0.1:1", "nomic-embed-text").unwrap();
         let texts: Vec<(String, String)> =
             (0..10).map(|i| (format!("c{i}"), format!("texto {i}"))).collect();
-        // endpoint morto: zero embutidos, nada pendurado, cache intacta
+        // dead endpoint: zero embedded, nothing pending, cache intact
         let (done, left) = warmup(&client, &store, &texts);
         assert_eq!(done, 0);
         assert_eq!(left, 10);
         assert!(store.load().unwrap().entries.is_empty());
-        // a cache ja tem um vetor -> a retomada nao o re-embute
+        // the cache already has one vector -> the resumption does not re-embed it
         let mut c = EmbedCache::default();
         c.entries.push((sha256_hex("texto 0"), vec![0.0; 8]));
         store.save(&c).unwrap();
         let (done, left) = warmup(&client, &store, &texts);
         assert_eq!(done, 0);
-        assert_eq!(left, 9); // o "texto 0" saltou
+        assert_eq!(left, 9); // "texto 0" was skipped
         assert_eq!(store.load().unwrap().entries.len(), 1);
         std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn embed_vazio_nao_chama() {
+    fn embed_empty_does_not_call() {
         let client = EmbedClient::new("http://127.0.0.1:1", "nomic-embed-text").unwrap();
         assert!(client.embed(&[]).is_ok());
-        assert!(!client.attempted()); // vazio nem conta como tentativa
-        // com o endpoint morto: falha limpa + a flag fica marcada
+        assert!(!client.attempted()); // empty does not even count as an attempt
+        // with the dead endpoint: clean failure + the flag gets marked
         assert!(client.embed(&["x"]).is_err());
         assert!(client.attempted());
     }

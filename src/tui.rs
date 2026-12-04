@@ -1,9 +1,9 @@
-// build 5: a cara TUI — o ecrã completo (cabecalho, mensagens,
-// entrada, rodape) para o terminal interativo. A logica da
-// conversa (o cerebro, em main.rs) corre num fio proprio e fala
-// com esta cara pela trait Face (face.rs) atraves de um canal: a
-// TUI so desenha e recolhe teclas. Sem TTY nao ha TUI: o caller
-// cai para a cara de texto.
+// build 5: the TUI face — the full screen (header, messages,
+// input, footer) for the interactive terminal. The conversation
+// logic (the brain, in main.rs) runs on its own thread and talks
+// to this face through the Face trait (face.rs) over a channel:
+// the TUI only draws and collects keys. No TTY, no TUI: the
+// caller falls back to the text face.
 
 use crate::face::{Face, Tone};
 use anyhow::Result;
@@ -20,56 +20,55 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-// o tipo do ecrã (no ratatui 0.29 o modulo terminal e privado; o
-// Terminal e re-exportado a raiz, generico no backend)
+// the screen type (in ratatui 0.29 the terminal module is private;
+// Terminal is re-exported at the root, generic over the backend)
 type TScreen = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// o pedido do cerebro para a TUI (o cerebro corre noutro fio; o
-/// canal e unidireccional e a resposta de entrada/pergunta usa um
-/// canal de uso unico)
+/// the brain's request to the TUI (the brain runs on another
+/// thread; the channel is unidirectional and the input/question
+/// answer uses a one-shot channel)
 pub enum Request {
     Line(Tone, String),
     Thinking(String),
     StopThinking,
-    /// 5.10 (B): um delta do stream (appenda a mensagem em stream)
+    /// 5.10 (B): one stream delta (appends to the streaming message)
     Delta(String),
-    /// 5.10 (B): o texto final do stream (substitui a em stream)
+    /// 5.10 (B): the stream's final text (replaces the streamed one)
     DeltaEnd(String),
-    /// 5.10 (B): o rid do ask em stream (Esc = /v1/cancel); None
-    /// = o ask terminou
+    /// 5.10 (B): the rid of the streaming ask (Esc = /v1/cancel);
+    /// None = the ask ended
     Rid(Option<String>),
-    /// 5.12 (P1.2): o plano da conversa (a tool do agente) —
-    /// (texto, estado); substitui o bloco inteiro
+    /// 5.12 (P1.2): the conversation's plan (the agent's tool) —
+    /// (text, state); replaces the whole block
     Todo(Vec<(String, String)>),
-    /// 5.13 (T4): o painel de estado (o fio do painel actualiza a
-    /// cada 10s; as linhas ja formatadas)
+    /// 5.13 (T4): the status panel (the panel thread updates every
+    /// 10s; the lines already formatted)
     Info(Vec<String>),
-    /// 5.13 (nova sessao): o /novo — a area de mensagens fica
-    /// vazia (o contexto novo começa aqui)
+    /// 5.13 (new session): the /novo — the messages area becomes
+    /// empty (the new context starts here)
     Clear,
     Input { dev: mpsc::Sender<Option<String>> },
-    Question { rotulo: String, dev: mpsc::Sender<String> },
+    Question { label: String, dev: mpsc::Sender<String> },
     End,
 }
 
-/// a Face do cerebro quando a conversa corre para a TUI (fio
-/// proprio; as linhas so saem, as entradas bloqueiam ate ao
-/// user)
-struct Remota {
+/// the brain's Face when the conversation runs into the TUI (own
+/// thread; lines only go out, the inputs block until the user)
+struct Remote {
     tx: mpsc::Sender<Request>,
 }
 
-impl Face for Remota {
-    fn line(&mut self, tomo: Tone, s: &str) {
-        self.tx.send(Request::Line(tomo, s.to_string())).ok();
+impl Face for Remote {
+    fn line(&mut self, tone: Tone, s: &str) {
+        self.tx.send(Request::Line(tone, s.to_string())).ok();
     }
-    fn question(&mut self, rotulo: &str) -> Result<String> {
+    fn question(&mut self, label: &str) -> Result<String> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Request::Question {
-                rotulo: rotulo.to_string(),
+                label: label.to_string(),
                 dev: tx,
             })
             .map_err(|e| anyhow::anyhow!("a TUI saiu: {e}"))?;
@@ -82,8 +81,8 @@ impl Face for Remota {
             .map_err(|e| anyhow::anyhow!("a TUI saiu: {e}"))?;
         rx.recv().map_err(|e| anyhow::anyhow!("a TUI saiu antes da resposta: {e}"))
     }
-    fn thinking(&mut self, rotulo: &str) {
-        self.tx.send(Request::Thinking(rotulo.to_string())).ok();
+    fn thinking(&mut self, label: &str) {
+        self.tx.send(Request::Thinking(label.to_string())).ok();
     }
     fn stop_thinking(&mut self) {
         self.tx.send(Request::StopThinking).ok();
@@ -99,9 +98,9 @@ impl Face for Remota {
             .send(Request::Rid(rid.map(str::to_string)))
             .ok();
     }
-    fn todo(&mut self, tarefas: &[(String, String)]) {
+    fn todo(&mut self, tasks: &[(String, String)]) {
         self.tx
-            .send(Request::Todo(tarefas.to_vec()))
+            .send(Request::Todo(tasks.to_vec()))
             .ok();
     }
     fn clear(&mut self) {
@@ -110,96 +109,99 @@ impl Face for Remota {
 }
 
 struct Msg {
-    tomo: Tone,
-    texto: String,
+    tone: Tone,
+    text: String,
 }
 
-/// o estado desenhavel da TUI (a logica da conversa NUNCA toca
-/// nele directamente: so os Pedidos do cerebro e as teclas)
+/// the drawable state of the TUI (the conversation logic NEVER
+/// touches it directly: only the brain's requests and the keys)
 ///
-/// build 5.3: a entrada e MULTI-LINHA (Vec de linhas logicas) —
-/// texto longo e visivel por inteiro (quebrado a palavra na
-/// largura do ecrã) e editavel; o historico guarda o texto
-/// juntado (o mesmo que vai para o cerebro).
+/// build 5.3: the input is MULTI-LINE (Vec of logical lines) —
+/// long text is visible in full (broken by word at the screen
+/// width) and editable; the history stores the joined text (the
+/// same one that goes to the brain).
 struct Tui {
     msgs: Vec<Msg>,
-    // linhas logicas da entrada (o \n visivel e uma fronteira)
+    // logical lines of the input (the visible \n is a boundary)
     input: Vec<String>,
-    // cursor: linha logica + byte offset dentro dela (fronteira
-    // de char)
+    // cursor: logical line + byte offset within it (char
+    // boundary)
     cur_line: usize,
     cur_col: usize,
     history: Vec<String>,
     hist: Option<usize>,
-    // a decisao pendente do cerebro (o rotulo vai para o rodape)
+    // the brain's pending decision (the label goes to the footer)
     question: Option<(String, mpsc::Sender<String>)>,
-    // a entrada principal pendente
+    // the pending main input
     pending_input: Option<mpsc::Sender<Option<String>>>,
-    // o indicador "a pensar" (rotulo + quando comecou)
-    pensando: Option<(String, Instant)>,
-    // linhas de scroll para tras na area de mensagens
-    // (0 = no fim; unidades: LINHAS DESENHADAS, ver envolver)
-    tras: usize,
-    // quando chegou a ultima tecla (detecao de rajada de paste:
-    // no Windows o paste chega como centenas de eventos de tecla
-    // em milissegundos; um user real nao chega a 30ms entre
-    // teclas)
-    ultimo: Instant,
-    // build 5.3.3 (design do user): o foco — false = prompt
-    // (editar/enviar), true = resposta (scroll). TAB alterna;
-    // assim as setas servem para o historico no prompt e para
-    // linha a linha na resposta, sem conflito
-    foco: bool,
-    // as rows da area de mensagens do ultimo frame (o tamanho da
-    // pagina no scroll por pgup/pgdn)
-    vis: usize,
-    // build 5.5: mensagem de estado transitoria no rodape (F8 sem
-    // imagem no clipboard, etc.) — (texto, quando); o desenho a
-    // mostra 4s e limpa
-    msg_estado: Option<(String, Instant)>,
-    // build 5.7: imagem ANEXADA (conceito do opencode: o anexo e um
-    // placeholder na caixa — o caminho NUNCA aparece na entrada; vai
-    // com a mensagem no Enter, como linha propria; Esc remove)
-    img_anexada: Option<String>,
-    // build 5.9: a selecao ativa na area de mensagens —
-    // (row_a, col_a, row_b, col_b) em coordenadas ABSOLUTAS das
-    // linhas desenhadas (o indice no disp, estavel com o scroll —
-    // a selecao acompanha o texto quando o user scrolla). None =
-    // sem selecao
+    // the "thinking" indicator (label + when it started)
+    thinking: Option<(String, Instant)>,
+    // lines of scroll back in the messages area (0 = at the end;
+    // units: DRAWN LINES, see wrap)
+    back: usize,
+    // when the last key arrived (paste burst detection: on
+    // Windows a paste arrives as hundreds of key events in
+    // milliseconds; a real user does not get to 30ms between
+    // keys)
+    last_key: Instant,
+    // build 5.3.3 (user design): the focus — false = prompt
+    // (edit/send), true = answer (scroll). TAB toggles; so the
+    // arrows serve the history in the prompt and line by line in
+    // the answer, without conflict
+    focused: bool,
+    // the rows of the messages area from the last frame (the page
+    // size for the pgup/pgdn scroll)
+    vis_rows: usize,
+    // build 5.5: transient status message in the footer (F8 with
+    // no image in the clipboard, etc.) — (text, when); the draw
+    // shows it for 4s and clears it
+    status_msg: Option<(String, Instant)>,
+    // build 5.7: ATTACHED image (opencode concept: the attachment
+    // is a placeholder in the box — the path NEVER appears in the
+    // input; it goes with the message on Enter, as its own line;
+    // Esc removes it)
+    attached_img: Option<String>,
+    // build 5.9: the active selection in the messages area —
+    // (row_a, col_a, row_b, col_b) in ABSOLUTE coordinates of the
+    // drawn lines (the index in disp, stable with the scroll —
+    // the selection follows the text when the user scrolls).
+    // None = no selection
     sel: Option<[usize; 4]>,
-    // build 5.9: o inicio da janela de mensagens do ultimo frame
-    // (o mapa absoluto -> ecrã no rato: row_ecran + ini = row
-    // absoluta)
-    ini: usize,
-    fim: bool,
-    // 5.10 (B): stream em curso — a ultima mensagem e a que recebe
-    // os deltas (ate ao DeltaFim)
+    // build 5.9: the start of the messages window of the last
+    // frame (the absolute -> screen map for the mouse:
+    // screen_row + start = absolute row)
+    start: usize,
+    done: bool,
+    // 5.10 (B): stream in progress — the last message is the one
+    // receiving the deltas (until DeltaEnd)
     in_stream: bool,
-    // 5.10 (B): o rid do ask em stream (Esc = /v1/cancel no daemon)
-    rid_pendente: Option<String>,
-    // 5.10 (B): a base do daemon (o /v1/cancel vai para aqui)
+    // 5.10 (B): the rid of the streaming ask (Esc = /v1/cancel in
+    // the daemon)
+    pending_rid: Option<String>,
+    // 5.10 (B): the daemon's base (the /v1/cancel goes here)
     base: String,
-    // 5.12 (P1.2): o plano da conversa (texto, estado) — o bloco
-    // fixo entre as mensagens e a entrada
+    // 5.12 (P1.2): the conversation's plan (text, state) — the
+    // fixed block between the messages and the input
     todo: Vec<(String, String)>,
-    // 5.13 (T3): o Ctrl+C em duas etapas — a 1a arma (dica no
-    // rodape), a 2a (em <2s) sai. O MEDIDO do user: o Ctrl+C de
-    // "copiar" saia da TUI a primeiro toque
-    ctrl_c_armado: bool,
-    ctrl_c_q: Instant,
-    // 5.13 (T3): o total de linhas desenhadas e a largura das
-    // mensagens do ultimo frame (a selecao por teclado e a copia
-    // precisam deles sem recalcular o pipeline do desenho)
+    // 5.13 (T3): two-step Ctrl+C — the 1st press arms (hint in
+    // the footer), the 2nd (within <2s) exits. THE USER'S
+    // MEASUREMENT: the "copy" Ctrl+C was leaving the TUI on the
+    // first press
+    ctrl_c_armed: bool,
+    ctrl_c_when: Instant,
+    // 5.13 (T3): the total drawn lines and the messages width of
+    // the last frame (the keyboard selection and the copy need
+    // them without recomputing the draw pipeline)
     total_disp: usize,
     w_disp: usize,
-    // 5.13 (T4): o painel de estado lateral (F3 liga/desliga;
-    // esconde em ecras estreitos) + as linhas atuais
-    painel: bool,
+    // 5.13 (T4): the side status panel (F3 toggles; hidden on
+    // narrow screens) + the current lines
+    panel: bool,
     info: Vec<String>,
 }
 
 impl Tui {
-    fn novo() -> Self {
+    fn new() -> Self {
         Tui {
             msgs: Vec::new(),
             input: vec![String::new()],
@@ -209,123 +211,125 @@ impl Tui {
             hist: None,
             question: None,
             pending_input: None,
-            pensando: None,
-            tras: 0,
-            ultimo: Instant::now(),
-            foco: false,
-            vis: 20,
-            msg_estado: None,
-            img_anexada: None,
+            thinking: None,
+            back: 0,
+            last_key: Instant::now(),
+            focused: false,
+            vis_rows: 20,
+            status_msg: None,
+            attached_img: None,
             sel: None,
-            ini: 0,
-            fim: false,
+            start: 0,
+            done: false,
             in_stream: false,
-            rid_pendente: None,
+            pending_rid: None,
             base: String::new(),
             todo: Vec::new(),
-            ctrl_c_armado: false,
-            ctrl_c_q: Instant::now(),
+            ctrl_c_armed: false,
+            ctrl_c_when: Instant::now(),
             total_disp: 0,
             w_disp: 80,
-            painel: true,
+            panel: true,
             info: vec!["(a carregar...)".to_string()],
         }
     }
 
-    /// 5.11 (S4/S10): um Pedido do fio da conversa (extraido do
-    /// loop do run para ser testavel). Dois comportamentos novos:
-    /// - Linha durante o stream ENCERRA a mensagem em stream (o
-    ///   texto parcial fica visivel — a narracao do agente no
-    ///   trabalho); o proximo delta cria a mensagem seguinte. Sem
-    ///   isto os deltas caiaM na linha meta ([ferramenta: X])
-    /// - Fim fecha a TUI (5.10: o Fim do fio so saia do while
-    ///   interno e a TUI ficava CONGELADA depois do "sair" — so o
-    ///   Ctrl+C fechava)
-    fn pedido(&mut self, p: Request) {
+    /// 5.11 (S4/S10): a request from the conversation thread
+    /// (extracted from the run loop to be testable). Two new
+    /// behaviors:
+    /// - a Line during the stream CLOSES the streaming message (the
+    ///   partial text stays visible — the agent's narration while
+    ///   working); the next delta creates the following message.
+    ///   Without this the deltas would fall into the meta line
+    ///   ([ferramenta: X])
+    /// - End closes the TUI (5.10: the thread's End only exited the
+    ///   inner while and the TUI stayed FROZEN after "sair" — only
+    ///   Ctrl+C closed it)
+    fn request(&mut self, p: Request) {
         match p {
-            Request::Line(tomo, s) => {
+            Request::Line(tone, s) => {
                 self.in_stream = false;
-                self.msg(tomo, s);
+                self.msg(tone, s);
             }
-            Request::Thinking(s) => self.pensando = Some((s, Instant::now())),
-            Request::StopThinking => self.pensando = None,
-            // 5.10 (B): delta do stream — appenda a mensagem em
-            // stream (cria-a na primeira)
+            Request::Thinking(s) => self.thinking = Some((s, Instant::now())),
+            Request::StopThinking => self.thinking = None,
+            // 5.10 (B): stream delta — appends to the streaming
+            // message (created on the first one)
             Request::Delta(s) => {
                 if !self.in_stream {
                     self.msgs.push(Msg {
-                        tomo: Tone::Body,
-                        texto: String::new(),
+                        tone: Tone::Body,
+                        text: String::new(),
                     });
-                    self.tras = 0;
+                    self.back = 0;
                     self.in_stream = true;
                 }
                 if let Some(m) = self.msgs.last_mut() {
-                    m.texto.push_str(&s);
+                    m.text.push_str(&s);
                 }
             }
-            // 5.10 (B): o texto final do stream — substitui o que
-            // foi em stream (autoritativo: segredos resolvidos);
-            // sem stream em curso, cria a mensagem
+            // 5.10 (B): the stream's final text — replaces what was
+            // streamed (authoritative: secrets resolved); with no
+            // stream in progress, creates the message
             Request::DeltaEnd(s) => {
                 if self.in_stream {
                     if let Some(m) = self.msgs.last_mut() {
-                        m.texto = s;
+                        m.text = s;
                     }
                 } else {
                     self.msg(Tone::Body, s);
                 }
                 self.in_stream = false;
             }
-            // 5.10 (B): o rid do ask em stream (Esc = cancel)
-            Request::Rid(r) => self.rid_pendente = r,
-            // 5.12 (P1.2): o plano mudou — o bloco e substituido
-            // por inteiro (a tool envia a lista completa)
+            // 5.10 (B): the rid of the streaming ask (Esc = cancel)
+            Request::Rid(r) => self.pending_rid = r,
+            // 5.12 (P1.2): the plan changed — the block is
+            // replaced wholesale (the tool sends the full list)
             Request::Todo(t) => self.todo = t,
-            // 5.13 (T4): o painel de estado actualizou
+            // 5.13 (T4): the status panel updated
             Request::Info(l) => self.info = l,
-            // 5.13 (nova sessao): o /novo — a area fica vazia e a
-            // vista volta ao fim (a confirmacao chega a seguir,
-            // como Linha)
+            // 5.13 (new session): the /novo — the area becomes
+            // empty and the view returns to the end (the
+            // confirmation arrives next, as a Line)
             Request::Clear => {
                 self.msgs.clear();
-                self.ini = 0;
-                self.tras = 0;
+                self.start = 0;
+                self.back = 0;
                 self.in_stream = false;
             }
-            // o cerebro pede a palavra ao user: o foco volta ao
-            // prompt (design 5.3.3)
+            // the brain asks the user for the floor: the focus
+            // returns to the prompt (design 5.3.3)
             Request::Input { dev } => {
                 self.pending_input = Some(dev);
-                self.foco = false;
+                self.focused = false;
             }
-            Request::Question { rotulo, dev } => {
-                self.question = Some((rotulo, dev));
-                self.foco = false;
+            Request::Question { label, dev } => {
+                self.question = Some((label, dev));
+                self.focused = false;
             }
-            Request::End => self.fim = true,
+            Request::End => self.done = true,
         }
     }
 
-    fn msg(&mut self, tomo: Tone, texto: String) {
-        self.msgs.push(Msg { tomo, texto });
-        self.tras = 0; // uma mensagem nova volta ao fim
+    fn msg(&mut self, tone: Tone, text: String) {
+        self.msgs.push(Msg { tone, text });
+        self.back = 0; // a new message returns to the end
     }
 
-    fn limpar_input(&mut self) {
+    fn clear_input(&mut self) {
         self.input = vec![String::new()];
         self.cur_line = 0;
         self.cur_col = 0;
         self.hist = None;
     }
 
-    /// build 5.3.1 (panic medido no screenshot do user): o cursor
-    /// pode dessincronizar da linha real (o console entrega
-    /// artefactos de paste, ex.: \r como char visivel mas invisivel
-    /// no desenho). Reparar antes de usar e registar o estado que
-    /// dessincronizou — a TUI NUNCA panica sobre estado de entrada;
-    /// a log e a pista para apanhar o gatilho se voltar
-    fn sanear(&mut self) {
+    /// build 5.3.1 (panic measured in the user's screenshot): the
+    /// cursor can desync from the real line (the console delivers
+    /// paste artifacts, e.g. \r as a visible-but-invisible char in
+    /// the draw). Repair before use and log the desynced state —
+    /// the TUI NEVER panics on input state; the log is the clue to
+    /// catch the trigger if it comes back
+    fn sanitize(&mut self) {
         if self.input.is_empty() {
             self.input = vec![String::new()];
             self.cur_line = 0;
@@ -355,29 +359,29 @@ reparado; estado: {input:?}",
         }
     }
 
-    /// o texto da entrada tal como vai para o cerebro (linhas
-    /// juntas com \n; o trim so nas pontas)
-    fn texto_input(&self) -> String {
+    /// the input text as it goes to the brain (lines joined with
+    /// \n; the trim only at the ends)
+    fn input_text(&self) -> String {
         let t = self.input.join("\n");
         t.trim().to_string()
     }
 
-    /// Enter: o texto vai para a decisao pendente (se ha) ou para
-    /// a entrada principal do cerebro. build 5.7: se ha imagem
-    /// ANEXADA, ela vai como linha propria (entre aspas) APOS o
-    /// texto — a deteccao do cerebro extrai o caminho; a caixa, o
-    /// historico e a mensagem mostrada ao user NUNCA mostram o path
-    /// (so o placeholder [img]; conceito do opencode)
-    fn enviar(&mut self) {
-        let line = self.texto_input();
-        self.limpar_input();
-        // a decisao pendente nao leva imagem (o anexo fica; o user
-        // pode remove-lo com esc ou enviar de seguida)
-        // 5.13 (fix, MEDIDO): o Enter VAZIO com pergunta pendente
-        // NAO e resposta — o user nao viu o prompt no rodape e o
-        // Enter habitual mandava "", que o client normaliza para
-        // "n" (recusa em 2s sem o user decidir nada). So um texto
-        // explicito responde
+    /// Enter: the text goes to the pending decision (if any) or to
+    /// the brain's main input. build 5.7: if there is an ATTACHED
+    /// image, it goes as its own line (in quotes) AFTER the text —
+    /// the brain's detection extracts the path; the box, the
+    /// history and the message shown to the user NEVER show the
+    /// path (only the [img] placeholder; opencode concept)
+    fn send(&mut self) {
+        let line = self.input_text();
+        self.clear_input();
+        // the pending decision carries no image (the attachment
+        // stays; the user can remove it with Esc or send next)
+        // 5.13 (fix, MEASURED): an EMPTY Enter with a pending
+        // question is NOT an answer — the user did not see the
+        // prompt in the footer and the habitual Enter sent "",
+        // which the client normalizes to "n" (refusal in 2s without
+        // the user deciding anything). Only explicit text answers
         if self.question.is_some() && line.is_empty() {
             return;
         }
@@ -387,8 +391,8 @@ reparado; estado: {input:?}",
             dev.send(line).ok();
             return;
         }
-        let img = self.img_anexada.take();
-        let a_enviar = match (&line, &img) {
+        let img = self.attached_img.take();
+        let to_send = match (&line, &img) {
             (_, Some(p)) if !line.is_empty() => format!("{line}\n\"{p}\""),
             (_, Some(p)) => format!("\"{p}\""),
             _ => line.clone(),
@@ -407,77 +411,78 @@ reparado; estado: {input:?}",
             self.msg(Tone::User, "[img]".to_string());
         }
         if let Some(dev) = self.pending_input.take() {
-            dev.send(Some(a_enviar)).ok();
+            dev.send(Some(to_send)).ok();
         }
     }
 
-    /// Shift+Enter (ou o Enter de uma rajada de paste): nova
-    /// linha logica na entrada
-    fn nova_linha(&mut self) {
+    /// Shift+Enter (or the Enter of a paste burst): a new logical
+    /// line in the input
+    fn new_line(&mut self) {
         self.input.insert(self.cur_line + 1, String::new());
         self.cur_line += 1;
         self.cur_col = 0;
         self.hist = None;
     }
 
-    /// build 5.5: clique na caixa de entrada (feedback medido do
-    /// user: so as setas para posicionar o cursor era pouco
-    /// pratico). (row, col) em coordenadas DESENHADAS da caixa
-    /// (col ja desconta o prompt "> "); mapeo = por linha
-    /// desenhada (linha logica, char inicial, espacos iniciais
-    /// ocultos) — a mesma quebra do desenho. Foca o prompt e
-    /// posiciona o cursor; clicar fora da caixa nao faz nada.
-    fn clique(&mut self, row: usize, col: usize, mapeo: &[(usize, usize, usize)]) {
-        self.foco = false;
-        let Some(&(line, start, lead)) = mapeo.get(row) else {
+    /// build 5.5: click in the input box (measured user feedback:
+    /// only the arrows to position the cursor was too impractical).
+    /// (row, col) in DRAWN coordinates of the box (col already
+    /// discounts the "> " prompt); mapping = per drawn line
+    /// (logical line, initial char, hidden leading spaces) — the
+    /// same wrapping as the draw. Focuses the prompt and positions
+    /// the cursor; clicking outside the box does nothing.
+    fn click(&mut self, row: usize, col: usize, mapping: &[(usize, usize, usize)]) {
+        self.focused = false;
+        let Some(&(line, start, lead)) = mapping.get(row) else {
             return;
         };
-        let texto = self.input.get(line).cloned().unwrap_or_default();
-        let max = texto.chars().count();
-        let alvo = (start + lead + col).min(max);
+        let text = self.input.get(line).cloned().unwrap_or_default();
+        let max = text.chars().count();
+        let target = (start + lead + col).min(max);
         self.cur_line = line;
-        self.cur_col = texto[..alvo].len();
+        self.cur_col = text[..target].len();
         self.hist = None;
     }
 
-    /// build 5.9: fim do arrastar — extrair o texto selecionado
-    /// (as LINHAS DESenhadas, o mesmo pipeline do desenho: o user
-    /// copia o que VIU, quebras de linha incluídas) e copiar para
-    /// o clipboard (a FFI nativa do clip.rs). A selecao fica
-    /// destacada (o user ve o que copiou); o rodape confirma.
-    /// Fail-soft: em erro, a mensagem de estado diz
-    fn copiar_selecao(&mut self, s: [usize; 4], w: usize) {
-        let linhas = linhas_disp(&self.msgs, w);
-        let txt = texto_sel(&linhas, s[0], s[1], s[2], s[3]);
-        self.sel = Some(s); // manter o destaque
+    /// build 5.9: end of the drag — extract the selected text (the
+    /// DRAWN LINES, the same pipeline as the draw: the user copies
+    /// what they SAW, line breaks included) and copy it to the
+    /// clipboard (the native FFI in clip.rs). The selection stays
+    /// highlighted (the user sees what was copied); the footer
+    /// confirms. Fail-soft: on error, the status message says so
+    fn copy_selection(&mut self, s: [usize; 4], w: usize) {
+        let lines = displayed_lines(&self.msgs, w);
+        let txt = selection_text(&lines, s[0], s[1], s[2], s[3]);
+        self.sel = Some(s); // keep the highlight
         if txt.trim().is_empty() {
             self.sel = None;
             return;
         }
         match crate::clip::set_text(&txt) {
-            Ok(()) => self.msg_estado = Some((
+            Ok(()) => self.status_msg = Some((
                 format!("copiado ({} chars)", txt.chars().count()),
                 Instant::now(),
             )),
-            Err(e) => self.msg_estado = Some((format!("copiar falhou: {e}"), Instant::now())),
+            Err(e) => self.status_msg = Some((format!("copiar falhou: {e}"), Instant::now())),
         }
     }
 
-    /// build 5.5/5.6.1: ler o clipboard por ficheiro PowerShell.
-    /// O clipboard so se le num processo STA (o console e MTA):
-    /// PowerShell -Sta. MEDIDO: o comando tem de correr por
-    /// FICHEIRO (-File) — via -Command, o CreateProcess re-cita o
-    /// argumento com aspas e o tipo [System.Windows.Forms.Clipboard]
-    /// nao resolve; o Add-Type tambem e obrigatorio (o host nao
-    /// pre-carrega WinForms). Imagem = guardar o bitmap em PNG no
-    /// destino. 5.13 (fix, MEDIDO do user: "nao me permitiu fazer
-    /// paste da imagem"): um FICHEIRO de imagem copiado (Explorer)
-    /// nao ha bitmap no clipboard (GetImage() = null) — agora e
-    /// tomado da lista de ficheiros, copiado para o destino com a
-    /// extensao original (o mime do daemon vem da extensao); o
-    /// resultado diz o que havia (Imagem/Texto/Nada).
-    fn ler_clipboard(&self, destino: &std::path::Path) -> Colado {
-        let script = destino.parent().unwrap().join("clip.ps1");
+    /// build 5.5/5.6.1: read the clipboard via a PowerShell file.
+    /// The clipboard can only be read in an STA process (the
+    /// console is MTA): PowerShell -Sta. MEASURED: the command has
+    /// to run via a FILE (-File) — with -Command, CreateProcess
+    /// re-quotes the argument and the
+    /// [System.Windows.Forms.Clipboard] type does not resolve;
+    /// Add-Type is also mandatory (the host does not pre-load
+    /// WinForms). Image = save the bitmap as PNG at the dest.
+    /// 5.13 (fix, MEASURED by the user: "it would not let me paste
+    /// the image"): a copied image FILE (Explorer) has no bitmap
+    /// in the clipboard (GetImage() = null) — now taken from the
+    /// file list, copied to the dest with the original extension
+    /// (the daemon's mime comes from the extension); the result
+    /// says what there was (Image/Text/Nothing).
+    fn read_clipboard(&self, dest: &std::path::Path) -> Pasted {
+        let script = dest.parent().unwrap().join("clip.ps1");
         let ps = "param([string]$destino)\r\n\
 try {\r\n\
   Add-Type -AssemblyName System.Windows.Forms\r\n\
@@ -512,9 +517,9 @@ try {\r\n\
 'NADA'\r\n\
 exit 1\r\n";
         if std::fs::write(&script, ps).is_err() {
-            return Colado::Nada;
+            return Pasted::Nothing;
         }
-        let saida = std::process::Command::new("powershell")
+        let output = std::process::Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-Sta",
@@ -522,7 +527,7 @@ exit 1\r\n";
                 "Bypass",
                 "-File",
                 script.to_string_lossy().as_ref(),
-                destino.to_string_lossy().as_ref(),
+                dest.to_string_lossy().as_ref(),
             ])
             .output()
             .ok()
@@ -533,38 +538,39 @@ exit 1\r\n";
                     .into()
             })
             .unwrap_or_default();
-        interpretar_colado(&saida, &destino)
+        interpret_pasted(&output, dest)
     }
 
-    /// build 5.5/5.6.1/5.7: colar do clipboard. Se ha IMAGEM, guarda
-    /// em PNG temporario e ANEXA (build 5.7, conceito do opencode): o
-    /// anexo e um placeholder `[img]` na caixa — o caminho NUNCA
-    /// aparece na entrada (o user nao deve ver o detalhe do temp);
-    /// vai com a mensagem no Enter como linha propria (a deteccao do
-    /// cerebro trata do resto). Um anexo de cada vez (colar outra
-    /// substitui). Com o flag `texto_por_terminal=true` (o Ctrl+V),
-    /// o caso Texto fica em branco: o terminal ja entrega o texto
-    /// colado como teclas (a rajada), e lerlo tambem duplicaria.
-    /// Sem imagem (F8) = dica no rodape.
-    fn colar_clipboard(&mut self, texto_por_terminal: bool) {
+    /// build 5.5/5.6.1/5.7: paste from the clipboard. If there is
+    /// an IMAGE, save it to a temp PNG and ATTACH it (build 5.7,
+    /// opencode concept): the attachment is an `[img]` placeholder
+    /// in the box — the path NEVER appears in the input (the user
+    /// should not see the temp detail); it goes with the message on
+    /// Enter as its own line (the brain's detection handles the
+    /// rest). One attachment at a time (pasting another replaces
+    /// it). With the flag `text_via_terminal=true` (Ctrl+V), the
+    /// Text case does nothing: the terminal already delivers the
+    /// pasted text as keys (the burst), and reading it too would
+    /// duplicate. No image (F8) = hint in the footer.
+    fn paste_clipboard(&mut self, text_via_terminal: bool) {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join("nous");
         let _ = std::fs::create_dir_all(&dir);
-        let destino = dir.join(format!("clip-{ts}.png"));
-        match self.ler_clipboard(&destino) {
-            Colado::Imagem(p) => {
-                self.img_anexada = Some(p);
-                self.msg_estado = Some((
+        let dest = dir.join(format!("clip-{ts}.png"));
+        match self.read_clipboard(&dest) {
+            Pasted::Image(p) => {
+                self.attached_img = Some(p);
+                self.status_msg = Some((
                     "imagem anexada [img] — enter envia; esc remove".to_string(),
                     Instant::now(),
                 ));
             }
-            Colado::Text if texto_por_terminal => {}
+            Pasted::Text if text_via_terminal => {}
             _ => {
-                self.msg_estado = Some((
+                self.status_msg = Some((
                     "clipboard: sem imagem (clique direito ou F8 colam screenshots ou um ficheiro .png/.jpg copiado)"
                         .to_string(),
                     Instant::now(),
@@ -573,84 +579,86 @@ exit 1\r\n";
         }
     }
 
-    fn tecla(&mut self, k: KeyEvent) {
-        // MEDIDO (screenshot do user): no Windows o crossterm
-        // entrega a tecla DUAS vezes (Press e Release no campo
-        // kind); tratar os dois eventos duplicava cada caracter
-        // ("ola" -> "oolláa"). So Press/Repeat inserem
+    fn key(&mut self, k: KeyEvent) {
+        // MEASURED (user's screenshot): on Windows crossterm
+        // delivers the key TWICE (Press and Release in the kind
+        // field); handling both events duplicated every character
+        // ("ola" -> "oolláa"). Only Press/Repeat insert
         if k.kind == KeyEventKind::Release {
             return;
         }
-        // build 5.3.1: antes de qualquer operacao, o estado do
-        // cursor tem de ser valido (reparar + registar se nao for)
-        self.sanear();
-        // build 5.3: o Enter de uma RAJADA (paste) nao envia —
-        // vira nova linha. MEDIDO: o console do Windows entrega o
-        // texto colado como centenas de KEY_EVENT em milissegundos
-        // (as quebras de linha como VK_RETURN); um Enter humano
-        // vem sempre >30ms depois da tecla anterior
-        let agora = Instant::now();
-        let rajada = agora.duration_since(self.ultimo) < Duration::from_millis(30);
-        self.ultimo = agora;
+        // build 5.3.1: before any operation, the cursor state must
+        // be valid (repair + log if it is not)
+        self.sanitize();
+        // build 5.3: the Enter of a BURST (paste) does not send —
+        // it becomes a new line. MEASURED: the Windows console
+        // delivers the pasted text as hundreds of KEY_EVENTs in
+        // milliseconds (line breaks as VK_RETURN); a human Enter
+        // always comes >30ms after the previous key
+        let now = Instant::now();
+        let burst = now.duration_since(self.last_key) < Duration::from_millis(30);
+        self.last_key = now;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
-            // 5.13 (T3): o Ctrl+C NAO e ja a saida — o MEDIDO do
-            // user: ele usa-o para copiar e saia da TUI. Com
-            // selecao: copia. Sem: 1o toque arma (dica no rodape),
-            // 2o (em <2s) sai
+            // 5.13 (T3): Ctrl+C is NO LONGER the exit — MEASURED
+            // by the user: he uses it to copy and it was leaving
+            // the TUI. With a selection: copies. Without: the 1st
+            // press arms (hint in the footer), the 2nd (within
+            // <2s) exits
             KeyCode::Char('c') if ctrl => {
                 if let Some(s) = self.sel {
-                    self.copiar_selecao(s, self.w_disp);
-                } else if self.ctrl_c_armado
-                    && agora.duration_since(self.ctrl_c_q) < Duration::from_secs(2)
+                    self.copy_selection(s, self.w_disp);
+                } else if self.ctrl_c_armed
+                    && now.duration_since(self.ctrl_c_when) < Duration::from_secs(2)
                 {
-                    self.fim = true;
+                    self.done = true;
                 } else {
-                    self.ctrl_c_armado = true;
-                    self.ctrl_c_q = agora;
-                    self.msg_estado = Some((
+                    self.ctrl_c_armed = true;
+                    self.ctrl_c_when = now;
+                    self.status_msg = Some((
                         "Ctrl+C de novo para sair".to_string(),
-                        agora,
+                        now,
                     ));
                 }
             }
-            // 5.13 (T4): F3 liga/desliga o painel de estado
+            // 5.13 (T4): F3 toggles the status panel
             KeyCode::F(3) => {
-                self.painel = !self.painel;
-                self.msg_estado = Some((
-                    if self.painel {
+                self.panel = !self.panel;
+                self.status_msg = Some((
+                    if self.panel {
                         "painel de estado: ligado"
                     } else {
                         "painel de estado: desligado"
                     }
                     .to_string(),
-                    agora,
+                    now,
                 ));
             }
-            // build 5.5: F8 cola a IMAGEM do clipboard
-            KeyCode::F(8) => self.colar_clipboard(false),
-            // build 5.6.1: Ctrl+V com screenshot no clipboard cola
-            // a IMAGEM (o terminal so entrega texto; o bitmap o
-            // TUI tira do clipboard). Com texto, fica em branco:
-            // o terminal entrega o texto como teclas (a rajada).
-            // 5.13 (fix, MEDIDO do user): o Windows Terminal por
-            // defeito RESERVA o Ctrl+V para o paste proprio — com
-            // imagem no clipboard nao ha texto para injetar e a
-            // tecla e engolida (o evento nunca chega aqui). Por
-            // isso a imagem cola pelo CLIQUE DIREITO ou F8 (as
-            // dicas dizem-no); este braco so e eficaz em
-            // terminais que entregam o Ctrl+V
-            KeyCode::Char('v') if ctrl => self.colar_clipboard(true),
-            // build 5.3.3: TAB alterna o foco (design do user):
-            // prompt <-> resposta. No prompt as setas sao o
-            // historico; na resposta, o scroll linha a linha
-            KeyCode::Tab => self.foco = !self.foco,
-            _ if self.foco => self.tecla_resposta(&k),
+            // build 5.5: F8 pastes the IMAGE from the clipboard
+            KeyCode::F(8) => self.paste_clipboard(false),
+            // build 5.6.1: Ctrl+V with a screenshot in the
+            // clipboard pastes the IMAGE (the terminal only
+            // delivers text; the bitmap the TUI takes from the
+            // clipboard). With text, it does nothing: the terminal
+            // delivers the text as keys (the burst).
+            // 5.13 (fix, MEASURED by the user): Windows Terminal
+            // by default RESERVES Ctrl+V for its own paste — with
+            // an image in the clipboard there is no text to inject
+            // and the key is swallowed (the event never reaches
+            // here). That is why the image is pasted via RIGHT
+            // CLICK or F8 (the hints say so); this branch is only
+            // effective in terminals that deliver the Ctrl+V
+            KeyCode::Char('v') if ctrl => self.paste_clipboard(true),
+            // build 5.3.3: TAB toggles the focus (user design):
+            // prompt <-> answer. In the prompt the arrows are the
+            // history; in the answer, the line-by-line scroll
+            KeyCode::Tab => self.focused = !self.focused,
+            _ if self.focused => self.response_key(&k),
             KeyCode::Enter => {
-                if k.modifiers.contains(KeyModifiers::SHIFT) || rajada {
-                    self.nova_linha();
+                if k.modifiers.contains(KeyModifiers::SHIFT) || burst {
+                    self.new_line();
                 } else {
-                    self.enviar();
+                    self.send();
                 }
             }
             KeyCode::Backspace => {
@@ -666,27 +674,27 @@ exit 1\r\n";
                     self.input[self.cur_line] = l;
                     self.cur_col = start;
                 } else if self.cur_line > 0 {
-                    // junta a linha anterior (apaga o \n)
-                    let atual = self.input.remove(self.cur_line);
+                    // join the previous line (removes the \n)
+                    let current = self.input.remove(self.cur_line);
                     let prev = self.cur_line - 1;
-                    let fim_prev = self.input[prev].len();
-                    self.input[prev].push_str(&atual);
+                    let prev_len = self.input[prev].len();
+                    self.input[prev].push_str(&current);
                     self.cur_line = prev;
-                    self.cur_col = fim_prev;
+                    self.cur_col = prev_len;
                 }
                 self.hist = None;
             }
             KeyCode::Char(c) => {
-                // build 5.3.1: \r como char e um artefacto de paste
-                // de alguns terminais (invisivel no desenho mas
-                // conta nos offsets) — descarta-se; \n como char e a
-                // quebra de linha de outros terminais (incl. paste
-                // no Linux) — vira linha logica, nunca literal
+                // build 5.3.1: \r as a char is a paste artifact of
+                // some terminals (invisible in the draw but counts
+                // in the offsets) — discarded; \n as a char is the
+                // line break of other terminals (incl. paste on
+                // Linux) — becomes a logical line, never literal
                 if c == '\r' {
                     return;
                 }
                 if c == '\n' {
-                    self.nova_linha();
+                    self.new_line();
                     return;
                 }
                 let mut l = self.input[self.cur_line].clone();
@@ -707,8 +715,8 @@ exit 1\r\n";
                     l.replace_range(self.cur_col..self.cur_col + len, "");
                     self.input[self.cur_line] = l;
                 } else if self.cur_line + 1 < self.input.len() {
-                    let prox = self.input.remove(self.cur_line + 1);
-                    self.input[self.cur_line].push_str(&prox);
+                    let next = self.input.remove(self.cur_line + 1);
+                    self.input[self.cur_line].push_str(&next);
                 }
             }
             KeyCode::Left => {
@@ -741,11 +749,11 @@ exit 1\r\n";
             KeyCode::Home => self.cur_col = 0,
             KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
             KeyCode::Esc => {
-                // 5.10 (B): ha um ask em stream? o Esc o CANCELA no
-                // daemon (/v1/cancel; o cerebro recebe o fim e
-                // mostra). Fire-and-forget num fio: a tecla NUNCA
-                // bloqueia na rede
-                if let Some(rid) = self.rid_pendente.take() {
+                // 5.10 (B): is there a streaming ask? Esc CANCELS
+                // it in the daemon (/v1/cancel; the brain receives
+                // the end and shows it). Fire-and-forget on a
+                // thread: the key NEVER blocks on the network
+                if let Some(rid) = self.pending_rid.take() {
                     let base = self.base.clone();
                     std::thread::spawn(move || {
                         let _ = reqwest::blocking::Client::builder()
@@ -758,18 +766,18 @@ exit 1\r\n";
                             })
                             .ok();
                     });
-                    self.msg_estado = Some((
+                    self.status_msg = Some((
                         "a cancelar...".to_string(),
                         Instant::now(),
                     ));
                     return;
                 }
-                // build 5.7: o Esc remove primeiro o anexo pendente
-                // (o conceito do opencode: Esc cancela o
-                // paste/anexo); sem anexo, limpa a entrada como
-                // antes
-                if self.img_anexada.take().is_some() {
-                    self.msg_estado = Some((
+                // build 5.7: Esc first removes the pending
+                // attachment (opencode concept: Esc cancels the
+                // paste/attachment); without an attachment, it
+                // clears the input as before
+                if self.attached_img.take().is_some() {
+                    self.status_msg = Some((
                         "anexo removido".to_string(),
                         Instant::now(),
                     ));
@@ -797,97 +805,100 @@ exit 1\r\n";
             }
             KeyCode::Up => self.hist_prev(),
             KeyCode::Down => self.hist_next(),
-            // build 5.3.3: no prompt nao ha scroll (o user propoeu
-            // o foco: tab vai para a resposta, e la que se scrolla)
+            // build 5.3.3: in the prompt there is no scroll (the
+            // user proposed the focus: tab goes to the answer, and
+            // that is where the scrolling happens)
             _ => {}
         }
     }
 
-    /// build 5.3.3 (design do user): o foco esta na RESPOSTA.
-    /// PgUp/PgDn = pagina a pagina; Up/Down = linha a linha;
-    /// Home/End = ao inicio/fim da conversa; Esc = voltar ao
-    /// prompt. Qualquer outra tecla nao faz nada (o prompt nao
-    /// e tocado por engano a ler a resposta)
-    fn tecla_resposta(&mut self, k: &KeyEvent) {
-        let page = (self.vis / 2).max(5);
+    /// build 5.3.3 (user design): the focus is on the ANSWER.
+    /// PgUp/PgDn = page by page; Up/Down = line by line;
+    /// Home/End = to the start/end of the conversation; Esc = back
+    /// to the prompt. Any other key does nothing (the prompt is
+    /// not touched by accident while reading the answer)
+    fn response_key(&mut self, k: &KeyEvent) {
+        let page = (self.vis_rows / 2).max(5);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
-            // 5.13 (T3): Shift+setas = SELECIONAR por teclado (o
-            // MEDIDO do user: para copiar muito texto, a selecao
-            // morria no fim da pagina e o Shift+seta-nao-deitava
-            // nao seguia). O auto-scroll leva o fim da selecao
-            // atraz ate ao fim da conversa; Ctrl+C copia
-            KeyCode::Down if shift => self.sel_teclado(1, 1),
-            KeyCode::Up if shift => self.sel_teclado(-1, 1),
-            KeyCode::PageDown if shift => self.sel_teclado(1, page),
-            KeyCode::PageUp if shift => self.sel_teclado(-1, page),
-            KeyCode::End if shift => self.sel_teclado_fim(true),
-            KeyCode::Home if shift => self.sel_teclado_fim(false),
-            KeyCode::PageUp => self.tras = self.tras.saturating_add(page),
-            KeyCode::PageDown => self.tras = self.tras.saturating_sub(page),
-            KeyCode::Up => self.tras = self.tras.saturating_add(1),
-            KeyCode::Down => self.tras = self.tras.saturating_sub(1),
-            // o valor grande e limitado no desenho a total-vis
-            KeyCode::Home => self.tras = self.tras.saturating_add(1_000_000),
-            KeyCode::End => self.tras = 0,
+            // 5.13 (T3): Shift+arrows = SELECT with the keyboard
+            // (MEASURED by the user: to copy a lot of text, the
+            // selection died at the end of the page and the
+            // Shift+arrow did not follow). The auto-scroll takes
+            // the end of the selection back to the end of the
+            // conversation; Ctrl+C copies
+            KeyCode::Down if shift => self.sel_key(1, 1),
+            KeyCode::Up if shift => self.sel_key(-1, 1),
+            KeyCode::PageDown if shift => self.sel_key(1, page),
+            KeyCode::PageUp if shift => self.sel_key(-1, page),
+            KeyCode::End if shift => self.sel_key_end(true),
+            KeyCode::Home if shift => self.sel_key_end(false),
+            KeyCode::PageUp => self.back = self.back.saturating_add(page),
+            KeyCode::PageDown => self.back = self.back.saturating_sub(page),
+            KeyCode::Up => self.back = self.back.saturating_add(1),
+            KeyCode::Down => self.back = self.back.saturating_sub(1),
+            // the large value is clamped in the draw to total-vis
+            KeyCode::Home => self.back = self.back.saturating_add(1_000_000),
+            KeyCode::End => self.back = 0,
             KeyCode::Esc => {
-                // 5.13 (T3): o 1o Esc limpa a selecao (o user esta
-                // a ler; sair do foco ja e o 2o Esc)
+                // 5.13 (T3): the 1st Esc clears the selection (the
+                // user is reading; leaving the focus is already the
+                // 2nd Esc)
                 if self.sel.take().is_some() {
                     return;
                 }
-                self.foco = false;
+                self.focused = false;
             }
             _ => {}
         }
     }
 
-    /// 5.13 (T3): a ponta da selecao anda (o calculo e a funcao
-    /// pura sel_mover; aqui so aplico)
-    fn sel_teclado(&mut self, passo: i32, page: usize) {
-        let (sel, tras) = sel_mover(
+    /// 5.13 (T3): the selection tip moves (the math is the pure
+    /// function sel_move; here I only apply it)
+    fn sel_key(&mut self, step: i32, page: usize) {
+        let (sel, back) = sel_move(
             self.sel,
-            self.ini,
-            self.vis,
+            self.start,
+            self.vis_rows,
             self.total_disp,
-            self.tras,
-            passo,
+            self.back,
+            step,
             page,
         );
         self.sel = sel;
-        self.tras = tras;
+        self.back = back;
     }
 
-    /// 5.13 (T3): Shift+End/Home — a ponta vai ao fim/inicio da
-    /// conversa (o auto-scroll tambem)
-    fn sel_teclado_fim(&mut self, fim: bool) {
+    /// 5.13 (T3): Shift+End/Home — the tip goes to the end/start
+    /// of the conversation (the auto-scroll too)
+    fn sel_key_end(&mut self, to_end: bool) {
         let total = self.total_disp.max(1);
-        let (sel, tras) = match self.sel {
+        let (sel, back) = match self.sel {
             None => {
-                // sem selecao: ancora na 1a linha visivel e estende
-                // ate ao destino
-                let r = if fim { total - 1 } else { self.ini };
-                (Some([self.ini, 0, r, 0]), if fim { 0 } else { self.tras })
+                // no selection: anchor on the 1st visible line and
+                // extend to the destination
+                let r = if to_end { total - 1 } else { self.start };
+                (Some([self.start, 0, r, 0]), if to_end { 0 } else { self.back })
             }
             Some(s) => {
-                let r = if fim { total - 1 } else { s[0] };
-                let tras = if fim {
+                let r = if to_end { total - 1 } else { s[0] };
+                let back = if to_end {
                     0
-                } else if r < self.ini {
-                    (total.saturating_sub(self.vis)).saturating_sub(r)
+                } else if r < self.start {
+                    (total.saturating_sub(self.vis_rows)).saturating_sub(r)
                 } else {
-                    self.tras
+                    self.back
                 };
-                (Some([s[0], s[1], r, s[3]]), tras)
+                (Some([s[0], s[1], r, s[3]]), back)
             }
         };
         self.sel = sel;
-        self.tras = tras;
+        self.back = back;
     }
 
-    /// carrega uma entrada do historico para a caixa (o texto
-    /// juntado volta a ser linhas no \n)
-    fn carregar_hist(&mut self, i: usize) {
+    /// load a history entry into the box (the joined text becomes
+    /// lines again at the \n)
+    fn load_history(&mut self, i: usize) {
         self.input = self.history[i]
             .split('\n')
             .map(|s| s.to_string())
@@ -907,7 +918,7 @@ exit 1\r\n";
             None => n - 1,
         };
         self.hist = Some(i);
-        self.carregar_hist(i);
+        self.load_history(i);
     }
 
     fn hist_next(&mut self) {
@@ -919,14 +930,14 @@ exit 1\r\n";
                 self.cur_col = 0;
             } else {
                 self.hist = Some(i - 1);
-                self.carregar_hist(i - 1);
+                self.load_history(i - 1);
             }
         }
     }
 }
 
-fn estilo(tomo: Tone) -> Style {
-    match tomo {
+fn style_for(tone: Tone) -> Style {
+    match tone {
         Tone::Title => Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
@@ -938,26 +949,26 @@ fn estilo(tomo: Tone) -> Style {
         Tone::Warning => Style::default().fg(Color::Yellow),
         Tone::Error => Style::default().fg(Color::Red),
         Tone::Output => Style::default().add_modifier(Modifier::DIM),
-        // o diff tem a sua propria arm no desenho (cor por linha)
+        // the diff has its own look in the draw (color per line)
         Tone::Diff => Style::default().add_modifier(Modifier::DIM),
         Tone::User | Tone::Body => Style::default(),
     }
 }
 
-/// build 5: o markdown minimo e deterministico das respostas —
-/// so o que os modelos na verdade escrevem: titulos, **bold**,
-/// `inline code` e blocos ``` (com a lingua). Funcao pura:
-// testavel sem terminal.
-fn render_markdown(texto: &str) -> Vec<Line<'static>> {
+/// build 5: the minimal, deterministic markdown of the answers —
+/// only what models actually write: headings, **bold**,
+/// `inline code` and ``` blocks (with the language). Pure
+// function: testable without a terminal.
+fn render_markdown(text: &str) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    let mut em_codigo = false;
-    for line in texto.lines() {
+    let mut in_code = false;
+    for line in text.lines() {
         let t = line.trim_end();
         if let Some(rest) = t.strip_prefix("```") {
-            if em_codigo {
-                em_codigo = false;
+            if in_code {
+                in_code = false;
             } else {
-                em_codigo = true;
+                in_code = true;
                 let lang = rest.trim();
                 if !lang.is_empty() {
                     out.push(Line::from(Span::styled(
@@ -968,7 +979,7 @@ fn render_markdown(texto: &str) -> Vec<Line<'static>> {
             }
             continue;
         }
-        if em_codigo {
+        if in_code {
             out.push(Line::from(vec![
                 Span::styled("| ", Style::default().add_modifier(Modifier::DIM)),
                 Span::styled(
@@ -994,7 +1005,7 @@ fn render_markdown(texto: &str) -> Vec<Line<'static>> {
     out
 }
 
-/// os segmentos inline de uma linha (bold **x** e inline code `x`)
+/// the inline segments of a line (bold **x** and inline code `x`)
 fn inline(s: &str) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut normal = String::new();
@@ -1002,28 +1013,28 @@ fn inline(s: &str) -> Vec<Span<'static>> {
     while i < s.len() {
         let c = s[i..].chars().next().unwrap();
         if c == '*' && s[i..].starts_with("**") {
-            if let Some(fim) = s[i + 2..].find("**") {
+            if let Some(end) = s[i + 2..].find("**") {
                 if !normal.is_empty() {
                     spans.push(Span::raw(std::mem::take(&mut normal)));
                 }
                 spans.push(Span::styled(
-                    s[i + 2..i + 2 + fim].to_string(),
+                    s[i + 2..i + 2 + end].to_string(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ));
-                i += fim + 4;
+                i += end + 4;
                 continue;
             }
         }
         if c == '`' {
-            if let Some(fim) = s[i + 1..].find('`') {
+            if let Some(end) = s[i + 1..].find('`') {
                 if !normal.is_empty() {
                     spans.push(Span::raw(std::mem::take(&mut normal)));
                 }
                 spans.push(Span::styled(
-                    s[i + 1..i + 1 + fim].to_string(),
+                    s[i + 1..i + 1 + end].to_string(),
                     Style::default().add_modifier(Modifier::DIM),
                 ));
-                i += fim + 2;
+                i += end + 2;
                 continue;
             }
         }
@@ -1036,15 +1047,15 @@ fn inline(s: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// build 5.3: quebra a palavra de uma linha de caracteres numa
-/// largura w. Devolve, por linha desenhada: (chars da linha,
-/// indice do 1o char consumido na linha original, quantos chars
-/// foram consumidos). O espaco usado como ponto de quebra e
-/// consumido mas nao desenhado (quebra a palavra); um token
-/// inquebravel mais largo que w corta por caracteres. Funcao pura:
-/// testavel sem terminal (o scroll das mensagens e a caixa de
-/// entrada assentam no mapeamento que esta devolucao garante).
-fn envolver(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, usize)> {
+/// build 5.3: word-wraps a line of characters to width w.
+/// Returns, per drawn line: (the line's chars, the index of the
+/// 1st char consumed in the original line, how many chars were
+/// consumed). The space used as the break point is consumed but
+/// not drawn (the word break); an unbreakable token wider than w
+/// is cut by characters. Pure function: testable without a
+/// terminal (the messages scroll and the input box rely on the
+/// mapping that this return guarantees).
+fn wrap(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, usize)> {
     let mut out: Vec<(Vec<(char, Style)>, usize, usize)> = Vec::new();
     if ch.is_empty() {
         return out;
@@ -1053,74 +1064,72 @@ fn envolver(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, u
     let mut i = 0usize;
     while i < ch.len() {
         let start = i;
-        // espacos no inicio da linha desenhada: consumidos, ocultos
+        // leading spaces of the drawn line: consumed, hidden
         while i < ch.len() && ch[i].0 == ' ' {
             i += 1;
         }
         if i >= ch.len() {
             break;
         }
-        let fim_char = (i + w).min(ch.len());
-        let fim = if fim_char == ch.len() {
-            fim_char
+        let end_char = (i + w).min(ch.len());
+        let end = if end_char == ch.len() {
+            end_char
         } else {
-            match (i..fim_char).rev().find(|&p| ch[p].0 == ' ') {
+            match (i..end_char).rev().find(|&p| ch[p].0 == ' ') {
                 Some(p) if p > i => p,
-                _ => fim_char,
+                _ => end_char,
             }
         };
-        out.push((ch[i..fim].to_vec(), start, fim - start));
-        i = fim;
+        out.push((ch[i..end].to_vec(), start, end - start));
+        i = end;
     }
     out
 }
 
-/// o que ha no clipboard (build 5.6.1; a resposta do PowerShell
-/// so tem ASCII — sem problema de codificacao no stdout). 5.13
-/// (fix): Imagem leva o caminho REAL — o bitmap e guardado no
-/// destino, mas um ficheiro colado pode manter a sua extensao
-/// (.jpg nao vira .png: o mime do daemon vem da extensao)
+/// what is in the clipboard (build 5.6.1; the PowerShell answer
+/// only has ASCII — no encoding problem on stdout). 5.13
+/// (fix): Image carries the REAL path — the bitmap is saved at
+/// the dest, but a pasted file may keep its extension (.jpg does
+/// not become .png: the daemon's mime comes from the extension)
 #[derive(PartialEq, Debug)]
-enum Colado {
-    Imagem(String),
+enum Pasted {
+    Image(String),
     Text,
-    Nada,
+    Nothing,
 }
 
-/// 5.13 (fix): a saida do PowerShell -> o que havia (pura,
-/// testavel). "IMG" = o bitmap foi guardado no destino;
-/// "ARQ <p>" = um ficheiro de imagem copiado foi guardado em
-/// <p> (a extensao original); o caminho tem de EXISTIR (o
-/// script falhou ou o ficheiro foi movido = Nada, nunca um
-/// caminho fantasma); "TXT" = so texto
-fn interpretar_colado(saida: &str, destino: &std::path::Path) -> Colado {
-    let s = saida.trim();
+/// 5.13 (fix): the PowerShell output -> what there was (pure,
+/// testable). "IMG" = the bitmap was saved at the dest;
+/// "ARQ <p>" = a copied image file was saved at <p> (the original
+/// extension); the path must EXIST (the script failed or the file
+/// was moved = Nothing, never a phantom path); "TXT" = text only
+fn interpret_pasted(output: &str, dest: &std::path::Path) -> Pasted {
+    let s = output.trim();
     if s == "IMG" {
-        if destino.exists() {
-            return Colado::Imagem(destino.to_string_lossy().into_owned());
+        if dest.exists() {
+            return Pasted::Image(dest.to_string_lossy().into_owned());
         }
     } else if let Some(p) = s.strip_prefix("ARQ ") {
         let pb = std::path::Path::new(p.trim());
         if !pb.as_os_str().is_empty() && pb.exists() {
-            return Colado::Imagem(pb.to_string_lossy().into_owned());
+            return Pasted::Image(pb.to_string_lossy().into_owned());
         }
     } else if s == "TXT" {
-        return Colado::Text;
+        return Pasted::Text;
     }
-    Colado::Nada
+    Pasted::Nothing
 }
 
-/// a altura maxima (em linhas) da caixa de entrada (5.3; o
-/// clique do rato em 5.5 precisa do mesmo valor: o layout e o
-/// mesmo)
+/// the maximum height (in lines) of the input box (5.3; the mouse
+/// click in 5.5 needs the same value: the layout is the same)
 const MAX_IN: usize = 4;
 
-/// build 5.5: o layout da ecran (cabecalho, mensagens, plano,
-/// entrada, rodape) — partilhado pelo desenhar e pelo clique do
-/// rato (o clique tem de saber onde esta a caixa de entrada; as
-/// constrangas nao se duplicam). 5.12 (P1.2): o bloco do plano
-/// (Length 0 = inexistente, o layout segue o de antes)
-fn layout_tela(
+/// build 5.5: the screen layout (header, messages, plan, input,
+/// footer) — shared by the draw and the mouse click (the click
+/// has to know where the input box is; constraints are not
+/// duplicated). 5.12 (P1.2): the plan block (Length 0 = absent,
+/// the layout is the same as before)
+fn screen_layout(
     area: ratatui::layout::Rect,
     n_in: usize,
     n_todo: usize,
@@ -1137,23 +1146,22 @@ fn layout_tela(
         .split(area)
 }
 
-/// build 5.3: a caixa de entrada desenhada (as linhas logicas
-/// quebradas na largura w, margem 3 para o prompt "> ") + o
-/// mapeamento do cursor: (linhas desenhadas, linha desenhada do
-/// cursor, coluna do cursor nessa linha, altura total). A janela
-/// visivel (max_linhas) e calculada para o cursor ficar sempre a
-/// ver. build 5.5: o 4o elemento e, por linha desenhada da
-/// janela, (linha logica, char inicial nessa linha, espacos
-/// iniciais ocultos) — o mapeio inverso que o clique do rato usa
-/// para posicionar o cursor.
-fn caixa_input(
+/// build 5.3: the input box as drawn (the logical lines wrapped
+/// at width w, margin 3 for the "> " prompt) + the cursor mapping:
+/// (drawn lines, cursor's drawn line, cursor column on that line,
+/// total height). The visible window (max_lines) is computed so
+/// the cursor always stays in view. build 5.5: the 4th element is,
+/// per drawn line of the window, (logical line, initial char on
+/// that line, hidden leading spaces) — the inverse mapping the
+/// mouse click uses to position the cursor.
+fn input_box(
     tui: &Tui,
     w: usize,
-    max_linhas: usize,
+    max_lines: usize,
 ) -> (Vec<String>, usize, usize, Vec<(usize, usize, usize)>) {
     let w = w.saturating_sub(3).max(1);
     let mut disp: Vec<String> = Vec::new();
-    let mut mapeo: Vec<(usize, usize, usize)> = Vec::new();
+    let mut mapping: Vec<(usize, usize, usize)> = Vec::new();
     let mut cur_disp = 0usize;
     let mut cur_col = 0usize;
     for (idx, line) in tui.input.iter().enumerate() {
@@ -1166,38 +1174,39 @@ fn caixa_input(
         }
         if ch.is_empty() {
             disp.push(String::new());
-            mapeo.push((idx, 0, 0));
+            mapping.push((idx, 0, 0));
             continue;
         }
-        let wrapped = envolver(&ch, w);
+        let wrapped = wrap(&ch, w);
         if idx == tui.cur_line {
-            // build 5.3.2 (panic medido no screenshot do user): o
-            // target so existe para a linha do cursor. Antes
-            // aplicava-se o offset do cursor a TODAS as linhas —
-            // com a linha 1 mais curta que o offset da linha 2, o
-            // slice "linha[..cur_col]" panico fora da guarda
+            // build 5.3.2 (panic measured in the user's
+            // screenshot): the target only exists for the cursor's
+            // line. Before, the cursor offset was applied to ALL
+            // lines — with line 1 shorter than line 2's offset,
+            // the "line[..cur_col]" slice panicked out of bounds
             let target = line[..tui.cur_col].chars().count();
-            let mut achou = false;
+            let mut found = false;
             for (k, (chars, start, cons)) in wrapped.iter().enumerate() {
                 if target < start + cons {
-                    // build 5.3.1: a posicao desenhada e contada em
-                    // CHARS (aqui contava-se o clamp em BYTES —
-                    // txt.len(): um acento e 2 bytes mas 1 char, e o
-                    // cursor ficava alem do fim da linha desenhada;
-                    // o split em desenhar panico — o bug que o user
-                    // mediu). lead = os espacos iniciais consumidos
-                    // (a linha desenhada comeca em start+lead, nao
-                    // em start)
+                    // build 5.3.1: the drawn position is counted
+                    // in CHARS (here the clamp was counted in
+                    // BYTES — txt.len(): an accent is 2 bytes but
+                    // 1 char, and the cursor stayed beyond the end
+                    // of the drawn line; the split in the draw
+                    // panicked — the bug the user measured).
+                    // lead = the leading spaces consumed (the drawn
+                    // line starts at start+lead, not at start)
                     let lead = cons - chars.len();
                     cur_disp = disp.len() + k;
                     cur_col = target.saturating_sub(start + lead).min(chars.len());
-                    achou = true;
+                    found = true;
                     break;
                 }
             }
-            if !achou {
-                // cursor alem do fim (ex.: so espacos no fim) — em
-                // CHARS (5.3.1: o mesmo bug de bytes acima)
+            if !found {
+                // cursor beyond the end (e.g. only spaces at the
+                // end) — in CHARS (5.3.1: the same bytes bug
+                // above)
                 if let Some((chars, _, _)) = wrapped.last() {
                     cur_disp = disp.len() + wrapped.len() - 1;
                     cur_col = chars.len();
@@ -1206,67 +1215,67 @@ fn caixa_input(
         }
         for (chars, start, cons) in wrapped {
             disp.push(chars.iter().map(|(c, _)| *c).collect());
-            mapeo.push((idx, start, cons - chars.len()));
+            mapping.push((idx, start, cons - chars.len()));
         }
     }
     let total = disp.len();
-    let inicio = if total > max_linhas {
-        cur_disp.saturating_sub(max_linhas - 1)
+    let start = if total > max_lines {
+        cur_disp.saturating_sub(max_lines - 1)
     } else {
         0
     };
-    let fim = (inicio + max_linhas).min(total);
+    let end = (start + max_lines).min(total);
     (
-        disp[inicio..fim].to_vec(),
-        cur_disp - inicio,
+        disp[start..end].to_vec(),
+        cur_disp - start,
         cur_col,
-        mapeo[inicio..fim].to_vec(),
+        mapping[start..end].to_vec(),
     )
 }
 
-/// os chars de uma linha (com o estilo de cada span) — a ponte
-/// entre o markdown renderizado e o envolver
-fn chars_de(l: &Line<'static>) -> Vec<(char, Style)> {
+/// the chars of a line (with the style of each span) — the bridge
+/// between the rendered markdown and the wrap
+fn chars_of(l: &Line<'static>) -> Vec<(char, Style)> {
     l.spans
         .iter()
         .flat_map(|s| s.content.as_ref().chars().map(move |c| (c, s.style)))
         .collect()
 }
 
-/// build 5.9: o ponto (row, col) esta dentro da area (funcao
-/// pura, testavel)
-fn ponto_na_area(row: u16, col: u16, x: u16, y: u16, w: u16, h: u16) -> bool {
+/// build 5.9: the point (row, col) is inside the area (pure
+/// function, testable)
+fn point_in_area(row: u16, col: u16, x: u16, y: u16, w: u16, h: u16) -> bool {
     row >= y && row < y + h && col >= x && col < x + w
 }
 
-/// build 5.9: as linhas desenhadas das mensagens SO EM CHARS
-/// (sem estilo) — o MESMO pipeline do desenho (linhas_mensagens +
-/// envolver na largura da area). A selecao copia o texto que o
-/// user VIU: as quebras de linha sao as do ecrã
-fn linhas_disp(msgs: &[Msg], w: usize) -> Vec<Vec<char>> {
-    let logicas = linhas_mensagens(msgs);
+/// build 5.9: the messages' drawn lines IN CHARS ONLY (no style)
+/// — the SAME pipeline as the draw (message_lines + wrap at the
+/// area's width). The selection copies the text the user SAW: the
+/// line breaks are the screen's
+fn displayed_lines(msgs: &[Msg], w: usize) -> Vec<Vec<char>> {
+    let logical = message_lines(msgs);
     let mut disp: Vec<Vec<char>> = Vec::new();
-    for l in &logicas {
-        let ch = chars_de(l);
+    for l in &logical {
+        let ch = chars_of(l);
         if ch.is_empty() {
             disp.push(Vec::new());
             continue;
         }
-        for (line, _, _) in envolver(&ch, w) {
+        for (line, _, _) in wrap(&ch, w) {
             disp.push(line.iter().map(|(c, _)| *c).collect());
         }
     }
     disp
 }
 
-/// build 5.9: a selecao em (row, col) das linhas desenhadas ->
-/// texto (funcao pura, testavel). INCLUSIVE nas duas pontas (a
-/// celula onde o user larga pertence a selecao, como nas selecoes
-/// de terminal). Normaliza as pontas (o arrastar pode ser em
-/// qualquer direcao), clamp aos comprimentos das linhas e inclui
-/// os '\n' entre as linhas
-fn texto_sel(linhas: &[Vec<char>], ra: usize, ca: usize, rb: usize, cb: usize) -> String {
-    if linhas.is_empty() {
+/// build 5.9: the selection in (row, col) of the drawn lines ->
+/// text (pure function, testable). INCLUSIVE at both ends (the
+/// cell where the user releases belongs to the selection, as in
+/// terminal selections). Normalizes the ends (the drag can go in
+/// any direction), clamps to the lines' lengths and includes the
+/// '\n' between the lines
+fn selection_text(lines: &[Vec<char>], ra: usize, ca: usize, rb: usize, cb: usize) -> String {
+    if lines.is_empty() {
         return String::new();
     }
     let (lo, hi) = if (ra, ca) <= (rb, cb) {
@@ -1274,17 +1283,17 @@ fn texto_sel(linhas: &[Vec<char>], ra: usize, ca: usize, rb: usize, cb: usize) -
     } else {
         ((rb, cb), (ra, ca))
     };
-    let ultimo = linhas.len() - 1;
-    let hi_row = hi.0.min(ultimo);
+    let last = lines.len() - 1;
+    let hi_row = hi.0.min(last);
     let mut out = String::new();
     for i in lo.0..=hi_row {
-        let line = &linhas[i];
+        let line = &lines[i];
         let start = if i == lo.0 { lo.1 } else { 0 };
         let end = if i == hi_row {
-            if hi.0 > ultimo {
-                line.len() // a ponta passa do fim: a linha toda
+            if hi.0 > last {
+                line.len() // the end passes the end: the whole line
             } else {
-                hi.1.saturating_add(1) // inclusive na ponta final
+                hi.1.saturating_add(1) // inclusive at the final end
             }
         } else {
             line.len()
@@ -1301,12 +1310,12 @@ fn texto_sel(linhas: &[Vec<char>], ra: usize, ca: usize, rb: usize, cb: usize) -
     out
 }
 
-/// build 5.9: a linha desenhada com a selecao destacada (REVERSE
-/// no intervalo desta linha) — a MESMA semantica de texto_sel
-/// (inclusive nas pontas: o user ve exatamente o que copia). A
-/// juntura de spans quebra quando o estilo muda OU quando se
-/// entra/sai da selecao
-fn linha_sel(chars: &[(char, Style)], sel: Option<[usize; 4]>, abs: usize) -> Line<'static> {
+/// build 5.9: the drawn line with the selection highlighted
+/// (REVERSE over this line's range) — the SAME semantics as
+/// selection_text (inclusive at the ends: the user sees exactly
+/// what they copy). The span merging breaks when the style changes
+/// OR when entering/leaving the selection
+fn selected_line(chars: &[(char, Style)], sel: Option<[usize; 4]>, abs: usize) -> Line<'static> {
     let mut range: Option<(usize, usize)> = None;
     if let Some([ra, ca, rb, cb]) = sel {
         let (lo, hi) = if (ra, ca) <= (rb, cb) {
@@ -1316,7 +1325,8 @@ fn linha_sel(chars: &[(char, Style)], sel: Option<[usize; 4]>, abs: usize) -> Li
         };
         if abs >= lo.0 && abs <= hi.0 {
             let c0 = if abs == lo.0 { lo.1 } else { 0 };
-            // fim aberto no +1: a selcao e inclusive na ponta
+            // open end at the +1: the selection is inclusive at
+            // the tip
             let c1 = if abs == hi.0 {
                 hi.1.saturating_add(1)
             } else {
@@ -1330,18 +1340,18 @@ fn linha_sel(chars: &[(char, Style)], sel: Option<[usize; 4]>, abs: usize) -> Li
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let dentro = range.is_some_and(|(a, b)| i >= a && i < b);
+        let inside = range.is_some_and(|(a, b)| i >= a && i < b);
         let mut j = i + 1;
         while j < chars.len() {
             let dj = range.is_some_and(|(a, b)| j >= a && j < b);
-            if dj != dentro || chars[j].1 != chars[i].1 {
+            if dj != inside || chars[j].1 != chars[i].1 {
                 break;
             }
             j += 1;
         }
         let txt: String = chars[i..j].iter().map(|(c, _)| c).collect();
         let st = chars[i].1;
-        let st = if dentro {
+        let st = if inside {
             st.add_modifier(Modifier::REVERSED)
         } else {
             st
@@ -1352,32 +1362,32 @@ fn linha_sel(chars: &[(char, Style)], sel: Option<[usize; 4]>, abs: usize) -> Li
     Line::from(spans)
 }
 
-/// build 5.3.2: as linhas logicas das mensagens (funcao pura,
-/// testavel sem terminal). Entre duas mensagens va SEMPRE uma
-/// linha em branco — o user mediu no ecran: sem espaco, o fim de
-/// uma resposta colava com a pergunta seguinte e nao se via onde
-/// uma acabava e a outra comecava.
-fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
-    let mut logicas: Vec<Line<'static>> = Vec::new();
+/// build 5.3.2: the messages' logical lines (pure function,
+/// testable without a terminal). Between two messages there is
+/// ALWAYS a blank line — the user measured it on screen: without
+/// the space, the end of one answer glued to the next question
+/// and you could not see where one ended and the other began.
+fn message_lines(msgs: &[Msg]) -> Vec<Line<'static>> {
+    let mut logical: Vec<Line<'static>> = Vec::new();
     for m in msgs {
-        if !logicas.is_empty() {
-            logicas.push(Line::default()); // o espaco entre mensagens
+        if !logical.is_empty() {
+            logical.push(Line::default()); // the space between messages
         }
-        match m.tomo {
+        match m.tone {
             Tone::User => {
-                logicas.push(Line::from(vec![
+                logical.push(Line::from(vec![
                     Span::styled(
                         "tu  ",
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(m.texto.clone()),
+                    Span::raw(m.text.clone()),
                 ]));
             }
             Tone::Body => {
-                let corpo = render_markdown(&m.texto);
-                let mut it = corpo.into_iter();
+                let body = render_markdown(&m.text);
+                let mut it = body.into_iter();
                 match it.next() {
                     Some(first) => {
                         let mut spans = vec![
@@ -1390,11 +1400,11 @@ fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
                             Span::raw(" "),
                         ];
                         spans.extend(first);
-                        logicas.push(Line::from(spans));
-                        logicas.extend(it);
+                        logical.push(Line::from(spans));
+                        logical.extend(it);
                     }
                     None => {
-                        logicas.push(Line::from(vec![Span::styled(
+                        logical.push(Line::from(vec![Span::styled(
                             "nous ",
                             Style::default()
                                 .fg(Color::Green)
@@ -1403,53 +1413,53 @@ fn linhas_mensagens(msgs: &[Msg]) -> Vec<Line<'static>> {
                     }
                 }
             }
-            // 5.10 (A4): o diff — cor por linha pelo sinal (o
-            // git do terminal: + verde, - vermelho, contexto dim)
+            // 5.10 (A4): the diff — color per line by the sign
+            // (terminal git: + green, - red, context dim)
             Tone::Diff => {
-                let st = match m.texto.chars().next() {
+                let st = match m.text.chars().next() {
                     Some('+') => Style::default().fg(Color::Green),
                     Some('-') => Style::default().fg(Color::Red),
                     _ => Style::default().add_modifier(Modifier::DIM),
                 };
-                logicas.push(Line::from(Span::styled(
-                    m.texto.clone(),
+                logical.push(Line::from(Span::styled(
+                    m.text.clone(),
                     st,
                 )));
             }
             other => {
-                let parts: Vec<&str> = m.texto.lines().collect();
+                let parts: Vec<&str> = m.text.lines().collect();
                 if parts.is_empty() {
-                    logicas.push(Line::default());
+                    logical.push(Line::default());
                 } else {
                     for p in parts {
-                        logicas.push(Line::from(Span::styled(
+                        logical.push(Line::from(Span::styled(
                             p.to_string(),
-                            estilo(other),
+                            style_for(other),
                         )));
                     }
                 }
             }
         }
     }
-    logicas
+    logical
 }
 
-/// desenha um frame (a TUI so desenha; nao decide nada)
+/// draws a frame (the TUI only draws; it decides nothing)
 ///
-/// build 5.3: as mensagens sao quebradas a NIVEAL de char na
-/// largura do ecrã ANTES do draw (o ratatui faz wrap por linha
-/// logica e o scroll contava logicas, nao desenhadas — uma
-/// resposta longa nao se via por inteiro, nem pelo fim). O
-/// scroll (PgUp/PgDn) passa a contar LINHAS DESENHADAS. A caixa
-/// de entrada cresce (1..4 linhas) conforme o texto.
-/// 5.12 (P1.2): as linhas do bloco do plano — cabecalho com o
-/// progresso + as tarefas (teto 7 + marcador). Puro e testavel.
-/// Estados: pendente [ ] / em_curso [>] / concluido [x]
-fn linhas_todo(tarefas: &[(String, String)]) -> Vec<Line<'static>> {
-    if tarefas.is_empty() {
+/// build 5.3: the messages are broken at the CHAR level at the
+/// screen width BEFORE the draw (ratatui wraps by logical line and
+/// the scroll counted logical, not drawn — a long answer was not
+/// visible in full, not even from the end). The scroll (PgUp/PgDn)
+/// now counts DRAWN LINES. The input box grows (1..4 lines) as the
+/// text does.
+/// 5.12 (P1.2): the plan block's lines — header with the progress
+/// + the tasks (cap 7 + marker). Pure and testable.
+/// States: pendente [ ] / em_curso [>] / concluido [x]
+fn todo_lines(tasks: &[(String, String)]) -> Vec<Line<'static>> {
+    if tasks.is_empty() {
         return Vec::new();
     }
-    let feitos = tarefas
+    let done = tasks
         .iter()
         .filter(|(_, e)| e == "concluido")
         .count();
@@ -1461,55 +1471,55 @@ fn linhas_todo(tarefas: &[(String, String)]) -> Vec<Line<'static>> {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" ({}/{})", feitos, tarefas.len()),
+            format!(" ({}/{})", done, tasks.len()),
             Style::default().add_modifier(Modifier::DIM),
         ),
     ])];
-    for (t, e) in tarefas.iter().take(7) {
-        let (m, cor) = match e.as_str() {
+    for (t, e) in tasks.iter().take(7) {
+        let (m, color) = match e.as_str() {
             "concluido" => ("[x]", Color::Green),
             "em_curso" => ("[>]", Color::Yellow),
             _ => ("[ ]", Color::DarkGray),
         };
         out.push(Line::from(Span::styled(
             format!("{m} {t}"),
-            Style::default().fg(cor),
+            Style::default().fg(color),
         )));
     }
-    if tarefas.len() > 7 {
+    if tasks.len() > 7 {
         out.push(Line::from(Span::styled(
-            format!("(+{} mais)", tarefas.len() - 7),
+            format!("(+{} mais)", tasks.len() - 7),
             Style::default().add_modifier(Modifier::DIM),
         )));
     }
     out
 }
 
-fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
-    // build 5.3.1: o estado e reparado ANTES de qualquer uso — a
-    // TUI nunca panica sobre a entrada (a log do sanear apanha o
-    // gatilho se a dessincronizacao voltar a acontecer)
-    tui.sanear();
-    // build 5.5: a dica de estado (F8 sem imagem, etc.) dura 4s
-    if let Some((_, d)) = &tui.msg_estado {
+fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
+    // build 5.3.1: the state is repaired BEFORE any use — the TUI
+    // never panics on the input (the sanitize log catches the
+    // trigger if the desync happens again)
+    tui.sanitize();
+    // build 5.5: the status hint (F8 without image, etc.) lasts 4s
+    if let Some((_, d)) = &tui.status_msg {
         if Instant::now().duration_since(*d) >= Duration::from_secs(4) {
-            tui.msg_estado = None;
+            tui.status_msg = None;
         }
     }
-    let area = t.size()?; // o size e (w,h); o layout quer um Rect
-    // 5.13 (T4): o painel de estado lateral (F3) — em ecras
-    // estreitos desliga-se sozinho (o chat tem prioridade)
-    const PAINEL_W: u16 = 30;
-    let (rect, painel) = rect_principal(area.width, area.height, tui.painel);
-    // a caixa primeiro: a sua altura muda o layout das mensagens
-    let (in_linhas, cur_disp, cur_col, _mapeo) =
-        caixa_input(tui, rect.width as usize, MAX_IN);
-    // 5.12 (P1.2): o bloco do plano (fixo, entre as mensagens e a
-    // entrada; vazio = o layout de antes)
-    let todo_lines = linhas_todo(&tui.todo);
-    let n_todo = todo_lines.len();
-    let partes = layout_tela(rect, in_linhas.len(), n_todo);
-    let cab = Line::from(vec![
+    let area = t.size()?; // the size is (w,h); the layout wants a Rect
+    // 5.13 (T4): the side status panel (F3) — on narrow screens it
+    // turns off by itself (the chat has priority)
+    const PANEL_W: u16 = 30;
+    let (rect, panel) = main_rect(area.width, area.height, tui.panel);
+    // the box first: its height changes the messages' layout
+    let (in_lines, cur_disp, cur_col, _mapping) =
+        input_box(tui, rect.width as usize, MAX_IN);
+    // 5.12 (P1.2): the plan block (fixed, between the messages and
+    // the input; empty = the layout of before)
+    let todo_l = todo_lines(&tui.todo);
+    let n_todo = todo_l.len();
+    let parts = screen_layout(rect, in_lines.len(), n_todo);
+    let header = Line::from(vec![
         Span::styled(
             "nous",
             Style::default()
@@ -1518,60 +1528,61 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         ),
         Span::styled(" — somos tu e a memoria", Style::default().add_modifier(Modifier::DIM)),
     ]);
-    let logicas = linhas_mensagens(&tui.msgs);
-    // quebrar a largura do ecrã (linhas desenhadas) e a janela de
-    // scroll (0 = no fim). build 5.3.3: a coluna mais a direita da
-    // area e a barra de scroll (1 col), por isso a largura do
-    // texto e width-1
-    let w = (partes[1].width.saturating_sub(1)).max(1) as usize;
+    let logical = message_lines(&tui.msgs);
+    // break at the screen width (drawn lines) and the scroll
+    // window (0 = at the end). build 5.3.3: the rightmost column
+    // of the area is the scroll bar (1 col), so the text width is
+    // width-1
+    let w = (parts[1].width.saturating_sub(1)).max(1) as usize;
     let mut disp: Vec<Vec<(char, Style)>> = Vec::new();
-    for l in &logicas {
-        let ch = chars_de(l);
+    for l in &logical {
+        let ch = chars_of(l);
         if ch.is_empty() {
             disp.push(Vec::new());
             continue;
         }
-        for (line, _, _) in envolver(&ch, w) {
+        for (line, _, _) in wrap(&ch, w) {
             disp.push(line);
         }
     }
-    let vis = partes[1].height as usize;
-    // a pagina do scroll (pgup/pgdn no foco resposta)
-    tui.vis = vis;
+    let vis = parts[1].height as usize;
+    // the scroll page (pgup/pgdn in the answer focus)
+    tui.vis_rows = vis;
     let total = disp.len();
-    // 5.13 (T3): o estado do frame para as teclas (a selecao por
-    // teclado e a copia com Ctrl+C usam estes valores)
+    // 5.13 (T3): the frame state for the keys (the keyboard
+    // selection and the Ctrl+C copy use these values)
     tui.total_disp = total;
     tui.w_disp = w;
-    let tras = tui.tras.min(total.saturating_sub(vis));
-    let inicio = total.saturating_sub(vis).saturating_sub(tras);
-    let fim = (inicio + vis).min(total);
-    // build 5.9: a janela em coordenadas absolutas (o mapeo do
-    // rato na selecao) + o destaque da selecao ativa
-    tui.ini = inicio;
-    let janela: Vec<Line<'static>> = disp[inicio..fim]
+    let back = tui.back.min(total.saturating_sub(vis));
+    let start = total.saturating_sub(vis).saturating_sub(back);
+    let end = (start + vis).min(total);
+    // build 5.9: the window in absolute coordinates (the mouse
+    // map in the selection) + the highlight of the active
+    // selection
+    tui.start = start;
+    let window: Vec<Line<'static>> = disp[start..end]
         .iter()
         .enumerate()
-        .map(|(i, chars)| linha_sel(chars, tui.sel, inicio + i))
+        .map(|(i, chars)| selected_line(chars, tui.sel, start + i))
         .collect();
-    // a barra de scroll (nao ha overflow = nao ha barra)
-    let barra = scrollbar(total, vis, inicio);
-    // a caixa de entrada (o cursor e um bloco; a decisao pendente
-    // fica em amarelo; as linhas continuas alinham sob o "> ")
-    let decisor = tui.question.is_some();
-    let estilo_input = if decisor {
+    // the scroll bar (no overflow = no bar)
+    let bar = scrollbar(total, vis, start);
+    // the input box (the cursor is a block; the pending decision
+    // stays in yellow; the continuation lines align under the "> ")
+    let deciding = tui.question.is_some();
+    let input_style = if deciding {
         Style::default().fg(Color::Yellow)
     } else {
         Style::default()
     };
-    let bloco_bg = if decisor {
+    let block_bg = if deciding {
         Color::Yellow
     } else {
         Color::DarkGray
     };
-    // build 5.7: o placeholder do anexo (conceito do opencode:
-    // [img] depois do texto; o caminho NUNCA se mostra)
-    let chip: Option<Span<'static>> = tui.img_anexada.as_ref().map(|_| {
+    // build 5.7: the attachment's placeholder (opencode concept:
+    // [img] after the text; the path is NEVER shown)
+    let chip: Option<Span<'static>> = tui.attached_img.as_ref().map(|_| {
         Span::styled(
             " [img]",
             Style::default()
@@ -1579,7 +1590,7 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                 .add_modifier(Modifier::DIM),
         )
     });
-    let pending_input: Vec<Line<'static>> = in_linhas
+    let pending_input: Vec<Line<'static>> = in_lines
         .iter()
         .enumerate()
         .map(|(k, txt)| {
@@ -1593,98 +1604,99 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
             } else {
                 Span::raw("  ")
             };
-            let chip_aqui = if k == 0 { chip.clone() } else { None };
+            let chip_here = if k == 0 { chip.clone() } else { None };
             if k == cur_disp {
                 let chs: Vec<char> = txt.chars().collect();
-                // guarda final (5.3.1): o cursor nunca excede a
-                // linha desenhada; com o mapeamento em chars este
-                // min nunca dispara — se disparar, a log do sanear
-                // ja registou o estado
+                // final guard (5.3.1): the cursor never exceeds the
+                // drawn line; with the mapping in chars this min
+                // never fires — if it does, the sanitize log has
+                // already recorded the state
                 let cc = cur_col.min(chs.len());
-                let antes: String = chs[..cc].iter().collect();
-                let depois: String = chs[cc..].iter().collect();
+                let before: String = chs[..cc].iter().collect();
+                let after: String = chs[cc..].iter().collect();
                 let mut spans = vec![
                     prompt,
-                    Span::styled(antes, estilo_input.clone()),
-                    Span::styled("█", Style::default().bg(bloco_bg)),
-                    Span::styled(depois, estilo_input.clone()),
+                    Span::styled(before, input_style.clone()),
+                    Span::styled("█", Style::default().bg(block_bg)),
+                    Span::styled(after, input_style.clone()),
                 ];
-                if let Some(c) = chip_aqui {
+                if let Some(c) = chip_here {
                     spans.push(c);
                 }
                 Line::from(spans)
             } else {
-                let mut spans = vec![prompt, Span::styled(txt.clone(), estilo_input.clone())];
-                if let Some(c) = chip_aqui {
+                let mut spans = vec![prompt, Span::styled(txt.clone(), input_style.clone())];
+                if let Some(c) = chip_here {
                     spans.push(c);
                 }
                 Line::from(spans)
             }
         })
         .collect();
-    // o rodape: a decisao pendente, o indicador, ou a dica
-    // (com a entrada multi-linha as teclas mudam — a dica diz)
-    // build 5.9: a selecao ativa tem a sua dica (o que o arrastar
-    // fez e como o user o confirma/limpa)
-    let dica = if tui.sel.is_some() {
+    // the footer: the pending decision, the indicator, or the hint
+    // (with multi-line input the keys change — the hint says so)
+    // build 5.9: the active selection has its own hint (what the
+    // drag did and how the user confirms/clears it)
+    let hint = if tui.sel.is_some() {
         "selecao: shift+setas estende (e segue o scroll); ctrl+c copia; esc limpa"
-    } else if tui.foco {
+    } else if tui.focused {
         "shift+setas: selecionar; pgup/pgdn: pagina; setas: linha; tab: prompt"
     } else if tui.input.len() > 1 {
         "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia"
     } else {
         "tab: ler a resposta; arrastar/shift+setas: copiar; clique direito ou f8: colar imagem; f3: painel"
     };
-    let rodape = if let Some((rotulo, _)) = &tui.question {
-        Line::from(Span::styled(rotulo.clone(), Style::default().fg(Color::Yellow)))
-    } else if let Some((r, desde)) = &tui.pensando {
-        let t = (Instant::now().duration_since(*desde).as_millis() / 400) % 4;
+    let footer = if let Some((label, _)) = &tui.question {
+        Line::from(Span::styled(label.clone(), Style::default().fg(Color::Yellow)))
+    } else if let Some((r, since)) = &tui.thinking {
+        let t = (Instant::now().duration_since(*since).as_millis() / 400) % 4;
         Line::from(Span::styled(
             format!("{r}{}", ".".repeat(t as usize)),
             Style::default().add_modifier(Modifier::DIM),
         ))
-    } else if let Some((m, _)) = &tui.msg_estado {
-        // build 5.5: a dica de estado (F8 sem imagem) tem
-        // precedencia sobre a dica normal
+    } else if let Some((m, _)) = &tui.status_msg {
+        // build 5.5: the status hint (F8 without image) takes
+        // precedence over the normal hint
         Line::from(Span::styled(m.clone(), Style::default().add_modifier(Modifier::DIM)))
-    } else if tui.img_anexada.is_some() {
-        // build 5.7: o anexo ativo tem a sua dica persistente
-        // (so o [img] na caixa; o detalhe do temp nunca aparece)
+    } else if tui.attached_img.is_some() {
+        // build 5.7: the active attachment has its own persistent
+        // hint (only the [img] in the box; the temp detail never
+        // appears)
         Line::from(Span::styled(
             "imagem anexada [img] — enter envia; esc remove",
             Style::default().add_modifier(Modifier::DIM),
         ))
     } else {
-        Line::from(Span::styled(dica, Style::default().add_modifier(Modifier::DIM)))
+        Line::from(Span::styled(hint, Style::default().add_modifier(Modifier::DIM)))
     };
-    // um unico draw por iteracao do loop (o ratatui so pinta
-    // dentro do frame)
+    // a single draw per iteration of the loop (ratatui only paints
+    // inside the frame)
     t.draw(|frame| {
-        frame.render_widget(Paragraph::new(cab), partes[0]);
-        frame.render_widget(Paragraph::new(janela), partes[1]);
-        // build 5.3.3: a barra (o polegar e proporcional ao que se
-        // ve; a posicao acompanha a janela)
-        if let Some((thumb, top)) = barra {
-            let bx = partes[1].x + partes[1].width - 1;
+        frame.render_widget(Paragraph::new(header), parts[0]);
+        frame.render_widget(Paragraph::new(window), parts[1]);
+        // build 5.3.3: the bar (the thumb is proportional to what
+        // is seen; the position follows the window)
+        if let Some((thumb, top)) = bar {
+            let bx = parts[1].x + parts[1].width - 1;
             for r in 0..vis {
                 let c = if (top..top + thumb).contains(&r) { '█' } else { '░' };
-                frame.buffer_mut()[(bx, partes[1].y + r as u16)]
+                frame.buffer_mut()[(bx, parts[1].y + r as u16)]
                     .set_char(c)
                     .set_style(Style::default().add_modifier(Modifier::DIM));
             }
         }
-        // 5.12 (P1.2): o plano (vazio = rect de altura 0)
-        if !todo_lines.is_empty() {
-            frame.render_widget(Paragraph::new(todo_lines), partes[2]);
+        // 5.12 (P1.2): the plan (empty = height-0 rect)
+        if !todo_l.is_empty() {
+            frame.render_widget(Paragraph::new(todo_l), parts[2]);
         }
-        frame.render_widget(Paragraph::new(pending_input), partes[3]);
-        frame.render_widget(Paragraph::new(rodape), partes[4]);
-        // 5.13 (T4): o painel de estado lateral — as linhas ja
-        // formatadas pelo fio do painel (daemon + mcp + projeto);
-        // o estilo (rotulo atenuado, valor a cor do estado) e o
-        // do opencode (o pedido do user)
-        if painel {
-            let pl = linhas_painel(&tui.info);
+        frame.render_widget(Paragraph::new(pending_input), parts[3]);
+        frame.render_widget(Paragraph::new(footer), parts[4]);
+        // 5.13 (T4): the side status panel — the lines already
+        // formatted by the panel thread (daemon + mcp + project);
+        // the style (dimmed label, value in the state's color) is
+        // the opencode one (the user's request)
+        if panel {
+            let pl = panel_lines(&tui.info);
             frame.render_widget(
                 Paragraph::new(pl).block(
                     ratatui::widgets::Block::default()
@@ -1692,9 +1704,9 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                         .title(" estado (F3) "),
                 ),
                 ratatui::layout::Rect::new(
-                    area.width - PAINEL_W,
+                    area.width - PANEL_W,
                     0,
-                    PAINEL_W,
+                    PANEL_W,
                     area.height,
                 ),
             );
@@ -1703,15 +1715,16 @@ fn desenhar(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     Ok(())
 }
 
-/// 5.13 (T4): o rect principal (com/sem o painel de estado) — a
-/// MESMA conta no desenho e no rato (se divergissem, o clique
-/// errava a caixa/a mensagem). Devolve o rect e se o painel esta
-/// a caber (em ecras estreitos desliga-se sozinho)
-fn rect_principal(area_w: u16, area_h: u16, painel: bool) -> (ratatui::layout::Rect, bool) {
-    const PAINEL_W: u16 = 30;
-    if painel && area_w > PAINEL_W + 20 {
+/// 5.13 (T4): the main rect (with/without the status panel) — the
+/// SAME count in the draw and in the mouse (if they diverged, the
+/// click would miss the box/the message). Returns the rect and
+/// whether the panel is fitting (on narrow screens it turns off
+/// by itself)
+fn main_rect(area_w: u16, area_h: u16, panel: bool) -> (ratatui::layout::Rect, bool) {
+    const PANEL_W: u16 = 30;
+    if panel && area_w > PANEL_W + 20 {
         (
-            ratatui::layout::Rect::new(0, 0, area_w - PAINEL_W, area_h),
+            ratatui::layout::Rect::new(0, 0, area_w - PANEL_W, area_h),
             true,
         )
     } else {
@@ -1719,10 +1732,10 @@ fn rect_principal(area_w: u16, area_h: u16, painel: bool) -> (ratatui::layout::R
     }
 }
 
-/// 5.13 (T4 fix): o ultimo componente de um caminho para o painel
-/// ("C:\a\b\c" -> "c"); raiz/vazio devolve como esta. A largura do
-/// painel e 30 — o caminho completo nunca cabe
-fn fim_caminho(p: &str) -> String {
+/// 5.13 (T4 fix): the last component of a path for the panel
+/// ("C:\a\b\c" -> "c"); root/empty returns it as is. The panel's
+/// width is 30 — the full path never fits
+fn path_tail(p: &str) -> String {
     let t = p.trim_end_matches(['\\', '/']);
     match t.rsplit(['\\', '/']).next() {
         Some(c) if !c.is_empty() => c.to_string(),
@@ -1730,17 +1743,16 @@ fn fim_caminho(p: &str) -> String {
     }
 }
 
-/// 5.13 (T4): as linhas do painel a partir dos dados do daemon
-/// (pura, testavel): cerebro + breaker + embed + grafo + sono +
-/// asks + MCP + projeto/cwd. Cada seccao e fail-soft (campo
-/// ausente = a linha sai, o painel nunca panica). O MEDIDO do
-/// user: as linhas longas quebravam feio na largura de 30 —
-/// agora cada linha tem <= 28 chars (os detalhes em sub-linhas
-/// com 2 espacos)
-fn linhas_info_dados(
+/// 5.13 (T4): the panel's lines from the daemon's data (pure,
+/// testable): brain + breaker + embed + graph + sleep + asks +
+/// MCP + project/cwd. Each section is fail-soft (absent field =
+/// the line drops out, the panel never panics). MEASURED by the
+/// user: the long lines broke badly at the width of 30 — now each
+/// line has <= 28 chars (the details on sub-lines with 2 spaces)
+fn info_lines_from_data(
     stats: &serde_json::Value,
     tools: &serde_json::Value,
-    projeto: &str,
+    project: &str,
     cwd: &str,
 ) -> Vec<String> {
     let mut l: Vec<String> = Vec::new();
@@ -1749,17 +1761,17 @@ fn linhas_info_dados(
         let m = &stats["modelos"]["metricas"][pref];
         if m.is_object() {
             let n = m["n"].as_u64().unwrap_or(0);
-            let falhas = m["falhas"].as_u64().unwrap_or(0);
-            let media = m["media_ms_sucesso"].as_u64().unwrap_or(0);
-            l.push(format!("  {n} chamadas, {falhas} falhas"));
-            l.push(format!("  media {media}ms"));
+            let failures = m["falhas"].as_u64().unwrap_or(0);
+            let avg_ms = m["media_ms_sucesso"].as_u64().unwrap_or(0);
+            l.push(format!("  {n} chamadas, {failures} falhas"));
+            l.push(format!("  media {avg_ms}ms"));
         }
     }
-    let abertos = stats["breaker"]["abertos"].as_array().map(|a| a.len()).unwrap_or(0);
-    l.push(if abertos == 0 {
+    let open = stats["breaker"]["abertos"].as_array().map(|a| a.len()).unwrap_or(0);
+    l.push(if open == 0 {
         "breaker: fechado".to_string()
     } else {
-        format!("breaker: {abertos} ABERTO(S)")
+        format!("breaker: {open} ABERTO(S)")
     });
     if let Some(mdl) = stats["embed"]["modelo"].as_str() {
         let ok = stats["embed"]["disponivel"].as_bool().unwrap_or(false);
@@ -1785,34 +1797,35 @@ fn linhas_info_dados(
         Some(arr) => {
             l.push(format!("mcp: {} server(s)", arr.len()));
             for s in arr {
-                let nome = s["nome"].as_str().unwrap_or("?");
-                let ativo = s["ativo"].as_bool().unwrap_or(false);
+                let name = s["nome"].as_str().unwrap_or("?");
+                let active = s["ativo"].as_bool().unwrap_or(false);
                 let n = s["ferramentas"].as_u64().unwrap_or(0);
                 l.push(format!(
-                    "  {nome}: {} ({n} tools)",
-                    if ativo { "ok" } else { "fora" }
+                    "  {name}: {} ({n} tools)",
+                    if active { "ok" } else { "fora" }
                 ));
             }
         }
     }
     l.push(String::new());
-    let projeto = if projeto.trim().is_empty() {
+    let project = if project.trim().is_empty() {
         "(sem marcador)".to_string()
     } else {
-        projeto.to_string()
+        project.to_string()
     };
-    l.push(format!("projeto: {projeto}"));
-    l.push(format!("cwd: {}", fim_caminho(cwd)));
+    l.push(format!("projeto: {project}"));
+    l.push(format!("cwd: {}", path_tail(cwd)));
     l
 }
 
-/// 5.13 (T4 fix): o estilo do painel no modelo do opencode (o
-/// MEDIDO do user: "mais bonitinho e profissional") — rotulo
-/// atenuado, valor a cor do estado: verde = bem (fechado/ok),
-/// vermelho = mal (fora), amarelo = atencao (ABERTO/a dormir).
-/// Sub-linhas (2 espacos) e linhas sem ":" ficam atenuadas
-fn linhas_painel(linhas: &[String]) -> Vec<Line<'static>> {
-    linhas
+/// 5.13 (T4 fix): the panel's style on the opencode model (the
+/// user's MEASUREMENT: "prettier and more professional") —
+/// dimmed label, value in the state's color: green = good
+/// (fechado/ok), red = bad (fora), yellow = attention
+/// (ABERTO/a dormir). Sub-lines (2 spaces) and lines without ":"
+/// stay dimmed
+fn panel_lines(lines: &[String]) -> Vec<Line<'static>> {
+    lines
         .iter()
         .map(|s| {
             if s.is_empty() {
@@ -1829,26 +1842,26 @@ fn linhas_painel(linhas: &[String]) -> Vec<Line<'static>> {
                     s.clone(),
                     Style::default().add_modifier(Modifier::DIM),
                 )),
-                Some((rotulo, valor)) => {
-                    let cor = if valor.contains("fora") {
+                Some((label, value)) => {
+                    let color = if value.contains("fora") {
                         Some(Color::Red)
-                    } else if valor.contains("ABERTO") || valor == "a dormir" {
+                    } else if value.contains("ABERTO") || value == "a dormir" {
                         Some(Color::Yellow)
-                    } else if valor == "fechado" || valor == "ok" || valor.ends_with(" ok") {
+                    } else if value == "fechado" || value == "ok" || value.ends_with(" ok") {
                         Some(Color::Green)
                     } else {
                         None
                     };
                     let mut st = Style::default();
-                    if let Some(c) = cor {
+                    if let Some(c) = color {
                         st = st.fg(c);
                     }
                     Line::from(vec![
                         Span::styled(
-                            format!("{rotulo}: "),
+                            format!("{label}: "),
                             Style::default().add_modifier(Modifier::DIM),
                         ),
-                        Span::styled(valor.to_string(), st),
+                        Span::styled(value.to_string(), st),
                     ])
                 }
             }
@@ -1856,125 +1869,126 @@ fn linhas_painel(linhas: &[String]) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// 5.13 (T4): as linhas do painel (o daemon responde em 10s; se
-/// estiver fora, o painel diz — fail-soft, nunca panica)
-fn linhas_info(base: &str, projeto: &str, cwd: &str) -> Vec<String> {
+/// 5.13 (T4): the panel's lines (the daemon answers in 10s; if
+/// it is down, the panel says so — fail-soft, never panics)
+fn info_lines(base: &str, project: &str, cwd: &str) -> Vec<String> {
     match (
         crate::get_json(base, "/v1/stats").ok(),
         crate::get_json(base, "/v1/tools").ok(),
     ) {
-        (Some(s), Some(t)) => linhas_info_dados(&s, &t, projeto, cwd),
-        (Some(s), None) => linhas_info_dados(&s, &serde_json::json!({}), projeto, cwd),
+        (Some(s), Some(t)) => info_lines_from_data(&s, &t, project, cwd),
+        (Some(s), None) => info_lines_from_data(&s, &serde_json::json!({}), project, cwd),
         (None, _) => vec![
             "(daemon: fora)".to_string(),
             String::new(),
-            format!("projeto: {projeto}"),
+            format!("projeto: {project}"),
             format!("cwd: {cwd}"),
         ],
     }
 }
 
-/// 5.13 (T3): a extensao da selecao por Shift+setas (pura,
-/// testavel). `passo` +1 = para baixo, -1 = para cima (x `page`:
-/// 1 linha ou 1 pagina). Sem selecao: ancora na 1a linha visivel
-/// e comeca a estender. A ponta anda e o auto-scroll (o `tras`
-/// novo) a segue: para baixo, a ponta fica na ultima linha
-/// visivel; para cima, na 1a. Assim a selecao passa do fim da
-/// pagina e chega ate ao fim da conversa (o bug MEDIDO do user)
-fn sel_mover(
+/// 5.13 (T3): the extension of the selection by Shift+arrows
+/// (pure, testable). `step` +1 = down, -1 = up (x `page`: 1 line
+/// or 1 page). Without a selection: anchor on the 1st visible
+/// line and start extending. The tip moves and the auto-scroll
+/// (the new `back`) follows it: going down, the tip stays on the
+/// last visible line; going up, on the 1st. That way the
+/// selection passes the end of the page and reaches the end of
+/// the conversation (the bug MEASURED by the user)
+fn sel_move(
     sel: Option<[usize; 4]>,
-    ini: usize,
+    start: usize,
     vis: usize,
     total: usize,
-    tras: usize,
-    passo: i32,
+    back: usize,
+    step: i32,
     page: usize,
 ) -> (Option<[usize; 4]>, usize) {
     let vis = vis.max(1);
     let total = total.max(1);
-    let delta = passo * page.max(1) as i32;
+    let delta = step * page.max(1) as i32;
     match sel {
         None => {
-            if passo < 0 {
-                return (None, tras);
+            if step < 0 {
+                return (None, back);
             }
-            let r1 = (ini as i32 + 1).clamp(ini as i32, (total - 1) as i32) as usize;
-            (Some([ini, 0, r1, 0]), tras)
+            let r1 = (start as i32 + 1).clamp(start as i32, (total - 1) as i32) as usize;
+            (Some([start, 0, r1, 0]), back)
         }
         Some(s) => {
             let r1 = (s[2] as i32 + delta).clamp(s[0] as i32, (total - 1) as i32) as usize;
-            let tras = if r1 >= ini + vis {
-                // a ponta ficou abaixo do fim visivel: descer ate
-                // ela ser a ultima linha (tras = total - vis - ini)
+            let back = if r1 >= start + vis {
+                // the tip went below the visible end: scroll down
+                // until it is the last line (back = total - vis - start)
                 (total.saturating_sub(vis)).saturating_sub((r1 - vis + 1).min(total.saturating_sub(vis)))
-            } else if r1 < ini {
-                // a ponta ficou acima do inicio visivel: subir ate
-                // ela ser a 1a linha
+            } else if r1 < start {
+                // the tip went above the visible start: scroll up
+                // until it is the 1st line
                 (total.saturating_sub(vis)).saturating_sub(r1)
             } else {
-                tras
+                back
             };
-            (Some([s[0], s[1], r1, s[3]]), tras)
+            (Some([s[0], s[1], r1, s[3]]), back)
         }
     }
 }
 
-/// build 5.3.3: a geometria da barra de scroll (funcao pura,
-/// testavel): sem overflow = None; com, o tamanho do polegar
-/// (proporcional a vis/total, minimo 2) e a row do topo,
-/// proporcional a posicao da janela. O polegar nunca passa do
-/// fim da barra
-fn scrollbar(total: usize, vis: usize, inicio: usize) -> Option<(usize, usize)> {
+/// build 5.3.3: the scroll bar's geometry (pure function,
+/// testable): no overflow = None; with, the thumb's size
+/// (proportional to vis/total, minimum 2) and the top row,
+/// proportional to the window's position. The thumb never passes
+/// the end of the bar
+fn scrollbar(total: usize, vis: usize, start: usize) -> Option<(usize, usize)> {
     if vis == 0 || total <= vis {
         return None;
     }
     let thumb = ((vis * vis) / total).max(2).min(vis);
     let max_top = vis.saturating_sub(thumb);
-    let top = inicio.saturating_mul(max_top) / (total - vis);
+    let top = start.saturating_mul(max_top) / (total - vis);
     Some((thumb, top))
 }
 
-/// build 5: a porta da TUI. Falha se nao ha terminal (o caller
-/// cai para a cara de texto). Em qualquer saida (normal, erro,
-/// Ctrl+C) o terminal volta ao estado anterior.
-pub fn run(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()> {
-    let res = run_interno(base, cwd, projeto, marker);
+/// build 5: the TUI's gate. Fails if there is no terminal (the
+/// caller falls back to the text face). On any exit (normal,
+/// error, Ctrl+C) the terminal returns to its previous state.
+pub fn run(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
+    let res = run_inner(base, cwd, project, marker);
     let mut out = std::io::stdout();
     execute!(out, LeaveAlternateScreen, DisableMouseCapture).ok();
     disable_raw_mode().ok();
     res
 }
 
-fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()> {
+fn run_inner(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
     enable_raw_mode()?;
     let mut out = std::io::stdout();
-    // build 5.3.3: a captura do rato e do user (a roda faz scroll
-    // na area de mensagens). Troca medida e comunicada: no
-    // Windows Terminal o clique-direito-para-colar deixa de ser
-    // do terminal (o rato passa a ser nosso); o Ctrl+V continua a
-    // colar (o console trata-o em baixo do modo de rato)
+    // build 5.3.3: mouse capture by the user (the wheel scrolls
+    // the messages area). A measured and communicated trade-off:
+    // in Windows Terminal the right-click-to-paste is no longer
+    // the terminal's (the mouse becomes ours); Ctrl+V still pastes
+    // (the console handles it below the mouse mode)
     execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let mut terminal = ratatui::Terminal::new(backend)?;
-    // a logica da conversa corre no seu fio (o ask demora 15-25s
-    // e a TUI tem de continuar a desenhar o "a pensar...")
+    // the conversation logic runs on its own thread (the ask takes
+    // 15-25s and the TUI has to keep drawing the "a pensar...")
     let ctx = format!(
         "TUI interativa. CWD: {cwd}{}",
-        if projeto.is_empty() {
+        if project.is_empty() {
             String::new()
         } else {
-            format!(". Projeto atual: {projeto} (detetado por {marker})")
+            format!(". Projeto atual: {project} (detetado por {marker})")
         }
     );
     let base_own = base.to_string();
     let cwd_own = cwd.to_string();
     let (tx, rx) = mpsc::channel::<Request>();
-    // 5.13 (T4): o clone do canal para o fio do painel (antes de o
-    // original ir para o fio da conversa)
-    let tx_painel = tx.clone();
+    // 5.13 (T4): the channel's clone for the panel thread (before
+    // the original goes to the conversation thread)
+    let tx_panel = tx.clone();
     std::thread::spawn(move || {
-        let mut face = Remota { tx };
-        let r = crate::conversa(
+        let mut face = Remote { tx };
+        let r = crate::conversation(
             &base_own,
             &mut face,
             &ctx,
@@ -1985,40 +1999,42 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
         }
         face.tx.send(Request::End).ok();
     });
-    // 5.13 (T4): o painel de estado — o fio atualiza as linhas a
-    // cada 10s (stats + tools). O Drop guard para-o em qualquer
-    // saida da TUI (sem isto o fio vivo impedia o processo de sair)
+    // 5.13 (T4): the status panel — the thread updates the lines
+    // every 10s (stats + tools). The Drop guard stops it on any
+    // TUI exit (without this the live thread would prevent the
+    // process from exiting)
     let base_p = base.to_string();
-    let proj_p = projeto.to_string();
+    let proj_p = project.to_string();
     let cwd_p = cwd.to_string();
-    let parar = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    struct PararInfo(std::sync::Arc<std::sync::atomic::AtomicBool>);
-    impl Drop for PararInfo {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct StopGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopGuard {
         fn drop(&mut self) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    let _parar_info = PararInfo(parar.clone());
+    let _stop_guard = StopGuard(stop.clone());
     std::thread::spawn(move || {
         loop {
-            let linhas = linhas_info(&base_p, &proj_p, &cwd_p);
-            let _ = tx_painel.send(Request::Info(linhas));
-            // 10s, acordando por segundo para ver o parar (a saida
-            // da TUI nao fica presa no sleep)
+            let lines = info_lines(&base_p, &proj_p, &cwd_p);
+            let _ = tx_panel.send(Request::Info(lines));
+            // 10s, waking every second to check the stop (the TUI
+            // exit does not get stuck in the sleep)
             for _ in 0..10 {
-                if parar.load(std::sync::atomic::Ordering::SeqCst) {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
     });
-    let mut tui = Tui::novo();
+    let mut tui = Tui::new();
     tui.base = base.to_string();
-    // 5.12 (P2.2): o RESTAURO da conversa — as ultimas trocas deste
-    // projeto no daemon (o user nao perde a conversa se o TUI
-    // fechar/cair; a conversa persiste no RAW). Fail-soft: daemon
-    // fora ou erro = arranque limpo (o de antes)
+    // 5.12 (P2.2): the conversation RESTORE — the last exchanges
+    // of this project in the daemon (the user does not lose the
+    // conversation if the TUI closes/crashes; the conversation
+    // persists in the RAW). Fail-soft: daemon down or error =
+    // clean start (the one from before)
     if let Ok(v) = crate::get_json(base, &format!("/v1/sessao?cwd={cwd}")) {
         if let Some(trocas) = v.get("trocas").and_then(|t| t.as_array()) {
             for t in trocas {
@@ -2040,70 +2056,72 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
     );
     loop {
         while let Ok(p) = rx.try_recv() {
-            tui.pedido(p);
+            tui.request(p);
         }
-        if tui.fim {
+        if tui.done {
             break;
         }
-        // build 5.3: esvaziar TODOS os eventos pendentes antes de
-        // redesenhar. Um paste e milhares de eventos; trata-los um
-        // por frame (50ms + draw) demorava minutos e fazia o
-        // ecran tremer. A leitura humana (uma tecla por frame) nao
-        // muda; o paste chega inteiro num frame
-        let mut tem = crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false);
-        while tem {
+        // build 5.3: drain ALL pending events before redrawing.
+        // A paste is thousands of events; handling them one per
+        // frame (50ms + draw) took minutes and made the screen
+        // jitter. Human typing (one key per frame) does not
+        // change; the paste arrives whole in one frame
+        let mut has = crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false);
+        while has {
             match crossterm::event::read() {
-                Ok(CEvent::Key(k)) => tui.tecla(k),
-                // build 5.3.3: a roda do rato scrolla as mensagens
-                // (3 linhas por entada; o clamp e no desenho).
-                // Funciona com o foco em qualquer sitio — a roda
-                // nao e ambigua
+                Ok(CEvent::Key(k)) => tui.key(k),
+                // build 5.3.3: the mouse wheel scrolls the
+                // messages (3 lines per notch; the clamp is in the
+                // draw). Works with the focus anywhere — the wheel
+                // is not ambiguous
                 Ok(CEvent::Mouse(m)) => match m.kind {
-                    MouseEventKind::ScrollUp => tui.tras = tui.tras.saturating_add(3),
-                    MouseEventKind::ScrollDown => tui.tras = tui.tras.saturating_sub(3),
-                    // 5.13 (fix, MEDIDO do user: "nao me permitiu
-                    // fazer paste da imagem"): o clique DIREITO cola
-                    // a imagem do clipboard (o mesmo que F8/Ctrl+V).
-                    // O rato esta capturado pelo TUI, entao o
-                    // terminal ja nao faz o "colar" proprio do
-                    // clique direito — o evento chegava e nada
-                    // acontecia (o gesto natural do user)
+                    MouseEventKind::ScrollUp => tui.back = tui.back.saturating_add(3),
+                    MouseEventKind::ScrollDown => tui.back = tui.back.saturating_sub(3),
+                    // 5.13 (fix, MEASURED by the user: "it would
+                    // not let me paste the image"): the RIGHT click
+                    // pastes the image from the clipboard (the
+                    // same as F8/Ctrl+V). The mouse is captured by
+                    // the TUI, so the terminal no longer does its
+                    // own "paste" of the right click — the event
+                    // arrived and nothing happened (the user's
+                    // natural gesture)
                     MouseEventKind::Down(MouseButton::Right) => {
-                        tui.colar_clipboard(false)
+                        tui.paste_clipboard(false)
                     }
-                    // build 5.5/5.9: o botao esquerdo — NA caixa de
-                    // entrada posiciona o cursor (o "> " de 2 chars
-                    // antecede o texto); NA area de mensagens
-                    // COMEÇA/ATUALIZA a selecao (o arrastar copia —
-                    // a alternate screen + a captura tiraram a
-                    // selecao nativa do terminal); NOUTRA ZONA
-                    // limpa a selecao. A roda continua global
+                    // build 5.5/5.9: the left button — ON the input
+                    // box it positions the cursor (the 2-char "> "
+                    // precedes the text); ON the messages area it
+                    // STARTS/UPDATES the selection (the drag copies
+                    // — the alternate screen + the capture removed
+                    // the terminal's native selection); IN ANY
+                    // OTHER ZONE it clears the selection. The
+                    // wheel stays global
                     MouseEventKind::Down(MouseButton::Left)
                     | MouseEventKind::Drag(MouseButton::Left)
                     | MouseEventKind::Up(MouseButton::Left) => {
                         if let Ok(area) = terminal.size() {
-                            // 5.13 (T4): o MESMO rect do desenho
-                            // (o painel ocupa a margem direita)
+                            // 5.13 (T4): the SAME rect as the draw
+                            // (the panel occupies the right margin)
                             let (rect, _p) =
-                                rect_principal(area.width, area.height, tui.painel);
-                            let (in_linhas, _, _, mapeo) =
-                                caixa_input(&tui, rect.width as usize, MAX_IN);
-                            let partes = layout_tela(
+                                main_rect(area.width, area.height, tui.panel);
+                            let (in_lines, _, _, mapping) =
+                                input_box(&tui, rect.width as usize, MAX_IN);
+                            let parts = screen_layout(
                                 rect,
-                                in_linhas.len(),
-                                linhas_todo(&tui.todo).len(),
+                                in_lines.len(),
+                                todo_lines(&tui.todo).len(),
                             );
-                            let caixa = partes[3];
-                            let msg_area = partes[1];
-                            let na_caixa = ponto_na_area(
+                            let box_rect = parts[3];
+                            let msg_area = parts[1];
+                            let in_box = point_in_area(
                                 m.row,
                                 m.column,
-                                caixa.x,
-                                caixa.y,
-                                caixa.width,
-                                caixa.height,
+                                box_rect.x,
+                                box_rect.y,
+                                box_rect.width,
+                                box_rect.height,
                             );
-                            let na_mensagens = ponto_na_area(
+                            let in_messages = point_in_area(
                                 m.row,
                                 m.column,
                                 msg_area.x,
@@ -2113,15 +2131,15 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                             );
                             match m.kind {
                                 MouseEventKind::Down(MouseButton::Left) => {
-                                    if na_caixa {
-                                        tui.clique(
-                                            (m.row - caixa.y) as usize,
-                                            (m.column - caixa.x).saturating_sub(2) as usize,
-                                            &mapeo,
+                                    if in_box {
+                                        tui.click(
+                                            (m.row - box_rect.y) as usize,
+                                            (m.column - box_rect.x).saturating_sub(2) as usize,
+                                            &mapping,
                                         );
                                         tui.sel = None;
-                                    } else if na_mensagens {
-                                        let r = tui.ini.saturating_add(
+                                    } else if in_messages {
+                                        let r = tui.start.saturating_add(
                                             (m.row - msg_area.y) as usize,
                                         );
                                         let c = m.column.saturating_sub(msg_area.x) as usize;
@@ -2131,12 +2149,13 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                                     }
                                 }
                                 MouseEventKind::Drag(MouseButton::Left) => {
-                                    // so arrasta se ha selecao em
-                                    // curso (o Down a comecou);
-                                    // fora da area, a ponta fica
-                                    // onde estava
-                                    if let (Some(s), true) = (tui.sel, na_mensagens) {
-                                        let r = tui.ini
+                                    // only drags if there is a
+                                    // selection in progress (the
+                                    // Down started it); outside the
+                                    // area, the tip stays where it
+                                    // was
+                                    if let (Some(s), true) = (tui.sel, in_messages) {
+                                        let r = tui.start
                                             .saturating_add((m.row - msg_area.y) as usize);
                                         let c = m.column.saturating_sub(msg_area.x) as usize;
                                         tui.sel = Some([s[0], s[1], r, c]);
@@ -2145,16 +2164,16 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                                 MouseEventKind::Up(MouseButton::Left) => {
                                     if let Some(s) = tui.sel.take() {
                                         if s[0] == s[2] && s[1] == s[3] {
-                                            // clique curto: limpa
+                                            // short click: clears
                                         } else {
-                                            // a mesma largura do
-                                            // desenho (text =
-                                            // width-1, a barra de
-                                            // scroll ocupa a ultima
-                                            // coluna)
+                                            // the same width as the
+                                            // draw (text =
+                                            // width-1, the scroll
+                                            // bar occupies the last
+                                            // column)
                                             let w = (msg_area.width.saturating_sub(1)).max(1)
                                                 as usize;
-                                            tui.copiar_selecao(s, w);
+                                            tui.copy_selection(s, w);
                                         }
                                     }
                                 }
@@ -2167,10 +2186,10 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
                 Ok(_) => {}
                 Err(_) => break,
             }
-            tem = crossterm::event::poll(Duration::from_millis(0)).unwrap_or(false);
+            has = crossterm::event::poll(Duration::from_millis(0)).unwrap_or(false);
         }
-        desenhar(&mut terminal, &mut tui)?;
-        if tui.fim {
+        draw(&mut terminal, &mut tui)?;
+        if tui.done {
             break;
         }
     }
@@ -2181,27 +2200,27 @@ fn run_interno(base: &str, cwd: &str, projeto: &str, marker: &str) -> Result<()>
 mod tests {
     use super::*;
 
-    fn texto_de(l: &Line<'static>) -> String {
+    fn text_of(l: &Line<'static>) -> String {
         l.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
     #[test]
-    fn o_markdown_faz_blocos_de_codigo() {
+    fn markdown_makes_code_blocks() {
         let l = render_markdown("```\ncode x\n```");
         assert_eq!(l.len(), 1);
-        assert!(texto_de(&l[0]).contains("code x"));
+        assert!(text_of(&l[0]).contains("code x"));
     }
 
     #[test]
-    fn o_markdown_mostra_a_lingua_do_bloco() {
+    fn markdown_shows_the_block_language() {
         let l = render_markdown("```rust\nlet x = 1;\n```");
         assert_eq!(l.len(), 2);
-        assert_eq!(texto_de(&l[0]), "[rust]");
-        assert!(texto_de(&l[1]).contains("let x = 1;"));
+        assert_eq!(text_of(&l[0]), "[rust]");
+        assert!(text_of(&l[1]).contains("let x = 1;"));
     }
 
     #[test]
-    fn o_inline_faz_bold_e_code() {
+    fn inline_makes_bold_and_code() {
         let s = inline("**a** b `c`");
         assert_eq!(s.len(), 3);
         assert!(s[0].style.add_modifier.contains(Modifier::BOLD));
@@ -2212,24 +2231,24 @@ mod tests {
     }
 
     #[test]
-    fn o_inline_sem_markdown_e_um_span_so() {
+    fn inline_without_markdown_is_one_span() {
         let s = inline("ola mundo");
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].content.as_ref(), "ola mundo");
     }
 
     #[test]
-    fn o_markdown_faz_titulos() {
+    fn markdown_makes_headings() {
         let l = render_markdown("# Titulo\n## Sub\n### Mais");
         assert_eq!(l.len(), 3);
-        assert_eq!(texto_de(&l[0]), "Titulo");
-        assert_eq!(texto_de(&l[2]), "Mais");
+        assert_eq!(text_of(&l[0]), "Titulo");
+        assert_eq!(text_of(&l[2]), "Mais");
     }
 
     #[test]
-    fn o_markdown_preserva_acentos_e_caracteres() {
-        // pt-PT com caracteres fora do ASCII nao pode partir a
-        // posicao de cursor (o avancio e por char, nao por byte)
+    fn markdown_preserves_accents_and_chars() {
+        // pt-PT with non-ASCII chars must not break the cursor
+        // position (the advance is by char, not by byte)
         let s = inline("**ç** é `õ`");
         assert_eq!(s.len(), 3);
         assert!(s[0].style.add_modifier.contains(Modifier::BOLD));
@@ -2238,7 +2257,7 @@ mod tests {
         assert_eq!(s[2].content.as_ref(), "õ");
     }
 
-    // ===== build 5.3: envolver, caixa multi-linha, paste =====
+    // ===== build 5.3: wrap, multi-line box, paste =====
 
     fn chs(s: &str) -> Vec<(char, Style)> {
         s.chars().map(|c| (c, Style::default())).collect()
@@ -2251,107 +2270,108 @@ mod tests {
     }
 
     #[test]
-    fn envolver_quebra_a_palavra_e_nao_deixa_espaco_na_frente() {
-        // "ola mundo bonito" com w=8: quebra no ultimo espaco que
-        // couber; as linhas seguintes comecam com a palavra (sem
-        // espaco a frente)
-        let w = envolver(&chs("ola mundo bonito"), 8);
+    fn wrap_breaks_words_and_leads_with_no_space() {
+        // "ola mundo bonito" with w=8: breaks at the last space
+        // that fits; the following lines start with the word (no
+        // space in front)
+        let w = wrap(&chs("ola mundo bonito"), 8);
         assert_eq!(txt(&w), vec!["ola", "mundo", "bonito"]);
-        // o mapeamento cobre todos os chars (contiguo, sem buracos)
-        let fim: usize = w.iter().map(|(_, s, c)| s + c).max().unwrap_or(0);
-        assert_eq!(fim, "ola mundo bonito".len());
+        // the mapping covers all the chars (contiguous, no holes)
+        let end: usize = w.iter().map(|(_, s, c)| s + c).max().unwrap_or(0);
+        assert_eq!(end, "ola mundo bonito".len());
     }
 
     #[test]
-    fn envolver_corta_token_inquebravel() {
-        // uma URL longa nao tem espacos: corta por caracteres
-        let w = envolver(&chs("abcdefghij"), 3);
+    fn wrap_cuts_unbreakable_tokens() {
+        // a long URL has no spaces: cut by characters
+        let w = wrap(&chs("abcdefghij"), 3);
         assert_eq!(txt(&w), vec!["abc", "def", "ghi", "j"]);
     }
 
     #[test]
-    fn envolver_curto_e_vazio() {
-        assert_eq!(txt(&envolver(&chs("oi"), 8)), vec!["oi"]);
-        assert!(envolver(&[], 8).is_empty());
+    fn wrap_short_and_empty() {
+        assert_eq!(txt(&wrap(&chs("oi"), 8)), vec!["oi"]);
+        assert!(wrap(&[], 8).is_empty());
     }
 
     #[test]
-    fn ponto_na_area_testa_as_bordas() {
-        // area em (x=2, y=3), 10x5
-        assert!(ponto_na_area(3, 2, 2, 3, 10, 5));
-        assert!(ponto_na_area(7, 11, 2, 3, 10, 5));
-        assert!(!ponto_na_area(2, 2, 2, 3, 10, 5)); // por cima
-        assert!(!ponto_na_area(8, 2, 2, 3, 10, 5)); // por baixo
-        assert!(!ponto_na_area(3, 1, 2, 3, 10, 5)); // a esquerda
-        assert!(!ponto_na_area(3, 12, 2, 3, 10, 5)); // a direita
+    fn point_in_area_tests_the_borders() {
+        // area at (x=2, y=3), 10x5
+        assert!(point_in_area(3, 2, 2, 3, 10, 5));
+        assert!(point_in_area(7, 11, 2, 3, 10, 5));
+        assert!(!point_in_area(2, 2, 2, 3, 10, 5)); // above
+        assert!(!point_in_area(8, 2, 2, 3, 10, 5)); // below
+        assert!(!point_in_area(3, 1, 2, 3, 10, 5)); // left
+        assert!(!point_in_area(3, 12, 2, 3, 10, 5)); // right
     }
 
     #[test]
-    fn texto_sel_copia_uma_linha_e_varias() {
-        let linha_de = |s: &str| s.chars().collect::<Vec<char>>();
-        let linhas = vec![
-            linha_de("ola mundo"),
-            linha_de(""),
-            linha_de("a memoria"),
-            linha_de("e o fio"),
+    fn selection_text_copies_one_line_and_many() {
+        let line_of = |s: &str| s.chars().collect::<Vec<char>>();
+        let lines = vec![
+            line_of("ola mundo"),
+            line_of(""),
+            line_of("a memoria"),
+            line_of("e o fio"),
         ];
-        // meio de uma linha
-        assert_eq!(texto_sel(&linhas, 0, 4, 0, 9), "mundo");
-        // varias linhas: inclusive nas pontas (a coluna 3 e o
-        // espaco de "ola mundo"; a coluna 7 passa do fim da ultima
-        // linha = a linha toda) e o '\n' entre as linhas
+        // middle of a line
+        assert_eq!(selection_text(&lines, 0, 4, 0, 9), "mundo");
+        // several lines: inclusive at the ends (column 3 is the
+        // space of "ola mundo"; column 7 passes the end of the
+        // last line = the whole line) and the '\n' between the
+        // lines
         assert_eq!(
-            texto_sel(&linhas, 0, 3, 3, 7),
+            selection_text(&lines, 0, 3, 3, 7),
             " mundo\n\na memoria\ne o fio"
         );
-        // as pontas invertidas (o arrastar para tras) dao o mesmo
+        // the inverted ends (the backward drag) give the same
         assert_eq!(
-            texto_sel(&linhas, 0, 3, 3, 7),
-            texto_sel(&linhas, 3, 7, 0, 3)
+            selection_text(&lines, 0, 3, 3, 7),
+            selection_text(&lines, 3, 7, 0, 3)
         );
     }
 
     #[test]
-    fn texto_sel_clampa_o_que_passa_do_fim() {
-        let linhas = vec!["curta".chars().collect::<Vec<char>>()];
-        // colunas alem do fim da linha nao contam
-        assert_eq!(texto_sel(&linhas, 0, 2, 0, 99), "rta");
-        // linhas alem do fim tambem nao
-        assert_eq!(texto_sel(&linhas, 0, 0, 5, 1), "curta");
-        assert_eq!(texto_sel(&[], 0, 0, 0, 1), "");
+    fn selection_text_clamps_beyond_the_end() {
+        let lines = vec!["curta".chars().collect::<Vec<char>>()];
+        // columns beyond the end of the line do not count
+        assert_eq!(selection_text(&lines, 0, 2, 0, 99), "rta");
+        // lines beyond the end do not either
+        assert_eq!(selection_text(&lines, 0, 0, 5, 1), "curta");
+        assert_eq!(selection_text(&[], 0, 0, 0, 1), "");
     }
 
     #[test]
-    fn linhas_disp_e_o_que_o_user_ve() {
+    fn displayed_lines_is_what_the_user_sees() {
         let msgs = vec![Msg {
-            tomo: Tone::User,
-            texto: "ola".to_string(),
+            tone: Tone::User,
+            text: "ola".to_string(),
         }];
-        // w=80: nao quebra; a linha do "tu" tem o prefixo proprio
-        // do tomo — o importante: o texto chega inteiro
-        let disp = linhas_disp(&msgs, 80);
+        // w=80: no break; the "tu" line has the tone's own
+        // prefix — the important thing: the text arrives whole
+        let disp = displayed_lines(&msgs, 80);
         assert!(disp.iter().any(|l| l.iter().collect::<String>().contains("ola")));
-        // quebra de linha larga = o texto quebra na largura
-        let disp = linhas_disp(&msgs, 6);
-        let todo: String = disp
+        // wide line break = the text breaks at the width
+        let disp = displayed_lines(&msgs, 6);
+        let all: String = disp
             .iter()
             .map(|l| l.iter().collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(todo.contains("ola"));
+        assert!(all.contains("ola"));
         assert!(disp.iter().all(|l| l.len() <= 6));
     }
 
     #[test]
-    fn linha_sel_destaca_so_o_intervalo() {
+    fn selected_line_highlights_only_the_range() {
         let chars = chs("abcdefghij");
-        // sem selecao: um unico span, sem REVERSE
-        let l = linha_sel(&chars, None, 0);
+        // no selection: a single span, no REVERSE
+        let l = selected_line(&chars, None, 0);
         assert_eq!(l.spans.len(), 1);
         assert!(!l.spans[0].style.add_modifier.contains(Modifier::REVERSED));
-        // selecao nas colunas 2..=6 da linha 0: o texto inteiro
-        // chega, so o intervalo fica em REVERSE
-        let l = linha_sel(&chars, Some([0, 2, 0, 6]), 0);
+        // selection on columns 2..=6 of line 0: the whole text
+        // arrives, only the range stays in REVERSE
+        let l = selected_line(&chars, Some([0, 2, 0, 6]), 0);
         let mut acc = String::new();
         let mut rev = String::new();
         for s in &l.spans {
@@ -2362,16 +2382,17 @@ mod tests {
             }
         }
         assert_eq!(acc, "abcdefghij");
-        // inclusive nas duas pontas: as colunas 2,3,4,5,6
+        // inclusive at both ends: columns 2,3,4,5,6
         assert_eq!(rev, "cdefg");
-        // outra linha: nada destacado
-        let l = linha_sel(&chars, Some([0, 2, 0, 6]), 1);
+        // another line: nothing highlighted
+        let l = selected_line(&chars, Some([0, 2, 0, 6]), 1);
         for s in &l.spans {
             assert!(!s.style.add_modifier.contains(Modifier::REVERSED));
         }
-        // selecao em varias linhas: a linha do meio fica toda
-        // (a selecao vai da linha 0 a 2; a linha 1 e interior)
-        let l = linha_sel(&chars, Some([0, 2, 2, 5]), 1);
+        // selection over several lines: the middle line is whole
+        // (the selection goes from line 0 to 2; line 1 is
+        // interior)
+        let l = selected_line(&chars, Some([0, 2, 2, 5]), 1);
         let rev: String = l
             .spans
             .iter()
@@ -2382,326 +2403,331 @@ mod tests {
     }
 
     #[test]
-    fn a_caixa_mostra_toda_a_linha_longa_em_varias_linhas() {
-        // o bug do screenshot: uma pergunta longa deixava de se
-        // ver. Agora: quebra a largura e a caixa cresce (max 4)
-        let mut t = Tui::novo();
-        let longa = "qual e a diferenca entre recall e precision num sistema de retrieval";
-        t.input = vec![longa.to_string()];
+    fn the_box_shows_a_whole_long_line_wrapped() {
+        // the screenshot bug: a long question stopped being seen.
+        // Now: it breaks the width and the box grows (max 4)
+        let mut t = Tui::new();
+        let long_text = "qual e a diferenca entre recall e precision num sistema de retrieval";
+        t.input = vec![long_text.to_string()];
         t.cur_line = 0;
-        t.cur_col = longa.len();
-        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
-        assert!(linhas.len() > 1, "tem de quebrar: {linhas:?}");
-        // o cursor no fim do texto fica na ultima linha desenhada
-        assert_eq!(cur_disp, linhas.len() - 1);
-        assert_eq!(cur_col, linhas[cur_disp].len());
-        // nenhuma palavra se perde na quebra (o espaco de quebra
-        // e consumido mas nao desenhado)
-        let orig: Vec<&str> = longa.split(' ').collect();
-        let juntado = linhas.join(" ");
-        let desenhadas: Vec<&str> = juntado.split(' ').filter(|s| !s.is_empty()).collect();
-        assert_eq!(orig, desenhadas);
+        t.cur_col = long_text.len();
+        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        assert!(lines.len() > 1, "tem de quebrar: {lines:?}");
+        // the cursor at the end of the text stays on the last
+        // drawn line
+        assert_eq!(cur_disp, lines.len() - 1);
+        assert_eq!(cur_col, lines[cur_disp].len());
+        // no word is lost in the break (the break space is
+        // consumed but not drawn)
+        let orig: Vec<&str> = long_text.split(' ').collect();
+        let joined = lines.join(" ");
+        let drawn: Vec<&str> = joined.split(' ').filter(|s| !s.is_empty()).collect();
+        assert_eq!(orig, drawn);
     }
 
     #[test]
-    fn o_cursor_no_meio_de_uma_linha_longa_fica_a_ver() {
-        let mut t = Tui::novo();
-        let longa = "uma pergunta muito longa que ocupa varias linhas do ecran certo";
-        t.input = vec![longa.to_string()];
+    fn the_cursor_mid_a_long_line_stays_visible() {
+        let mut t = Tui::new();
+        let long_text = "uma pergunta muito longa que ocupa varias linhas do ecran certo";
+        t.input = vec![long_text.to_string()];
         t.cur_line = 0;
-        t.cur_col = 10; // perto do inicio
-        let (linhas, cur_disp, _, _) = caixa_input(&t, 20, 4);
-        // a janela (4 linhas) tem de conter a linha do cursor
-        assert!(cur_disp < linhas.len());
+        t.cur_col = 10; // near the start
+        let (lines, cur_disp, _, _) = input_box(&t, 20, 4);
+        // the window (4 lines) must contain the cursor's line
+        assert!(cur_disp < lines.len());
     }
 
     #[test]
-    fn backspace_no_inicio_da_linha_junta_a_anterior() {
-        let mut t = Tui::novo();
+    fn backspace_at_line_start_joins_the_previous() {
+        let mut t = Tui::new();
         t.input = vec!["ola".into(), "mundo".into()];
         t.cur_line = 1;
         t.cur_col = 0;
-        t.tecla(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        t.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(t.input.len(), 1);
         assert_eq!(t.input[0], "olamundo");
         assert_eq!(t.cur_col, 3);
     }
 
     #[test]
-    fn paste_de_enter_vira_linha_e_nao_envia() {
-        // rajada: o Enter a <30ms da tecla anterior (o paste)
-        // nao pode disparar o enviar
-        let mut t = Tui::novo();
+    fn a_pasted_enter_becomes_a_line_and_does_not_send() {
+        // burst: the Enter <30ms after the previous key (the
+        // paste) must not fire the send
+        let mut t = Tui::new();
         t.input = vec![String::new()];
-        t.ultimo = Instant::now(); // "ja agora"
-        t.tecla(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-        t.ultimo = Instant::now(); // a rajada continua
-        t.tecla(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        t.last_key = Instant::now(); // "just now"
+        t.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        t.last_key = Instant::now(); // the burst continues
+        t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(t.input.len(), 2, "o Enter do paste vira linha");
         assert!(t.msgs.is_empty(), "nada foi enviado");
     }
 
     #[test]
-    fn enter_lento_envia() {
-        // o Enter humano (>30ms apos a ultima tecla) envia
-        let mut t = Tui::novo();
+    fn a_slow_enter_sends() {
+        // the human Enter (>30ms after the last key) sends
+        let mut t = Tui::new();
         t.input = vec!["ola".to_string()];
         t.cur_line = 0;
         t.cur_col = 3;
-        t.ultimo = Instant::now() - Duration::from_millis(100);
-        t.tecla(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        t.last_key = Instant::now() - Duration::from_millis(100);
+        t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(t.msgs.len(), 1);
-        assert_eq!(t.msgs[0].texto, "ola");
+        assert_eq!(t.msgs[0].text, "ola");
         assert_eq!(t.input, vec![String::new()]);
     }
 
     #[test]
-    fn shift_enter_faz_linha_sem_ser_rajada() {
-        let mut t = Tui::novo();
+    fn shift_enter_makes_a_line_without_a_burst() {
+        let mut t = Tui::new();
         t.input = vec!["x".to_string()];
         t.cur_line = 0;
         t.cur_col = 1;
-        t.ultimo = Instant::now() - Duration::from_millis(500);
-        t.tecla(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        t.last_key = Instant::now() - Duration::from_millis(500);
+        t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert_eq!(t.input.len(), 2);
         assert!(t.msgs.is_empty());
     }
 
-    // ===== build 5.3.1: o panic medido (cursor em bytes vs chars) =====
+    // ===== build 5.3.1: the measured panic (cursor in bytes vs chars) =====
 
     #[test]
-    fn acento_no_fim_da_linha_nao_parte_o_cursor() {
-        // O caso exato do screenshot do user: "ol" + "á". O á e
-        // 2 bytes / 1 char; o cursor no fim fica no offset 4 (bytes)
-        // mas a linha desenhada tem 3 CHARS — o split do desenho
-        // panico com "range start index 4 out of range for slice of
-        // length 3". Agora o mapeamento e em chars
-        let mut t = Tui::novo();
+    fn an_accent_at_line_end_does_not_break_the_cursor() {
+        // The exact case from the user's screenshot: "ol" + "á".
+        // The á is 2 bytes / 1 char; the cursor at the end stays
+        // at offset 4 (bytes) but the drawn line has 3 CHARS — the
+        // draw's split panicked with "range start index 4 out of
+        // range for slice of length 3". Now the mapping is in
+        // chars
+        let mut t = Tui::new();
         t.input = vec!["olá".to_string()];
         t.cur_line = 0;
         t.cur_col = "olá".len(); // 4 bytes
-        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
-        // o split que panico, exatamente como em desenhar:
-        let chs: Vec<char> = linhas[cur_disp].chars().collect();
-        let _antes: String = chs[..cur_col].iter().collect();
-        let _depois: String = chs[cur_col..].iter().collect();
-        // e o cursor esta mesmo no fim da linha desenhada
+        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        // the split that panicked, exactly as in the draw:
+        let chs: Vec<char> = lines[cur_disp].chars().collect();
+        let _before: String = chs[..cur_col].iter().collect();
+        let _after: String = chs[cur_col..].iter().collect();
+        // and the cursor is really at the end of the drawn line
         assert_eq!(cur_col, chs.len());
     }
 
     #[test]
-    fn acento_no_meio_da_linha_quebrada_fica_a_ver() {
-        // acentos em texto longo que quebra: o mapeamento tem de
-        // ser contiguo (o cursor em qualquer byte fronteira cai
-        // numa coluna valida da linha desenhada)
-        let mut t = Tui::novo();
-        let longa = "está a correr o diagnóstico do kernel português?";
-        t.input = vec![longa.to_string()];
+    fn an_accent_mid_a_wrapped_line_stays_visible() {
+        // accents in long text that wraps: the mapping has to be
+        // contiguous (the cursor at any byte boundary lands on a
+        // valid column of the drawn line)
+        let mut t = Tui::new();
+        let long_text = "está a correr o diagnóstico do kernel português?";
+        t.input = vec![long_text.to_string()];
         t.cur_line = 0;
-        for fronteira in longa.char_indices().map(|(i, _)| i) {
-            t.cur_col = fronteira;
-            let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 12, 4);
-            let chs: Vec<char> = linhas[cur_disp].chars().collect();
-            let _antes: String = chs[..cur_col].iter().collect();
-            let _depois: String = chs[cur_col..].iter().collect();
+        for boundary in long_text.char_indices().map(|(i, _)| i) {
+            t.cur_col = boundary;
+            let (lines, cur_disp, cur_col, _) = input_box(&t, 12, 4);
+            let chs: Vec<char> = lines[cur_disp].chars().collect();
+            let _before: String = chs[..cur_col].iter().collect();
+            let _after: String = chs[cur_col..].iter().collect();
         }
     }
 
     #[test]
-    fn sanear_repara_coluna_alem_do_fim() {
-        let mut t = Tui::novo();
+    fn sanitize_fixes_a_column_beyond_the_end() {
+        let mut t = Tui::new();
         t.input = vec!["ab".to_string()];
         t.cur_line = 0;
         t.cur_col = 99;
-        t.sanear();
+        t.sanitize();
         assert_eq!(t.cur_col, "ab".len());
-        // e a caixa continua a funcionar sem panico
-        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
-        assert!(cur_col <= linhas[cur_disp].len());
+        // and the box keeps working without a panic
+        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        assert!(cur_col <= lines[cur_disp].len());
     }
 
     #[test]
-    fn sanear_repara_linha_alem_do_fim() {
-        let mut t = Tui::novo();
+    fn sanitize_fixes_a_line_beyond_the_end() {
+        let mut t = Tui::new();
         t.input = vec!["a".to_string(), "b".to_string()];
         t.cur_line = 5;
         t.cur_col = 0;
-        t.sanear();
+        t.sanitize();
         assert_eq!(t.cur_line, 1);
     }
 
     #[test]
-    fn cr_de_paste_nao_entra_na_entrada() {
-        let mut t = Tui::novo();
-        t.tecla(KeyEvent::new(KeyCode::Char('\r'), KeyModifiers::NONE));
+    fn a_pasted_cr_does_not_enter_the_input() {
+        let mut t = Tui::new();
+        t.key(KeyEvent::new(KeyCode::Char('\r'), KeyModifiers::NONE));
         assert_eq!(t.input, vec![String::new()]);
         assert_eq!(t.cur_col, 0);
     }
 
     #[test]
-    fn quebra_de_linha_como_char_vira_linha_logica() {
-        let mut t = Tui::novo();
+    fn a_newline_as_char_becomes_a_logical_line() {
+        let mut t = Tui::new();
         t.input = vec!["a".to_string()];
         t.cur_col = 1;
-        t.tecla(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE));
+        t.key(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE));
         assert_eq!(t.input.len(), 2);
         assert_eq!(t.cur_line, 1);
         assert!(t.msgs.is_empty());
     }
 
-    // ===== build 5.3.2: o 2o panic (offset a todas as linhas), o
-    // espaco entre mensagens, o scroll as pontas =====
+    // ===== build 5.3.2: the 2nd panic (offset to all lines), the
+    // space between messages, the scroll to the ends =====
 
     #[test]
-    fn cursor_na_linha_2_nao_toca_a_linha_1_mais_curta() {
-        // O caso exato do screenshot do user: 2 linhas na entrada,
-        // a 1a mais curta que o offset do cursor na 2a. O mapping
-        // aplicava o offset a TODAS as linhas (o slice fora da
-        // guarda) e panico com "byte index 59 is out of bounds of
-        // 'a que ele armazena'". Sem panico e o split do desenho
-        // funciona:
-        let mut t = Tui::novo();
+    fn the_cursor_on_line_2_does_not_touch_shorter_line_1() {
+        // The exact case from the user's screenshot: 2 lines in
+        // the input, the 1st shorter than the cursor's offset on
+        // the 2nd. The mapping applied the offset to ALL lines
+        // (the out-of-bounds slice) and panicked with "byte index
+        // 59 is out of bounds of 'a que ele armazena'". No panic
+        // and the draw's split works:
+        let mut t = Tui::new();
         t.input = vec![
             "a que ele armazena".to_string(),
             "os dados em forma de grafos onde os nos representam as entidades".to_string(),
         ];
         t.cur_line = 1;
-        t.cur_col = 59; // valido na linha 2, alem da linha 1
-        let (linhas, cur_disp, cur_col, _) = caixa_input(&t, 30, 4);
-        let chs: Vec<char> = linhas[cur_disp].chars().collect();
-        let _antes: String = chs[..cur_col].iter().collect();
-        let _depois: String = chs[cur_col..].iter().collect();
-        // o cursor fica dentro da linha desenhada
+        t.cur_col = 59; // valid on line 2, beyond line 1
+        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        let chs: Vec<char> = lines[cur_disp].chars().collect();
+        let _before: String = chs[..cur_col].iter().collect();
+        let _after: String = chs[cur_col..].iter().collect();
+        // the cursor stays inside the drawn line
         assert!(cur_col <= chs.len());
     }
 
     #[test]
-    fn ha_linha_em_branca_entre_mensagens() {
-        // o user mediu no ecran: sem espaco, a resposta colava com
-        // a pergunta seguinte e nao se via onde uma acabava
-        let duas = vec![
-            Msg { tomo: Tone::User, texto: "ola".into() },
-            Msg { tomo: Tone::Body, texto: "tudo bem".into() },
+    fn there_is_a_blank_line_between_messages() {
+        // the user measured it on screen: without the space, the
+        // answer glued to the next question and you could not see
+        // where it ended
+        let two = vec![
+            Msg { tone: Tone::User, text: "ola".into() },
+            Msg { tone: Tone::Body, text: "tudo bem".into() },
         ];
-        let l = linhas_mensagens(&duas);
+        let l = message_lines(&two);
         assert_eq!(l.len(), 3, "tu + espaco + nous: {l:?}");
         assert!(l[1].spans.is_empty(), "a linha do meio e branca");
-        let uma = vec![Msg { tomo: Tone::User, texto: "ola".into() }];
-        assert_eq!(linhas_mensagens(&uma).len(), 1);
-        assert!(linhas_mensagens(&[]).is_empty());
+        let one = vec![Msg { tone: Tone::User, text: "ola".into() }];
+        assert_eq!(message_lines(&one).len(), 1);
+        assert!(message_lines(&[]).is_empty());
     }
 
-    // ===== build 5.3.3: foco (design do user) =====
+    // ===== build 5.3.3: focus (user design) =====
 
     #[test]
-    fn tab_altera_o_foco() {
-        let mut t = Tui::novo();
-        assert!(!t.foco);
-        t.tecla(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert!(t.foco);
-        t.tecla(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert!(!t.foco);
-    }
-
-    #[test]
-    fn no_foco_resposta_as_setas_sao_scroll_linha_a_linha() {
-        let mut t = Tui::novo();
-        t.foco = true;
-        t.tecla(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(t.tras, 1);
-        t.tecla(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(t.tras, 0);
-        // no fim nao vai para negativo
-        t.tecla(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(t.tras, 0);
+    fn tab_toggles_the_focus() {
+        let mut t = Tui::new();
+        assert!(!t.focused);
+        t.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(t.focused);
+        t.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!t.focused);
     }
 
     #[test]
-    fn no_foco_resposta_pgup_pagina_e_home_end_vao_as_pontas() {
-        let mut t = Tui::novo();
-        t.foco = true;
-        t.vis = 20; // a pagina e metade da area, minimo 5
-        t.tecla(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-        assert_eq!(t.tras, 10, "pgup = meia pagina");
-        t.tecla(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
-        assert!(t.tras > 1000, "home vai ao inicio de uma vez (clamp no desenho)");
-        t.tecla(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        assert_eq!(t.tras, 0, "end volta ao fim");
+    fn in_answer_focus_the_arrows_scroll_line_by_line() {
+        let mut t = Tui::new();
+        t.focused = true;
+        t.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(t.back, 1);
+        t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.back, 0);
+        // at the end it does not go negative
+        t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.back, 0);
     }
 
     #[test]
-    fn no_foco_resposta_escrever_nao_toca_o_prompt() {
-        let mut t = Tui::novo();
-        t.foco = true;
-        t.tecla(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        t.tecla(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    fn in_answer_focus_pgup_pages_and_home_end_go_to_the_ends() {
+        let mut t = Tui::new();
+        t.focused = true;
+        t.vis_rows = 20; // the page is half the area, minimum 5
+        t.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(t.back, 10, "pgup = meia pagina");
+        t.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert!(t.back > 1000, "home vai ao inicio de uma vez (clamp no desenho)");
+        t.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(t.back, 0, "end volta ao fim");
+    }
+
+    #[test]
+    fn in_answer_focus_typing_does_not_touch_the_prompt() {
+        let mut t = Tui::new();
+        t.focused = true;
+        t.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        t.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(t.input, vec![String::new()]);
         assert!(t.msgs.is_empty());
-        // esc volta ao prompt
-        t.tecla(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!t.foco);
+        // Esc returns to the prompt
+        t.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!t.focused);
     }
 
     #[test]
-    fn no_foco_prompt_editar_e_historico_continuam() {
-        let mut t = Tui::novo();
+    fn in_prompt_focus_editing_and_history_keep_working() {
+        let mut t = Tui::new();
         t.input = vec!["ola".to_string()];
         t.cur_col = 3;
-        t.tecla(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        t.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert_eq!(t.input[0], "olax");
-        // up = historico (o scroll ja nao compete)
+        // up = history (the scroll no longer competes)
         t.history = vec!["pergunta anterior".to_string()];
-        t.tecla(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        t.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(t.input, vec!["pergunta anterior".to_string()]);
     }
 
     #[test]
-    fn a_barra_de_scroll_so_existe_com_overflow() {
+    fn the_scroll_bar_exists_only_with_overflow() {
         assert!(scrollbar(10, 20, 0).is_none(), "sem overflow, sem barra");
         assert_eq!(scrollbar(20, 20, 0), None);
-        // 100 linhas, 20 visiveis: polegar de 4 (20*20/100)
+        // 100 lines, 20 visible: thumb of 4 (20*20/100)
         let (thumb, top) = scrollbar(100, 20, 0).unwrap();
         assert_eq!((thumb, top), (4, 0));
-        // no meio e no fim o polegar acompanha sem passar do fim
-        let (_, meio) = scrollbar(100, 20, 40).unwrap();
-        let (thumb, fim_top) = scrollbar(100, 20, 80).unwrap();
-        assert!(meio > 0 && meio < 16);
-        assert_eq!(fim_top + thumb, 20, "no fim, o polegar encosta ao fundo");
+        // in the middle and at the end the thumb follows without
+        // passing the end
+        let (_, middle) = scrollbar(100, 20, 40).unwrap();
+        let (thumb, end_top) = scrollbar(100, 20, 80).unwrap();
+        assert!(middle > 0 && middle < 16);
+        assert_eq!(end_top + thumb, 20, "no fim, o polegar encosta ao fundo");
     }
 
-    // build 5.5: o clique posiciona o cursor (feedback medido do
-    // user: so as setas era pouco pratico)
+    // build 5.5: the click positions the cursor (measured user
+    // feedback: only the arrows was too impractical)
 
     #[test]
-    fn o_clique_no_meio_da_linha_posiciona_o_cursor() {
-        let mut t = Tui::novo();
+    fn a_click_mid_line_positions_the_cursor() {
+        let mut t = Tui::new();
         t.input = vec!["ola mundo".to_string()];
-        t.cur_col = 8; // no fim
-        let (_, _, _, mapeo) = caixa_input(&t, 40, 4);
-        // clicar depois do 2o char desenhado ("ol|a mundo")
-        t.clique(0, 2, &mapeo);
+        t.cur_col = 8; // at the end
+        let (_, _, _, mapping) = input_box(&t, 40, 4);
+        // click after the 2nd drawn char ("ol|a mundo")
+        t.click(0, 2, &mapping);
         assert_eq!(t.cur_line, 0);
         assert_eq!(t.cur_col, "ol".len());
-        // o que se escreve a seguir cai no ponto clicado
-        t.tecla(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        // what is typed next lands at the clicked point
+        t.key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
         assert_eq!(t.input[0], "olXa mundo");
     }
 
     #[test]
-    fn o_clique_na_linha_quebrada_vai_a_linha_logica() {
-        // a linha logica longa e quebrada em desenhadas: o clique
-        // na 2a desenhada posiciona o cursor na logica, depois do
-        // conteudo visivel das duas
-        let mut t = Tui::novo();
-        let longa = "uma pergunta muito longa que ocupa varias linhas do ecran certo";
-        t.input = vec![longa.to_string()];
-        let (linhas, _, _, mapeo) = caixa_input(&t, 20, 4);
-        assert!(linhas.len() > 1, "tem de quebrar: {linhas:?}");
-        t.clique(1, linhas[1].len(), &mapeo);
+    fn a_click_on_a_wrapped_line_maps_to_the_logical_line() {
+        // the long logical line is wrapped into drawn lines: the
+        // click on the 2nd drawn line positions the cursor on the
+        // logical one, after the visible content of both
+        let mut t = Tui::new();
+        let long_text = "uma pergunta muito longa que ocupa varias linhas do ecran certo";
+        t.input = vec![long_text.to_string()];
+        let (lines, _, _, mapping) = input_box(&t, 20, 4);
+        assert!(lines.len() > 1, "tem de quebrar: {lines:?}");
+        t.click(1, lines[1].len(), &mapping);
         assert_eq!(t.cur_line, 0, "a linha quebrada e a mesma logica");
-        // escrever no ponto: cai no fim do 2o pedaco visivel
-        // (antes do espaco de quebra, que existe na linha logica)
-        t.tecla(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        // typing at the point: lands at the end of the 2nd visible
+        // piece (before the break space, which exists on the
+        // logical line)
+        t.key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
         assert_eq!(
             t.input[0],
             "uma pergunta muito longa queX ocupa varias linhas do ecran certo"
@@ -2709,163 +2735,166 @@ mod tests {
     }
 
     #[test]
-    fn o_clique_fora_da_janela_nao_toca_o_cursor() {
-        let mut t = Tui::novo();
+    fn a_click_outside_the_window_does_not_touch_the_cursor() {
+        let mut t = Tui::new();
         t.input = vec!["ola".to_string()];
         t.cur_col = 3;
-        let (_, _, _, mapeo) = caixa_input(&t, 40, 4);
-        t.clique(5, 0, &mapeo); // a row 5 nao existe na caixa
+        let (_, _, _, mapping) = input_box(&t, 40, 4);
+        t.click(5, 0, &mapping); // row 5 does not exist in the box
         assert_eq!(t.cur_line, 0);
         assert_eq!(t.cur_col, 3);
     }
 
     #[test]
-    fn o_clique_volta_o_foco_para_o_prompt() {
-        // o user esta a ler a resposta (foco resposta) e clica na
-        // entrada: volta ao prompt com o cursor no ponto
-        let mut t = Tui::novo();
-        t.foco = true;
+    fn a_click_returns_the_focus_to_the_prompt() {
+        // the user is reading the answer (answer focus) and clicks
+        // on the input: back to the prompt with the cursor at the
+        // point
+        let mut t = Tui::new();
+        t.focused = true;
         t.input = vec!["ola mundo".to_string()];
         t.cur_col = 8;
-        let (_, _, _, mapeo) = caixa_input(&t, 40, 4);
-        t.clique(0, 3, &mapeo);
-        assert!(!t.foco);
+        let (_, _, _, mapping) = input_box(&t, 40, 4);
+        t.click(0, 3, &mapping);
+        assert!(!t.focused);
         assert_eq!(t.cur_col, "ola".len());
     }
 
-    // 5.11 (S4/S10): o Pedido do cerebro — stream + linhas meta +
-    // Fim (o "sair" fecha a TUI)
+    // 5.11 (S4/S10): the brain's request — stream + meta lines +
+    // End (the "sair" closes the TUI)
 
     #[test]
-    fn a_linha_meta_no_stream_encerra_a_mensagem_em_stream() {
-        let mut t = Tui::novo();
-        // 1a ronda em stream
-        t.pedido(Request::Delta("vou ler o".into()));
-        t.pedido(Request::Delta(" ficheiro".into()));
+    fn a_meta_line_in_the_stream_closes_the_streamed_message() {
+        let mut t = Tui::new();
+        // 1st round in stream
+        t.request(Request::Delta("vou ler o".into()));
+        t.request(Request::Delta(" ficheiro".into()));
         assert!(t.in_stream);
-        assert_eq!(t.msgs.last().unwrap().texto, "vou ler o ficheiro");
-        // a tool corre: linha meta (antes do fix, os deltas da 2a
-        // ronda appendavam AQUI)
-        t.pedido(Request::Line(Tone::Meta, "[ferramenta: ficheiro_ler a.txt]".into()));
+        assert_eq!(t.msgs.last().unwrap().text, "vou ler o ficheiro");
+        // the tool runs: meta line (before the fix, the 2nd
+        // round's deltas appended HERE)
+        t.request(Request::Line(Tone::Meta, "[ferramenta: ficheiro_ler a.txt]".into()));
         assert!(!t.in_stream, "a linha meta encerra o stream");
-        // 2a ronda: nova mensagem, sem tocar na meta
-        t.pedido(Request::Delta("mudei a linha".into()));
+        // 2nd round: new message, without touching the meta
+        t.request(Request::Delta("mudei a linha".into()));
         assert!(t.in_stream);
-        // o texto final substitui so a ultima
-        t.pedido(Request::DeltaEnd("Feito: a linha mudou".into()));
+        // the final text replaces only the last one
+        t.request(Request::DeltaEnd("Feito: a linha mudou".into()));
         assert!(!t.in_stream);
         assert_eq!(t.msgs.len(), 3);
-        assert_eq!(t.msgs[0].texto, "vou ler o ficheiro");
-        assert!(matches!(t.msgs[1].tomo, Tone::Meta));
-        assert_eq!(t.msgs[2].texto, "Feito: a linha mudou");
+        assert_eq!(t.msgs[0].text, "vou ler o ficheiro");
+        assert!(matches!(t.msgs[1].tone, Tone::Meta));
+        assert_eq!(t.msgs[2].text, "Feito: a linha mudou");
     }
 
     #[test]
-    fn o_delta_fim_sem_stream_em_curso_cria_mensagem() {
-        let mut t = Tui::novo();
-        t.pedido(Request::DeltaEnd("resposta direta".into()));
+    fn a_delta_end_without_a_stream_creates_a_message() {
+        let mut t = Tui::new();
+        t.request(Request::DeltaEnd("resposta direta".into()));
         assert_eq!(t.msgs.len(), 1);
-        assert_eq!(t.msgs[0].texto, "resposta direta");
+        assert_eq!(t.msgs[0].text, "resposta direta");
         assert!(!t.in_stream);
     }
 
     #[test]
-    fn o_fim_da_conversa_fecha_a_tui() {
-        let mut t = Tui::novo();
-        t.pedido(Request::End);
-        assert!(t.fim, "o Fim do fio da conversa fecha a TUI (S10)");
+    fn the_conversation_end_closes_the_tui() {
+        let mut t = Tui::new();
+        t.request(Request::End);
+        assert!(t.done, "o Fim do fio da conversa fecha a TUI (S10)");
     }
 
-    // 5.12 (P1.2): o plano da conversa (o bloco fixo)
+    // 5.12 (P1.2): the conversation's plan (the fixed block)
 
     #[test]
-    fn o_bloco_do_plano_e_substituido_por_inteiro() {
-        let mut t = Tui::novo();
+    fn the_plan_block_is_replaced_wholesale() {
+        let mut t = Tui::new();
         assert!(t.todo.is_empty());
-        assert!(linhas_todo(&t.todo).is_empty());
-        t.pedido(Request::Todo(vec![
+        assert!(todo_lines(&t.todo).is_empty());
+        t.request(Request::Todo(vec![
             ("ler o ficheiro".into(), "em_curso".into()),
             ("editar".into(), "pendente".into()),
         ]));
         assert_eq!(t.todo.len(), 2);
-        // cabecalho + as 2 tarefas
-        assert_eq!(linhas_todo(&t.todo).len(), 3);
-        // a 2a chamada SUBSTITUI (a tool envia a lista completa)
-        t.pedido(Request::Todo(vec![("editar".into(), "concluido".into())]));
+        // header + the 2 tasks
+        assert_eq!(todo_lines(&t.todo).len(), 3);
+        // the 2nd call REPLACES (the tool sends the full list)
+        t.request(Request::Todo(vec![("editar".into(), "concluido".into())]));
         assert_eq!(t.todo.len(), 1);
-        // lista vazia = o bloco desaparece
-        t.pedido(Request::Todo(vec![]));
+        // empty list = the block disappears
+        t.request(Request::Todo(vec![]));
         assert!(t.todo.is_empty());
-        assert!(linhas_todo(&t.todo).is_empty());
+        assert!(todo_lines(&t.todo).is_empty());
     }
 
     #[test]
-    fn o_bloco_do_plano_capita_a_sete_tarefas() {
+    fn the_plan_block_caps_at_seven_tasks() {
         let ts: Vec<(String, String)> = (0..10)
             .map(|i| (format!("tarefa {i}"), "pendente".to_string()))
             .collect();
-        // cabecalho + 7 + o marcador "(+3 mais)"
-        assert_eq!(linhas_todo(&ts).len(), 9);
+        // header + 7 + the "(+3 mais)" marker
+        assert_eq!(todo_lines(&ts).len(), 9);
     }
 
-    // ---------- 5.13 (T3): a selecao por Shift+setas ----------
+    // ---------- 5.13 (T3): the selection by Shift+arrows ----------
 
     #[test]
-    fn sel_mover_comeca_nas_primeiras_linhas_visiveis() {
-        // total 100, vis 20, janela a meio (ini=50, tras=30)
-        let (sel, tras) = sel_mover(None, 50, 20, 100, 30, 1, 1);
+    fn sel_move_starts_at_the_first_visible_lines() {
+        // total 100, vis 20, window in the middle (start=50, back=30)
+        let (sel, back) = sel_move(None, 50, 20, 100, 30, 1, 1);
         assert_eq!(sel, Some([50, 0, 51, 0]), "ancora na 1a visivel");
-        assert_eq!(tras, 30, "ainda nao ha motivo para scroll");
-        // para cima sem selecao = nada
-        let (sel, tras) = sel_mover(None, 50, 20, 100, 30, -1, 1);
+        assert_eq!(back, 30, "ainda nao ha motivo para scroll");
+        // up without a selection = nothing
+        let (sel, back) = sel_move(None, 50, 20, 100, 30, -1, 1);
         assert_eq!(sel, None);
-        assert_eq!(tras, 30);
+        assert_eq!(back, 30);
     }
 
     #[test]
-    fn sel_mover_segue_o_scroll_ate_ao_fim_da_conversa() {
-        // o MEDIDO do user: a selecao nao parava no fim da pagina
-        let mut sel = Some([50, 0, 69, 0]); // a ponta na ultima visivel
-        let mut tras = 30usize; // ini=50, vis=20, total=100
+    fn sel_move_follows_the_scroll_to_the_end_of_the_conversation() {
+        // the user's MEASUREMENT: the selection did not stop at
+        // the end of the page
+        let mut sel = Some([50, 0, 69, 0]); // the tip on the last visible
+        let mut back = 30usize; // start=50, vis=20, total=100
         for _ in 0..35 {
-            (sel, tras) = sel_mover(sel, 100 - 20 - tras, 20, 100, tras, 1, 1);
+            (sel, back) = sel_move(sel, 100 - 20 - back, 20, 100, back, 1, 1);
         }
         assert_eq!(sel, Some([50, 0, 99, 0]), "a ponta chega ao fim");
-        assert_eq!(tras, 0, "o fim da conversa e a pagina do fim");
+        assert_eq!(back, 0, "o fim da conversa e a pagina do fim");
     }
 
     #[test]
-    fn sel_mover_subir_nao_passa_da_ancora_e_o_scroll_segue() {
-        // a ponta ja esta na ancora: nao anda
-        let (sel, _) = sel_mover(Some([10, 0, 10, 0]), 0, 20, 100, 0, -1, 5);
+    fn sel_move_up_does_not_pass_the_anchor_and_the_scroll_follows() {
+        // the tip is already on the anchor: it does not move
+        let (sel, _) = sel_move(Some([10, 0, 10, 0]), 0, 20, 100, 0, -1, 5);
         assert_eq!(sel, Some([10, 0, 10, 0]));
-        // para cima: a ponta anda dentro da janela (ini=30, vis=20)
-        let (sel, tras) = sel_mover(Some([20, 0, 41, 0]), 30, 20, 100, 0, -1, 10);
+        // up: the tip moves inside the window (start=30, vis=20)
+        let (sel, back) = sel_move(Some([20, 0, 41, 0]), 30, 20, 100, 0, -1, 10);
         assert_eq!(sel, Some([20, 0, 31, 0]), "41-10; continua visivel");
-        assert_eq!(tras, 0);
-        // mais: a ponta fica acima da janela e o scroll a acompanha
-        let (sel, tras) = sel_mover(Some([20, 0, 31, 0]), 30, 20, 100, 0, -1, 5);
+        assert_eq!(back, 0);
+        // more: the tip goes above the window and the scroll
+        // follows it
+        let (sel, back) = sel_move(Some([20, 0, 31, 0]), 30, 20, 100, 0, -1, 5);
         assert_eq!(sel, Some([20, 0, 26, 0]));
-        assert_eq!(tras, 54, "inicio' = 26 (100-20-54)");
+        assert_eq!(back, 54, "inicio' = 26 (100-20-54)");
     }
 
-    // ---------- 5.13 (T4): o painel de estado ----------
+    // ---------- 5.13 (T4): the status panel ----------
 
     #[test]
-    fn rect_principal_esconde_o_painel_em_ecras_estreitos() {
-        let (r, p) = rect_principal(120, 40, true);
+    fn main_rect_hides_the_panel_on_narrow_screens() {
+        let (r, p) = main_rect(120, 40, true);
         assert!(p, "ecra largo: painel a caber");
         assert_eq!(r.width, 90);
-        let (r, p) = rect_principal(40, 40, true);
+        let (r, p) = main_rect(40, 40, true);
         assert!(!p, "ecra estreito: o chat tem prioridade");
         assert_eq!(r.width, 40);
-        let (r, p) = rect_principal(120, 40, false);
+        let (r, p) = main_rect(120, 40, false);
         assert!(!p, "desligado com F3: sem painel");
         assert_eq!(r.width, 120);
     }
 
     #[test]
-    fn linhas_info_dados_montas_as_seccoes_e_e_fail_soft() {
+    fn info_lines_from_data_assembles_the_sections_and_is_fail_soft() {
         let stats = serde_json::json!({
             "modelos": {
                 "preferred": "gpt-4o-mini",
@@ -2886,11 +2915,11 @@ mod tests {
                 {"nome": "caido", "ferramentas": 0, "ativo": false}
             ]
         });
-        let l = linhas_info_dados(&stats, &tools, "projeto-a", "C:\\x");
+        let l = info_lines_from_data(&stats, &tools, "projeto-a", "C:\\x");
         let s = l.join("\n");
         assert!(s.contains("cerebro: gpt-4o-mini"), "{s}");
-        // o MEDIDO do user: a linha das metricas quebrava na
-        // largura de 30 — agora e sub-linha (<= 28 chars)
+        // the user's MEASUREMENT: the metrics line broke at the
+        // width of 30 — now it is a sub-line (<= 28 chars)
         assert!(s.contains("  157 chamadas, 11 falhas"), "{s}");
         assert!(s.contains("  media 11953ms"), "{s}");
         assert!(s.contains("breaker: fechado"), "{s}");
@@ -2899,41 +2928,42 @@ mod tests {
         assert!(s.contains("acme: ok (63 tools)"), "{s}");
         assert!(s.contains("caido: fora (0 tools)"), "{s}");
         assert!(s.contains("projeto: projeto-a"), "{s}");
-        // o cwd e o ultimo componente (o caminho nunca cabe em 30)
+        // the cwd is the last component (the path never fits in 30)
         assert!(s.contains("cwd: x"), "{s}");
-        // NENHUMA linha passa dos 28 chars (a largura util do
-        // painel) — o que causou o desenho feio medido
+        // NO line passes 28 chars (the panel's usable width) —
+        // what caused the measured ugly draw
         assert!(
             l.iter()
                 .all(|x| x.chars().count() <= 28),
             "uma linha passa de 28: {s}"
         );
-        // projeto vazio nao deixa o valor em branco
-        let l2 = linhas_info_dados(&stats, &tools, "", "C:\\x");
+        // an empty project does not leave the value blank
+        let l2 = info_lines_from_data(&stats, &tools, "", "C:\\x");
         let s2 = l2.join("\n");
         assert!(s2.contains("projeto: (sem marcador)"), "{s2}");
-        // fail-soft: o JSON vazio nao panica (daemon fora de spec)
-        let l = linhas_info_dados(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
+        // fail-soft: the empty JSON does not panic (daemon out of
+        // spec)
+        let l = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
         let s = l.join("\n");
         assert!(s.contains("mcp: (sem dados)"), "{s}");
         assert!(s.contains("projeto: p"), "{s}");
     }
 
     #[test]
-    fn fim_caminho_devolve_o_ultimo_componente() {
-        assert_eq!(fim_caminho(r"C:\Users\voce\source\AI - Studies"), "AI - Studies");
-        assert_eq!(fim_caminho(r"C:\x"), "x");
-        assert_eq!(fim_caminho("/a/b/c"), "c");
-        // raiz e vazio: como esta
-        assert_eq!(fim_caminho(r"C:\"), "C:");
-        assert_eq!(fim_caminho(""), "");
-        // separadores finais nao contam como componente
-        assert_eq!(fim_caminho(r"C:\a\b\"), "b");
+    fn path_tail_returns_the_last_component() {
+        assert_eq!(path_tail(r"C:\Users\voce\source\AI - Studies"), "AI - Studies");
+        assert_eq!(path_tail(r"C:\x"), "x");
+        assert_eq!(path_tail("/a/b/c"), "c");
+        // root and empty: as is
+        assert_eq!(path_tail(r"C:\"), "C:");
+        assert_eq!(path_tail(""), "");
+        // trailing separators do not count as a component
+        assert_eq!(path_tail(r"C:\a\b\"), "b");
     }
 
     #[test]
-    fn linhas_painel_estilo_do_opencode_rotulo_dim_e_valor_a_cor() {
-        let l = linhas_painel(&[
+    fn panel_lines_opencode_style_label_dim_value_colored() {
+        let l = panel_lines(&[
             "breaker: fechado".to_string(),
             "  157 chamadas, 11 falhas".to_string(),
             "embed: bge-m3-cpu fora".to_string(),
@@ -2941,95 +2971,97 @@ mod tests {
             "sono: a dormir".to_string(),
             String::new(),
         ]);
-        // rotulo atenuado + valor a verde (fechado = bem)
+        // dimmed label + value in green (fechado = good)
         assert!(
             l[0].spans[0].style.add_modifier.contains(Modifier::DIM),
             "o rotulo e DIM"
         );
         assert_eq!(l[0].spans[1].style.fg, Some(Color::Green));
-        // sub-linha: atenuada por inteiro
+        // sub-line: dimmed as a whole
         assert!(l[1].spans[0].style.add_modifier.contains(Modifier::DIM));
-        // fora = vermelho; ABERTO e a dormir = amarelo
+        // fora = red; ABERTO and a dormir = yellow
         assert_eq!(l[2].spans[1].style.fg, Some(Color::Red));
         assert_eq!(l[3].spans[1].style.fg, Some(Color::Yellow));
         assert_eq!(l[4].spans[1].style.fg, Some(Color::Yellow));
-        // linha vazia = vazio
+        // empty line = empty
         assert!(l[5].spans.is_empty());
     }
 
-    // ---------- 5.13 (fix): o Enter vazio nao recusa ----------
+    // ---------- 5.13 (fix): the empty Enter does not refuse ----------
 
     #[test]
-    fn enter_vazio_com_pergunta_pendente_nao_responde() {
-        // o MEDIDO: o user nao viu o prompt no rodape; o Enter
-        // por hábito (caixa vazia) mandava "" que o client
-        // normaliza para "n" — recusa em 2s sem o user decidir
-        let mut t = Tui::novo();
+    fn an_empty_enter_with_a_pending_question_does_not_answer() {
+        // MEASURED: the user did not see the prompt in the footer;
+        // the habitual Enter (empty box) sent "" which the client
+        // normalizes to "n" — a refusal in 2s without the user
+        // deciding
+        let mut t = Tui::new();
         let (tx, rx) = mpsc::channel::<String>();
         t.question = Some(("[shell] `x`? (s / n)".to_string(), tx));
-        // Enter com a caixa vazia: a pergunta fica pendente
-        t.enviar();
+        // Enter with the empty box: the question stays pending
+        t.send();
         assert!(t.question.is_some(), "o Enter vazio nao responde");
         assert!(rx.try_recv().is_err(), "nada foi enviado ao daemon");
-        // um texto explicito responde
+        // explicit text answers
         t.input = vec!["s".to_string()];
-        t.enviar();
+        t.send();
         assert!(t.question.is_none(), "a pergunta foi respondida");
         assert_eq!(rx.try_recv().ok().as_deref(), Some("s"));
     }
 
-    // ---------- 5.13 (fix): o paste da imagem ----------
+    // ---------- 5.13 (fix): the image paste ----------
 
     #[test]
-    fn interpretar_colado_bitmap_guardado_no_destino() {
+    fn interpret_pasted_bitmap_saved_at_the_dest() {
         let dir = std::env::temp_dir().join("nous-teste-interpretar");
         let _ = std::fs::create_dir_all(&dir);
-        let destino = dir.join("clip-x.png");
-        std::fs::write(&destino, b"x").unwrap();
+        let dest = dir.join("clip-x.png");
+        std::fs::write(&dest, b"x").unwrap();
         assert_eq!(
-            interpretar_colado("IMG", &destino),
-            Colado::Imagem(destino.to_string_lossy().into_owned())
+            interpret_pasted("IMG", &dest),
+            Pasted::Image(dest.to_string_lossy().into_owned())
         );
-        // "IMG" sem o ficheiro = o script falhou = Nada
+        // "IMG" without the file = the script failed = Nothing
         assert_eq!(
-            interpretar_colado("IMG", &dir.join("inexistente.png")),
-            Colado::Nada
+            interpret_pasted("IMG", &dir.join("inexistente.png")),
+            Pasted::Nothing
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn interpretar_colado_ficheiro_copiado_mantem_a_extensao() {
-        // o MEDIDO do user: copiar um .jpg no Explorer e colar —
-        // nao ha bitmap no clipboard, ha um ficheiro (CF_HDROP)
+    fn interpret_pasted_copied_file_keeps_the_extension() {
+        // the user's MEASUREMENT: copy a .jpg in Explorer and paste
+        // — there is no bitmap in the clipboard, there is a file
+        // (CF_HDROP)
         let dir = std::env::temp_dir().join("nous-teste-interpretar-arq");
         let _ = std::fs::create_dir_all(&dir);
-        let arq = dir.join("clip-x.jpg");
-        std::fs::write(&arq, b"x").unwrap();
-        let s = format!("ARQ {}", arq.to_string_lossy());
+        let file = dir.join("clip-x.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let s = format!("ARQ {}", file.to_string_lossy());
         assert_eq!(
-            interpretar_colado(&s, &dir.join("clip-x.png")),
-            Colado::Imagem(arq.to_string_lossy().into_owned()),
+            interpret_pasted(&s, &dir.join("clip-x.png")),
+            Pasted::Image(file.to_string_lossy().into_owned()),
             "o caminho real (a extensao .jpg) e que conta p/ o mime"
         );
-        // sem o ficheiro = Nada (nunca um caminho fantasma)
+        // without the file = Nothing (never a phantom path)
         assert_eq!(
-            interpretar_colado("ARQ C:\\nao\\existe.jpg", &dir.join("clip-x.png")),
-            Colado::Nada
+            interpret_pasted("ARQ C:\\nao\\existe.jpg", &dir.join("clip-x.png")),
+            Pasted::Nothing
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn interpretar_colado_texto_e_nada() {
-        assert_eq!(interpretar_colado("TXT", std::path::Path::new("x")), Colado::Text);
+    fn interpret_pasted_text_and_nothing() {
+        assert_eq!(interpret_pasted("TXT", std::path::Path::new("x")), Pasted::Text);
         assert_eq!(
-            interpretar_colado("NADA", std::path::Path::new("x")),
-            Colado::Nada
+            interpret_pasted("NADA", std::path::Path::new("x")),
+            Pasted::Nothing
         );
         assert_eq!(
-            interpretar_colado("", std::path::Path::new("x")),
-            Colado::Nada,
+            interpret_pasted("", std::path::Path::new("x")),
+            Pasted::Nothing,
             "script que nao devolve nada = Nada"
         );
     }

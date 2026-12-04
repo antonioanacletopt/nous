@@ -1,9 +1,9 @@
-// 5.10 (A4): diff por linhas (LCS) — puro, testavel, sem
-// dependencias. O snapshot CoW usa-o para mostrar ao user o que o
-// agente mudou (antes = o snapshot, depois = o ficheiro no disco).
+// 5.10 (A4): line-based diff (LCS) — pure, testable, no
+// dependencies. The CoW snapshot uses it to show the user what the
+// agent changed (before = the snapshot, after = the file on disk).
 
-/// uma linha do diff: o signo (+/-/espaco) e o texto da linha
-/// (sem o \n; o desenho decide a cor e o prefixo)
+/// A diff line: the sign (+/-/space) and the line text
+/// (no \n; rendering decides the color and the prefix)
 pub struct DiffLine {
     pub sign: u8,
     pub text: String,
@@ -18,21 +18,22 @@ impl DiffLine {
     }
 }
 
-/// o teto do produto n*m da tabela LCS (acima, diff simples: tudo
-/// menos + tudo mais — nao vale 400MB de tabela para um diff)
-const LCS_TETO: usize = 25_000_000;
+/// Cap on the n*m product of the LCS table (above it, simple diff:
+/// everything removed + everything added — not worth a 400MB table
+/// for a diff)
+const LCS_CAP: usize = 25_000_000;
 
-/// diff por linhas: o conjunto minimo de mudancas que transforma
-/// `antes` em `depois`. Linhas iguais espacadas no meio mantem-se
-/// (contexto)
-pub fn diff_lines(antes: &str, depois: &str) -> Vec<DiffLine> {
-    let a: Vec<&str> = split(antes);
-    let d: Vec<&str> = split(depois);
+/// Line-based diff: the minimum set of changes that transforms
+/// `before` into `after`. Equal lines spaced in the middle stay
+/// (context)
+pub fn diff_lines(before: &str, after: &str) -> Vec<DiffLine> {
+    let a: Vec<&str> = split(before);
+    let d: Vec<&str> = split(after);
     let (n, m) = (a.len(), d.len());
     if n == 0 && m == 0 {
         return Vec::new();
     }
-    // caso simples sem tabela: um lado vazio
+    // simple case without a table: one side is empty
     if n == 0 {
         return d
             .iter()
@@ -45,8 +46,8 @@ pub fn diff_lines(antes: &str, depois: &str) -> Vec<DiffLine> {
             .map(|l| DiffLine { sign: b'-', text: l.to_string() })
             .collect();
     }
-    // tabela LCS (a[i..] x d[j..]) — bounded por LCS_TETO
-    if n * m > LCS_TETO {
+    // LCS table (a[i..] x d[j..]) — bounded by LCS_CAP
+    if n * m > LCS_CAP {
         let mut out: Vec<DiffLine> = a
             .iter()
             .map(|l| DiffLine { sign: b'-', text: l.to_string() })
@@ -94,8 +95,8 @@ pub fn diff_lines(antes: &str, depois: &str) -> Vec<DiffLine> {
     out
 }
 
-/// o diff em texto (o que a TUI/CLI mostram): prefixo +/-/espaco +
-/// linha
+/// The diff as text (what the TUI/CLI show): +/-/space prefix +
+/// line
 pub fn diff_text(diff: &[DiffLine]) -> String {
     diff.iter()
         .map(|l| format!("{}{}", l.sign as char, l.text))
@@ -103,29 +104,29 @@ pub fn diff_text(diff: &[DiffLine]) -> String {
         .join("\n")
 }
 
-/// 5.12 (P2.5): o preview da review de edicoes (o que a TUI mostra
-/// ANTES de perguntar s/n): so as linhas MUDADAS (o contexto nao
-/// ajuda a decidir), teto de 40 linhas mudadas (o resto vai na
-/// contagem final) e de 200 chars por linha (uma linha gigante nao
-/// e reviewavel). Puro, testavel
+/// 5.12 (P2.5): preview of the edit review (what the TUI shows
+/// BEFORE asking y/n): only the CHANGED lines (context doesn't help
+/// decide), cap of 40 changed lines (the rest goes in the final
+/// count) and of 200 chars per line (a giant line is not
+/// reviewable). Pure, testable
 pub fn review_preview(diff: &[DiffLine]) -> String {
-    const LINHAS_MUDADAS_MAX: usize = 40;
-    const LINHA_MAX: usize = 200;
+    const CHANGED_LINES_MAX: usize = 40;
+    const LINE_MAX: usize = 200;
     let mut out = Vec::new();
-    let mut mudadas = 0usize;
-    let mut cortadas_linhas = 0usize;
+    let mut changed = 0usize;
+    let mut cut_lines = 0usize;
     for l in diff {
         if l.sign == b' ' {
-            continue; // contexto: fora do preview
+            continue; // context: out of the preview
         }
-        if mudadas >= LINHAS_MUDADAS_MAX {
-            cortadas_linhas += 1;
+        if changed >= CHANGED_LINES_MAX {
+            cut_lines += 1;
             continue;
         }
-        mudadas += 1;
+        changed += 1;
         let chars: Vec<char> = l.text.chars().collect();
-        let txt: String = if chars.len() > LINHA_MAX {
-            let t: String = chars[..LINHA_MAX].iter().collect();
+        let txt: String = if chars.len() > LINE_MAX {
+            let t: String = chars[..LINE_MAX].iter().collect();
             format!("{t} ... ({} chars)", chars.len())
         } else {
             l.text.trim_end_matches('\n').to_string()
@@ -138,13 +139,13 @@ pub fn review_preview(diff: &[DiffLine]) -> String {
     }
     let mut s = out.join("\n");
     s.push_str(&format!("\n[+{plus} -{minus} linhas]"));
-    if cortadas_linhas > 0 {
-        s.push_str(&format!(" ({} linhas cortadas)", cortadas_linhas));
+    if cut_lines > 0 {
+        s.push_str(&format!(" ({} linhas cortadas)", cut_lines));
     }
     s
 }
 
-/// conta as mudancas (a badge do diff: "+3 -1")
+/// Counts the changes (the diff badge: "+3 -1")
 pub fn count(diff: &[DiffLine]) -> (usize, usize) {
     let (mut plus, mut minus) = (0usize, 0usize);
     for l in diff {
@@ -166,7 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identico_nao_tem_mudancas() {
+    fn identical_has_no_changes() {
         let d = diff_lines("a\nb\nc\n", "a\nb\nc\n");
         let (_, minus) = count(&d);
         let (plus, _) = count(&d);
@@ -176,29 +177,29 @@ mod tests {
     }
 
     #[test]
-    fn adicionar_no_fim() {
+    fn append_at_end() {
         let d = diff_lines("a\nb\n", "a\nb\nc\n");
-        // 2 linhas de contexto + 1 mais (3 no total)
+        // 2 context lines + 1 more (3 in total)
         assert_eq!(d.len(), 3);
         assert!(d[2].added());
         assert_eq!(d[2].text, "c\n");
     }
 
     #[test]
-    fn remover_do_meio() {
+    fn remove_from_middle() {
         let d = diff_lines("a\nb\nc\n", "a\nc\n");
         assert_eq!(count(&d), (0, 1));
         assert!(d.iter().any(|l| l.removed() && l.text == "b\n"));
     }
 
     #[test]
-    fn substituir_uma_linha() {
+    fn replace_one_line() {
         let d = diff_lines("a\nx\nc\n", "a\ny\nc\n");
         assert_eq!(count(&d), (1, 1));
     }
 
     #[test]
-    fn vazio_para_cheio_e_o_inverso() {
+    fn empty_to_full_and_the_inverse() {
         let d = diff_lines("", "a\nb\n");
         assert_eq!(count(&d), (2, 0));
         let d = diff_lines("a\nb\n", "");
@@ -206,15 +207,15 @@ mod tests {
     }
 
     #[test]
-    fn move_de_linha_e_substitui_nao_duplica() {
-        // a mesma linha a mudar de sitio: 1 menos + 1 mais (LCS
-        // mantem a instancia comum)
+    fn moving_a_line_replaces_not_duplicates() {
+        // the same line moving of position: 1 less + 1 more (LCS
+        // keeps the common instance)
         let d = diff_lines("x\ny\nz\n", "y\nx\nz\n");
         assert_eq!(count(&d), (1, 1));
     }
 
     #[test]
-    fn diff_texto_tem_prefixo() {
+    fn diff_text_has_prefix() {
         let d = diff_lines("a\n", "b\n");
         let t = diff_text(&d);
         assert!(t.contains('-'));
@@ -224,34 +225,34 @@ mod tests {
     }
 
     #[test]
-    fn p25_preview_so_as_mudadas_e_a_contagem() {
+    fn p25_preview_only_changed_and_the_count() {
         let d = diff_lines("a\nx\nc\n", "a\ny\nc\n");
         let p = review_preview(&d);
-        // so as linhas mudadas (a e c, de contexto, nao aparecem)
+        // only the changed lines (a and c, context, do not appear)
         assert!(p.contains("-x"));
         assert!(p.contains("+y"));
         assert!(!p.contains(" c"));
         assert!(p.contains("[+1 -1 linhas]"));
-        // sem mudancas: o aviso explicito
+        // no changes: the explicit notice
         assert_eq!(review_preview(&diff_lines("a\n", "a\n")), "(sem mudancas)");
     }
 
     #[test]
-    fn p25_preview_capita_linhas_e_tamanho() {
-        // 60 linhas mudadas: 40 no preview + a contagem das cortadas
-        let antes = (0..60).map(|i| format!("a{i}\n")).collect::<String>();
-        let depois = (0..60).map(|i| format!("b{i}\n")).collect::<String>();
-        let d = diff_lines(&antes, &depois);
+    fn p25_preview_caps_lines_and_size() {
+        // 60 changed lines: 40 in the preview + the count of the cut ones
+        let before = (0..60).map(|i| format!("a{i}\n")).collect::<String>();
+        let after = (0..60).map(|i| format!("b{i}\n")).collect::<String>();
+        let d = diff_lines(&before, &after);
         let p = review_preview(&d);
-        // 120 mudadas (60 menos + 60 mais): 40 no preview, o resto
-        // na contagem
+        // 120 changed (60 less + 60 more): 40 in the preview, the
+        // rest in the count
         assert!(p.contains("80 linhas cortadas"));
         assert!(p.contains("[+60 -60 linhas]"));
-        // as primeiras mudadas aparecem (o diff emite as remocoes
-        // antes das adicoes quando nao ha linha comum)
+        // the first changes appear (the diff emits the removals
+        // before the additions when there is no common line)
         assert!(p.contains("-a0"));
         assert!(!p.contains("+b0"));
-        // uma linha gigante: cortada a 200 chars com o marcador
+        // a giant line: cut at 200 chars with the marker
         let d = diff_lines("x\n", &format!("y{}\n", "z".repeat(500)));
         let p = review_preview(&d);
         assert!(p.contains("... ("));

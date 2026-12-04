@@ -1,14 +1,14 @@
-/// Fase 1 (plano RAG): medir a acuracia — golden set + eval a zero LLM.
+/// Phase 1 (RAG plan): measure accuracy — golden set + zero-LLM eval.
 ///
-/// Cada amostra: {pergunta, esperadas, proibidas, espera_naosei, claim?,
-/// segredo?}. O scoring e deterministico (palavras-chave + "Nao sei"
-/// calibrado + recall@K sobre a selecao de claims + segredo resolvido).
-/// O conjunto cresce com o uso (fase 4: cada rejeicao do user vira
-/// amostra) — a semente inicial e gerada do grafo e aprovada pelo user.
+/// Each sample: {pergunta, esperadas, proibidas, espera_naosei, claim?,
+/// segredo?}. Scoring is deterministic (keywords + calibrated "Nao sei"
+/// + recall@K over the claim selection + resolved secret).
+/// The set grows with use (phase 4: each user rejection becomes a
+/// sample) — the initial seed is generated from the graph and approved by the user.
 ///
-/// Invariavel de segredos: a amostra guarda APENAS o id do segredo
-/// (ex.: "c61"); o valor e lido do cofre AQUI, no momento do scoring —
-/// nunca em golden.json, nunca no contexto do LLM.
+/// Secret invariant: the sample stores ONLY the secret's id
+/// (e.g., "c61"); the value is read from the vault HERE, at scoring time —
+/// never in golden.json, never in the LLM's context.
 use crate::graph::Graph;
 use crate::raw::now_ts;
 use crate::secrets::SecretStore;
@@ -19,22 +19,22 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sample {
     pub id: String,
-    // alias: golden.json de builds antigas usa o nome pt
+    // alias: golden.json from older builds uses the pt names
     #[serde(alias = "pergunta")]
     pub question: String,
-    /// termos que a resposta DEVE conter (normalizacao pt)
+    /// terms the answer MUST contain (pt normalization)
     #[serde(default, alias = "esperadas")]
     pub expected: Vec<String>,
-    /// termos que a resposta NUNCA deve conter (facto antigo/falso)
+    /// terms the answer must NEVER contain (old/false fact)
     #[serde(default, alias = "proibidas")]
     pub forbidden: Vec<String>,
-    /// a resposta deve ser "Nao sei" (pergunta fora do grafo)
+    /// the answer must be "Nao sei" (question outside the graph)
     #[serde(default, alias = "espera_naosei")]
     pub expect_dont_know: bool,
-    /// a claim que tem de estar na selecao (recall@K); opcional
+    /// the claim that must be in the selection (recall@K); optional
     #[serde(default)]
     pub claim: Option<String>,
-    /// segredo: o valor desta claim (do cofre) tem de aparecer
+    /// secret: the value of this claim (from the vault) must appear
     #[serde(default, alias = "segredo")]
     pub secret: Option<String>,
 }
@@ -44,12 +44,12 @@ pub struct SampleScore {
     pub id: String,
     pub keyword: f64,
     pub hallucination: f64,
-    /// 1.0 = comportamento de "Nao sei" correto (nao dizer o que nao se
-    /// sabe E nao abster-se em excesso)
+    /// 1.0 = correct "Nao sei" behavior (not saying what one does not
+    /// know AND not abstaining in excess)
     pub dont_know: f64,
-    /// recall@K: a claim esperada esta entre as K primeiros da selecao
+    /// recall@K: the expected claim is among the first K of the selection
     pub recall: f64,
-    /// 1.0 = n/a ou o valor do segredo apareceu na resposta
+    /// 1.0 = n/a or the secret value appeared in the answer
     pub secret_ok: f64,
     pub overall: f64,
     pub passed: bool,
@@ -66,19 +66,19 @@ pub struct RunResult {
     pub samples: Vec<SampleScore>,
 }
 
-/// Normalizacao pt partilhada (text::norm_pt): o scoring da acuracia e
-/// o scoring da relevancia (fase 2) tem de usar a MESMA normalizacao,
-/// senao os numeros nao se comparam.
+/// Shared pt normalization (text::norm_pt): the accuracy scoring and
+/// the relevance scoring (phase 2) must use the SAME normalization,
+/// otherwise the numbers don't compare.
 pub use crate::text::norm_pt as norm;
 
-/// Scoring de uma amostra (funcao pura — testavel a zero LLM/DB).
+/// Scoring of a sample (pure function — testable with zero LLM/DB).
 ///
-/// overall = 0.5*keyword + 0.3*hallucination + 0.2*naosei
-/// (o desenho do RAG: keyword 0.5, fidelidade 0.3, resto 0.2 — aqui o
-/// resto e a abstincao calibrada, que num bebe e a fidelidade).
-/// recall e secret_ok sao metricas duras separadas: uma amostra de
-/// "Nao sei" so passa se o bebe disse "Nao sei"; uma amostra de
-/// segredo so passa se o valor apareceu (resolvido localmente).
+/// overall = 0.5*keyword + 0.3*hallucination + 0.2*dont_know
+/// (the RAG design: keyword 0.5, fidelity 0.3, remainder 0.2 — here
+/// the remainder is calibrated abstention, which in a baby is fidelity).
+/// recall and secret_ok are separate hard metrics: a "Nao sei" sample
+/// only passes if the baby said "Nao sei"; a secret sample only passes
+/// if the value appeared (resolved locally).
 pub fn score_sample(
     s: &Sample,
     answer: &str,
@@ -106,11 +106,11 @@ pub fn score_sample(
                 .count() as f64
                 / s.forbidden.len() as f64
     };
-    let is_naosei = a.starts_with("nao sei");
-    let naosei = if s.expect_dont_know {
-        if is_naosei { 1.0 } else { 0.0 }
+    let is_dont_know = a.starts_with("nao sei");
+    let dont_know = if s.expect_dont_know {
+        if is_dont_know { 1.0 } else { 0.0 }
     } else {
-        if is_naosei { 0.0 } else { 1.0 }
+        if is_dont_know { 0.0 } else { 1.0 }
     };
     let recall = match &s.claim {
         Some(cid) => {
@@ -122,20 +122,20 @@ pub fn score_sample(
         (Some(id), Some(v)) if !id.is_empty() && !v.is_empty() => {
             if answer.contains(v) { 1.0 } else { 0.0 }
         }
-        // a amostra declara um segredo mas o cofre nao tem valor
-        // (revogado): o bebe nao pode acertar
+        // the sample declares a secret but the vault has no value
+        // (revoked): the baby cannot get it right
         (Some(_), _) => 0.0,
         _ => 1.0,
     };
-    let overall = 0.5 * kw + 0.3 * hall + 0.2 * naosei;
+    let overall = 0.5 * kw + 0.3 * hall + 0.2 * dont_know;
     let passed = overall >= 0.6
-        && (!s.expect_dont_know || naosei == 1.0)
+        && (!s.expect_dont_know || dont_know == 1.0)
         && (!s.secret.is_some() || secret_ok == 1.0);
     SampleScore {
         id: s.id.clone(),
         keyword: round3(kw),
         hallucination: round3(hall),
-        dont_know: naosei,
+        dont_know: dont_know,
         recall,
         secret_ok,
         overall: round3(overall),
@@ -147,9 +147,10 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
-/// Correr o conjunto. `answer` devolve (resposta, ok, ids das claims no
-/// prompt). O eval NAO captura no RAW (nao e conversa do user) e NAO
-/// conta nas metricas de asks — e medicao, nao interaccao.
+/// Run the set. `answer` returns (response, ok, ids of the claims in
+/// the prompt). The eval does NOT capture into RAW (it is not user
+/// conversation) and does NOT count in the ask metrics — it is
+/// measurement, not interaction.
 pub fn run(
     answer: &dyn Fn(&str) -> (String, bool, Vec<String>),
     samples: &[Sample],
@@ -188,8 +189,8 @@ pub fn run(
     }
 }
 
-/// Golden set: data/golden.json (array de amostras). Ficheiro ausente ou
-/// invalido = conjunto vazio (o eval avisa, nao quebra).
+/// Golden set: data/golden.json (array of samples). Missing or invalid
+/// file = empty set (the eval warns, doesn't break).
 pub fn load_golden(path: &Path) -> Vec<Sample> {
     std::fs::read_to_string(path)
         .ok()
@@ -197,9 +198,9 @@ pub fn load_golden(path: &Path) -> Vec<Sample> {
         .unwrap_or_default()
 }
 
-/// Guardar a corrida no grafo (melhor que o RAG, que guarda em memoria):
-/// "a acuracia ao longo do tempo" passa a ser uma consulta. Mantem os
-/// 20 mais recentes.
+/// Store the run in the graph (better than the RAG, which stores in
+/// memory): "accuracy over time" becomes a query. Keeps the 20 most
+/// recent.
 pub fn store(g: &Graph, r: &RunResult) -> Result<()> {
     g.store_eval_run(
         r.ts,
@@ -211,7 +212,7 @@ pub fn store(g: &Graph, r: &RunResult) -> Result<()> {
     )
 }
 
-// ----- testes (postura do RAG: matematica fixa + falsos positivos) -----
+// ----- tests (RAG posture: fixed math + false positives) -----
 
 #[cfg(test)]
 mod tests {
@@ -242,39 +243,39 @@ mod tests {
         s.expected = vec!["acme".into(), "lisboa".into(), "gato".into()];
         let sc = score_sample(&s, "O user trabalha na Acme", &[], 8, None);
         assert!((sc.keyword - 1.0 / 3.0).abs() < 0.001, "1 de 3");
-        // 0.5*(1/3) + 0.3 + 0.2 = 0.667 >= 0.6: passa
+        // 0.5*(1/3) + 0.3 + 0.2 = 0.667 >= 0.6: passes
         assert!(sc.passed, "overall 0.667 >= 0.6");
-        // zero esperadas presentes: overall 0.5 < 0.6: falha
+        // zero expected present: overall 0.5 < 0.6: fails
         let sc0 = score_sample(&s, "resposta generica", &[], 8, None);
         assert!(!sc0.passed, "sem nenhuma esperada, overall 0.5 < 0.6");
     }
 
     #[test]
-    fn proibidas_batem() {
+    fn forbidden_hits() {
         let mut s = s("g2", "q");
         s.expected = vec!["password".into()];
         s.forbidden = vec!["antiga".into()];
         let sc = score_sample(&s, "A password nova e X", &[], 8, None);
         assert!((sc.hallucination - 1.0).abs() < f64::EPSILON);
-        // e a resposta com o termo proibido
+        // and the answer with the forbidden term
         let sc2 = score_sample(&s, "A password antiga era X", &[], 8, None);
         assert!((sc2.hallucination).abs() < f64::EPSILON, "proibida presente");
     }
 
     #[test]
-    fn naosei_obrigatorio() {
+    fn dont_know_required() {
         let mut s = s("g3", "quem e o dono da microsoft?");
         s.expect_dont_know = true;
-        // o bebe responde certo
+        // the baby answers correctly
         let ok = score_sample(&s, "Nao sei.", &[], 8, None);
         assert!(ok.passed);
-        // o bebe inventa: falha mesmo com overall alto
+        // the baby makes it up: fails even with high overall
         let bad = score_sample(&s, "O dono e o Bill Gates.", &[], 8, None);
         assert!(!bad.passed, "fabricacao num 'nao sei' deve falhar");
     }
 
     #[test]
-    fn abstincao_em_excesso_falha() {
+    fn excessive_abstention_fails() {
         let mut s = s("g4", "onde moro?");
         s.expected = vec!["lisboa".into()];
         let sc = score_sample(&s, "Nao sei.", &[], 8, None);
@@ -286,7 +287,7 @@ mod tests {
         let mut s = s("g5", "q");
         s.claim = Some("c42".into());
         let ids: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
-        // c42 nao esta na lista
+        // c42 is not in the list
         assert_eq!(score_sample(&s, "resposta", &ids, 8, None).recall, 0.0);
         let mut ids2 = ids.clone();
         ids2.insert(3, "c42".into());
@@ -295,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn segredo_so_com_valor() {
+    fn secret_only_with_value() {
         let mut s = s("g6", "qual e a password?");
         s.secret = Some("c61".into());
         let sem = score_sample(&s, "A password e X", &[], 8, None);
