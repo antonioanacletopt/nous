@@ -344,12 +344,18 @@ pub fn add(
                 .map_err(|err| cf1("mcps_config_erro", &format!("ficheiro de token: {err}")))?;
         }
     }
-    // the backup (always, before the write)
+    // the backup (always, before the write). Two adds in the same
+    // second would collide: a counter keeps every restore point
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let bak = format!("{}.bak-mcp-{ts}", cfg_file);
+    let mut bak = format!("{}.bak-mcp-{ts}", cfg_file);
+    let mut n = 1;
+    while Path::new(&bak).exists() {
+        n += 1;
+        bak = format!("{}.bak-mcp-{ts}-{n}", cfg_file);
+    }
     std::fs::copy(path, &bak)
         .map_err(|err| cf1("mcps_config_erro", &format!("backup: {err}")))?;
     std::fs::write(path, &novo)
