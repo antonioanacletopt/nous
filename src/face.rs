@@ -74,12 +74,12 @@ pub trait Face {
             .filter(|(_, e)| e == "done")
             .count();
         if tasks.is_empty() {
-            self.line(Tone::Meta, "plano limpo");
+            self.line(Tone::Meta, crate::lang::ct("plano_limpo"));
             return;
         }
         self.line(
             Tone::Meta,
-            &format!("plano ({}/{})", done, tasks.len()),
+            &crate::lang::cf2("plano_progresso", done.to_string(), tasks.len().to_string()),
         );
         for (t, e) in tasks {
             let m = match e.as_str() {

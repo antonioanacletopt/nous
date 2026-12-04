@@ -71,15 +71,15 @@ impl Face for Remote {
                 label: label.to_string(),
                 dev: tx,
             })
-            .map_err(|e| anyhow::anyhow!("a TUI saiu: {e}"))?;
-        rx.recv().map_err(|e| anyhow::anyhow!("a TUI saiu antes da resposta: {e}"))
+            .map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu", e.to_string())))?;
+        rx.recv().map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu_resp", e.to_string())))
     }
     fn pending_input(&mut self) -> Result<Option<String>> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Request::Input { dev: tx })
-            .map_err(|e| anyhow::anyhow!("a TUI saiu: {e}"))?;
-        rx.recv().map_err(|e| anyhow::anyhow!("a TUI saiu antes da resposta: {e}"))
+            .map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu", e.to_string())))?;
+        rx.recv().map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu_resp", e.to_string())))
     }
     fn thinking(&mut self, label: &str) {
         self.tx.send(Request::Thinking(label.to_string())).ok();
@@ -230,7 +230,7 @@ impl Tui {
             total_disp: 0,
             w_disp: 80,
             panel: true,
-            info: vec!["(a carregar...)".to_string()],
+            info: vec![crate::lang::ct("carregando").to_string()],
         }
     }
 
@@ -460,10 +460,10 @@ repaired; state: {input:?}",
         }
         match crate::clip::set_text(&txt) {
             Ok(()) => self.status_msg = Some((
-                format!("copiado ({} chars)", txt.chars().count()),
+                crate::lang::cf1("copiado_chars", txt.chars().count().to_string()),
                 Instant::now(),
             )),
-            Err(e) => self.status_msg = Some((format!("copiar falhou: {e}"), Instant::now())),
+            Err(e) => self.status_msg = Some((crate::lang::cf1("copiar_falhou", e.to_string()), Instant::now())),
         }
     }
 
@@ -564,15 +564,14 @@ exit 1\r\n";
             Pasted::Image(p) => {
                 self.attached_img = Some(p);
                 self.status_msg = Some((
-                    "imagem anexada [img] — enter envia; esc remove".to_string(),
+                    crate::lang::ct("img_anexada").to_string(),
                     Instant::now(),
                 ));
             }
             Pasted::Text if text_via_terminal => {}
             _ => {
                 self.status_msg = Some((
-                    "clipboard: sem imagem (clique direito ou F8 colam screenshots ou um ficheiro .png/.jpg copiado)"
-                        .to_string(),
+                    crate::lang::ct("clip_sem_img").to_string(),
                     Instant::now(),
                 ));
             }
@@ -616,7 +615,7 @@ exit 1\r\n";
                     self.ctrl_c_armed = true;
                     self.ctrl_c_when = now;
                     self.status_msg = Some((
-                        "Ctrl+C de novo para sair".to_string(),
+                        crate::lang::ct("ctrlc_sair").to_string(),
                         now,
                     ));
                 }
@@ -626,9 +625,9 @@ exit 1\r\n";
                 self.panel = !self.panel;
                 self.status_msg = Some((
                     if self.panel {
-                        "painel de estado: ligado"
+                        crate::lang::ct("painel_ligado")
                     } else {
-                        "painel de estado: desligado"
+                        crate::lang::ct("painel_desligado")
                     }
                     .to_string(),
                     now,
@@ -767,7 +766,7 @@ exit 1\r\n";
                             .ok();
                     });
                     self.status_msg = Some((
-                        "a cancelar...".to_string(),
+                        crate::lang::ct("a_cancelar").to_string(),
                         Instant::now(),
                     ));
                     return;
@@ -778,7 +777,7 @@ exit 1\r\n";
                 // clears the input as before
                 if self.attached_img.take().is_some() {
                     self.status_msg = Some((
-                        "anexo removido".to_string(),
+                        crate::lang::ct("anexo_removido").to_string(),
                         Instant::now(),
                     ));
                     return;
@@ -1377,7 +1376,7 @@ fn message_lines(msgs: &[Msg]) -> Vec<Line<'static>> {
             Tone::User => {
                 logical.push(Line::from(vec![
                     Span::styled(
-                        "tu  ",
+                        crate::lang::ct("lbl_tu"),
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
@@ -1465,7 +1464,7 @@ fn todo_lines(tasks: &[(String, String)]) -> Vec<Line<'static>> {
         .count();
     let mut out = vec![Line::from(vec![
         Span::styled(
-            "plano",
+            crate::lang::ct("plano_lbl"),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1488,7 +1487,7 @@ fn todo_lines(tasks: &[(String, String)]) -> Vec<Line<'static>> {
     }
     if tasks.len() > 7 {
         out.push(Line::from(Span::styled(
-            format!("(+{} mais)", tasks.len() - 7),
+            crate::lang::cf1("plano_mais", (tasks.len() - 7).to_string()),
             Style::default().add_modifier(Modifier::DIM),
         )));
     }
@@ -1526,7 +1525,7 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" — somos tu e a memoria", Style::default().add_modifier(Modifier::DIM)),
+        Span::styled(crate::lang::ct("banner_somos"), Style::default().add_modifier(Modifier::DIM)),
     ]);
     let logical = message_lines(&tui.msgs);
     // break at the screen width (drawn lines) and the scroll
@@ -1638,13 +1637,13 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     // build 5.9: the active selection has its own hint (what the
     // drag did and how the user confirms/clears it)
     let hint = if tui.sel.is_some() {
-        "selecao: shift+setas estende (e segue o scroll); ctrl+c copia; esc limpa"
+        crate::lang::ct("hint_sel")
     } else if tui.focused {
-        "shift+setas: selecionar; pgup/pgdn: pagina; setas: linha; tab: prompt"
+        crate::lang::ct("hint_foco")
     } else if tui.input.len() > 1 {
-        "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia"
+        crate::lang::ct("hint_multilinha")
     } else {
-        "tab: ler a resposta; arrastar/shift+setas: copiar; clique direito ou f8: colar imagem; f3: painel"
+        crate::lang::ct("hint_normal")
     };
     let footer = if let Some((label, _)) = &tui.question {
         Line::from(Span::styled(label.clone(), Style::default().fg(Color::Yellow)))
@@ -1663,7 +1662,7 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         // hint (only the [img] in the box; the temp detail never
         // appears)
         Line::from(Span::styled(
-            "imagem anexada [img] — enter envia; esc remove",
+            crate::lang::ct("img_anexada"),
             Style::default().add_modifier(Modifier::DIM),
         ))
     } else {
@@ -1701,7 +1700,7 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                 Paragraph::new(pl).block(
                     ratatui::widgets::Block::default()
                         .borders(ratatui::widgets::Borders::LEFT)
-                        .title(" estado (F3) "),
+                        .title(crate::lang::ct("painel_titulo")),
                 ),
                 ratatui::layout::Rect::new(
                     area.width - PANEL_W,
@@ -1757,73 +1756,76 @@ fn info_lines_from_data(
 ) -> Vec<String> {
     let mut l: Vec<String> = Vec::new();
     if let Some(pref) = stats["modelos"]["preferred"].as_str() {
-        l.push(format!("cerebro: {pref}"));
+        l.push(crate::lang::cf1("pn_cerebro", pref));
         let m = &stats["modelos"]["metricas"][pref];
         if m.is_object() {
             let n = m["n"].as_u64().unwrap_or(0);
             let failures = m["falhas"].as_u64().unwrap_or(0);
             let avg_ms = m["media_ms_sucesso"].as_u64().unwrap_or(0);
-            l.push(format!("  {n} chamadas, {failures} falhas"));
-            l.push(format!("  media {avg_ms}ms"));
+            l.push(crate::lang::cf2("pn_chamadas", n.to_string(), failures.to_string()));
+            l.push(crate::lang::cf1("pn_media", avg_ms.to_string()));
         }
     }
     let open = stats["breaker"]["abertos"].as_array().map(|a| a.len()).unwrap_or(0);
     l.push(if open == 0 {
-        "breaker: fechado".to_string()
+        crate::lang::ct("pn_breaker_fechado").to_string()
     } else {
-        format!("breaker: {open} ABERTO(S)")
+        crate::lang::cf1("pn_breaker_aberto", open.to_string())
     });
     if let Some(mdl) = stats["embed"]["modelo"].as_str() {
         let ok = stats["embed"]["disponivel"].as_bool().unwrap_or(false);
-        l.push(format!("embed: {mdl} {}", if ok { "ok" } else { "fora" }));
+        l.push(crate::lang::cf2("pn_embed", mdl, if ok { crate::lang::ct("pn_ok") } else { crate::lang::ct("pn_fora") }));
     }
     if let Some(c) = stats["claims_total"].as_u64() {
         let pend = stats["pending_raw"].as_u64().unwrap_or(0);
-        l.push(format!("grafo: {c} claims"));
-        l.push(format!("  {pend} pendentes"));
+        l.push(crate::lang::cf1("pn_grafo", c.to_string()));
+        l.push(crate::lang::cf1("pn_pendentes", pend.to_string()));
     }
     l.push(if stats["a_dormir"].as_bool().unwrap_or(false) {
-        "sono: a dormir".to_string()
+        crate::lang::ct("pn_sono_dormir").to_string()
     } else {
-        "sono: activo".to_string()
+        crate::lang::ct("pn_sono_activo").to_string()
     });
     if let Some(a) = stats["asks"].as_u64() {
-        l.push(format!("asks: {a}"));
+        l.push(crate::lang::cf1("pn_asks", a.to_string()));
     }
     l.push(String::new());
     match tools["mcp"].as_array() {
-        None => l.push("mcp: (sem dados)".to_string()),
-        Some(arr) if arr.is_empty() => l.push("mcp: (nao configurado)".to_string()),
+        None => l.push(crate::lang::ct("pn_mcp_sem").to_string()),
+        Some(arr) if arr.is_empty() => l.push(crate::lang::ct("pn_mcp_nao").to_string()),
         Some(arr) => {
-            l.push(format!("mcp: {} server(s)", arr.len()));
+            l.push(crate::lang::cf1("pn_mcp_n", arr.len().to_string()));
             for s in arr {
                 let name = s["nome"].as_str().unwrap_or("?");
                 let active = s["ativo"].as_bool().unwrap_or(false);
                 let n = s["ferramentas"].as_u64().unwrap_or(0);
-                l.push(format!(
-                    "  {name}: {} ({n} tools)",
-                    if active { "ok" } else { "fora" }
+                l.push(crate::lang::cf3(
+                    "pn_mcp_srv",
+                    name,
+                    if active { crate::lang::ct("pn_ok") } else { crate::lang::ct("pn_fora") },
+                    n.to_string(),
                 ));
             }
         }
     }
     l.push(String::new());
     let project = if project.trim().is_empty() {
-        "(sem marcador)".to_string()
+        crate::lang::ct("pn_sem_marcador").to_string()
     } else {
         project.to_string()
     };
-    l.push(format!("projeto: {project}"));
-    l.push(format!("cwd: {}", path_tail(cwd)));
+    l.push(crate::lang::cf1("pn_projeto", &project));
+    l.push(crate::lang::cf1("pn_cwd", path_tail(cwd)));
     l
 }
 
 /// 5.13 (T4 fix): the panel's style on the opencode model (the
 /// user's MEASUREMENT: "prettier and more professional") —
 /// dimmed label, value in the state's color: green = good
-/// (fechado/ok), red = bad (fora), yellow = attention
-/// (ABERTO/a dormir). Sub-lines (2 spaces) and lines without ":"
-/// stay dimmed
+/// (closed/ok), red = bad (down), yellow = attention
+/// (OPEN/sleeping) — the state words come from the table (ct),
+/// so the color follows the active language. Sub-lines (2
+/// spaces) and lines without ":" stay dimmed
 fn panel_lines(lines: &[String]) -> Vec<Line<'static>> {
     lines
         .iter()
@@ -1843,11 +1845,18 @@ fn panel_lines(lines: &[String]) -> Vec<Line<'static>> {
                     Style::default().add_modifier(Modifier::DIM),
                 )),
                 Some((label, value)) => {
-                    let color = if value.contains("fora") {
+                    // the state words come from the table (ct), so
+                    // the color follows the active language
+                    let color = if value.contains(crate::lang::ct("pn_fora")) {
                         Some(Color::Red)
-                    } else if value.contains("ABERTO") || value == "a dormir" {
+                    } else if value.contains(crate::lang::ct("pn_w_open"))
+                        || value == crate::lang::ct("pn_w_dormir")
+                    {
                         Some(Color::Yellow)
-                    } else if value == "fechado" || value == "ok" || value.ends_with(" ok") {
+                    } else if value == crate::lang::ct("pn_w_fechado")
+                        || value == crate::lang::ct("pn_ok")
+                        || value.ends_with(" ok")
+                    {
                         Some(Color::Green)
                     } else {
                         None
@@ -1879,10 +1888,10 @@ fn info_lines(base: &str, project: &str, cwd: &str) -> Vec<String> {
         (Some(s), Some(t)) => info_lines_from_data(&s, &t, project, cwd),
         (Some(s), None) => info_lines_from_data(&s, &serde_json::json!({}), project, cwd),
         (None, _) => vec![
-            "(daemon: fora)".to_string(),
+            crate::lang::ct("pn_daemon_fora").to_string(),
             String::new(),
-            format!("projeto: {project}"),
-            format!("cwd: {cwd}"),
+            crate::lang::cf1("pn_projeto", project),
+            crate::lang::cf1("pn_cwd", cwd),
         ],
     }
 }
@@ -1995,7 +2004,7 @@ fn run_inner(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
             std::path::Path::new(&cwd_own),
         );
         if let Err(e) = r {
-            face.line(Tone::Error, &format!("erro: {e}"));
+            face.line(Tone::Error, &crate::lang::cf1("erro_2", e.to_string()));
         }
         face.tx.send(Request::End).ok();
     });
@@ -2052,7 +2061,7 @@ fn run_inner(base: &str, cwd: &str, project: &str, marker: &str) -> Result<()> {
     }
     tui.msg(
         Tone::Meta,
-        "ajuda para os comandos; a conversa fica no grafo.".to_string(),
+        crate::lang::ct("ajuda_dica").to_string(),
     );
     loop {
         while let Ok(p) = rx.try_recv() {

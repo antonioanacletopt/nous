@@ -1724,7 +1724,7 @@ fn conversation(base: &str, face: &mut dyn face::Face, ctx: &str, cwd: &Path) ->
             } else {
                 let v = post_json(base, "/v1/proc/kill", &serde_json::json!({ "id": id }))?;
                 if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                    face.line(face::Tone::Error, &format!("matar: {err}"));
+                    face.line(face::Tone::Error, &cf1("matar_erro", err));
                 } else {
                     face.line(face::Tone::Ok, &cf1("matar_ok", id));
                 }
