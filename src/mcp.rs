@@ -389,6 +389,25 @@ impl HttpTransport {
         }
         if !(200..300).contains(&status) {
             let body = resp.text().unwrap_or_default();
+            // some gateways (the official google MCP one) answer a
+            // non-2xx STATUS next to a VALID json-rpc document
+            // (403 with the full tools list). The json-rpc layer is
+            // the source of truth: a body carrying the matching id
+            // is a real answer; without it, the status rules
+            if let Some(i) = id {
+                if let Ok(v) = serde_json::from_str::<J>(&body) {
+                    if v.get("id").and_then(|x| x.as_u64()) == Some(i)
+                        && (v.get("result").is_some() || v.get("error").is_some())
+                    {
+                        return match v.get("error") {
+                            Some(err) => {
+                                Err(Raw::Fail(format!("mcp {name}: {method}: {err}")))
+                            }
+                            None => Ok(v.get("result").cloned().unwrap_or(J::Null)),
+                        };
+                    }
+                }
+            }
             return Err(Raw::Http(status, body));
         }
         let ct = resp
@@ -1094,6 +1113,36 @@ mod tests {
         let tools = s.handshake().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "s1");
+    }
+
+    /// the official google MCP gateway answers a 403 STATUS next to
+    /// a valid json-rpc document: the handshake must go through
+    #[test]
+    fn http_403_with_a_valid_jsonrpc_body_is_accepted() {
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 3, seen, Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            )
+            .with_status_code(403),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(
+                &id,
+                json!({"tools": [{"name": "g1", "description": "d"}]}),
+            )
+            .with_status_code(403),
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let s = McpServer::start(http_cfg("mock-gw403", port, "")).unwrap();
+        // the json-rpc layer (a matching id with a result) wins over
+        // the transport status: the server comes up with its tools
+        let tools = s.handshake().unwrap();
+        assert_eq!(tools.len(), 1, "the 403 carried a real answer");
+        assert_eq!(tools[0].name, "g1");
     }
 
     #[test]
