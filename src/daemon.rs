@@ -5322,12 +5322,31 @@ has no tools; the route passes to {m} (coding agent)"
         // Automatic detection: if auto_variant=true and the question is
         // long/complex, use the "deep" variant (if it exists)
         let variant = body.get("variant").and_then(|v| v.as_str());
-        let auto_variant = up.config.auto_variant && variant.is_none() && complex;
+        // 5.16j-3: a question that touches a connected MCP server
+        // (mandatory) gets the "deep" variant (thinking ON) —
+        // MEASURED: with thinking OFF this model refused the tool
+        // even after the 2 mechanical nudges; with thinking ON it
+        // calls the tool. A variant the client sent is never
+        // overridden
+        let mandatory_deep = from_chat
+            && !mandatory.is_empty()
+            && variant.is_none()
+            && up.config
+                .variants
+                .as_ref()
+                .is_some_and(|v| v.contains_key("deep"));
+        let auto_variant =
+            up.config.auto_variant && variant.is_none() && (complex || mandatory_deep);
         let effective_variant = variant.or(if auto_variant {
             Some("deep")
         } else {
             None
         });
+        if mandatory_deep {
+            self.log(&format!(
+                "{rid}: mandatory tools: the deep variant is forced (thinking ON — the tool discipline)"
+            ));
+        }
         if let (Some(target), Some(variants)) =
             (b2.as_object_mut(), up.config.variants.as_ref())
         {
