@@ -328,6 +328,11 @@ pub fn add(
     // the rotated one back to this file
     let refresh = (e.oauth && token.is_some())
         .then(|| tokens_dir.unwrap().join("google.refresh"));
+    // the client secret file (shared too: one secret per client):
+    // the google clients with a registered secret make the
+    // provider require it in every grant
+    let secret = (e.oauth && token.is_some())
+        .then(|| tokens_dir.unwrap().join("google.client_secret"));
     // the section to append (the toml escapes the strings: the
     // Windows paths have backslashes)
     let mut sec = format!("\n# /mcps add {}\n[[mcp.server]]\nname = {}\n", e.key, tstr(e.key));
@@ -339,6 +344,12 @@ pub fn add(
         if let Some(r) = &refresh {
             sec += &format!("client_id = {}\n", tstr(client_id.trim()));
             sec += &format!("refresh_file = {}\n", tstr(&r.display().to_string()));
+            if let Some(sf) = &secret {
+                sec += &format!(
+                    "client_secret_file = {}\n",
+                    tstr(&sf.display().to_string())
+                );
+            }
         }
     } else {
         sec += &format!("command = {}\n", tstr(e.command));
@@ -366,7 +377,7 @@ pub fn add(
     // the token/refresh files (created empty when missing; an
     // EXISTING one is never touched — it may already hold a live
     // token)
-    for f in token.iter().chain(refresh.iter()) {
+    for f in token.iter().chain(refresh.iter()).chain(secret.iter()) {
         if !f.exists() {
             if let Some(parent) = f.parent() {
                 std::fs::create_dir_all(parent)
@@ -401,6 +412,9 @@ pub fn add(
     }
     if let Some(r) = &refresh {
         out.push(cf1("mcps_refresh_para", &r.display().to_string()));
+    }
+    if let Some(sf) = &secret {
+        out.push(cf1("mcps_secret_para", &sf.display().to_string()));
     }
     let setup = pick(lang, e.setup);
     if !setup.is_empty() {

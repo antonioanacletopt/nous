@@ -200,6 +200,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("mcps_token_para", "ficheiro de token: {} (o daemon re-le em cada requisicao; tokens OAuth expiram em ~1h)", "token file: {} (the daemon re-reads it per request; OAuth tokens expire in ~1h)"),
     ("mcps_client_id_obrig", "google: o client id e obrigatorio: mcps add {} <client_id> (aconsa: Google Auth Platform > Clients > o client)", "google: the client id is required: mcps add {} <client_id> (in the console: Google Auth Platform > Clients > the client)"),
     ("mcps_refresh_para", "ficheiro de refresh token: {} (o daemon renova o token de acesso sozinho, para sempre; o login e uma unica vez)", "refresh token file: {} (the daemon renews the access token on its own, forever; the login is one time only)"),
+    ("mcps_secret_para", "ficheiro do segredo do client: {} (o google pede o segredo em cada renovacao; o valor so vive neste ficheiro)", "client secret file: {} (google asks the secret on every renewal; the value only lives in this file)"),
     ("mcps_reinicia", "reinicia o daemon para o servidor entrar: para o processo do daemon e roda `nous daemon`", "restart the daemon for the server to come up: stop the daemon process and run `nous daemon`"),
     ("analisa_img", "analisa esta imagem", "analyze this image"),
     ("ferramenta", "[ferramenta: {}]", "[tool: {}]"),

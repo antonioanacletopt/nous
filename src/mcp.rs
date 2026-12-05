@@ -92,6 +92,13 @@ pub struct McpServerCfg {
     /// tests point it at a local mock)
     #[serde(default)]
     pub token_url: String,
+    /// path of the FILE with the client secret (5.16c, HTTP
+    /// transport): some clients (the google ones with a
+    /// registered secret) make the provider REQUIRE it in every
+    /// grant (code exchange and refresh). Empty = public client
+    /// (no secret sent). The value never goes in the config
+    #[serde(default)]
+    pub client_secret_file: String,
 }
 
 /// the protocol version we announce (the oldest stable one and
@@ -171,6 +178,8 @@ struct HttpTransport {
     client_id: String,
     refresh_file: Option<std::path::PathBuf>,
     token_url: String,
+    /// the client secret file (None = public client)
+    client_secret_file: Option<std::path::PathBuf>,
     /// 5.16c: the access token minted by the refresh grant
     token_cache: Mutex<Option<CachedToken>>,
     /// the Mcp-Session-Id (set by the server on initialize)
@@ -237,17 +246,30 @@ impl HttpTransport {
         if rt.is_empty() {
             return Err(format!("mcp {name}: refresh token file is empty ({})", rf.display()));
         }
+        // the grant form: the client secret goes in when the
+        // client is confidential (a file with the registered
+        // secret — the provider requires it in EVERY grant)
+        let mut form = vec![
+            ("grant_type".to_string(), "refresh_token".to_string()),
+            ("refresh_token".to_string(), rt),
+            ("client_id".to_string(), self.client_id.clone()),
+        ];
+        if let Some(sf) = &self.client_secret_file {
+            let s = std::fs::read_to_string(sf)
+                .map_err(|_| format!("mcp {name}: client secret file not readable ({})", sf.display()))?;
+            let s = s.trim().to_string();
+            if s.is_empty() {
+                return Err(format!("mcp {name}: client secret file is empty ({})", sf.display()));
+            }
+            form.push(("client_secret".to_string(), s));
+        }
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()
             .map_err(|e| format!("mcp {name}: http client: {e}"))?;
         let resp = client
             .post(&self.token_url)
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", rt.as_str()),
-                ("client_id", self.client_id.as_str()),
-            ])
+            .form(&form)
             .send()
             .map_err(|e| format!("mcp {name}: oauth refresh: {e}"))?;
         let status = resp.status().as_u16();
@@ -475,6 +497,11 @@ impl McpServer {
                     OAUTH_TOKEN_URL.to_string()
                 } else {
                     cfg.token_url.clone()
+                },
+                client_secret_file: if cfg.client_secret_file.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(&cfg.client_secret_file))
                 },
                 token_cache: Mutex::new(None),
                 session: Mutex::new(None),
@@ -943,6 +970,7 @@ mod tests {
             client_id: String::new(),
             refresh_file: String::new(),
             token_url: String::new(),
+            client_secret_file: String::new(),
         }
     }
 
@@ -1360,6 +1388,98 @@ mod tests {
     }
 
     #[test]
+    fn oauth_secret_is_sent_in_the_grant() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-mcp-oauthsec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rtf_path = dir.join("google.refresh");
+        let sec_path = dir.join("google.client_secret");
+        std::fs::write(&rtf_path, "RT1").unwrap();
+        std::fs::write(&sec_path, " SEC-1 \n").unwrap();
+        // the token endpoint: records the grant body
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let tport = server.server_addr().to_ip().unwrap().port();
+        {
+            let bodies = bodies.clone();
+            std::thread::spawn(move || {
+                for _ in 0..1 {
+                    let Ok(mut req) = server.recv() else {
+                        break;
+                    };
+                    let mut body = String::new();
+                    req.as_reader().read_to_string(&mut body).unwrap();
+                    bodies.lock().unwrap().push(body);
+                    req.respond(tiny_http::Response::from_string(
+                        json!({"access_token": "AT1", "expires_in": 3600}).to_string(),
+                    ))
+                    .ok();
+                }
+            });
+        }
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 3, seen, Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            ),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(&id, json!({"tools": []})),
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let mut cfg = oauth_cfg(
+            "mock-sec",
+            port,
+            tport,
+            "",
+            &rtf_path.to_string_lossy(),
+        );
+        cfg.client_secret_file = sec_path.to_string_lossy().to_string();
+        let s = McpServer::start(cfg).unwrap();
+        s.handshake().unwrap();
+        // the grant carried the trimmed secret (confidential
+        // clients: the provider requires it in every grant)
+        let b = bodies.lock().unwrap().clone();
+        assert_eq!(b.len(), 1, "grants: {b:?}");
+        assert!(b[0].contains("client_secret=SEC-1"), "{b:?}");
+        assert!(b[0].contains("client_id=cid-1"), "{b:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_secret_file_missing_is_a_clean_error() {
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        // n=0: the failure is local (no request is sent anywhere)
+        start_mock(&mut port, 0, seen, Box::new(|_, _| tiny_http::Response::from_string("")));
+        let mut cfg = oauth_cfg(
+            "mock-sec-missing",
+            port,
+            port,
+            "",
+            "C:/definitely/missing/refresh",
+        );
+        cfg.client_secret_file = "C:/definitely/missing/secret".into();
+        // the refresh file is present (the secret check comes
+        // after it in bearer)
+        let dir = std::env::temp_dir().join(format!("nous-mcp-secmiss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rtf = dir.join("r.txt");
+        std::fs::write(&rtf, "RT1").unwrap();
+        cfg.refresh_file = rtf.to_string_lossy().to_string();
+        let s = McpServer::start(cfg).unwrap();
+        let e = s.handshake().unwrap_err();
+        assert!(
+            e.contains("client secret file"),
+            "the error names the cause: {e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn oauth_refresh_file_missing_is_a_clean_error() {
         let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
         let mut port = 0u16;
@@ -1409,6 +1529,7 @@ mod tests {
             client_id: String::new(),
             refresh_file: String::new(),
             token_url: String::new(),
+            client_secret_file: String::new(),
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reg =

@@ -134,8 +134,11 @@ top_k = 8
 # url = "https://tasksmcp.googleapis.com/mcp/v1"
 # token_file = "C:\Users\voce\AppData\Local\Nous\tokens\tasks.txt"
 # client_id = "1234567890-abcdef.apps.googleusercontent.com"
-# refresh_file = "C:\Users\voce\AppData\Local\Nous\tokens\tasks.refresh"
+# refresh_file = "C:\Users\voce\AppData\Local\Nous\tokens\google.refresh"
 # token_url = ""
+# # only when the client has a registered secret (the provider
+# # then requires it in every grant):
+# client_secret_file = "C:\Users\voce\AppData\Local\Nous\tokens\google.client_secret"
 
 [linguagem]
 # the UI's language - what the USER sees (TUI, REPL, the
