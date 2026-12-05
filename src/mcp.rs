@@ -37,10 +37,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// the MCP servers declared in the config ([[mcp.server]])
+/// the MCP servers declared in the config ([[mcp.server]]). The
+/// TOML key is `server` (the config format, singular); the Rust
+/// field is `servers` — the rename keeps the two in sync (without
+/// it the daemon silently loads ZERO servers: serde(default))
 #[derive(Debug, Clone, serde::Deserialize, Default)]
 pub struct McpConfig {
-    #[serde(default)]
+    #[serde(default, rename = "server")]
     pub servers: Vec<McpServerCfg>,
 }
 

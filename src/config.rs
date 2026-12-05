@@ -488,6 +488,41 @@ config.example.toml para config.toml",
 mod tests {
     use super::default_shell_allow;
 
+    // 5.16 (fix, found in the live google smoke): the config key is
+    // [[mcp.server]] (singular) — the struct field is `servers`.
+    // Without the serde rename, the daemon silently loads ZERO MCP
+    // servers (serde(default) swallows the missing key). This test
+    // deserializes the REAL [mcp] table format (server tables at
+    // the top level, exactly as they sit under [mcp])
+    #[test]
+    fn mcp_servers_load_from_the_real_toml_format() {
+        let toml_text = r#"
+[[server]]
+name = "tasks"
+url = "https://tasksmcp.googleapis.com/mcp/v1"
+token_file = "C:\\x\\tokens\\tasks.txt"
+client_id = "123-cid"
+refresh_file = "C:\\x\\tokens\\google.refresh"
+client_secret_file = "C:\\x\\tokens\\google.client_secret"
+[[server]]
+name = "playwright"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest"]
+"#;
+        let mcp: crate::mcp::McpConfig =
+            toml::from_str(toml_text).expect("o formato do config tem de parsear");
+        assert_eq!(mcp.servers.len(), 2, "os dois servidores do config");
+        let t = &mcp.servers[0];
+        assert_eq!(t.name, "tasks");
+        assert_eq!(t.url, "https://tasksmcp.googleapis.com/mcp/v1");
+        assert_eq!(t.client_id, "123-cid");
+        assert!(t.refresh_file.ends_with("google.refresh"));
+        assert!(t.client_secret_file.ends_with("google.client_secret"));
+        let p = &mcp.servers[1];
+        assert_eq!(p.command, "npx");
+        assert_eq!(p.args, vec!["-y", "@playwright/mcp@latest"]);
+    }
+
     // 5.13 (fix, MEASURED from the user): harmless programs enter the
     // allowlist by default (the compound "git log && echo ---"
     // stops asking) — but exec/network/delete NEVER enters
