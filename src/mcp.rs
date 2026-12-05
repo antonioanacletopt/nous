@@ -277,6 +277,15 @@ impl HttpTransport {
         if let Some(tf) = &self.token_file {
             let _ = std::fs::write(tf, access.as_bytes());
         }
+        // refresh token rotation (google's single-use RTs: a
+        // grant returns the NEW one and the old one dies — the
+        // file must hold the live one, or the next refresh fails
+        // with invalid_grant)
+        if let Some(nrt) = v.get("refresh_token").and_then(|t| t.as_str()) {
+            if !nrt.trim().is_empty() {
+                let _ = std::fs::write(rf, nrt.trim());
+            }
+        }
         Ok(Some(access))
     }
 
@@ -1283,6 +1292,70 @@ mod tests {
         // exactly two refresh grants (the mint + the forced one)
         let tcalls = token_calls.lock().unwrap().clone();
         assert_eq!(tcalls.len(), 2, "token grants: {tcalls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_rotation_updates_the_refresh_file() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-mcp-oauthrot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tok.txt");
+        let rtf_path = dir.join("google.refresh");
+        std::fs::write(&rtf_path, "RT1").unwrap();
+        // the token endpoint: records the grant body and answers
+        // with a ROTATED refresh token (RT2) next to the access
+        // token (google's single-use RTs: the old one is dead)
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let tport = server.server_addr().to_ip().unwrap().port();
+        {
+            let bodies = bodies.clone();
+            std::thread::spawn(move || {
+                for _ in 0..1 {
+                    let Ok(mut req) = server.recv() else {
+                        break;
+                    };
+                    let mut body = String::new();
+                    req.as_reader().read_to_string(&mut body).unwrap();
+                    bodies.lock().unwrap().push(body);
+                    req.respond(tiny_http::Response::from_string(
+                        json!({"access_token": "AT1", "expires_in": 3600, "refresh_token": "RT2"}).to_string(),
+                    ))
+                    .ok();
+                }
+            });
+        }
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 3, seen, Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            ),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(&id, json!({"tools": []})),
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let s = McpServer::start(oauth_cfg(
+            "mock-rot",
+            port,
+            tport,
+            &tok_path.to_string_lossy(),
+            &rtf_path.to_string_lossy(),
+        ))
+        .unwrap();
+        s.handshake().unwrap();
+        // the grant went out with RT1 (the live one at the time)...
+        let b = bodies.lock().unwrap().clone();
+        assert_eq!(b.len(), 1, "grants: {b:?}");
+        assert!(b[0].contains("refresh_token=RT1"), "{b:?}");
+        // ...and the file now holds the ROTATED RT2 (without this,
+        // the next refresh — ours or a sibling server's — would
+        // send a dead RT and die with invalid_grant)
+        assert_eq!(std::fs::read_to_string(&rtf_path).unwrap(), "RT2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

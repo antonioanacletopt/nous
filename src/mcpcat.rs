@@ -322,13 +322,12 @@ pub fn add(
         return Err(cf1("mcps_ja_ligado", e.key));
     }
     let token = entry_token_path(e, tokens_dir);
-    // 5.16c: the refresh token file (same dir as the token file:
-    // <tokens dir>/<key>.refresh)
-    let refresh = (e.oauth && token.is_some()).then(|| {
-        tokens_dir
-            .unwrap()
-            .join(format!("{}.refresh", e.key))
-    });
+    // 5.16c: the refresh token file. SHARED by the google entries
+    // (google.refresh): google's refresh tokens are single-use
+    // and rotate — one live RT per account, and the daemon writes
+    // the rotated one back to this file
+    let refresh = (e.oauth && token.is_some())
+        .then(|| tokens_dir.unwrap().join("google.refresh"));
     // the section to append (the toml escapes the strings: the
     // Windows paths have backslashes)
     let mut sec = format!("\n# /mcps add {}\n[[mcp.server]]\nname = {}\n", e.key, tstr(e.key));
@@ -486,10 +485,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("refresh_file = ") && text.contains("gmail.refresh"),
+            text.contains("refresh_file = ") && text.contains("google.refresh"),
             "{text}"
         );
-        let rtf = tokens.join("gmail.refresh");
+        let rtf = tokens.join("google.refresh");
         assert!(rtf.is_file());
         assert_eq!(std::fs::read_to_string(&rtf).unwrap().len(), 0);
         // the instructions name the refresh file
