@@ -5119,6 +5119,29 @@ tools={tools_s})",
         // 5.12 (P2.4): with a personalized agent, the agent's instructions
         // enter IN PLACE OF CODING_AGENT (the rest of
         // the system doesn't change)
+        // 5.16j: the MCP servers the question mentions (the name
+        // or the user's alias — both from the config, zero
+        // vocabulary in the code). Two mechanical uses: (1) the
+        // MANDATORY TOOL CALLS section of the system prompt;
+        // (2) the loop — a final answer WITHOUT a tool call from
+        // one of these servers is bounced (2 nudges, then an
+        // honest warning; the house never hides)
+        let mandatory: Vec<(String, Vec<String>)> = if from_chat {
+            last_user
+                .as_deref()
+                .filter(|q| !q.trim().is_empty())
+                .map(|q| self.mcp.mentioned_servers(q))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !mandatory.is_empty() {
+            for (name, _) in &mandatory {
+                self.log(&format!(
+                    "{rid}: mandatory tools: the question mentions the MCP server '{name}'"
+                ));
+            }
+        }
         let sys_text = if from_chat {
             let mut s = match &agent {
                 Some(a) => format!(
@@ -5150,23 +5173,10 @@ tool; always send the complete list):\n");
                     }
                 }
             }
-            // 5.16j: the mandatory tool call — when the question
-            // names a connected MCP server (its name or a
-            // distinctive tool word), the daemon demands the tool
-            // BEFORE the answer; the model no longer decides (the
-            // 16i text guard in the memory header was not enough —
-            // measured: the question "show my google tasks"
-            // answered from memory, list_tasks never called)
-            if let Some(q) = last_user.as_deref().filter(|q| !q.trim().is_empty()) {
-                let mentioned = self.mcp.mentioned_servers(q);
-                if !mentioned.is_empty() {
-                    for (name, _) in &mentioned {
-                        self.log(&format!(
-                            "{rid}: mandatory tools: the question mentions the MCP server '{name}'"
-                        ));
-                    }
-                    s.push_str(&mandatory_tools_section(&mentioned));
-                }
+            // 5.16j: the MANDATORY TOOL CALLS section (the loop
+            // enforces it mechanically — see chat_tool_loop)
+            if !mandatory.is_empty() {
+                s.push_str(&mandatory_tools_section(&mandatory));
             }
             s
         } else {
@@ -5490,7 +5500,7 @@ has no tools; the route passes to {m} (coding agent)"
         // execute tools; the external agent executes its own — the proxy
         // returns the tool_calls as-is, OpenAI protocol)
         if from_chat {
-            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream, None);
+            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream, None, &mandatory);
         }
         // real usage of the upstream (the fallback's 8B also
         // returns it); without it, zeros
@@ -5707,6 +5717,7 @@ has no tools; the route passes to {m} (coding agent)"
         rid: &str,
         stream: Option<&StreamCtx>,
         sub: Option<&SubCtx>,
+        mandatory: &[(String, Vec<String>)],
     ) {
         // 5.12 (P1.3): how many times each exact call has been asked for
         // (key = tool + args); the round cap is configurable
@@ -5717,6 +5728,11 @@ has no tools; the route passes to {m} (coding agent)"
             .map(|s| s.max_rounds)
             .unwrap_or(chat_rounds(self.cfg.chat.rounds) as usize);
         let mut round = 0;
+        // 5.16j: the mandatory servers (the question mentioned
+        // them) — has the model called any of their tools yet, and
+        // how many mechanical nudges were sent (bounded: 2)
+        let mut mandatory_called = mandatory.is_empty();
+        let mut mandatory_nudges = 0;
         // 5.10: the context of the new tools (files + shell).
         // The CWD comes from the body (the TUI sends the user's CWD). auth/sink
         // only exist when there is a stream (B): without a stream, the shell tool
@@ -5843,6 +5859,64 @@ retry failed ({e})"
                     }
                 }
                 if calls.is_empty() {
+                    // 5.16j: mechanical enforcement — the question
+                    // mentions a connected MCP server and the model
+                    // answered WITHOUT calling any of its tools:
+                    // that answer is memory, not the current state
+                    // (the measured failure). The daemon bounces it
+                    // and demands the tool (2 nudges; then an
+                    // honest warning instead of a silent lie)
+                    if !mandatory.is_empty() && !mandatory_called {
+                        if mandatory_nudges < 2 {
+                            mandatory_nudges += 1;
+                            self.log(&format!(
+                                "{rid}: mandatory tools: the model answered without a tool call — nudge {mandatory_nudges}/2"
+                            ));
+                            if let Some(ms) = b2
+                                .get_mut("messages")
+                                .and_then(|m| m.as_array_mut())
+                            {
+                                ms.push(json!({
+                                    "role": "user",
+                                    "content": mandatory_nudge_text(mandatory)
+                                }));
+                            }
+                            match upstream_call(
+                                up,
+                                b2,
+                                stream.as_deref().map(|sc| sc.sink.as_ref()),
+                            ) {
+                                Ok(r) => *resp = r,
+                                Err(e) => {
+                                    self.log(&format!(
+                                        "{rid}: mandatory tools: the nudge call failed ({e})"
+                                    ));
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        // the 2 nudges were ignored: the answer is
+                        // memory. It is REPLACED by the honest
+                        // warning (the house never hides)
+                        let names: Vec<&str> =
+                            mandatory.iter().map(|(n, _)| n.as_str()).collect();
+                        self.log(&format!(
+                            "{rid}: mandatory tools: the model answered from memory (2 nudges) — the answer is replaced by the warning"
+                        ));
+                        if let Some(content) = resp
+                            .get_mut("choices")
+                            .and_then(|c| c.get_mut(0))
+                            .and_then(|c| c.get_mut("message"))
+                            .and_then(|m| m.get_mut("content"))
+                        {
+                            *content = json!(crate::lang::tf1(
+                                self.lang(),
+                                "tool_obrigatoria_recusada",
+                                names.join(", "),
+                            ));
+                        }
+                    }
                     break; // final answer
                 }
             }
@@ -5876,6 +5950,17 @@ retry failed ({e})"
                     break;
                 }
                 parsed.push((id, name, args, *n));
+            }
+            // 5.16j: one call of a mandatory server's tool
+            // satisfies the rule for this ask
+            if !mandatory_called
+                && parsed.iter().any(|(_, name, _, _)| {
+                    mandatory
+                        .iter()
+                        .any(|(_, tools)| tools.iter().any(|t| t == name))
+                })
+            {
+                mandatory_called = true;
             }
             if force || round >= max_rounds {
                 // the same mechanism as 5.7 (MEASURED: the 8B repeated the
@@ -6308,6 +6393,9 @@ proceder."
             &format!("{rid}-sub"),
             None,
             Some(&sub),
+            // 5.16j: the mandatory rule is the USER's question —
+            // the sub-agent gets its own bounded work (no rule)
+            &[],
         );
         let txt = resp
             .get("choices")
@@ -11295,6 +11383,32 @@ call fails, say the call failed; never guess.\n",
     s
 }
 
+/// 5.16j: the nudge that bounces a memory answer — short, direct
+/// and in the conversation (a buried system instruction was not
+/// enough, measured): the daemon says the answer is discarded and
+/// names the tools to call
+fn mandatory_nudge_text(mentioned: &[(String, Vec<String>)]) -> String {
+    let mut s = String::from(
+        "MECHANICAL RULE (you must obey it): your last answer was \
+produced WITHOUT calling any tool of the system the question \
+concerns. That answer came from memory, which does NOT hold the \
+current state — it is discarded. Call one of the tools NOW and \
+answer ONLY from the tool's result. If the call fails, say the \
+call failed; never guess.\n",
+    );
+    for (name, tools) in mentioned {
+        s.push_str(&format!(
+            "- '{name}': example tools: {}\n",
+            tools.iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    s
+}
+
 fn render_agent_sections(
     core_text: &str,
     primary: &[crate::graph::Claim],
@@ -11885,6 +11999,21 @@ mod tests {
         assert!(s.contains("list_tasks"));
         assert!(s.contains("'gitlab'"));
         assert!(s.contains("a lie, not an answer"));
+    }
+
+    // 5.16j: the nudge that bounces a memory answer (short and
+    // direct, in the conversation — a buried system instruction
+    // was not enough, measured)
+    #[test]
+    fn the_mandatory_nudge_names_the_tools_and_the_discard() {
+        let s = mandatory_nudge_text(&[(
+            "tasks".to_string(),
+            vec!["list_tasks".to_string()],
+        )]);
+        assert!(s.contains("MECHANICAL RULE"));
+        assert!(s.contains("it is discarded"));
+        assert!(s.contains("'tasks'"));
+        assert!(s.contains("list_tasks"));
     }
 
     #[test]
