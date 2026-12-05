@@ -168,6 +168,10 @@ web <url>       fetch the page and store it in the memory (the
 memoria [file]  the local .md file in the memory (ingest / list)
 tools           the tools I have (builtin + MCP) and the state
                 of the MCP servers
+mcps            the connected MCP servers (state + the last
+                reason) + the curated catalog; mcps add
+                <key> connects a new one (the google
+                entries take the OAuth client id)
 diff            what the last ask changed (file by file)
 revert          undo the last ask's changes
 processos       the background processes
@@ -304,7 +308,9 @@ All the sections, with the defaults, are documented in
   threshold/cooldown, the per-attempt LLM timeout, the sleep
   rhythm, the embed model
 - `[eval]` - the golden eval (`on_sleep`, `top_k`)
-- `[mcp]` (optional) - the MCP servers (stdio transport)
+- `[mcp]` (optional) - the MCP servers (stdio: command +
+  args + env; http: url + token; the OAuth servers renew
+  the access token on their own, see the MCP section)
 - `[linguagem]` - the UI's language (`pt` / `en`, default `pt`)
 - `data_dir` - where the data lives (graph .rl, RAW, metrics)
 
@@ -769,7 +775,13 @@ src/intent.rs      intents (6.5): deterministic classification
 src/summaries.rs   domain summaries + panorama (6.1)
 src/embed.rs       local embeddings (6.6): client, cache,
                    hybrid_fuse
-src/mcp.rs         the MCP client (stdio, JSON-RPC 2.0)
+src/mcp.rs         the MCP client (stdio + streamable HTTP,
+                   JSON-RPC 2.0; the OAuth refresh lives in
+                   the daemon: cached token, one retry on a
+                   401, the rotated refresh token goes back
+                   to the file)
+src/mcpcat.rs      the curated MCP catalog + mcps add (the
+                   config is validated before it is written)
 src/tools.rs       the kernel's real tools (the model acts, not
                    just responds)
 src/modelrouter.rs model router of the proxy (auto mode)
@@ -926,6 +938,74 @@ Models of the "nous" provider (opencode.json global):
   Accepts `stream: true` (SSE) or JSON. The caller's context
   comes from the `X-Nous-Context` header, the "context" field
   or the working directory of the system prompt.
+
+## MCP servers (build 5.16)
+
+The daemon connects to MCP (Model Context Protocol)
+servers and exposes their tools to the model, alongside
+the builtin ones. Two transports:
+
+- stdio: the daemon starts the process (command, args,
+  env) and speaks JSON-RPC 2.0 over stdio
+- streamable HTTP (spec 2025-03-26): the daemon POSTs
+  JSON-RPC to a URL; the answer is JSON or SSE; the
+  session (Mcp-Session-Id) is kept per server
+
+The config ([[mcp.server]], documented in
+config.example.toml):
+
+- stdio: command, args, env
+- http: url + token_file (a bearer token in a file; the
+  file is re-read on every request, so a rotation is
+  live) or, for the OAuth servers: client_id +
+  refresh_file + token_url (and client_secret_file,
+  when the client has a registered secret)
+
+OAuth (the google servers): the login is ONE time (a
+browser flow grants the refresh token). After that the
+daemon renews the access token on its own, forever:
+cached for about an hour, re-fetched near expiry, a 401
+forces one refresh and one retry. Google's refresh
+tokens are single-use and rotate: the new one is
+written back to the shared file (tokens/google.refresh),
+so all the google servers of the account keep working.
+The token_file mirrors the live token (pasting a static
+token in a file still works, for the simple servers).
+
+In the chat:
+
+- mcps - the connected servers (state + the last reason
+  when one is down) + the curated catalog
+- mcps add <key> - connect a catalog entry (the config
+  is backed up first; the daemon restarts)
+- mcps add <key> <client_id> - the google entries (they
+  need the OAuth client id of your own project)
+
+Google Workspace (tasks, gmail, calendar, drive): the
+official MCP servers are remote (tasksmcp.googleapis.com,
+...). The one-time setup, in your own Google Cloud
+project:
+
+1. enable the MCP APIs of the services you want
+   (tasksmcp.googleapis.com, gmailmcp.googleapis.com, ...)
+2. create an OAuth client of type "Desktop", with the
+   flag "Use this client for an AI-powered agent"
+3. in the chat: mcps add tasks <client_id>
+4. click "Allow" once in the browser that opens
+
+The values live in %LOCALAPPDATA%\Nous\tokens (the
+refresh token, the access token, the client secret -
+the config only names the files). The secret NEVER goes
+in the config: client_secret_file is the path, and the
+daemon sends it in every grant, as google requires for
+the clients with a registered secret.
+
+Privacy: the kernel (the memory) stays local. The
+CONTENT of the call (the emails, the tasks) goes to the
+provider's API, under the user's own account - that is
+the point of the connection. A server that fails at
+start is shown in mcps with the reason; the daemon
+never falls because of it.
 
 ## License
 
