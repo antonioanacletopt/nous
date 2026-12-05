@@ -961,6 +961,12 @@ config.example.toml):
   live) or, for the OAuth servers: client_id +
   refresh_file + token_url (and client_secret_file,
   when the client has a registered secret)
+- http, optional: headers (static extra headers on every
+  request). The gitlab catalog entry carries the
+  official X-Gitlab-Mcp-Server-Tool-Name-Prefix: its
+  tools come out as gitlab_* and never collide with the
+  same-named tools of another provider (a github and a
+  gitlab both have a list_commits)
 
 OAuth (the google servers): the login is ONE time (a
 browser flow grants the refresh token). After that the

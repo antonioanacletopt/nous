@@ -144,11 +144,14 @@ top_k = 8
 # server, built into the instance): the url is the instance
 # endpoint and the token is a fine-grained PAT (the "MCP tool"
 # resource with the Execute permission) — a static token in a
-# file, like context7:
+# file, like context7. The header prefixes the tools (gitlab_*)
+# so they never collide with another provider's same-named
+# tools in the model prompt:
 # [[mcp.server]]
 # name = "gitlab"
 # url = "https://gitlab.example.com/api/v4/mcp"
 # token_file = "C:\Users\voce\AppData\Local\Nous\tokens\gitlab.txt"
+# headers = { "X-Gitlab-Mcp-Server-Tool-Name-Prefix" = "gitlab_" }
 
 [linguagem]
 # the UI's language - what the USER sees (TUI, REPL, the

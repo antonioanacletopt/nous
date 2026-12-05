@@ -52,6 +52,11 @@ pub struct Entry {
     /// keeps no fixed url — every instance differs), "" = the
     /// entry takes no second argument
     arg: &'static str,
+    /// 5.16f: the static extra headers of the http section (the
+    /// gitlab one carries the official tool-name prefix: the
+    /// tools come out as gitlab_* and never collide with the
+    /// same-named tools of another provider in the prompt)
+    headers: &'static [(&'static str, &'static str)],
     /// (pt, en) the setup hint (what the user still does)
     setup: (&'static str, &'static str),
 }
@@ -81,6 +86,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "github.txt",
         oauth: false,
         arg: "",
+        headers: &[],
         setup: (
             "crie um PAT de leitura no github (Settings > Developer settings > Tokens) e cole-o no ficheiro de token",
             "create a read PAT on github (Settings > Developer settings > Tokens) and put it in the token file",
@@ -100,6 +106,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "",
         oauth: false,
         arg: "",
+        headers: &[],
         setup: ("", ""),
     },
     Entry {
@@ -116,6 +123,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "",
         oauth: false,
         arg: "",
+        headers: &[],
         setup: ("", ""),
     },
     Entry {
@@ -132,6 +140,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "",
         oauth: false,
         arg: "",
+        headers: &[],
         setup: (
             "requer uv (pip install uv)",
             "needs uv (pip install uv)",
@@ -159,6 +168,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "gitlab.txt",
         oauth: false,
         arg: "instance_url",
+        headers: &[("X-Gitlab-Mcp-Server-Tool-Name-Prefix", "gitlab_")],
         setup: (
             "cria um fine-grained personal access token no gitlab (User Settings > Access Tokens) com o recurso 'MCP tool' = Execute + o que o nous deve tocar (ex.: Projects, Read) e cola-o no ficheiro de token; o acesso ao MCP precisa de estar permitido no grupo/instancia (gitlab.com: ligado por defeito)",
             "create a fine-grained personal access token in gitlab (User Settings > Access Tokens) with the resource 'MCP tool' = Execute + what nous should touch (e.g.: Projects, Read) and put it in the token file; MCP access must be allowed on the group/instance (gitlab.com: on by default)",
@@ -179,6 +189,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "gmail.txt",
         oauth: true,
         arg: "client_id",
+        headers: &[],
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -195,6 +206,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "calendar.txt",
         oauth: true,
         arg: "client_id",
+        headers: &[],
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -211,6 +223,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "tasks.txt",
         oauth: true,
         arg: "client_id",
+        headers: &[],
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -227,6 +240,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "drive.txt",
         oauth: true,
         arg: "client_id",
+        headers: &[],
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -243,6 +257,7 @@ pub const CATALOG: &[Entry] = &[
         token_name: "",
         oauth: false,
         arg: "",
+        headers: &[],
         setup: (
             "crie a integracao em notion.so/my-integrations e edite o valor NOTION_TOKEN no config",
             "create the integration at notion.so/my-integrations and edit the NOTION_TOKEN value in the config",
@@ -416,6 +431,17 @@ pub fn add(
                     tstr(&sf.display().to_string())
                 );
             }
+        }
+        // 5.16f: the static extra headers (the gitlab tool-name
+        // prefix) — an inline table, the keys quoted (always a
+        // valid TOML key)
+        if !e.headers.is_empty() {
+            let h: Vec<String> = e
+                .headers
+                .iter()
+                .map(|(k, v)| format!("{} = {}", tstr(k), tstr(v)))
+                .collect();
+            sec += &format!("headers = {{{}}}\n", h.join(", "));
         }
     } else {
         sec += &format!("command = {}\n", tstr(e.command));
@@ -680,6 +706,15 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("name = \"gitlab\""), "{text}");
+        // 5.16f: the tool-name prefix header (the gitlab tools come
+        // out as gitlab_* and never collide with another
+        // provider's same-named tools)
+        assert!(
+            text.contains(
+                "headers = {\"X-Gitlab-Mcp-Server-Tool-Name-Prefix\" = \"gitlab_\"}"
+            ),
+            "{text}"
+        );
         let tok = tokens.join("gitlab.txt");
         assert!(tok.is_file(), "the token file is created");
         assert_eq!(std::fs::read_to_string(&tok).unwrap().len(), 0);

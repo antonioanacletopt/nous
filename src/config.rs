@@ -508,19 +508,35 @@ client_secret_file = "C:\\x\\tokens\\google.client_secret"
 name = "playwright"
 command = "npx"
 args = ["-y", "@playwright/mcp@latest"]
+[[server]]
+name = "gitlab"
+url = "https://gitlab.example.com/api/v4/mcp"
+token_file = "C:\\x\\tokens\\gitlab.txt"
+headers = { "X-Gitlab-Mcp-Server-Tool-Name-Prefix" = "gitlab_" }
 "#;
         let mcp: crate::mcp::McpConfig =
             toml::from_str(toml_text).expect("o formato do config tem de parsear");
-        assert_eq!(mcp.servers.len(), 2, "os dois servidores do config");
+        assert_eq!(mcp.servers.len(), 3, "os tres servidores do config");
         let t = &mcp.servers[0];
         assert_eq!(t.name, "tasks");
         assert_eq!(t.url, "https://tasksmcp.googleapis.com/mcp/v1");
         assert_eq!(t.client_id, "123-cid");
         assert!(t.refresh_file.ends_with("google.refresh"));
         assert!(t.client_secret_file.ends_with("google.client_secret"));
+        // the servers without the optional keys get the defaults
+        // (an absent headers table = no extra headers, 5.16f)
+        assert!(t.headers.is_empty());
         let p = &mcp.servers[1];
         assert_eq!(p.command, "npx");
         assert_eq!(p.args, vec!["-y", "@playwright/mcp@latest"]);
+        // 5.16f: the static headers deserialize (the inline table,
+        // quoted key, exactly as the add writes it)
+        let g = &mcp.servers[2];
+        assert_eq!(g.name, "gitlab");
+        assert_eq!(
+            g.headers.get("X-Gitlab-Mcp-Server-Tool-Name-Prefix"),
+            Some(&"gitlab_".to_string())
+        );
     }
 
     // 5.13 (fix, MEASURED from the user): harmless programs enter the

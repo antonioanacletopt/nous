@@ -102,6 +102,14 @@ pub struct McpServerCfg {
     /// (no secret sent). The value never goes in the config
     #[serde(default)]
     pub client_secret_file: String,
+    /// 5.16f: extra STATIC headers sent on every request (HTTP
+    /// transport). The values are not secrets (a tool-name
+    /// prefix, a toolset filter). The gitlab catalog entry uses
+    /// the official X-Gitlab-Mcp-Server-Tool-Name-Prefix so its
+    /// tools are gitlab_* and never collide with another
+    /// provider's tools of the same name (github's list_commits)
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
 }
 
 /// the protocol version we announce (the oldest stable one and
@@ -187,6 +195,8 @@ struct HttpTransport {
     token_cache: Mutex<Option<CachedToken>>,
     /// the Mcp-Session-Id (set by the server on initialize)
     session: Mutex<Option<String>>,
+    /// 5.16f: the static extra headers (from the config)
+    headers: std::collections::BTreeMap<String, String>,
 }
 
 /// 5.16c: the cached result of an OAuth refresh grant
@@ -365,6 +375,11 @@ impl HttpTransport {
             .post(&self.url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream");
+        // 5.16f: the static extra headers (the gitlab tool-name
+        // prefix, ...) — the config's, on every request
+        for (k, v) in &self.headers {
+            req = req.header(k, v);
+        }
         if let Some(t) = token {
             req = req.header("Authorization", format!("Bearer {t}"));
         }
@@ -527,6 +542,7 @@ impl McpServer {
                 },
                 token_cache: Mutex::new(None),
                 session: Mutex::new(None),
+                headers: cfg.headers.clone(),
             })
         } else {
             let stdio = Self::start_stdio(&cfg)?;
@@ -993,6 +1009,7 @@ mod tests {
             refresh_file: String::new(),
             token_url: String::new(),
             client_secret_file: String::new(),
+            headers: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1085,6 +1102,45 @@ mod tests {
             "headers: {rec:?}"
         );
         let _ = std::fs::remove_file(&tok_path);
+    }
+
+    // 5.16f: the static config headers go on EVERY request (the
+    // gitlab tool-name prefix: the tools never collide with
+    // another provider's tools of the same name)
+    #[test]
+    fn http_config_headers_go_on_every_request() {
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 3, seen.clone(), Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            ),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(&id, json!({"tools": []})),
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let mut cfg = http_cfg("mock-hdr", port, "");
+        cfg.headers
+            .insert("X-Gitlab-Mcp-Server-Tool-Name-Prefix".into(), "gitlab_".into());
+        cfg.headers.insert("X-Another".into(), "v1".into());
+        let s = McpServer::start(cfg).unwrap();
+        let tools = s.handshake().unwrap();
+        assert!(tools.is_empty());
+        // the static headers rode on every request (initialize,
+        // the notification, tools/list)
+        let rec = seen.lock().unwrap().clone();
+        assert_eq!(rec.len(), 3, "requests: {rec:?}");
+        for i in 0..3 {
+            assert_eq!(
+                hdr(&rec, i, "X-Gitlab-Mcp-Server-Tool-Name-Prefix"),
+                Some("gitlab_".into()),
+                "request {i}: {rec:?}"
+            );
+            assert_eq!(hdr(&rec, i, "X-Another"), Some("v1".into()), "request {i}: {rec:?}");
+        }
     }
 
     #[test]
@@ -1582,6 +1638,7 @@ mod tests {
             refresh_file: String::new(),
             token_url: String::new(),
             client_secret_file: String::new(),
+            headers: std::collections::BTreeMap::new(),
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reg =
