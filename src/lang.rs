@@ -213,6 +213,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("review_aplicar", "[review] aplicar esta mudanca? (s/N) ", "[review] apply this change? (y/N) "),
     ("shell_auth", "[shell] autorizacao pedida: `{}`", "[shell] authorization requested: `{}`"),
     ("shell_auth_q", "[shell] `{}`? (s / sessao / projeto / global / n) ", "[shell] `{}`? (y / session / project / global / n) "),
+    ("aprovacao_pref", "[aprovacao: {} {}]", "[approval: {} {}]"),
+    ("aprovacao_q", "[aprovacao] escolher ({} / c para cancelar) ", "[approval] pick ({} / c to cancel) "),
     ("stream_caiu", "o stream caiu (sem evento final)", "the stream fell (no final event)"),
     ("cerebro_pref", "[cerebro: {}]", "[brain: {}]"),
     ("sem_ask", "sem ask anterior: primeiro pede ao Nous para mudar algo", "no previous ask: first ask Nous to change something"),

@@ -1441,6 +1441,80 @@ fn ask_stream(
                         &serde_json::json!({ "id": id, "resposta": norm }),
                     );
                 }
+                // 5.16l: a paused tool call (the form elicitation) —
+                // the SERVER's card: the action preview (markdown,
+                // in the user's language), the question, the
+                // choices (the server's labels). The user picks
+                // one (or cancels); the daemon retries the
+                // identical call with the choice
+                Some("aprovacao") => {
+                    let id = ev
+                        .get("id")
+                        .and_then(|i| i.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let server = ev
+                        .get("server")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let tool = ev
+                        .get("tool")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let titulo = ev
+                        .get("titulo")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mensagem = ev
+                        .get("mensagem")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let escolhas: Vec<String> = ev
+                        .get("escolhas")
+                        .and_then(|e| e.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| c.get("n").and_then(|n| n.as_str()).map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    face.line(
+                        face::Tone::Title,
+                        &cf2("aprovacao_pref", &server, &tool),
+                    );
+                    // the server's preview (rendered as-is: it is
+                    // already formatted for the user, in their
+                    // language)
+                    for l in mensagem.lines() {
+                        face.line(face::Tone::Meta, l);
+                    }
+                    if !titulo.is_empty() {
+                        face.line(face::Tone::Meta, &titulo);
+                    }
+                    for (i, n) in escolhas.iter().enumerate() {
+                        face.line(face::Tone::Meta, &format!("  [{}] {}", i + 1, n));
+                    }
+                    let range = format!("1-{}", escolhas.len().max(1));
+                    let r = face
+                        .question(&cf1("aprovacao_q", &range))
+                        .unwrap_or_default();
+                    // the answer is the CHOICE'S INDEX (the values
+                    // are the server's — the code never names
+                    // them); anything else = cancel ("-1")
+                    let escolha = match r.trim().parse::<usize>() {
+                        Ok(n) if n >= 1 && n <= escolhas.len() => (n - 1).to_string(),
+                        _ => "-1".to_string(),
+                    };
+                    let _ = post_json(
+                        base,
+                        "/v1/approval",
+                        &serde_json::json!({ "id": id, "escolha": escolha }),
+                    );
+                }
                 Some("f") => {
                     let payload = ev
                         .get("payload")

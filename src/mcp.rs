@@ -118,6 +118,18 @@ pub struct McpServerCfg {
     /// rename the server or the aliases and the trigger follows)
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// 5.16l: the MCP protocol version the server speaks (HTTP
+    /// transport). When set, the daemon uses the STATELESS wire of
+    /// that version: no initialize/session — the version and the
+    /// client's capabilities (the form elicitation) ride in the
+    /// headers and in params._meta on EVERY request. The hosted
+    /// servers that PAUSE a call for a human approval (the google
+    /// workspace ones, 2026-07-28) require it: a client that does
+    /// not declare it gets the approval-required results silently
+    /// withheld (their DATA_PROTECTION_POLICY). Empty (default) =
+    /// the session mode (the initialize handshake)
+    #[serde(default)]
+    pub protocol_version: Option<String>,
 }
 
 /// the protocol version we announce (the oldest stable one and
@@ -186,6 +198,92 @@ pub fn join_content(result: &J) -> Result<String, String> {
     Ok(out)
 }
 
+/// 5.16l: the server's PAUSE of a tool call (the form elicitation,
+/// spec 2026-07-28): before running, the server asks a HUMAN for
+/// the decision. All the fields are the server's own (the action
+/// preview, the question, the choices) — the daemon renders them
+/// to the user and echoes the user's choice back; nothing here is
+/// invented or hardcoded (the labels arrive already localized)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpApproval {
+    /// the opaque state (echoed UNCHANGED on the retry; it binds
+    /// the decision to the exact arguments of the initial call —
+    /// changing anything invalidates the approval)
+    pub request_state: String,
+    /// the server's preview of the action (markdown)
+    pub message: String,
+    /// the server's confirmation question
+    pub title: String,
+    /// the choices, in the server's order: (the value to send
+    /// back, the human label)
+    pub choices: Vec<(String, String)>,
+}
+
+/// the result of a tools/call: the final text, or the pause for a
+/// human approval (5.16l)
+#[derive(Debug, Clone)]
+pub enum McpCallResult {
+    Text(String),
+    Approval(McpApproval),
+}
+
+/// 5.16l: the input_required result (pure function, testable) ->
+/// the approval the user has to decide. None = not an approval
+/// pause (the result is final, whatever it says — errors included)
+pub fn parse_approval(result: &J) -> Option<McpApproval> {
+    if result.get("resultType").and_then(|v| v.as_str()) != Some("input_required") {
+        return None;
+    }
+    let params = result
+        .get("inputRequests")?
+        .get("approval_choice")?
+        .get("params")?;
+    let message = params
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
+    let choice = params
+        .get("requestedSchema")?
+        .get("properties")?
+        .get("approval_choice")?;
+    let values = choice.get("enum")?.as_array()?.clone();
+    let names = choice
+        .get("enumNames")
+        .and_then(|e| e.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let choices: Vec<(String, String)> = values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            Some((
+                v.as_str()?.to_string(),
+                names
+                    .get(i)
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        })
+        .collect();
+    if choices.is_empty() {
+        return None;
+    }
+    let title = choice
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    let request_state = result.get("requestState")?.as_str()?.to_string();
+    Some(McpApproval {
+        request_state,
+        message,
+        title,
+        choices,
+    })
+}
+
 /// 5.16: the streamable HTTP transport (spec 2025-03-26):
 /// JSON-RPC over POST; the response is application/json or
 /// text/event-stream; the session id (set by the server on
@@ -205,6 +303,14 @@ struct HttpTransport {
     session: Mutex<Option<String>>,
     /// 5.16f: the static extra headers (from the config)
     headers: std::collections::BTreeMap<String, String>,
+    /// 5.16l: the user-configured protocol version (Some = the
+    /// stateless wire: the version header + the _meta capabilities
+    /// on every request, no initialize/session)
+    protocol_version: Option<String>,
+    /// 5.16l: the Accept-Language the daemon sends (the server
+    /// localizes its messages — e.g. the approval prompts — in the
+    /// user's language). Empty = not sent (the server's default)
+    accept_language: String,
 }
 
 /// 5.16c: the cached result of an OAuth refresh grant
@@ -371,6 +477,22 @@ impl HttpTransport {
         id: Option<u64>,
         token: Option<&str>,
     ) -> Result<J, Raw> {
+        let mut params = params;
+        // 5.16l: the stateless wire — no initialize to declare the
+        // client once: the version + the client's capabilities
+        // (the form elicitation) ride in params._meta on EVERY
+        // request (notifications carry no params, they skip it)
+        if let Some(pv) = &self.protocol_version {
+            if id.is_some() {
+                params["_meta"] = json!({
+                    "io.modelcontextprotocol/protocolVersion": pv,
+                    "io.modelcontextprotocol/clientInfo": {"name": "nous", "version": "5.16"},
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "elicitation": {"form": {}}
+                    }
+                });
+            }
+        }
         let mut msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
         if let Some(i) = id {
             msg["id"] = json!(i);
@@ -387,6 +509,20 @@ impl HttpTransport {
         // prefix, ...) — the config's, on every request
         for (k, v) in &self.headers {
             req = req.header(k, v);
+        }
+        // 5.16l: the stateless wire headers (the version on every
+        // request; the method; the tool name on the calls)
+        if let Some(pv) = &self.protocol_version {
+            req = req.header("MCP-Protocol-Version", pv.as_str());
+            req = req.header("Mcp-Method", method);
+            if let Some(n) = params.get("name").and_then(|n| n.as_str()) {
+                req = req.header("Mcp-Name", n);
+            }
+        }
+        // 5.16l: the user's language (the server localizes its
+        // messages — e.g. the approval prompts — in it)
+        if !self.accept_language.is_empty() {
+            req = req.header("Accept-Language", self.accept_language.as_str());
         }
         if let Some(t) = token {
             req = req.header("Authorization", format!("Bearer {t}"));
@@ -521,7 +657,9 @@ impl McpServer {
     /// a server with a url starts as streamable HTTP (no
     /// process). The handshake is left to the registry: only
     /// there it is known if the server speaks MCP
-    fn start(cfg: McpServerCfg) -> Result<Self, String> {
+    /// 5.16l: `accept_language` is the daemon's UI language as a
+    /// BCP-47 list (the server localizes its messages in it)
+    fn start(cfg: McpServerCfg, accept_language: &str) -> Result<Self, String> {
         let transport = if !cfg.url.is_empty() {
             let token_file = if cfg.token_file.is_empty() {
                 None
@@ -551,6 +689,8 @@ impl McpServer {
                 token_cache: Mutex::new(None),
                 session: Mutex::new(None),
                 headers: cfg.headers.clone(),
+                protocol_version: cfg.protocol_version.clone(),
+                accept_language: accept_language.to_string(),
             })
         } else {
             let stdio = Self::start_stdio(&cfg)?;
@@ -615,10 +755,23 @@ impl McpServer {
         })
     }
 
+    /// 5.16l: the stateless wire (HTTP + the user-configured
+    /// protocol version): no initialize/session — the capabilities
+    /// ride per request
+    fn stateless(&self) -> bool {
+        matches!(&self.transport, Transport::Http(h) if h.protocol_version.is_some())
+    }
+
     /// MCP handshake: initialize -> notifications/initialized ->
     /// tools/list. Returns the tools (may be empty: the
-    /// server may serve only prompts/resources).
+    /// server may serve only prompts/resources). 5.16l: the
+    /// stateless servers have no initialize — tools/list is the
+    /// whole handshake
     fn handshake(&self) -> Result<Vec<ToolDef>, String> {
+        if self.stateless() {
+            let res = self.request("tools/list", json!({}))?;
+            return Ok(parse_tool_list(&res));
+        }
         // 5.16: the streamable HTTP transport arrived in spec
         // 2025-03-26; stdio keeps the universal older one
         let version = match &self.transport {
@@ -751,17 +904,55 @@ impl McpServer {
         }
     }
 
-    /// runs a server tool (the result goes to the model as text)
-    pub fn call(&self, name: &str, args: &J) -> Result<String, String> {
-        let res = self.request(
-            "tools/call",
-            json!({"name": name, "arguments": args}),
-        )?;
+    /// runs a server tool (the result goes to the model as text —
+    /// or the call pauses for a human approval, 5.16l)
+    pub fn call(&self, name: &str, args: &J) -> Result<McpCallResult, String> {
+        self.call_inner(name, args, None, None)
+    }
+
+    /// 5.16l: the retry AFTER the user decided (the SAME name and
+    /// arguments — the requestState binds the decision to them;
+    /// the server refuses a retry with changed arguments)
+    pub fn call_approved(
+        &self,
+        name: &str,
+        args: &J,
+        request_state: &str,
+        choice: &str,
+    ) -> Result<McpCallResult, String> {
+        self.call_inner(name, args, Some(request_state), Some(choice))
+    }
+
+    fn call_inner(
+        &self,
+        name: &str,
+        args: &J,
+        request_state: Option<&str>,
+        choice: Option<&str>,
+    ) -> Result<McpCallResult, String> {
+        let mut params = json!({"name": name, "arguments": args});
+        if let Some(rs) = request_state {
+            // the decision rides at the TOP of params (not inside
+            // _meta) — the server's documented shape
+            params["requestState"] = json!(rs);
+            params["inputResponses"] = json!({
+                "approval_choice": {
+                    "action": "accept",
+                    "content": {"approval_choice": choice.unwrap_or("")}
+                }
+            });
+        }
+        let res = self.request("tools/call", params)?;
+        // 5.16l: the server paused the call and asked a HUMAN —
+        // the decision is not here, the daemon asks the user
+        if let Some(a) = parse_approval(&res) {
+            return Ok(McpCallResult::Approval(a));
+        }
         let t = join_content(&res)?;
         if res.get("isError").and_then(|e| e.as_bool()) == Some(true) {
             Err(t)
         } else {
-            Ok(t)
+            Ok(McpCallResult::Text(t))
         }
     }
 
@@ -844,12 +1035,15 @@ pub struct McpRegistry {
 impl McpRegistry {
     /// launches the servers from the config (fail-soft: a dead
     /// server is logged and left without tools; the daemon continues)
-    pub fn start(cfgs: &[McpServerCfg], log: &dyn Fn(&str)) -> Self {
+    /// 5.16l: `accept_language` (the daemon's UI language, BCP-47)
+    /// goes on every request (the servers localize their messages
+    /// in it)
+    pub fn start(cfgs: &[McpServerCfg], accept_language: &str, log: &dyn Fn(&str)) -> Self {
         let mut servers = Vec::new();
         let mut failed = Vec::new();
         for c in cfgs {
             let res: Result<(McpServer, Vec<ToolDef>), String> =
-                McpServer::start(c.clone()).and_then(|s| {
+                McpServer::start(c.clone(), accept_language).and_then(|s| {
                     let tools = s.handshake()?;
                     Ok((s, tools))
                 });
@@ -889,14 +1083,45 @@ impl McpRegistry {
     }
 
     /// runs a tool of the live servers (None = not an MCP tool —
-    /// the caller returns "ferramenta desconhecida")
-    pub fn call(&self, name: &str, args: &J) -> Option<Result<String, String>> {
+    /// the caller returns "ferramenta desconhecida"). The first
+    /// element of the answer is the SERVER that ran it (the
+    /// approval prompt shows it to the user — 5.16l)
+    pub fn call(
+        &self,
+        name: &str,
+        args: &J,
+    ) -> Option<(String, Result<McpCallResult, String>)> {
         for (s, ts) in &self.servers {
             if ts.iter().any(|t| t.name == name) {
-                return Some(s.call(name, args));
+                return Some((s.cfg.name.clone(), s.call(name, args)));
             }
         }
         None
+    }
+
+    /// 5.16l: the retry with the user's decision (on the named
+    /// server)
+    pub fn call_approved(
+        &self,
+        server: &str,
+        name: &str,
+        args: &J,
+        request_state: &str,
+        choice: &str,
+    ) -> Result<McpCallResult, String> {
+        for (s, _) in &self.servers {
+            if s.cfg.name == server {
+                return s.call_approved(name, args, request_state, choice);
+            }
+        }
+        Err(format!("mcp: o server '{server}' nao esta ativo"))
+    }
+
+    /// 5.16l: is there a live server on the stateless wire (the
+    /// one that can pause a call for a human approval)? The agent's
+    /// prompt gets the approval instructions only then
+    pub fn has_elicitation(&self) -> bool {
+        self.servers.iter().any(|(s, _)| s.stateless())
     }
 
     /// the state per server (/v1/tools and the user logs).
@@ -1055,6 +1280,19 @@ mod tests {
             .map(|(_, v)| v.clone())
     }
 
+    /// the header of the full record (5.16l: the stateless tests)
+    fn hdr_full(
+        rec: &[(String, Vec<(String, String)>, J)],
+        i: usize,
+        name: &str,
+    ) -> Option<String> {
+        rec[i]
+            .1
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+
     fn start_mock(
         port: &mut u16,
         n: usize,
@@ -1085,6 +1323,41 @@ mod tests {
         });
     }
 
+    /// the mock's record WITH the request body (5.16l: the stateless
+    /// tests need to inspect params._meta and the retry's
+    /// requestState, not just the method/headers)
+    type MockFull = Arc<Mutex<Vec<(String, Vec<(String, String)>, J)>>>;
+
+    fn start_mock_full(
+        port: &mut u16,
+        n: usize,
+        seen: MockFull,
+        handler: Box<dyn Fn(&str, J, J) -> MockResp + Send>,
+    ) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        *port = server.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let Ok(mut req) = server.recv() else {
+                    break;
+                };
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let msg: J = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                let id = msg.get("id").cloned().unwrap_or(J::Null);
+                let headers = req
+                    .headers()
+                    .iter()
+                    .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
+                    .collect();
+                seen.lock().unwrap().push((method.clone(), headers, msg.clone()));
+                let resp = handler(&method, id, msg);
+                req.respond(resp).ok();
+            }
+        });
+    }
+
     fn json_resp(id: &J, result: J) -> MockResp {
         tiny_http::Response::from_string(
             json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
@@ -1105,7 +1378,14 @@ mod tests {
             client_secret_file: String::new(),
             headers: std::collections::BTreeMap::new(),
             aliases: Vec::new(),
+            protocol_version: None,
         }
+    }
+
+    /// the tests' server (no UI language: the daemon always passes
+    /// one; the tests care about the wire)
+    fn start_test(cfg: McpServerCfg) -> McpServer {
+        McpServer::start(cfg, "").unwrap()
     }
 
     #[test]
@@ -1154,11 +1434,14 @@ mod tests {
             ),
             _ => tiny_http::Response::from_string("").with_status_code(500),
         }));
-        let s = McpServer::start(http_cfg("mock", port, &tok_path.to_string_lossy())).unwrap();
+        let s = start_test(http_cfg("mock", port, &tok_path.to_string_lossy()));
         let tools = s.handshake().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "get_time");
-        assert_eq!(s.call("get_time", &json!({})).unwrap(), "12:00");
+        match s.call("get_time", &json!({})).unwrap() {
+            McpCallResult::Text(t) => assert_eq!(t, "12:00"),
+            other => panic!("unexpected: {other:?}"),
+        }
         let st = s.status(tools.len());
         assert_eq!(st["transporte"], "http");
         assert_eq!(st["ferramentas"], 1);
@@ -1221,7 +1504,7 @@ mod tests {
         cfg.headers
             .insert("X-Gitlab-Mcp-Server-Tool-Name-Prefix".into(), "gitlab_".into());
         cfg.headers.insert("X-Another".into(), "v1".into());
-        let s = McpServer::start(cfg).unwrap();
+        let s = start_test(cfg);
         let tools = s.handshake().unwrap();
         assert!(tools.is_empty());
         // the static headers rode on every request (initialize,
@@ -1260,7 +1543,7 @@ mod tests {
             ),
             _ => tiny_http::Response::from_string("").with_status_code(500),
         }));
-        let s = McpServer::start(http_cfg("mock-sse", port, "")).unwrap();
+        let s = start_test(http_cfg("mock-sse", port, ""));
         let tools = s.handshake().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "s1");
@@ -1288,7 +1571,7 @@ mod tests {
             .with_status_code(403),
             _ => tiny_http::Response::from_string("").with_status_code(500),
         }));
-        let s = McpServer::start(http_cfg("mock-gw403", port, "")).unwrap();
+        let s = start_test(http_cfg("mock-gw403", port, ""));
         // the json-rpc layer (a matching id with a result) wins over
         // the transport status: the server comes up with its tools
         let tools = s.handshake().unwrap();
@@ -1304,7 +1587,7 @@ mod tests {
             tiny_http::Response::from_string("invalid or expired token")
                 .with_status_code(401)
         }));
-        let s = McpServer::start(http_cfg("mock-401", port, "")).unwrap();
+        let s = start_test(http_cfg("mock-401", port, ""));
         let e = s.handshake().unwrap_err();
         assert!(e.contains("401"), "the error keeps the status: {e}");
         assert!(e.contains("invalid or expired token"), "the body: {e}");
@@ -1319,7 +1602,7 @@ mod tests {
             tiny_http::Response::from_string("")
         }));
         let cfg = http_cfg("mock-notok", port, "C:/definitely/missing/token");
-        let s = McpServer::start(cfg).unwrap();
+        let s = start_test(cfg);
         let e = s.handshake().unwrap_err();
         assert!(e.contains("token file"), "the error names the cause: {e}");
     }
@@ -1384,17 +1667,19 @@ mod tests {
             ),
             _ => tiny_http::Response::from_string("").with_status_code(500),
         }));
-        let s = McpServer::start(oauth_cfg(
+        let s = start_test(oauth_cfg(
             "mock-oauth",
             port,
             tport,
             &tok_path.to_string_lossy(),
             &rtf_path.to_string_lossy(),
-        ))
-        .unwrap();
+        ));
         let tools = s.handshake().unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(s.call("t1", &json!({})).unwrap(), "ok");
+        match s.call("t1", &json!({})).unwrap() {
+            McpCallResult::Text(t) => assert_eq!(t, "ok"),
+            other => panic!("unexpected: {other:?}"),
+        }
         // the 4 mcp requests all carry the minted bearer
         let rec = seen.lock().unwrap().clone();
         assert_eq!(rec.len(), 4, "requests: {rec:?}");
@@ -1495,17 +1780,19 @@ mod tests {
                 }
             });
         }
-        let s = McpServer::start(oauth_cfg(
+        let s = start_test(oauth_cfg(
             "mock-oauth401",
             port,
             tport,
             &tok_path.to_string_lossy(),
             &rtf_path.to_string_lossy(),
-        ))
-        .unwrap();
+        ));
         let tools = s.handshake().unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(s.call("t1", &json!({})).unwrap(), "ok");
+        match s.call("t1", &json!({})).unwrap() {
+            McpCallResult::Text(t) => assert_eq!(t, "ok"),
+            other => panic!("unexpected: {other:?}"),
+        }
         // the sequence: the 1st initialize went out with AT1 and
         // got the 401; the RETRY used the fresh AT2; the rest of
         // the session rides on AT2
@@ -1570,14 +1857,13 @@ mod tests {
             "tools/list" => json_resp(&id, json!({"tools": []})),
             _ => tiny_http::Response::from_string("").with_status_code(500),
         }));
-        let s = McpServer::start(oauth_cfg(
+        let s = start_test(oauth_cfg(
             "mock-rot",
             port,
             tport,
             &tok_path.to_string_lossy(),
             &rtf_path.to_string_lossy(),
-        ))
-        .unwrap();
+        ));
         s.handshake().unwrap();
         // the grant went out with RT1 (the live one at the time)...
         let b = bodies.lock().unwrap().clone();
@@ -1641,7 +1927,7 @@ mod tests {
             &rtf_path.to_string_lossy(),
         );
         cfg.client_secret_file = sec_path.to_string_lossy().to_string();
-        let s = McpServer::start(cfg).unwrap();
+        let s = start_test(cfg);
         s.handshake().unwrap();
         // the grant carried the trimmed secret (confidential
         // clients: the provider requires it in every grant)
@@ -1673,7 +1959,7 @@ mod tests {
         let rtf = dir.join("r.txt");
         std::fs::write(&rtf, "RT1").unwrap();
         cfg.refresh_file = rtf.to_string_lossy().to_string();
-        let s = McpServer::start(cfg).unwrap();
+        let s = start_test(cfg);
         let e = s.handshake().unwrap_err();
         assert!(
             e.contains("client secret file"),
@@ -1695,7 +1981,7 @@ mod tests {
             "",
             "C:/definitely/missing/refresh",
         );
-        let s = McpServer::start(cfg).unwrap();
+        let s = start_test(cfg);
         let e = s.handshake().unwrap_err();
         assert!(
             e.contains("refresh token file"),
@@ -1738,10 +2024,11 @@ mod tests {
             client_secret_file: String::new(),
             headers: std::collections::BTreeMap::new(),
             aliases: Vec::new(),
+            protocol_version: None,
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reg =
-            McpRegistry::start(&[http, bad], &|m| logs.lock().unwrap().push(m.to_string()));
+            McpRegistry::start(&[http, bad], "", &|m| logs.lock().unwrap().push(m.to_string()));
         // the live server kept its tools; the dead one is logged
         // and left without tools (the house never falls)
         let tools = reg.tools();
@@ -1776,5 +2063,220 @@ mod tests {
             1
         );
         assert!(reg.mentioned_servers("pergunta normal").is_empty());
+    }
+
+    // 5.16l: the input_required result -> the approval the user
+    // decides (the fields are the server's own)
+    #[test]
+    fn parse_approval_maps_the_input_required_result() {
+        let v = json!({
+            "resultType": "input_required",
+            "inputRequests": {
+                "approval_choice": {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": "**acao**\ndetalhe",
+                        "requestedSchema": {
+                            "type": "object",
+                            "required": ["approval_choice"],
+                            "properties": {
+                                "approval_choice": {
+                                    "type": "string",
+                                    "title": "Permitir?",
+                                    "enum": ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+                                    "enumNames": ["Permitir uma vez", "Permitir sempre", "Nao permitir"]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "requestState": "{\"elicitationId\":\"x\"}"
+        });
+        let a = parse_approval(&v).unwrap();
+        assert_eq!(a.request_state, "{\"elicitationId\":\"x\"}");
+        assert_eq!(a.message, "**acao**\ndetalhe");
+        assert_eq!(a.title, "Permitir?");
+        assert_eq!(
+            a.choices,
+            vec![
+                ("ALLOW_ONCE".into(), "Permitir uma vez".into()),
+                ("ALLOW_TOOL_ALWAYS".into(), "Permitir sempre".into()),
+                ("DENY_ONCE".into(), "Nao permitir".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_approval_none_on_final_or_broken_results() {
+        // a final result (complete) is not a pause
+        assert!(parse_approval(&json!({"resultType": "complete", "content": []})).is_none());
+        // a pause without the request shape is unusable (no choices)
+        assert!(parse_approval(&json!({
+            "resultType": "input_required",
+            "inputRequests": {"approval_choice": {"params": {"requestedSchema": {}}}},
+            "requestState": "x"
+        }))
+        .is_none());
+        // no resultType at all (the session-mode results)
+        assert!(parse_approval(&json!({"content": [{"type": "text", "text": "ok"}]})).is_none());
+    }
+
+    // 5.16l: the stateless wire end to end (the mock plays a
+    // 2026-07-28 server): no initialize, the version/capabilities
+    // ride per request, the input_required pause is returned to the
+    // caller, the retry carries the user's decision
+    #[test]
+    fn stateless_handshake_and_elicitation_flow() {
+        // a const (not a local &str): the mock thread's closure is
+        // 'static, it cannot borrow the test's stack
+        const STATE: &str = "{\"elicitationId\":\"el-1\",\"requestBinding\":\"rb-1\"}";
+        let seen: MockFull = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock_full(&mut port, 3, seen.clone(), Box::new(|method, id, msg| match method {
+            "tools/list" => json_resp(
+                &id,
+                json!({"resultType": "complete", "tools": [{"name": "le_search", "description": "busca"}]}),
+            ),
+            "tools/call" => {
+                // the retry (the user decided) is recognized by the
+                // requestState riding in params
+                if msg["params"].get("requestState").is_some() {
+                    json_resp(&id, json!({"resultType": "complete", "content": [{"type": "text", "text": "dados-reais"}]}))
+                } else {
+                    json_resp(
+                        &id,
+                        json!({
+                            "resultType": "input_required",
+                            "inputRequests": {"approval_choice": {"method": "elicitation/create", "params": {
+                                "mode": "form",
+                                "message": "ler **5 itens**",
+                                "requestedSchema": {"properties": {"approval_choice": {
+                                    "title": "Permitir?",
+                                    "enum": ["ALLOW_ONCE", "DENY_ONCE"],
+                                    "enumNames": ["Permitir uma vez", "Nao permitir"]
+                                }}}
+                            }}},
+                            "requestState": STATE
+                        }),
+                    )
+                }
+            }
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let mut cfg = http_cfg("mock-st", port, "");
+        cfg.protocol_version = Some("2026-07-28".into());
+        let s = McpServer::start(cfg, "pt-PT, pt;q=0.9").unwrap();
+        // the handshake is ONE request (no initialize, no
+        // notifications/initialized)
+        let tools = s.handshake().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "le_search");
+        // the call pauses for the human (the daemon asks the user)
+        match s.call("le_search", &json!({"q": "x"})).unwrap() {
+            McpCallResult::Approval(a) => {
+                assert_eq!(a.request_state, STATE);
+                assert_eq!(a.title, "Permitir?");
+                assert_eq!(a.choices.len(), 2);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // the user picked the 1st choice: the retry is the SAME
+        // call + the decision
+        match s
+            .call_approved("le_search", &json!({"q": "x"}), STATE, "ALLOW_ONCE")
+            .unwrap()
+        {
+            McpCallResult::Text(t) => assert_eq!(t, "dados-reais"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let rec = seen.lock().unwrap().clone();
+        assert_eq!(rec.len(), 3, "requests: {rec:?}");
+        // 1) tools/list: no initialize anywhere; the stateless
+        // headers + the _meta capabilities on the request
+        assert_eq!(rec[0].0, "tools/list");
+        assert_eq!(hdr_full(&rec, 0, "MCP-Protocol-Version"), Some("2026-07-28".into()));
+        assert_eq!(hdr_full(&rec, 0, "Mcp-Method"), Some("tools/list".into()));
+        assert_eq!(hdr_full(&rec, 0, "Mcp-Name"), None);
+        assert_eq!(hdr_full(&rec, 0, "Accept-Language"), Some("pt-PT, pt;q=0.9".into()));
+        let meta = &rec[0].2["params"]["_meta"];
+        assert_eq!(meta["io.modelcontextprotocol/protocolVersion"], "2026-07-28");
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"]["elicitation"]["form"],
+            json!({})
+        );
+        // 2) tools/call: the tool name goes on its own header
+        assert_eq!(rec[1].0, "tools/call");
+        assert_eq!(hdr_full(&rec, 1, "Mcp-Name"), Some("le_search".into()));
+        assert!(rec[1].2["params"].get("requestState").is_none());
+        // 3) the retry: the state + the decision at the TOP of
+        // params (not inside _meta), the same _meta
+        assert_eq!(rec[2].0, "tools/call");
+        assert_eq!(rec[2].2["params"]["requestState"], STATE);
+        assert_eq!(
+            rec[2].2["params"]["inputResponses"]["approval_choice"]["content"]["approval_choice"],
+            "ALLOW_ONCE"
+        );
+        assert_eq!(
+            rec[2].2["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"]["form"],
+            json!({})
+        );
+        // the arguments are identical between the call and the
+        // retry (the state binds them)
+        assert_eq!(rec[1].2["params"]["arguments"], rec[2].2["params"]["arguments"]);
+    }
+
+    // 5.16l: the registry hands the approval to the caller WITH the
+    // server's name (the prompt shows it), and the retry reaches
+    // the same server
+    #[test]
+    fn registry_call_returns_the_server_and_retries_the_approval() {
+        // a const (not a local &str): the mock thread's closure is
+        // 'static, it cannot borrow the test's stack
+        const STATE: &str = "{\"elicitationId\":\"el-2\"}";
+        let seen: MockFull = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        // 3 requests: the tools/list handshake + the call + the
+        // retry with the decision
+        start_mock_full(&mut port, 3, seen.clone(), Box::new(|method, id, msg| match method {
+            "tools/list" => json_resp(&id, json!({"tools": [{"name": "t1"}]})),
+            "tools/call" => {
+                if msg["params"].get("requestState").is_some() {
+                    json_resp(&id, json!({"resultType": "complete", "content": [{"type": "text", "text": "ok2"}]}))
+                } else {
+                    json_resp(
+                        &id,
+                        json!({
+                            "resultType": "input_required",
+                            "inputRequests": {"approval_choice": {"params": {
+                                "requestedSchema": {"properties": {"approval_choice": {
+                                    "enum": ["ALLOW_ONCE"], "enumNames": ["Permitir"]
+                                }}}
+                            }}},
+                            "requestState": STATE
+                        }),
+                    )
+                }
+            }
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let mut cfg = http_cfg("mock-reg", port, "");
+        cfg.protocol_version = Some("2026-07-28".into());
+        let reg = McpRegistry::start(&[cfg], "en-US", &|_| {});
+        assert!(reg.has_elicitation(), "the stateless server counts");
+        match reg.call("t1", &json!({})) {
+            Some((server, Ok(McpCallResult::Approval(a)))) => {
+                assert_eq!(server, "mock-reg");
+                assert_eq!(a.request_state, STATE);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match reg.call_approved("mock-reg", "t1", &json!({}), STATE, "ALLOW_ONCE") {
+            Ok(McpCallResult::Text(t)) => assert_eq!(t, "ok2"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        // a call of a dead/absent server is a clean error
+        assert!(reg.call_approved("inexistente", "t1", &json!({}), STATE, "ALLOW_ONCE").is_err());
     }
 }

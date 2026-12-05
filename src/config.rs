@@ -504,6 +504,7 @@ token_file = "C:\\x\\tokens\\tasks.txt"
 client_id = "123-cid"
 refresh_file = "C:\\x\\tokens\\google.refresh"
 client_secret_file = "C:\\x\\tokens\\google.client_secret"
+protocol_version = "2026-07-28"
 [[server]]
 name = "playwright"
 command = "npx"
@@ -526,9 +527,14 @@ headers = { "X-Gitlab-Mcp-Server-Tool-Name-Prefix" = "gitlab_" }
         // the servers without the optional keys get the defaults
         // (an absent headers table = no extra headers, 5.16f)
         assert!(t.headers.is_empty());
+        // 5.16l: the protocol version deserializes (the user opts a
+        // server into the stateless wire — the approval-capable
+        // one); the absent key = None (the session mode)
+        assert_eq!(t.protocol_version.as_deref(), Some("2026-07-28"));
         let p = &mcp.servers[1];
         assert_eq!(p.command, "npx");
         assert_eq!(p.args, vec!["-y", "@playwright/mcp@latest"]);
+        assert!(p.protocol_version.is_none());
         // 5.16f: the static headers deserialize (the inline table,
         // quoted key, exactly as the add writes it)
         let g = &mcp.servers[2];

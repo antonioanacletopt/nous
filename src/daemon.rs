@@ -903,7 +903,15 @@ impl Daemon {
         // build 5.7: MCP servers (stdio) — fail-soft: a dead
         // server stays logged and without tools; the daemon
         // starts anyway (the Drop kills the processes)
-        let mcp = crate::mcp::McpRegistry::start(&cfg.mcp.servers, &|m| {
+        // 5.16l: the daemon's UI language as a BCP-47 list — the
+        // servers localize their messages (e.g. the approval
+        // prompts) in the user's language
+        let idioma = crate::lang::Idioma::parse(&cfg.linguagem.lingua);
+        let accept_language = match idioma {
+            crate::lang::Idioma::Pt => "pt-PT, pt;q=0.9, en;q=0.8",
+            crate::lang::Idioma::En => "en-US, en;q=0.9",
+        };
+        let mcp = crate::mcp::McpRegistry::start(&cfg.mcp.servers, accept_language, &|m| {
             append_log(&data_dir.join("daemon.log"), m)
         });
         // build 3: the router is born with the upstream (same optionality;
@@ -1684,6 +1692,15 @@ raw-archive.jsonl (buffer keeps only the pending)"
             // request ({"id", "resposta": "s"|"sempre"|"n"})
             let (payload, status) = match Self::read_body(&mut request) {
                 Some(b) => self.handle_auth(&b),
+                None => (json!({"error": crate::lang::t(self.lang(), "corpo_ilegivel")}), 400),
+            };
+            Self::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/approval" {
+            // 5.16l: the user's answer to a paused tool call ({"id",
+            // "escolha": "<index>" | "-1"=cancel}) — unblocks the
+            // resolve_approval that retries with the choice
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_approval(&b),
                 None => (json!({"error": crate::lang::t(self.lang(), "corpo_ilegivel")}), 400),
             };
             Self::respond_json(request, payload, status);
@@ -2932,6 +2949,32 @@ degraded={degraded})"
         match m.get(id) {
             Some(slot) => {
                 *slot.ans.lock().unwrap() = Some(r.to_string());
+                (json!({"ok": true}), 200)
+            }
+            None => (
+                json!({"error": crate::lang::t(self.lang(), "auth_desconhecida")}),
+                404,
+            ),
+        }
+    }
+
+    /// 5.16l: the user's answer to a paused tool call ({"id",
+    /// "escolha"}). `escolha` is the INDEX of the choice the user
+    /// picked (the values are the server's — the code never names
+    /// them) or "-1" (the user canceled: the call ends as a
+    /// refusal). Unblocks whoever is asking (the loop polls; rare
+    /// event)
+    fn handle_approval(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": crate::lang::tf1(self.lang(), "json_invalido", e.to_string())}), 400),
+        };
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let escolha = v.get("escolha").and_then(|x| x.as_str()).unwrap_or("-1");
+        let m = self.auth_pending.lock().unwrap();
+        match m.get(id) {
+            Some(slot) => {
+                *slot.ans.lock().unwrap() = Some(escolha.to_string());
                 (json!({"ok": true}), 200)
             }
             None => (
@@ -5178,6 +5221,12 @@ tool; always send the complete list):\n");
             if !mandatory.is_empty() {
                 s.push_str(&mandatory_tools_section(&mandatory));
             }
+            // 5.16l: the TOOL APPROVALS section — only when a
+            // connected server can pause a call for a human (the
+            // stateless wire; the config decides, not the code)
+            if self.mcp.has_elicitation() {
+                s.push_str(&approval_section());
+            }
             s
         } else {
             sys_text
@@ -5715,6 +5764,147 @@ has no tools; the route passes to {m} (coding agent)"
         }
     }
 
+    /// 5.16l: the approval of a paused MCP tool call (the form
+    /// elicitation). Same door as the review (the stream event, the
+    /// /v1 answer): the daemon shows the SERVER's own card (the
+    /// action preview, the question, the choices — the user's
+    /// language, the server localizes it) and the user picks one.
+    /// The answer is the CHOICE'S INDEX (the values stay the
+    /// server's, the code never names them). None = the user
+    /// canceled, left, or the timeout ran (a refusal — the call
+    /// does not run). The code NEVER picks for the user
+    fn ask_approval(
+        &self,
+        rid: &str,
+        server: &str,
+        tool: &str,
+        req: &crate::mcp::McpApproval,
+        sink: Option<&dyn StreamSink>,
+    ) -> Option<usize> {
+        let Some(sink) = sink else {
+            return None;
+        };
+        let id = format!("apr{rid}",);
+        let slot = Arc::new(AuthSlot::new());
+        self.auth_pending
+            .lock()
+            .unwrap()
+            .insert(id.clone(), slot.clone());
+        let choices: Vec<J> = req
+            .choices
+            .iter()
+            .map(|(v, n)| json!({"v": v, "n": n}))
+            .collect();
+        // dead channel (the client left) = refusal (the call must
+        // not run without the human who saw the card)
+        if !sink.event(json!({
+            "t": "aprovacao",
+            "id": id,
+            "server": server,
+            "tool": tool,
+            "titulo": req.title,
+            "mensagem": req.message,
+            "escolhas": choices
+        })) {
+            self.auth_pending.lock().unwrap().remove(&id);
+            return None;
+        }
+        self.log(&format!(
+            "{rid}: approval: server '{server}' tool '{tool}' asked the user ({} choices)",
+            req.choices.len()
+        ));
+        let limit = Duration::from_secs(APPROVAL_TIMEOUT_SECS);
+        let start = Instant::now();
+        let mut resp = String::new();
+        loop {
+            let g = slot.ans.lock().unwrap();
+            if let Some(v) = g.as_deref() {
+                resp = v.to_string();
+                break;
+            }
+            drop(g);
+            if start.elapsed() >= limit {
+                break;
+            }
+            if sink.cancelled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.auth_pending.lock().unwrap().remove(&id);
+        match resp.parse::<i64>() {
+            Ok(i) if i >= 0 && (i as usize) < req.choices.len() => {
+                let label = &req.choices[i as usize].1;
+                self.log(&format!(
+                    "{rid}: approval: '{server}' '{tool}': the user chose '{label}'"
+                ));
+                Some(i as usize)
+            }
+            _ => {
+                let por_que = if sink.cancelled() {
+                    "o client saiu"
+                } else if resp.is_empty() {
+                    &format!("sem resposta ({APPROVAL_TIMEOUT_SECS}s)")
+                } else {
+                    "cancelado pelo user"
+                };
+                self.log(&format!(
+                    "{rid}: approval: '{server}' '{tool}': {por_que} — treated as a refusal"
+                ));
+                None
+            }
+        }
+    }
+
+    /// 5.16l: resolve a paused tool call end to end: ask the user,
+    /// and with the choice RETRY the identical call (the
+    /// requestState binds the decision to the exact arguments).
+    /// The result goes to the model as any tool result (the denial
+    /// arrives as the server's error text — the model sees it and
+    /// stops)
+    fn resolve_approval(
+        &self,
+        rid: &str,
+        server: &str,
+        tool: &str,
+        args: &J,
+        req: &crate::mcp::McpApproval,
+        stream: Option<&StreamCtx>,
+    ) -> String {
+        let sink = stream.as_deref().map(|sc| sc.sink.as_ref());
+        let Some(idx) = self.ask_approval(rid, server, tool, req, sink) else {
+            // the user said no (or left): the model must stop and
+            // say so — not retry, not route around it
+            return "error: the user did not approve this call \
+(denied or canceled). Do not retry it and do not call an \
+alternative tool for the same purpose; tell the user the call \
+needs their approval."
+                .to_string();
+        };
+        let (value, _) = &req.choices[idx];
+        match self
+            .mcp
+            .call_approved(server, tool, args, &req.request_state, value)
+        {
+            Ok(crate::mcp::McpCallResult::Text(t)) => t,
+            // the server asked again after a decision: never loop
+            // on the user (the state was consumed or expired)
+            Ok(crate::mcp::McpCallResult::Approval(_)) => {
+                self.log(&format!(
+                    "{rid}: approval: '{server}' '{tool}': the server asked again after the decision — the call ends"
+                ));
+                "error: the approval expired or was not accepted \
+by the server; the call was not run. Ask the user to repeat the \
+request.".to_string()
+            }
+            Err(e) => {
+                // the denial (DENY) arrives HERE as the server's
+                // error text — the model reads it and stops
+                format!("error: {e}")
+            }
+        }
+    }
+
     /// build 5.8: the chat's agent loop (the opencode concept,
     /// executed in the daemon): the upstream asks for a tool
     /// (web_fetch, memory_search, MCP); the daemon executes it
@@ -6141,6 +6331,13 @@ proceder."
                     ToolResult::Material(t) => t,
                     ToolResult::Empty(t) => t,
                     ToolResult::Error(t) => t,
+                    // 5.16l: the server paused the call for a
+                    // human — the daemon shows the card, the user
+                    // decides, the identical call is retried with
+                    // the decision (or it ends as a refusal)
+                    ToolResult::Approval { server, request } => {
+                        self.resolve_approval(rid, &server, name, args, &request, stream)
+                    }
                 };
                 // 5.10 (C1): truncate the MIDDLE (head+tail), like the rest
                 let txt = tools::truncate_result(&txt);
@@ -9646,12 +9843,28 @@ enum ToolResult {
     Material(String),
     Empty(String),
     Error(String),
+    /// 5.16l: the MCP server paused the call and asked a HUMAN for
+    /// the decision (the form elicitation). The loop that can ask
+    /// the user (the chat's, with the stream) resolves it and
+    /// retries; a loop without a stream reports it as an error
+    /// (the call is not run — the house never acts unapproved)
+    Approval {
+        server: String,
+        request: crate::mcp::McpApproval,
+    },
 }
 
 impl ToolResult {
     fn text(&self) -> &str {
         match self {
             ToolResult::Material(t) | ToolResult::Empty(t) | ToolResult::Error(t) => t,
+            // the paths without a stream see it as an error (the
+            // chat's loop intercepts it before this — it has the
+            // user to ask)
+            ToolResult::Approval { .. } => {
+                "error: this call needs the user's approval, which \
+cannot be asked on this path (no interactive client)"
+            }
         }
     }
     fn is_material(&self) -> bool {
@@ -9673,6 +9886,12 @@ const SHELL_TIMEOUT_SECS: u64 = 120;
 /// 5.10: the time the daemon waits for the user's authorization (the
 /// last word is theirs; the timeout is treated as a refusal — fail-soft)
 const SHELL_AUTH_TIMEOUT_SECS: u64 = 120;
+/// 5.16l: the time the daemon waits for the user's APPROVAL of a
+/// paused tool call (they read the server's preview and decide;
+/// the timeout is a refusal, like the shell's — the server-side
+/// approval would live 7 days, but an ask that hangs 7 days is a
+/// zombie, not a house)
+const APPROVAL_TIMEOUT_SECS: u64 = 300;
 
 /// 5.10 (A3): the execution decision (pure, testable) — ALL the
 /// programs of the command covered (allowlist / global "always" /
@@ -10869,11 +11088,23 @@ fn exec_tool(
         // 5.12 (P1.2): the conversation's plan
         "todo" => tool_todo(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
-            Some(Ok(t)) if t.trim().is_empty() => {
+            Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
+                if t.trim().is_empty() =>
+            {
                 ToolResult::Empty("(the tool returned nothing)".to_string())
             }
-            Some(Ok(t)) => ToolResult::Material(t),
-            Some(Err(e)) => ToolResult::Error(format!("error: {e}")),
+            Some((_, Ok(crate::mcp::McpCallResult::Text(t)))) => {
+                ToolResult::Material(t)
+            }
+            // 5.16l: the server paused the call for a human
+            // decision (the loop with the user resolves it)
+            Some((server, Ok(crate::mcp::McpCallResult::Approval(req)))) => {
+                ToolResult::Approval {
+                    server,
+                    request: req,
+                }
+            }
+            Some((_, Err(e))) => ToolResult::Error(format!("error: {e}")),
             // 5.12 (P2.6): unknown tool with GUIDANCE —
             // the model sees the ones that exist and uses one of them (instead of
             // repeating the invented name)
@@ -11426,6 +11657,26 @@ call failed; never guess.\n",
         ));
     }
     s
+}
+
+/// 5.16l: the TOOL APPROVALS section (the agent's behavior around
+/// the human-in-the-loop the daemon already runs mechanically).
+/// Generic on purpose: no server or tool names — it applies to any
+/// connected server on the stateless wire, and the daemon's
+/// resolve_approval is the one that asks the user and retries
+fn approval_section() -> String {
+    String::from(
+        "\n\nTOOL APPROVALS (a mechanical rule, not a suggestion): \
+some connected tools PAUSE the call and ask the USER for approval \
+before running — the daemon shows the user the server's card (the \
+action preview, the question, the choices) and the user decides. \
+If a tool result says the approval was NOT given (denied or \
+canceled), stop immediately and acknowledge the user's decision: \
+do not retry the same action and do not call an alternative tool \
+for the same purpose, unless the user explicitly asks in a new \
+message. If the approval was given, the result is real: answer \
+from it.\n",
+    )
 }
 
 fn render_agent_sections(
@@ -12033,6 +12284,23 @@ mod tests {
         assert!(s.contains("it is discarded"));
         assert!(s.contains("'tasks'"));
         assert!(s.contains("list_tasks"));
+    }
+
+    // 5.16l: the approvals section is GENERIC (no server/tool
+    // names — the daemon's resolve_approval is the one that knows
+    // them) and carries the two behaviors the provider requires
+    // (a denial stops; an approved result is real)
+    #[test]
+    fn the_approval_section_is_generic_and_names_the_two_behaviors() {
+        let s = approval_section();
+        assert!(s.contains("TOOL APPROVALS"));
+        assert!(s.contains("PAUSE the call"));
+        assert!(s.contains("stop immediately"));
+        assert!(s.contains("do not retry"));
+        // generic: no vendor or tool vocabulary in the code
+        assert!(!s.contains("gmail"));
+        assert!(!s.contains("google"));
+        assert!(!s.contains("search_threads"));
     }
 
     #[test]
@@ -12740,6 +13008,7 @@ considera que e mais confiavel.";
             ToolResult::Material(s) => format!("material: {s}"),
             ToolResult::Empty(s) => format!("vazio: {s}"),
             ToolResult::Error(s) => format!("erro: {s}"),
+            ToolResult::Approval { server, .. } => format!("aprovacao: {server}"),
         }
     }
 
