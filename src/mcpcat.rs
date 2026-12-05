@@ -297,8 +297,25 @@ pub fn list_lines(state: Option<&Vec<J>>, lang: Idioma) -> Vec<String> {
     } else {
         for m in connected {
             let err = m["erro"].as_str().unwrap_or("");
+            // 5.16j: the user's words that trigger the server
+            // (the question mentions any of them => the server's
+            // tools become mandatory before the answer)
+            let aliases = m["aliases"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let alias_s = if aliases.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", aliases)
+            };
             out.push(format!(
-                "  {:<10} {:<5} {:>3} tools  {}  {}",
+                "  {:<10} {:<5} {:>3} tools  {}  {}{}",
                 m["nome"].as_str().unwrap_or("?"),
                 m["transporte"].as_str().unwrap_or("stdio"),
                 m["ferramentas"].as_u64().unwrap_or(0),
@@ -307,6 +324,7 @@ pub fn list_lines(state: Option<&Vec<J>>, lang: Idioma) -> Vec<String> {
                 } else {
                     ct("mcp_caido")
                 },
+                alias_s,
                 err
             ));
         }

@@ -110,6 +110,14 @@ pub struct McpServerCfg {
     /// provider's tools of the same name (github's list_commits)
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// 5.16j: the words the USER uses for this system, besides its
+    /// name (the question "verifica os meus emails" points at the
+    /// gmail server through its alias "emails"). The mapping
+    /// word -> system is the user's knowledge: it lives in the
+    /// config, never in the code (no vocabulary hardcoded —
+    /// rename the server or the aliases and the trigger follows)
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 /// the protocol version we announce (the oldest stable one and
@@ -773,6 +781,7 @@ impl McpServer {
             .unwrap_or_default();
         json!({
             "nome": self.cfg.name,
+            "aliases": self.cfg.aliases,
             "transporte": match &self.transport {
                 Transport::Http(_) => "http",
                 Transport::Stdio { .. } => "stdio",
@@ -801,6 +810,29 @@ impl Drop for McpServer {
 
 /// the set of live MCP servers + the tools they exposed (the
 /// daemon creates it at start; Drop kills the processes)
+/// 5.16j: does the question mention any of the words? Whole-word
+/// match (casefold; the trailing 's' is optional in both
+/// directions: the server "task" matches "tasks" and vice versa).
+/// No vocabulary anywhere: the caller decides the words (the
+/// daemon passes the name the USER gave the server in the config
+/// — rename the server and the trigger follows). Pure, testable
+pub fn question_mentions(words: &[String], question: &str) -> bool {
+    let q = question.to_lowercase();
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .collect();
+    for w in words {
+        let w2 = w.trim_end_matches('s');
+        for t in &tokens {
+            let t2 = t.trim_end_matches('s');
+            if *t == *w || (!w2.is_empty() && (*t == w2 || t2 == w2)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub struct McpRegistry {
     servers: Vec<(McpServer, Vec<ToolDef>)>,
     /// 5.16: the servers that FAILED at start (the /mcps state
@@ -881,6 +913,30 @@ impl McpRegistry {
         out.extend(self.failed.iter().cloned());
         out
     }
+
+    /// 5.16j: the live servers the question mentions ((server
+    /// name, its tool names)) — the mechanical layer of the
+    /// mandatory tool call (when the question names the system,
+    /// the daemon demands the tool; the model no longer decides)
+    pub fn mentioned_servers(&self, question: &str) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        for (s, ts) in &self.servers {
+            // the trigger words are the user's own: the server's
+            // name + the aliases the user configured for it
+            let mut words = vec![s.cfg.name.to_lowercase()];
+            words.extend(
+                s.cfg
+                    .aliases
+                    .iter()
+                    .map(|a| a.to_lowercase()),
+            );
+            if question_mentions(&words, question) {
+                let names: Vec<String> = ts.iter().map(|t| t.name.clone()).collect();
+                out.push((s.cfg.name.clone(), names));
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -906,6 +962,44 @@ mod tests {
         assert_eq!(ts[0].parameters["properties"]["q"]["type"], "string");
         assert_eq!(ts[1].name, "sem-descricao");
         assert_eq!(ts[1].parameters["type"], "object"); // the default
+    }
+
+    // 5.16j: the question match (whole word; the trailing 's' in
+    // both directions; no vocabulary in the code — the caller
+    // passes the name the user gave the server). Motivating case
+    // (measured in the daemon log): "show my google tasks"
+    // answered from memory, list_tasks never called
+    #[test]
+    fn question_mentions_16j() {
+        let tw = vec!["tasks".to_string()];
+        // the motivating case: the PT question with the name of
+        // the server (the user's own word for the system)
+        assert!(question_mentions(
+            &tw,
+            "verifica as minhas tarefas do google tasks por favor"
+        ));
+        // whole word: "tasking" does not match "task"
+        assert!(!question_mentions(&tw, "o que e tasking em software"));
+        // the trailing 's' in both directions
+        assert!(question_mentions(
+            &["task".to_string()],
+            "quais tasks estao abertas"
+        ));
+        assert!(question_mentions(
+            &["tasks".to_string()],
+            "quais task estao abertas"
+        ));
+        // casefold: the question may write the name capitalized
+        assert!(question_mentions(
+            &["gitlab".to_string()],
+            "o merge request 42 no GitLab ja foi mergeado?"
+        ));
+        // no false positive: a different word
+        assert!(!question_mentions(&["rss".to_string()], "mostra o feed da casa"));
+        assert!(question_mentions(
+            &["rss".to_string()],
+            "qual e o rss da casa"
+        ));
     }
 
     #[test]
@@ -1010,6 +1104,7 @@ mod tests {
             token_url: String::new(),
             client_secret_file: String::new(),
             headers: std::collections::BTreeMap::new(),
+            aliases: Vec::new(),
         }
     }
 
@@ -1626,7 +1721,10 @@ mod tests {
             ),
             _ => tiny_http::Response::from_string("").with_status_code(500),
         }));
-        let http = http_cfg("mock", port, "");
+        let mut http = http_cfg("mock", port, "");
+        // 5.16j: the user's words for the system (config data —
+        // the trigger of the mandatory tool call)
+        http.aliases = vec!["coisas".to_string()];
         let bad = McpServerCfg {
             name: "dead".into(),
             command: "definitely-not-a-real-command-xyz".into(),
@@ -1639,6 +1737,7 @@ mod tests {
             token_url: String::new(),
             client_secret_file: String::new(),
             headers: std::collections::BTreeMap::new(),
+            aliases: Vec::new(),
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reg =
@@ -1665,5 +1764,17 @@ mod tests {
             .unwrap()
             .iter()
             .any(|l| l.contains("definitely-not-a-real-command-xyz")));
+        // 5.16j: the question mentions the server (the name or
+        // an alias from the config) => the daemon demands the
+        // tool before the answer
+        let m = reg.mentioned_servers("verifica as minhas coisas por favor");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].0, "mock");
+        assert_eq!(m[0].1, vec!["h1".to_string()]);
+        assert_eq!(
+            reg.mentioned_servers("o que tem no mock?").len(),
+            1
+        );
+        assert!(reg.mentioned_servers("pergunta normal").is_empty());
     }
 }

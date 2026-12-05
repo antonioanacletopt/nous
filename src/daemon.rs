@@ -5150,6 +5150,24 @@ tool; always send the complete list):\n");
                     }
                 }
             }
+            // 5.16j: the mandatory tool call — when the question
+            // names a connected MCP server (its name or a
+            // distinctive tool word), the daemon demands the tool
+            // BEFORE the answer; the model no longer decides (the
+            // 16i text guard in the memory header was not enough —
+            // measured: the question "show my google tasks"
+            // answered from memory, list_tasks never called)
+            if let Some(q) = last_user.as_deref().filter(|q| !q.trim().is_empty()) {
+                let mentioned = self.mcp.mentioned_servers(q);
+                if !mentioned.is_empty() {
+                    for (name, _) in &mentioned {
+                        self.log(&format!(
+                            "{rid}: mandatory tools: the question mentions the MCP server '{name}'"
+                        ));
+                    }
+                    s.push_str(&mandatory_tools_section(&mentioned));
+                }
+            }
             s
         } else {
             sys_text
@@ -11248,6 +11266,35 @@ fn sse_stream(ask_id: &str, answer: &str) -> String {
 /// text (testable without the daemon). Order: framing (data, never
 /// instructions), fixed base, the request's memory, binding rules,
 /// recent errors, the caller's context.
+/// 5.16j: the mechanical guard — the question mentions a connected
+/// MCP server, so a tool call is MANDATORY before the answer. The
+/// 16i header says the memory is a record of the past; this makes
+/// the rule binding BY CONSTRUCTION for the mentioned systems (the
+/// measured failure it guards: "show my google tasks" answered
+/// from the graph's claims, list_tasks never called)
+fn mandatory_tools_section(mentioned: &[(String, Vec<String>)]) -> String {
+    let mut s = String::from(
+        "\n\nMANDATORY TOOL CALLS (a mechanical rule, not a \
+suggestion): the user's current question concerns connected \
+external systems. For EACH one you MUST call at least one of \
+its tools BEFORE answering, and answer ONLY from the tool's \
+result. The LOCAL MEMORY section does NOT hold their current \
+state — answering it from memory is a lie, not an answer. If a \
+call fails, say the call failed; never guess.\n",
+    );
+    for (name, tools) in mentioned {
+        s.push_str(&format!(
+            "- '{name}' (MCP server): example tools: {}\n",
+            tools.iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    s
+}
+
 fn render_agent_sections(
     core_text: &str,
     primary: &[crate::graph::Claim],
@@ -11815,6 +11862,29 @@ mod tests {
         assert_eq!(parse(lines[2])["choices"][0]["finish_reason"], "stop");
         assert!(parse(lines[3])["usage"].is_object());
         assert_eq!(lines[4], "data: [DONE]");
+    }
+
+    // 5.16j: the mandatory tool call section names the servers the
+    // question mentioned and the rule (the measured failure it
+    // guards: "show my google tasks" answered from memory,
+    // list_tasks never called)
+    #[test]
+    fn the_mandatory_tools_section_names_the_servers_and_the_rule() {
+        let s = mandatory_tools_section(&[
+            (
+                "tasks".to_string(),
+                vec!["list_tasks".to_string(), "create_task".to_string()],
+            ),
+            (
+                "gitlab".to_string(),
+                vec!["gitlab_list_projects".to_string()],
+            ),
+        ]);
+        assert!(s.contains("MANDATORY TOOL CALLS"));
+        assert!(s.contains("'tasks'"));
+        assert!(s.contains("list_tasks"));
+        assert!(s.contains("'gitlab'"));
+        assert!(s.contains("a lie, not an answer"));
     }
 
     #[test]
