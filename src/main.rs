@@ -1710,17 +1710,40 @@ fn repl(base: &str, cfg_file: &str) -> Result<()> {
     conversation(base, &mut face, &ctx, &cwd, cfg_file)
 }
 
-const HELP_PT: &str = "comandos:\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  mcps           os servidores MCP ligados (estado + motivo se\n                 caido) + o catalogo de servidores uteis; mcps add\n                 <chave> [client_id] liga um novo (backup do\n                 config; reinicia o daemon; o google pede o\n                 client_id)\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
-const HELP_EN: &str = "commands:\n  <question>     ask the memory (via graph)\n  <question> + path to an image (png/jpg/...)\n                 vision: the daemon reads the file and sends it to\n                 the vision model (e.g.: analyze C:\\a\\b\\error.png);\n                 drag the file or paste the path (Ctrl+V);\n                 screenshot in the clipboard: F8 or Ctrl+V (attaches\n                 [img]; esc removes it; without text I ask what to\n                 do with it)\n  ! <cmd>        run in the shell (asks for authorization)\n  @ <task>       agent loop: Nous decides the commands and asks for\n                 each one (by default everything asks; 'always' creates\n                 the exception in the graph)\n  /name [args]   custom command: the body of the .md becomes the\n                 request ($ARGUMENTOS = what comes after /name).\n                 Files in .nous\\commands (project) and\n                 %LOCALAPPDATA%\\Nous\\commands (house); the project\n                 wins\n  /agente [name] switch the conversation agent (instructions + model +\n                 tools in .md, in the same places); /agente = the\n                 list; /agente none = back to the default\n  /novo          new session in this project: the conversation\n                 starts from zero (the old context leaves); the\n                 graph's memory is not touched\n  canvas [msg]   open the canvas (visual surface)\n  abrir <url>    open in the browser\n  web <url>      fetch the page and store it in memory (then I\n                 answer about it - the internet access is this one)\n  memoria [file] the local .md file in memory:\n                 memoria <file .md> ingests (re-running updates;\n                 same hash = no changes); memoria with no args =\n                 the list (deleted from disk = warning)\n  tools          the tools I have (builtin + MCP) and the state of\n                 the MCP servers\n  mcps           the connected MCP servers (state + the reason\n                 when down) + the catalog of useful ones; mcps add\n                 <key> [client_id] connects a new one (config\n                 backup; daemon restart; google needs the\n                 client_id)\n  diff           what the last ask changed (file by file)\n  revert         undo the last ask's changes\n  processos      the commands in the background (Nous starts long\n                 builds this way; matar <id> for one)\n  ajuda          this help\n  sair           exit";
+const HELP_PT: &str = "comandos:\n  (em ingles tambem: /new, open, memory, /agent, kill, processes)\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  mcps           os servidores MCP ligados (estado + motivo se\n                 caido) + o catalogo de servidores uteis; mcps add\n                 <chave> [client_id] liga um novo (backup do\n                 config; reinicia o daemon; o google pede o\n                 client_id)\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const HELP_EN: &str = "commands:\n  <question>     ask the memory (via graph)\n  <question> + path to an image (png/jpg/...)\n                 vision: the daemon reads the file and sends it to\n                 the vision model (e.g.: analyze C:\\a\\b\\error.png);\n                 drag the file or paste the path (Ctrl+V);\n                 screenshot in the clipboard: F8 or Ctrl+V (attaches\n                 [img]; esc removes it; without text I ask what to\n                 do with it)\n  ! <cmd>        run in the shell (asks for authorization)\n  @ <task>       agent loop: Nous decides the commands and asks for\n                 each one (by default everything asks; 'always' creates\n                 the exception in the graph)\n  /name [args]   custom command: the body of the .md becomes the\n                 request ($ARGUMENTOS = what comes after /name).\n                 Files in .nous\\commands (project) and\n                 %LOCALAPPDATA%\\Nous\\commands (house); the project\n                 wins\n  /agent [name]  switch the conversation agent (instructions + model +\n                 tools in .md, in the same places); /agent = the\n                 list; /agent none = back to the default\n  /new           new session in this project: the conversation\n                 starts from zero (the old context leaves); the\n                 graph's memory is not touched\n  canvas [msg]   open the canvas (visual surface)\n  open <url>     open in the browser\n  web <url>      fetch the page and store it in memory (then I\n                 answer about it - the internet access is this one)\n  memory [file]  the local .md file in memory:\n                 memory <file .md> ingests (re-running updates;\n                 same hash = no changes); memory with no args =\n                 the list (deleted from disk = warning)\n  tools          the tools I have (builtin + MCP) and the state of\n                 the MCP servers\n  mcps           the connected MCP servers (state + the reason\n                 when down) + the catalog of useful ones; mcps add\n                 <key> [client_id] connects a new one (config\n                 backup; daemon restart; google needs the\n                 client_id)\n  diff           what the last ask changed (file by file)\n  revert         undo the last ask's changes\n  processes      the commands in the background (Nous starts long\n                 builds this way; kill <id> for one)\n  help           this help\n  exit           close (sair works too)";
 
-/// the REPL's help in the UI's language (the commands stay the
-/// keywords the REPL matches; only the wording follows the
-/// language)
+/// the REPL's help in the UI's language. The commands are
+/// bilingual (EN base, PT alias — the original commands already
+/// worked this way: sair|exit, ajuda|help); the help shows the
+/// names of its own language first
 fn ajuda() -> &'static str {
     match crate::lang::cli() {
         crate::lang::Idioma::Pt => HELP_PT,
         crate::lang::Idioma::En => HELP_EN,
     }
+}
+
+/// 5.16h: a built-in command in both languages (EN base, PT
+/// translation). The keyword matches whole (end of line or a
+/// following space — "openstreetmap" is not "open") and returns
+/// the trimmed rest (empty = the bare command). None = not a
+/// command (the line goes on as a normal question)
+fn cmd_bil(line: &str, en: &str, pt: &str) -> Option<String> {
+    for k in [en, pt] {
+        if line == k {
+            return Some(String::new());
+        }
+        if let Some(r) = line.strip_prefix(k) {
+            // a keyword that ends in a space already carries the
+            // boundary; one without it must end on a whole word
+            // ("openstreetmap" is not "open")
+            if k.ends_with(' ') || r.is_empty() || r.starts_with(' ') {
+                return Some(r.trim().to_string());
+            }
+        }
+    }
+    None
 }
 
 /// build 5: the conversation's brain — the single logic, used by
@@ -1773,16 +1796,16 @@ fn conversation(
                 revert_action(base, face, cwd, last_rid.as_deref())?;
                 continue;
             }
-            // 5.12 (P1.1): the background processes
-            "processos" | "proc" => {
+            // 5.12 (P1.1): the background processes (5.16h: the EN
+            // name too — the base language)
+            "processos" | "proc" | "processes" => {
                 processes_action(base, face)?;
                 continue;
             }
             _ => {}
         }
-        // 5.12 (P1.1): kill a background process
-        if let Some(id) = line.strip_prefix("matar ") {
-            let id = id.trim();
+        // 5.12 (P1.1): kill a background process (5.16h: kill|matar)
+        if let Some(id) = cmd_bil(&line, "kill ", "matar ") {
             if id.is_empty() {
                 face.line(face::Tone::Meta, ct("uso_matar"));
             } else {
@@ -1790,7 +1813,7 @@ fn conversation(
                 if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                     face.line(face::Tone::Error, &cf1("matar_erro", err));
                 } else {
-                    face.line(face::Tone::Ok, &cf1("matar_ok", id));
+                    face.line(face::Tone::Ok, &cf1("matar_ok", &id));
                 }
             }
             continue;
@@ -1820,14 +1843,14 @@ fn conversation(
             )?;
             continue;
         }
-        if let Some(url) = line.strip_prefix("abrir ") {
-            let url = url.trim();
+        // 5.16h: open|abrir (EN base)
+        if let Some(url) = cmd_bil(&line, "open ", "abrir ") {
             if url.is_empty() {
                 face.line(face::Tone::Meta, ct("uso_abrir"));
-            } else if let Err(e) = crate::daemon::open_in_browser(url) {
+            } else if let Err(e) = crate::daemon::open_in_browser(&url) {
                 face.line(face::Tone::Error, &cf1("erro_2", format!("{e}")));
             } else {
-                face.line(face::Tone::Meta, &cf1("aberto_browser", url));
+                face.line(face::Tone::Meta, &cf1("aberto_browser", &url));
             }
             continue;
         }
@@ -1847,8 +1870,8 @@ fn conversation(
         // intercepts if the argument ends in .md (otherwise the
         // line is a normal question to the model — zero surprise,
         // the discipline of the custom commands)
-        if line == "memoria" || line.starts_with("memoria ") {
-            let rest = line["memoria".len()..].trim().to_string();
+        // 5.16h: memory|memoria (EN base)
+        if let Some(rest) = cmd_bil(&line, "memory", "memoria") {
             if rest.is_empty() || rest.to_lowercase().ends_with(".md") {
                 memory_action(base, face, &rest)?;
                 continue;
@@ -1875,15 +1898,17 @@ fn conversation(
         }
         // 5.12 (P2.4): /agente — the conversation's agent (no name =
         // the list; none = go back to the default coding agent)
-        if let Some(rest) = line.strip_prefix("/agente") {
-            agent_action(face, cwd, rest, &mut current_agent);
+        // 5.16h: /agent|/agente (EN base)
+        if let Some(rest) = cmd_bil(&line, "/agent", "/agente") {
+            agent_action(face, cwd, &rest, &mut current_agent);
             continue;
         }
         // 5.13 (new session): /novo — this project's conversation
         // restarts (the daemon marks the session start; the previous
         // exchanges leave the context and the TUI restore). The
-        // memory (the graph) is not touched
-        if line == "/novo" {
+        // memory (the graph) is not touched. 5.16h: /new too (the
+        // EN base)
+        if line == "/new" || line == "/novo" {
             new_session_action(base, face, cwd);
             continue;
         }
@@ -3442,7 +3467,7 @@ fn print_lint_report(v: &serde_json::Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{image_candidates, detect_project, images_from};
+    use super::{cmd_bil, image_candidates, detect_project, images_from};
 
     /// unique temp dir with the given files
     fn tmp_project(name: &str, files: &[&str]) -> std::path::PathBuf {
@@ -3457,6 +3482,46 @@ mod tests {
             std::fs::write(base.join(f), "").unwrap();
         }
         base
+    }
+
+    // 5.16h: the built-in commands in both languages (EN base, PT
+    // alias) — the keyword matches whole and keeps the rest
+    #[test]
+    fn cmd_bil_both_languages_whole_keyword_and_rest() {
+        assert_eq!(cmd_bil("/new", "/new", "/novo"), Some("".into()));
+        assert_eq!(cmd_bil("/novo", "/new", "/novo"), Some("".into()));
+        // a longer word with the same prefix is NOT the command
+        assert_eq!(cmd_bil("/novofoo", "/new", "/novo"), None);
+        assert_eq!(
+            cmd_bil("openstreetmap x", "open ", "abrir "),
+            None
+        );
+        // prefix + rest (both languages, trimmed)
+        assert_eq!(
+            cmd_bil("open http://a", "open ", "abrir "),
+            Some("http://a".into())
+        );
+        assert_eq!(
+            cmd_bil("abrir http://a", "open ", "abrir "),
+            Some("http://a".into())
+        );
+        assert_eq!(
+            cmd_bil("memory a.md", "memory", "memoria"),
+            Some("a.md".into())
+        );
+        assert_eq!(
+            cmd_bil("memoria a.md", "memory", "memoria"),
+            Some("a.md".into())
+        );
+        // /agent vs /agente: the shorter EN keyword must not eat
+        // the PT one
+        assert_eq!(cmd_bil("/agente x", "/agent", "/agente"), Some("x".into()));
+        assert_eq!(cmd_bil("/agent x", "/agent", "/agente"), Some("x".into()));
+        assert_eq!(cmd_bil("/agent", "/agent", "/agente"), Some("".into()));
+        assert_eq!(cmd_bil("kill 3", "kill ", "matar "), Some("3".into()));
+        assert_eq!(cmd_bil("matar 3", "kill ", "matar "), Some("3".into()));
+        // nothing matches: not a command
+        assert_eq!(cmd_bil("pergunta normal", "memory", "memoria"), None);
     }
 
     #[test]
