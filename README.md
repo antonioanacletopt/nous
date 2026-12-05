@@ -921,7 +921,8 @@ the graph (versioned, mutable) and never in a static file.
 
 Models of the "nous" provider (opencode.json global):
 
-- `nous/nous` - the agent (tools, the configured upstream inside).
+- `nous/nous` - the agent (tools; the configured upstream
+  inside).
 - `nous/nous-oracle` - the local 8B oracle (epistemic path,
   no tools; it is what the golden set validates).
 

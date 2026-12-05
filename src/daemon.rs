@@ -234,7 +234,7 @@ fn kernel_check_until(
 }
 
 /// 8: the upstream model of the agent proxy (configurable). Has its
-/// own breaker: a dead Acme does not open the local kernel's
+/// own breaker: a dead upstream does not open the local kernel's
 /// circuit (the fallback needs it alive)
 struct Upstream {
     client: reqwest::blocking::Client,
@@ -5281,7 +5281,8 @@ has no tools; the route passes to {m} (coding agent)"
         b2["model"] = json!(&model);
         // buffered: the upstream answers without a stream. The
         // client's stream_options (usage in the stream) is only valid
-        // with stream=true — Acme responds with 400 if it stays (fix
+        // with stream=true — the upstream responds with 400 if it
+        // stays (fix
         // for coexistence: OpenCode always sends it)
         b2["stream"] = json!(false);
         if let Some(o) = b2.as_object_mut() {

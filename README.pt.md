@@ -707,9 +707,10 @@ corridas seguidas no binario final.
 
 Para o OpenCode, o modelo e o "nous". O daemon injeta memoria e
 regras do grafo no system prompt de CADA pedido e faz proxy para
-o modelo upstream configurado (`[upstream]` no config.toml; hoje
-o gpt-4o-mini do Acme; a chave fica na variavel de ambiente
-`PROVIDER_LLM_API_KEY`, nunca no ficheiro). As regras sao binding
+o modelo upstream configurado (`[upstream]` no config.toml:
+qualquer endpoint OpenAI-compatible, pago ou local; a chave
+fica na variavel de ambiente nomeada em `api_key_env`, nunca no
+ficheiro). As regras sao binding
 por construcao (estao no prompt), vivem no grafo (versionadas,
 mutaveis) e nunca em ficheiro estatico.
 
@@ -733,7 +734,7 @@ mutaveis) e nunca em ficheiro estatico.
   resolucao de segredos) responde com aviso SEMPRE visivel
   ("[aviso] O LLM principal (...) falhou ... modo degradado").
   O 8B em modo degradado tem a mesma qualidade de memoria que
-  o oraculo. Breakers separados (um Acme caido nao abre o
+  o oraculo. Breakers separados (um upstream caido nao abre o
   circuito do kernel).
 - Privacidade: o kernel (memoria) e local; o gate
   llm-local-only aplica-se ao kernel, nao ao modelo de
@@ -746,7 +747,8 @@ mutaveis) e nunca em ficheiro estatico.
 
 Modelos do provider "nous" (opencode.json global):
 
-- `nous/nous` — o agente (tools, o upstream configurado por dentro).
+- `nous/nous` — o agente (tools; o upstream configurado por
+  dentro).
 - `nous/nous-oracle` — oraculo local 8B (caminho epistemico,
   sem tools; e o que o golden set valida).
 
@@ -765,11 +767,11 @@ Modelos do provider "nous" (opencode.json global):
   `X-Nous-Context`, do campo "context" ou da working directory
   do system prompt.
 
-### Ligar/desligar o MCP mem-mcp (transicao)
+### Ligar/desligar um MCP de memoria externo (transicao)
 
-No opencode.json global, `mcp.servers.mem-mcp`: adicionar
-`"disabled": true` desliga; remover (ou pors false) religa. O
+No opencode.json global, no servidor MCP de memoria: adicionar
+`"disabled": true` desliga; remover (ou por false) religa. O
 OpenCode recarrega o MCP a guardar o ficheiro — sem restart.
 As leituras (memoria, regras, erros) ja nao dependem do MCP:
 o proxy injeta-as. O MCP fica so para acoes que a CLI nao cobre;
-ao parar o Docker, o MCP morre e o sistema continua inteiro.
+ao parar o processo do MCP, o sistema continua inteiro.
