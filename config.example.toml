@@ -139,6 +139,16 @@ top_k = 8
 # # only when the client has a registered secret (the provider
 # # then requires it in every grant):
 # client_secret_file = "C:\Users\voce\AppData\Local\Nous\tokens\google.client_secret"
+#
+# streamable HTTP on your OWN instance (the gitlab official
+# server, built into the instance): the url is the instance
+# endpoint and the token is a fine-grained PAT (the "MCP tool"
+# resource with the Execute permission) — a static token in a
+# file, like context7:
+# [[mcp.server]]
+# name = "gitlab"
+# url = "https://gitlab.example.com/api/v4/mcp"
+# token_file = "C:\Users\voce\AppData\Local\Nous\tokens\gitlab.txt"
 
 [linguagem]
 # the UI's language - what the USER sees (TUI, REPL, the

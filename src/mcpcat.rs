@@ -43,9 +43,15 @@ pub struct Entry {
     /// <tokens dir>/<name> on every request (OAuth tokens expire)
     token_name: &'static str,
     /// 5.16c: the server uses the OAuth auto-refresh (the daemon
-    /// mints the access token from the refresh token; the add
-    /// needs the client id)
+    /// mints the access token from the refresh token; the google
+    /// ones)
     oauth: bool,
+    /// 5.16e: what the second argument of `add <key> <arg>` means
+    /// for this entry: "client_id" (the google OAuth ones),
+    /// "instance_url" (gitlab: the user's instance, the catalog
+    /// keeps no fixed url — every instance differs), "" = the
+    /// entry takes no second argument
+    arg: &'static str,
     /// (pt, en) the setup hint (what the user still does)
     setup: (&'static str, &'static str),
 }
@@ -74,6 +80,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "github.txt",
         oauth: false,
+        arg: "",
         setup: (
             "crie um PAT de leitura no github (Settings > Developer settings > Tokens) e cole-o no ficheiro de token",
             "create a read PAT on github (Settings > Developer settings > Tokens) and put it in the token file",
@@ -92,6 +99,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "",
         oauth: false,
+        arg: "",
         setup: ("", ""),
     },
     Entry {
@@ -107,6 +115,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "",
         oauth: false,
+        arg: "",
         setup: ("", ""),
     },
     Entry {
@@ -122,9 +131,37 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "",
         oauth: false,
+        arg: "",
         setup: (
             "requer uv (pip install uv)",
             "needs uv (pip install uv)",
+        ),
+    },
+    // 5.16e: the gitlab official server, BUILT INTO the instance
+    // (GA, all tiers): the url depends on the instance (the
+    // catalog keeps none: the add takes it as the second argument
+    // and normalizes it to the /api/v4/mcp endpoint). Auth: a
+    // fine-grained PAT (the "MCP tool" resource, Execute) in the
+    // token file — a static token, re-read per request, like the
+    // github PAT. Legacy PATs are refused by the server (403
+    // insufficient_scope)
+    Entry {
+        key: "gitlab",
+        cat: ("programacao", "programming"),
+        desc: (
+            "gitlab (oficial, na instancia): projetos, issues, MRs, pipelines - FGPAT c/ MCP tool",
+            "gitlab (official, in the instance): projects, issues, MRs, pipelines - FGPAT with the MCP tool",
+        ),
+        url: "",
+        command: "",
+        args: &[],
+        env: &[],
+        token_name: "gitlab.txt",
+        oauth: false,
+        arg: "instance_url",
+        setup: (
+            "cria um fine-grained personal access token no gitlab (User Settings > Access Tokens) com o recurso 'MCP tool' = Execute + o que o nous deve tocar (ex.: Projects, Read) e cola-o no ficheiro de token; o acesso ao MCP precisa de estar permitido no grupo/instancia (gitlab.com: ligado por defeito)",
+            "create a fine-grained personal access token in gitlab (User Settings > Access Tokens) with the resource 'MCP tool' = Execute + what nous should touch (e.g.: Projects, Read) and put it in the token file; MCP access must be allowed on the group/instance (gitlab.com: on by default)",
         ),
     },
     // ---- assistant (the google official servers, GA 2026-11)
@@ -141,6 +178,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "gmail.txt",
         oauth: true,
+        arg: "client_id",
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -156,6 +194,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "calendar.txt",
         oauth: true,
+        arg: "client_id",
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -171,6 +210,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "tasks.txt",
         oauth: true,
+        arg: "client_id",
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -186,6 +226,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[],
         token_name: "drive.txt",
         oauth: true,
+        arg: "client_id",
         setup: (GOOGLE_SETUP_PT, GOOGLE_SETUP_EN),
     },
     Entry {
@@ -201,6 +242,7 @@ pub const CATALOG: &[Entry] = &[
         env: &[("NOTION_TOKEN", "ntn_SUA_CHAVE")],
         token_name: "",
         oauth: false,
+        arg: "",
         setup: (
             "crie a integracao em notion.so/my-integrations e edite o valor NOTION_TOKEN no config",
             "create the integration at notion.so/my-integrations and edit the NOTION_TOKEN value in the config",
@@ -279,11 +321,14 @@ fn tstr(s: &str) -> String {
         .to_string()
 }
 
-/// /mcps add <key> [client_id]: appends the [[mcp.server]]
-/// section to the config. The steps, in order (each safe on its
-/// own):
-/// 1. the key exists in the catalog (the OAuth entries also need
-///    the client id — 5.16c)
+/// /mcps add <key> [arg]: appends the [[mcp.server]] section to
+/// the config. `arg` (the second word) means what the entry says
+/// (the `arg` field): "client_id" (the google OAuth ones —
+/// 5.16c), "instance_url" (gitlab — 5.16e: the user's instance,
+/// normalized to the /api/v4/mcp endpoint), "" = no argument.
+/// The steps, in order (each safe on its own):
+/// 1. the key exists in the catalog (and the argument the entry
+///    asks for is present and valid)
 /// 2. the config is valid and does NOT already have the server
 /// 3. the generated section is valid TOML (verified before writing)
 /// 4. the backup (config.toml.bak-mcp-<ts>)
@@ -295,13 +340,34 @@ pub fn add(
     key: &str,
     lang: Idioma,
     tokens_dir: Option<&Path>,
-    client_id: &str,
+    arg: &str,
 ) -> Result<Vec<String>, String> {
     let e = find(key)
         .ok_or_else(|| cf1("mcps_chave_nao", key))?;
-    if e.oauth && client_id.trim().is_empty() {
+    let arg = arg.trim();
+    if e.arg == "client_id" && arg.is_empty() {
         return Err(cf1("mcps_client_id_obrig", e.key));
     }
+    // the section's url: fixed by the catalog, or the user's
+    // instance (gitlab) — the base url (a trailing slash is
+    // trimmed; a url that already carries the /api/v4/mcp
+    // endpoint is used as-is)
+    let url = if e.arg == "instance_url" {
+        if arg.is_empty() {
+            return Err(cf1("mcps_url_obrig", e.key));
+        }
+        let base = arg.trim_end_matches('/');
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            return Err(cf1("mcps_url_ilegal", arg));
+        }
+        if base.ends_with("/api/v4/mcp") {
+            base.to_string()
+        } else {
+            format!("{base}/api/v4/mcp")
+        }
+    } else {
+        e.url.to_string()
+    };
     let path = Path::new(cfg_file);
     let text = std::fs::read_to_string(path)
         .map_err(|err| cf1("mcps_config_erro", &format!("ilegivel: {err}")))?;
@@ -336,13 +402,13 @@ pub fn add(
     // the section to append (the toml escapes the strings: the
     // Windows paths have backslashes)
     let mut sec = format!("\n# /mcps add {}\n[[mcp.server]]\nname = {}\n", e.key, tstr(e.key));
-    if !e.url.is_empty() {
-        sec += &format!("url = {}\n", tstr(e.url));
+    if !url.is_empty() {
+        sec += &format!("url = {}\n", tstr(&url));
         if let Some(t) = &token {
             sec += &format!("token_file = {}\n", tstr(&t.display().to_string()));
         }
         if let Some(r) = &refresh {
-            sec += &format!("client_id = {}\n", tstr(client_id.trim()));
+            sec += &format!("client_id = {}\n", tstr(arg));
             sec += &format!("refresh_file = {}\n", tstr(&r.display().to_string()));
             if let Some(sf) = &secret {
                 sec += &format!(
@@ -440,6 +506,7 @@ mod tests {
             "context7",
             "playwright",
             "git",
+            "gitlab",
             "gmail",
             "calendar",
             "tasks",
@@ -577,6 +644,72 @@ mod tests {
         // the config is untouched
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "a = 1\n");
         let _ = std::fs::remove_dir_all(&dir_s);
+    }
+
+    // 5.16e: gitlab is instance-specific — the catalog keeps no
+    // fixed url; the add takes the user's instance as the second
+    // argument and normalizes it to the /api/v4/mcp endpoint
+    #[test]
+    fn add_gitlab_requires_and_normalizes_the_instance_url() {
+        let (dir_s, cfg, tokens) = temp_cfg("gitlab");
+        std::fs::write(&cfg, "a = 1\n").unwrap();
+        // missing url: a clean error that names the cause, and
+        // the config is untouched
+        let e = add(&cfg.display().to_string(), "gitlab", Idioma::Pt, Some(tokens.as_path()), "")
+            .unwrap_err();
+        assert!(e.contains("url"), "{e}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "a = 1\n");
+        // an illegal url (no scheme): refused, config untouched
+        let e = add(&cfg.display().to_string(), "gitlab", Idioma::Pt, Some(tokens.as_path()), "gitlab.example.com")
+            .unwrap_err();
+        assert!(e.contains("http"), "{e}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "a = 1\n");
+        // the base url: normalized to the /api/v4/mcp endpoint,
+        // the token file is created, the backup is written
+        let out = add(
+            &cfg.display().to_string(),
+            "gitlab",
+            Idioma::Pt,
+            Some(tokens.as_path()),
+            "https://gitlab.example.com/",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.contains("url = \"https://gitlab.example.com/api/v4/mcp\""),
+            "{text}"
+        );
+        assert!(text.contains("name = \"gitlab\""), "{text}");
+        let tok = tokens.join("gitlab.txt");
+        assert!(tok.is_file(), "the token file is created");
+        assert_eq!(std::fs::read_to_string(&tok).unwrap().len(), 0);
+        // the gitlab token is STATIC (a fine-grained PAT): no
+        // refresh/secret files, no client id in the section
+        assert!(!text.contains("refresh_file"), "{text}");
+        assert!(!text.contains("client_id"), "{text}");
+        assert!(!text.contains("client_secret_file"), "{text}");
+        // a url that ALREADY carries the endpoint is used as-is
+        // (no double suffix)
+        let (dir2, cfg2, _tok2) = temp_cfg("gitlab2");
+        std::fs::write(&cfg2, "").unwrap();
+        let _ = add(
+            &cfg2.display().to_string(),
+            "gitlab",
+            Idioma::En,
+            None,
+            "https://gitlab.example.com/api/v4/mcp",
+        )
+        .unwrap();
+        let text2 = std::fs::read_to_string(&cfg2).unwrap();
+        assert!(
+            text2.contains("url = \"https://gitlab.example.com/api/v4/mcp\""),
+            "{text2}"
+        );
+        assert!(!text2.contains("/api/v4/mcp/api/v4/mcp"), "{text2}");
+        // the instructions name the token file
+        assert!(out.iter().any(|l| l.contains("gitlab.txt")));
+        let _ = std::fs::remove_dir_all(&dir_s);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]

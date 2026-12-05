@@ -1011,10 +1011,11 @@ fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
 
 /// build 5.16: /mcps — the connected servers (the state + the last
 /// reason when one is down) + the curated catalog; /mcps add <key>
-/// [client_id] writes the [[mcp.server]] section to the config (a
-/// backup first, a restart after; the OAuth entries — google —
-/// take the client id). The catalog shows even when the daemon is
-/// not answering (the list is the point).
+/// [arg] writes the [[mcp.server]] section to the config (a
+/// backup first, a restart after). The second argument means what
+/// the entry says: the google OAuth entries take the client id,
+/// the gitlab entry takes the instance url. The catalog shows
+/// even when the daemon is not answering (the list is the point).
 fn mcps_action(base: &str, face: &mut dyn face::Face, cfg_file: &str, line: &str) -> Result<()> {
     let lang = crate::lang::cli();
     // "mcps", "/mcps", "mcps add <key>", "/mcps add <key>"

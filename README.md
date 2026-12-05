@@ -171,7 +171,8 @@ tools           the tools I have (builtin + MCP) and the state
 mcps            the connected MCP servers (state + the last
                 reason) + the curated catalog; mcps add
                 <key> connects a new one (the google
-                entries take the OAuth client id)
+                entries take the OAuth client id; the gitlab
+                one takes your instance url)
 diff            what the last ask changed (file by file)
 revert          undo the last ask's changes
 processos       the background processes
