@@ -5237,7 +5237,14 @@ tool; always send the complete list):\n");
             // PERMANENTLY (the measured "tool not available in
             // this session" lie: the server's section was absent
             // because the question did not mention the server)
-            s.push_str(&tool_truth_section(&self.mcp.live_servers()));
+            let builtin_names: Vec<String> = tools::builtin_defs()
+                .iter()
+                .map(|d| d.name.clone())
+                .collect();
+            s.push_str(&tool_truth_section(
+                &builtin_names,
+                &self.mcp.live_servers(),
+            ));
             // 5.16n: the GATES section (always, chat only) — the
             // user's promises/prohibitions are registered with
             // the gate_add tool (the measured "I cannot store
@@ -12151,8 +12158,19 @@ from it.\n",
 /// missing, and (the 5.16n(8) re-measurement) announced it had
 /// SAVED something without ever calling the tool in that round
 /// (a silent promise the user would believe — the claim was
-/// never made)
-fn tool_truth_section(servers: &[(String, Vec<String>)]) -> String {
+/// never made). And (the 5.16n(9) re-measurement, the user's
+/// live TUI after heavy MCP use) it AGAIN claimed a memory
+/// RECORDING built-in was "not available in this session" —
+/// the root cause found in code: only the MCP servers were
+/// named in the prompt text, the built-ins lived only in the
+/// structured tools field, so the model lost track of them in a
+/// large context. The fix: list the built-in function names
+/// (from the live function definitions) EXPLICITLY here, next to
+/// the MCP servers
+fn tool_truth_section(
+    builtin: &[String],
+    servers: &[(String, Vec<String>)],
+) -> String {
     let mut s = String::from(
         "\n\nTOOL TRUTH (a mechanical rule, not a suggestion): \
 the tools you have are EXACTLY the function list of this \
@@ -12176,6 +12194,22 @@ failed one as failure — never hide a failed call behind \
 another explanation, never drop a result, never mix the \
 results of different calls.\n",
     );
+    // the BUILT-IN functions (the internal tools, not MCP) are listed
+    // EXPLICITLY: the measured lie (the 5.16n(9) re-measurement in the
+    // user's live TUI) was the model claiming a built-in (a memory
+    // RECORDING tool) was "not available in this session" while it was
+    // in the function list — the root cause: only the MCP servers were
+    // named in the prompt text, the built-ins lived only in the
+    // structured tools field, so in a large context the model lost
+    // track of them. The names come from the LIVE data (the function
+    // definitions), never from the code
+    if !builtin.is_empty() {
+        s.push_str(
+            "YOUR BUILT-IN FUNCTIONS (internal, always available, on \
+every round — they are real, CALL them):\n",
+        );
+        s.push_str(&format!("- {}\n", builtin.join(", ")));
+    }
     if !servers.is_empty() {
         s.push_str(
             "CONNECTED EXTERNAL SYSTEMS (live right now, on every round):\n",
@@ -12846,10 +12880,13 @@ mod tests {
     // invented tool name)
     #[test]
     fn the_tool_truth_section_lists_the_live_servers() {
-        let s = tool_truth_section(&[(
-            "calendar".to_string(),
-            vec!["list_events".to_string(), "create_event".to_string()],
-        )]);
+        let s = tool_truth_section(
+            &vec!["memory_search".to_string(), "memory_record".to_string()],
+            &[(
+                "calendar".to_string(),
+                vec!["list_events".to_string(), "create_event".to_string()],
+            )],
+        );
         assert!(s.contains("TOOL TRUTH"));
         assert!(s.contains("NEVER claim a tool is missing"));
         assert!(s.contains("is a lie, not a fact"));
@@ -12859,13 +12896,19 @@ mod tests {
         );
         assert!(s.contains("Never invent a tool name"));
         assert!(s.contains("never hide a failed call"));
+        // the built-in functions are listed EXPLICITLY (the measured
+        // lie: the model claimed a built-in was unavailable because only
+        // the MCP servers were named in the prompt text)
+        assert!(s.contains("YOUR BUILT-IN FUNCTIONS"));
+        assert!(s.contains("memory_search, memory_record"));
         // the connected systems are listed with their tools
         assert!(s.contains("CONNECTED EXTERNAL SYSTEMS"));
         assert!(s.contains("'calendar' (MCP server)"));
         assert!(s.contains("list_events, create_event"));
-        // without servers: the rule stands, the list is absent
-        let s2 = tool_truth_section(&[]);
+        // without builtins or servers: the rule stands, both lists absent
+        let s2 = tool_truth_section(&[], &[]);
         assert!(s2.contains("TOOL TRUTH"));
+        assert!(!s2.contains("YOUR BUILT-IN FUNCTIONS"));
         assert!(!s2.contains("CONNECTED EXTERNAL SYSTEMS"));
     }
 
