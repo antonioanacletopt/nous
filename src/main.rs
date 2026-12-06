@@ -1386,17 +1386,23 @@ fn ask_stream(
                         .and_then(|d| d.as_str())
                         .unwrap_or("")
                         .to_string();
-                    face.line(face::Tone::Title, &cf1("review_pref", file));
+                    face.line(face::Tone::Title, &cf1("review_pref", &file));
                     for l in diff.lines() {
                         face.line(face::Tone::Diff, l);
                     }
+                    // 5.16m: the decision is a CARD (the OpenCode
+                    // style: the options on the screen, arrows +
+                    // enter) — the daemon keeps the old answer values
+                    let opts = [
+                        ct("review_op_sim").to_string(),
+                        ct("review_op_nao").to_string(),
+                    ];
                     let r = face
-                        .question(ct("review_aplicar"))
-                        .unwrap_or_default();
-                    let norm = if r.trim().to_lowercase().starts_with('s') {
-                        "s"
-                    } else {
-                        "n"
+                        .select(&cf1("review_pref", file), "", &opts)
+                        .unwrap_or(None);
+                    let norm = match r {
+                        Some(0) => "s",
+                        _ => "n",
                     };
                     let _ = post_json(
                         base,
@@ -1418,21 +1424,26 @@ fn ask_stream(
                     // 5.13 (T2): the user chooses the SCOPE of the
                     // authorization (the Nous only informed when the
                     // stream fell — fixed)
-                    // 5.13 (fix, MEASURED): only in the footer the
-                    // prompt was easy to lose in the stream (the
-                    // user did not see it; the habitual Enter
-                    // backed out the command in 2s). The question
-                    // also goes to the MESSAGE AREA, the same
-                    // pattern as the review (P2.5)
-                    face.line(face::Tone::Title, &cf1("shell_auth", &cmd));
+                    // 5.16m: the decision is a CARD (the OpenCode
+                    // style: the options on the screen, arrows +
+                    // enter — it can no longer be lost in the
+                    // stream, the 5.13 measured failure). The
+                    // daemon keeps the old answer values
+                    let opts = [
+                        ct("shell_op_s").to_string(),
+                        ct("shell_op_sessao").to_string(),
+                        ct("shell_op_projeto").to_string(),
+                        ct("shell_op_global").to_string(),
+                        ct("shell_op_n").to_string(),
+                    ];
                     let r = face
-                        .question(&cf1("shell_auth_q", &cmd))
-                        .unwrap_or_default();
-                    let norm = match r.trim().to_lowercase().as_str() {
-                        "s" | "sim" | "y" => "s",
-                        "sessao" => "sessao",
-                        "projeto" | "p" => "projeto",
-                        "global" | "sempre" | "g" => "global",
+                        .select(&cf1("shell_auth", &cmd), "", &opts)
+                        .unwrap_or(None);
+                    let norm = match r {
+                        Some(0) => "s",
+                        Some(1) => "sessao",
+                        Some(2) => "projeto",
+                        Some(3) => "global",
                         _ => "n",
                     };
                     let _ = post_json(
@@ -1482,32 +1493,27 @@ fn ask_stream(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    face.line(
-                        face::Tone::Title,
-                        &cf2("aprovacao_pref", &server, &tool),
-                    );
-                    // the server's preview (rendered as-is: it is
-                    // already formatted for the user, in their
-                    // language)
-                    for l in mensagem.lines() {
-                        face.line(face::Tone::Meta, l);
-                    }
-                    if !titulo.is_empty() {
-                        face.line(face::Tone::Meta, &titulo);
-                    }
-                    for (i, n) in escolhas.iter().enumerate() {
-                        face.line(face::Tone::Meta, &format!("  [{}] {}", i + 1, n));
-                    }
-                    let range = format!("1-{}", escolhas.len().max(1));
-                    let r = face
-                        .question(&cf1("aprovacao_q", &range))
-                        .unwrap_or_default();
+                    // 5.16m: the decision is a CARD (the OpenCode
+                    // style): the server's question + preview as
+                    // the body (the server localizes them), the
+                    // server's labels as the options
+                    let title = cf2("aprovacao_pref", &server, &tool);
+                    let body = if titulo.is_empty() {
+                        mensagem
+                    } else if mensagem.is_empty() {
+                        titulo
+                    } else {
+                        format!("{titulo}\n\n{mensagem}")
+                    };
                     // the answer is the CHOICE'S INDEX (the values
                     // are the server's — the code never names
-                    // them); anything else = cancel ("-1")
-                    let escolha = match r.trim().parse::<usize>() {
-                        Ok(n) if n >= 1 && n <= escolhas.len() => (n - 1).to_string(),
-                        _ => "-1".to_string(),
+                    // them); None = the user canceled ("-1")
+                    let r = face
+                        .select(&title, &body, &escolhas)
+                        .unwrap_or(None);
+                    let escolha = match r {
+                        Some(i) => i.to_string(),
+                        None => "-1".to_string(),
                     };
                     let _ = post_json(
                         base,

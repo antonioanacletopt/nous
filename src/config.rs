@@ -43,14 +43,15 @@ pub struct Config {
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     /// build 5.15 (phase 4): the UI's language — what the USER sees
-    /// (TUI, REPL, the daemon's messages). "pt" (default) or "en"; the
+    /// (TUI, REPL, the daemon's messages). "en" (default) or "pt"; the
     /// code, the logs and the data never change with it
     #[serde(default)]
     pub linguagem: LinguagemConfig,
 }
 
 /// build 5.15 (phase 4): [linguagem] lingua = "pt" | "en" (default
-/// "pt": the owner stays in Portuguese)
+/// "en": the UI language of a tool, like the OpenCode's; the owner
+/// opts into Portuguese with lingua = "pt")
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LinguagemConfig {
@@ -66,7 +67,7 @@ impl Default for LinguagemConfig {
 }
 
 fn default_lingua() -> String {
-    "pt".to_string()
+    "en".to_string()
 }
 
 /// build 5.8: chat orchestration (the local kernel decides the route).

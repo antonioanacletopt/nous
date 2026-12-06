@@ -51,6 +51,16 @@ pub enum Request {
     Clear,
     Input { dev: mpsc::Sender<Option<String>> },
     Question { label: String, dev: mpsc::Sender<String> },
+    /// 5.16m: the selection CARD (the OpenCode style): the TUI
+    /// draws the bordered block (title, body, options) and the
+    /// user picks with the arrows + enter (or Esc = cancel, or a
+    /// digit, or a click). Returns the index (None = cancel)
+    Select {
+        title: String,
+        body: String,
+        options: Vec<String>,
+        dev: mpsc::Sender<Option<usize>>,
+    },
     End,
 }
 
@@ -78,6 +88,18 @@ impl Face for Remote {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Request::Input { dev: tx })
+            .map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu", e.to_string())))?;
+        rx.recv().map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu_resp", e.to_string())))
+    }
+    fn select(&mut self, title: &str, body: &str, options: &[String]) -> Result<Option<usize>> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Request::Select {
+                title: title.to_string(),
+                body: body.to_string(),
+                options: options.to_vec(),
+                dev: tx,
+            })
             .map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu", e.to_string())))?;
         rx.recv().map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu_resp", e.to_string())))
     }
@@ -111,6 +133,16 @@ impl Face for Remote {
 struct Msg {
     tone: Tone,
     text: String,
+}
+
+/// 5.16m: the active selection card (the OpenCode style). While
+/// present, the keys go to the card (the prompt is not touched)
+struct Selection {
+    title: String,
+    body: String,
+    options: Vec<String>,
+    cursor: usize,
+    dev: mpsc::Sender<Option<usize>>,
 }
 
 /// the drawable state of the TUI (the conversation logic NEVER
@@ -172,6 +204,9 @@ struct Tui {
     // screen_row + start = absolute row)
     start: usize,
     done: bool,
+    // 5.16m: the active selection card (the OpenCode style);
+    // None = no card up
+    selection: Option<Selection>,
     // 5.10 (B): stream in progress — the last message is the one
     // receiving the deltas (until DeltaEnd)
     in_stream: bool,
@@ -221,6 +256,7 @@ impl Tui {
             sel: None,
             start: 0,
             done: false,
+            selection: None,
             in_stream: false,
             pending_rid: None,
             base: String::new(),
@@ -306,6 +342,25 @@ impl Tui {
             Request::Question { label, dev } => {
                 self.question = Some((label, dev));
                 self.focused = false;
+            }
+            // 5.16m: the selection card is up — the view returns
+            // to the end (the card is a fixed block, but the
+            // conversation continues under it)
+            Request::Select {
+                title,
+                body,
+                options,
+                dev,
+            } => {
+                self.selection = Some(Selection {
+                    title,
+                    body,
+                    options,
+                    cursor: 0,
+                    dev,
+                });
+                self.in_stream = false;
+                self.back = 0;
             }
             Request::End => self.done = true,
         }
@@ -589,6 +644,17 @@ exit 1\r\n";
         // build 5.3.1: before any operation, the cursor state must
         // be valid (repair + log if it is not)
         self.sanitize();
+        // 5.16m: while the selection card is up, the keys go to
+        // the card (the OpenCode style: arrows + enter + esc +
+        // digits). The prompt is not touched by accident; Ctrl+C
+        // stays the exit (its arm comes first in the match below)
+        let ctrl_c = k.code == KeyCode::Char('c')
+            && k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.selection.is_some() && !ctrl_c {
+            self.last_key = Instant::now();
+            self.selection_key(&k);
+            return;
+        }
         // build 5.3: the Enter of a BURST (paste) does not send —
         // it becomes a new line. MEASURED: the Windows console
         // delivers the pasted text as hundreds of KEY_EVENTs in
@@ -809,6 +875,55 @@ exit 1\r\n";
             // that is where the scrolling happens)
             _ => {}
         }
+    }
+
+    /// 5.16m: a key on the selection card (the OpenCode style).
+    /// Up/Down move the cursor (wrapping); Enter confirms; Esc
+    /// cancels; a digit (1..n) picks directly. Nothing else does
+    /// anything (the card is a decision, not a text field)
+    fn selection_key(&mut self, k: &KeyEvent) {
+        let n = self.selection.as_ref().map_or(0, |s| s.options.len());
+        let c = self.selection.as_ref().map_or(0, |s| s.cursor);
+        let (move_cursor, answer) = match k.code {
+            KeyCode::Up if n > 0 => (Some((c + n - 1) % n), None),
+            KeyCode::Down if n > 0 => (Some((c + 1) % n), None),
+            KeyCode::Enter if n > 0 => (None, Some(Some(c))),
+            KeyCode::Esc => (None, Some(None)),
+            KeyCode::Char(ch) if ch.is_ascii_digit() => {
+                let i = ch as usize - '1' as usize;
+                if i < n {
+                    (None, Some(Some(i)))
+                } else {
+                    (None, None)
+                }
+            }
+            _ => (None, None),
+        };
+        if let Some(i) = move_cursor {
+            if let Some(s) = self.selection.as_mut() {
+                s.cursor = i;
+            }
+        }
+        if let Some(a) = answer {
+            self.select_answer(a);
+        }
+    }
+
+    /// 5.16m: the card got its answer — the choice (or the
+    /// "canceled" line) goes to the conversation as the user's
+    /// message (the decision is visible in the history) and the
+    /// brain is unblocked. The order matters: the message first
+    /// (the brain's follow-up lines must come after it)
+    fn select_answer(&mut self, idx: Option<usize>) {
+        let Some(sel) = self.selection.take() else {
+            return;
+        };
+        let label = match idx.and_then(|i| sel.options.get(i)) {
+            Some(o) => o.clone(),
+            None => crate::lang::ct("select_cancelado").to_string(),
+        };
+        self.msg(Tone::User, label);
+        sel.dev.send(idx).ok();
     }
 
     /// build 5.3.3 (user design): the focus is on the ANSWER.
@@ -1123,15 +1238,89 @@ fn interpret_pasted(output: &str, dest: &std::path::Path) -> Pasted {
 /// click in 5.5 needs the same value: the layout is the same)
 const MAX_IN: usize = 4;
 
-/// build 5.5: the screen layout (header, messages, plan, input,
-/// footer) — shared by the draw and the mouse click (the click
-/// has to know where the input box is; constraints are not
-/// duplicated). 5.12 (P1.2): the plan block (Length 0 = absent,
-/// the layout is the same as before)
+/// 5.16m: the body lines shown in the selection card (the card is
+/// a decision, not a reading area: the rest goes to "...")
+const SELECT_BODY_MAX: usize = 4;
+
+/// 5.16m: the selection card's CONTENT lines (the bordered block
+/// adds the title line on top — see selection_geom). The body is
+/// the server's text (markdown inline, dimmed, capped); the
+/// options are numbered by position (the cursor's one is the
+/// highlighted one); the last line is the navigation hint. Pure:
+/// testable without a terminal
+fn selection_lines(sel: &Selection) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let body = render_markdown(&sel.body);
+    for l in body.iter().take(SELECT_BODY_MAX) {
+        out.push(dim_line(l));
+    }
+    if body.len() > SELECT_BODY_MAX {
+        out.push(Line::from(Span::styled(
+            "...",
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+    out.push(Line::default());
+    for (i, o) in sel.options.iter().enumerate() {
+        if i == sel.cursor {
+            let st = Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD);
+            out.push(Line::from(vec![
+                Span::styled("> ", st),
+                Span::styled(o.clone(), st),
+            ]));
+        } else {
+            out.push(Line::from(Span::raw(o.clone())));
+        }
+    }
+    out.push(Line::default());
+    out.push(Line::from(Span::styled(
+        crate::lang::ct("select_hint"),
+        Style::default().add_modifier(Modifier::DIM),
+    )));
+    out
+}
+
+/// 5.16m: the card's geometry (pure — the mouse click needs the
+/// SAME math as the draw): (total CONTENT lines, the 1st option's
+/// content line). Content = the capped body + a blank + the
+/// options + a blank + the hint
+fn selection_geom(body: &str, n_opt: usize) -> (usize, usize) {
+    let body_lines = render_markdown(body).len();
+    let capped = body_lines.min(SELECT_BODY_MAX).saturating_add(
+        if body_lines > SELECT_BODY_MAX { 1 } else { 0 },
+    );
+    let opt_start = capped + 1;
+    (opt_start + n_opt + 2, opt_start)
+}
+
+/// 5.16m: the line with every span dimmed (the card's body)
+fn dim_line(l: &Line<'static>) -> Line<'static> {
+    let spans: Vec<Span<'static>> = l
+        .spans
+        .iter()
+        .map(|s| {
+            Span::styled(
+                s.content.as_ref().to_string(),
+                s.style.add_modifier(Modifier::DIM),
+            )
+        })
+        .collect();
+    Line::from(spans)
+}
+
+/// build 5.5: the screen layout (header, messages, plan,
+/// selection, input, footer) — shared by the draw and the mouse
+/// click (the click has to know where the input box is;
+/// constraints are not duplicated). 5.12 (P1.2): the plan block;
+/// 5.16m: the selection card (Length 0 = absent, the layout is
+/// the same as before)
 fn screen_layout(
     area: ratatui::layout::Rect,
     n_in: usize,
     n_todo: usize,
+    n_sel: usize,
 ) -> std::rc::Rc<[ratatui::layout::Rect]> {
     Layout::default()
         .direction(Direction::Vertical)
@@ -1139,6 +1328,7 @@ fn screen_layout(
             Constraint::Length(1),
             Constraint::Min(2),
             Constraint::Length(n_todo as u16),
+            Constraint::Length(n_sel as u16),
             Constraint::Length(n_in as u16),
             Constraint::Length(1),
         ])
@@ -1517,7 +1707,11 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     // the input; empty = the layout of before)
     let todo_l = todo_lines(&tui.todo);
     let n_todo = todo_l.len();
-    let parts = screen_layout(rect, in_lines.len(), n_todo);
+    // 5.16m: the selection card (the content lines + the title
+    // line of the border; absent = height 0)
+    let sel_l = tui.selection.as_ref().map(selection_lines);
+    let n_sel = sel_l.as_ref().map_or(0, |l| l.len() + 1);
+    let parts = screen_layout(rect, in_lines.len(), n_todo, n_sel);
     let header = Line::from(vec![
         Span::styled(
             "nous",
@@ -1688,8 +1882,21 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         if !todo_l.is_empty() {
             frame.render_widget(Paragraph::new(todo_l), parts[2]);
         }
-        frame.render_widget(Paragraph::new(pending_input), parts[3]);
-        frame.render_widget(Paragraph::new(footer), parts[4]);
+        // 5.16m: the selection card (the OpenCode look: the left
+        // border + the title, like the status panel)
+        if let Some(sl) = &sel_l {
+            let title = tui.selection.as_ref().unwrap().title.clone();
+            frame.render_widget(
+                Paragraph::new(sl.clone()).block(
+                    ratatui::widgets::Block::default()
+                        .borders(ratatui::widgets::Borders::LEFT)
+                        .title(title),
+                ),
+                parts[3],
+            );
+        }
+        frame.render_widget(Paragraph::new(pending_input), parts[4]);
+        frame.render_widget(Paragraph::new(footer), parts[5]);
         // 5.13 (T4): the side status panel — the lines already
         // formatted by the panel thread (daemon + mcp + project);
         // the style (dimmed label, value in the state's color) is
@@ -2129,12 +2336,19 @@ fn run_inner(
                                 main_rect(area.width, area.height, tui.panel);
                             let (in_lines, _, _, mapping) =
                                 input_box(&tui, rect.width as usize, MAX_IN);
+                            // 5.16m: the card's height (the SAME
+                            // math as the draw)
+                            let n_sel = tui
+                                .selection
+                                .as_ref()
+                                .map_or(0, |s| selection_lines(s).len() + 1);
                             let parts = screen_layout(
                                 rect,
                                 in_lines.len(),
                                 todo_lines(&tui.todo).len(),
+                                n_sel,
                             );
-                            let box_rect = parts[3];
+                            let box_rect = parts[4];
                             let msg_area = parts[1];
                             let in_box = point_in_area(
                                 m.row,
@@ -2154,7 +2368,35 @@ fn run_inner(
                             );
                             match m.kind {
                                 MouseEventKind::Down(MouseButton::Left) => {
-                                    if in_box {
+                                    // 5.16m: while the card is up, a
+                                    // click on an option row picks it;
+                                    // the card swallows the click (it
+                                    // is a decision, not the box/the
+                                    // messages)
+                                    let in_card = tui.selection.as_ref().is_some_and(|_s| {
+                                        let r = parts[3];
+                                        point_in_area(
+                                            m.row, m.column,
+                                            r.x, r.y, r.width, r.height,
+                                        )
+                                    });
+                                    if in_card {
+                                        if let Some(s) = &tui.selection {
+                                            let (total, opt_start) =
+                                                selection_geom(&s.body, s.options.len());
+                                            // the border's title is
+                                            // row 0; the content starts
+                                            // at row 1
+                                            let row = (m.row - parts[3].y) as usize;
+                                            let i = row
+                                                .saturating_sub(1)
+                                                .saturating_sub(opt_start);
+                                            if i < s.options.len() && row < 1 + total {
+                                                tui.select_answer(Some(i));
+                                            }
+                                        }
+                                        tui.sel = None;
+                                    } else if in_box {
                                         tui.click(
                                             (m.row - box_rect.y) as usize,
                                             (m.column - box_rect.x).saturating_sub(2) as usize,
@@ -3087,5 +3329,100 @@ mod tests {
             Pasted::Nothing,
             "script que nao devolve nada = Nada"
         );
+    }
+
+    // ===== 5.16m: the selection card (the OpenCode style) =====
+
+    fn sel(n: usize) -> Selection {
+        let (tx, _rx) = mpsc::channel();
+        Selection {
+            title: "Titulo".to_string(),
+            body: "linha1\nlinha2".to_string(),
+            options: (0..n).map(|i| format!("opcao {i}")).collect(),
+            cursor: 0,
+            dev: tx,
+        }
+    }
+
+    #[test]
+    fn the_card_lines_carry_body_options_and_hint() {
+        let s = sel(3);
+        let l = selection_lines(&s);
+        // body (2 lines) + blank + 3 options + blank + hint = 8
+        assert_eq!(l.len(), 8);
+        // the cursor's option (the 1st) is the highlighted one
+        assert!(text_of(&l[3]).starts_with("> "));
+        assert!(!text_of(&l[4]).starts_with("> "));
+        assert_eq!(text_of(&l[4]), "opcao 1");
+        // the last line is the navigation hint
+        assert!(text_of(&l[7]).contains("enter"));
+    }
+
+    #[test]
+    fn the_card_body_is_capped() {
+        let mut s = sel(1);
+        s.body = "a\nb\nc\nd\ne\nf".to_string();
+        let l = selection_lines(&s);
+        // 4 body lines + "..." + blank + 1 option + blank + hint
+        assert_eq!(l.len(), 9);
+        assert_eq!(text_of(&l[4]), "...");
+        // the geom agrees with the draw (the mouse uses it):
+        // 4 body + "..." + blank + 1 option + blank + hint = 9
+        let (total, opt_start) = selection_geom(&s.body, 1);
+        assert_eq!((total, opt_start), (9, 6));
+        // a short body: no cap, the options right after
+        let s2 = sel(2);
+        let (total, opt_start) = selection_geom(&s2.body, 2);
+        assert_eq!((total, opt_start), (7, 3));
+    }
+
+    #[test]
+    fn the_card_keys_move_confirm_and_cancel() {
+        let (tx, _rx) = mpsc::channel();
+        let mut t = Tui::new();
+        let mut s = sel(3);
+        s.dev = tx;
+        t.selection = Some(s);
+        // the prompt keys do NOT touch the prompt (the card is up)
+        t.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.input, vec![String::new()]);
+        // Down moves the cursor (wrapping), Up back
+        t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.selection.as_ref().unwrap().cursor, 1);
+        t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.selection.as_ref().unwrap().cursor, 2);
+        t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.selection.as_ref().unwrap().cursor, 0);
+        // a digit picks directly
+        t.key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(t.selection.is_none());
+        // and the choice is in the history (the user's message)
+        assert_eq!(t.msgs.last().unwrap().text, "opcao 2");
+    }
+
+    #[test]
+    fn the_card_esc_cancels_and_says_so() {
+        let (tx, rx) = mpsc::channel::<Option<usize>>();
+        let mut t = Tui::new();
+        let mut s = sel(2);
+        s.dev = tx;
+        t.selection = Some(s);
+        t.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(t.selection.is_none());
+        assert_eq!(rx.recv().unwrap(), None);
+        // the history shows the cancellation (not silence)
+        assert_eq!(t.msgs.len(), 1);
+    }
+
+    #[test]
+    fn the_card_enter_sends_the_cursor_choice() {
+        let (tx, rx) = mpsc::channel::<Option<usize>>();
+        let mut t = Tui::new();
+        let mut s = sel(2);
+        s.dev = tx;
+        t.selection = Some(s);
+        t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.recv().unwrap(), Some(1));
     }
 }

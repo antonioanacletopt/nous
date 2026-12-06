@@ -35,6 +35,16 @@ pub enum Tone {
     Diff,
 }
 
+/// 5.16m: the typed answer of a numbered selection (pure): the
+/// 1-based index within range; anything else = cancel. The code
+/// never picks for the user
+pub fn parse_select_answer(s: &str, n: usize) -> Option<usize> {
+    match s.trim().parse::<usize>() {
+        Ok(k) if k >= 1 && k <= n => Some(k - 1),
+        _ => None,
+    }
+}
+
 /// the face: the logic sends lines and questions; the face draws
 /// them and returns the user's input
 pub trait Face {
@@ -43,6 +53,28 @@ pub trait Face {
     /// a decision (authorize, backup, final word): shows the
     /// label and returns the user's line (trimmed)
     fn question(&mut self, label: &str) -> Result<String>;
+    /// 5.16m: a decision with a CARD (the OpenCode style): a
+    /// titled block with an optional body and numbered options.
+    /// Returns the picked index (0-based); None = the user
+    /// canceled (the code never picks for the user). Default
+    /// (text face): the numbered list + a typed answer; the TUI
+    /// overrides it with the interactive card (arrows + enter)
+    fn select(&mut self, title: &str, body: &str, options: &[String]) -> Result<Option<usize>> {
+        self.line(Tone::Title, title);
+        if !body.is_empty() {
+            for l in body.lines() {
+                self.line(Tone::Meta, l);
+            }
+        }
+        for (i, o) in options.iter().enumerate() {
+            self.line(Tone::Meta, &format!("  [{}] {}", i + 1, o));
+        }
+        let r = self.question(&crate::lang::cf1(
+            "select_q",
+            &format!("1-{}", options.len().max(1)),
+        ))?;
+        Ok(parse_select_answer(&r, options.len()))
+    }
     /// the main input (trimmed). None = EOF (text face only)
     fn pending_input(&mut self) -> Result<Option<String>>;
     /// the work indicator (the daemon answering)
