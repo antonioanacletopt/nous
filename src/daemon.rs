@@ -5239,6 +5239,11 @@ tool; always send the complete list):\n");
             // the gate_add tool (the measured "I cannot store
             // behavior rules": the tool did not exist)
             s.push_str(&gates_section());
+            // 5.16n: the MEMORY RECORDS section (always, chat
+            // only) — durable information is recorded with the
+            // memory_record tool (the measured "I cannot write to
+            // memory": the tool did not exist)
+            s.push_str(&memory_records_section());
             s
         } else {
             sys_text
@@ -5959,6 +5964,16 @@ request.".to_string()
         // uncalled registration (bounded: 2, the 16j pattern)
         let mut gate_add_called = false;
         let mut gate_nudges = 0;
+        // 5.16n: the AUTHORIZED claim ids — snapshot at the entry
+        // (system prompt, session, the user's messages; at this
+        // point every assistant message is from a previous turn),
+        // grown by each tool result. The model's own output in this
+        // loop is never an authority (the fabricated id it quotes
+        // in the final answer is the lie). The fabricated-
+        // reference guard compares the answer's quotes against it
+        let mut authorized: std::collections::HashSet<String> =
+            authorized_claim_ids(b2.get("messages").unwrap_or(&J::Null));
+        let mut id_nudges = 0;
         // 5.10: the context of the new tools (files + shell).
         // The CWD comes from the body (the TUI sends the user's CWD). auth/sink
         // only exist when there is a stream (B): without a stream, the shell tool
@@ -6134,6 +6149,68 @@ retry failed ({e})"
                         {
                             *content =
                                 json!(crate::lang::t(self.lang(), "gate_registo_recusado"));
+                        }
+                    }
+                    // 5.16n: the fabricated reference — the final
+                    // answer quotes a claim id that no authority of
+                    // the conversation produced (the prompt's memory
+                    // lines, the user's messages, the tool results —
+                    // the model's own rounds are not an authority).
+                    // The deterministic signal of the invented state
+                    // (MEASURED: "Guardado na memoria" with a quoted
+                    // id, the memory_record tool never called). The
+                    // 16j pattern: 2 nudges; then the honest warning
+                    let final_ids = quoted_claim_ids(&final_answer_content(resp));
+                    let fabricated: Vec<String> = final_ids
+                        .iter()
+                        .filter(|id| !authorized.contains(*id))
+                        .cloned()
+                        .collect();
+                    if !fabricated.is_empty() {
+                        if id_nudges < 2 {
+                            id_nudges += 1;
+                            self.log(&format!(
+                                "{rid}: ids inventados: the answer quotes {} — no tool result produced it — nudge {id_nudges}/2",
+                                fabricated.join(", ")
+                            ));
+                            if let Some(ms) = b2
+                                .get_mut("messages")
+                                .and_then(|m| m.as_array_mut())
+                            {
+                                ms.push(json!({
+                                    "role": "user",
+                                    "content": fabricated_ids_nudge_text(&fabricated)
+                                }));
+                            }
+                            match upstream_call(
+                                up,
+                                b2,
+                                stream.as_deref().map(|sc| sc.sink.as_ref()),
+                            ) {
+                                Ok(r) => *resp = r,
+                                Err(e) => {
+                                    self.log(&format!(
+                                        "{rid}: ids inventados: the nudge call failed ({e})"
+                                    ));
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        self.log(&format!(
+                            "{rid}: ids inventados: the answer quotes {} (2 nudges) — the answer is replaced by the warning",
+                            fabricated.join(", ")
+                        ));
+                        if let Some(content) = resp
+                            .get_mut("choices")
+                            .and_then(|c| c.get_mut(0))
+                            .and_then(|c| c.get_mut("message"))
+                            .and_then(|m| m.get_mut("content"))
+                        {
+                            *content = json!(crate::lang::t(
+                                self.lang(),
+                                "id_inventado_recusado"
+                            ));
                         }
                     }
                     // 5.16j: mechanical enforcement — the question
@@ -6421,7 +6498,20 @@ proceder."
                     t0.elapsed().as_millis(),
                     txt.chars().count()
                 ));
+                // 5.16n: the result's claim ids are authorized
+                // (the answer may quote what the tool really said)
+                for id in quoted_claim_ids(&txt) {
+                    authorized.insert(id);
+                }
                 results[i] = Some(txt);
+            }
+            // 5.16n: the results that did not go through the
+            // sequential execution (the sub-agents) authorize their
+            // ids the same way
+            for r in results.iter().flatten() {
+                for id in quoted_claim_ids(r) {
+                    authorized.insert(id);
+                }
             }
             // the OpenAI protocol wants one result per call, in
             // the order of the calls; what didn't run (the client left
@@ -11852,6 +11942,59 @@ call failed; never guess.\n",
     s
 }
 
+/// 5.16n: the claim ids quoted in a text (the system's own format:
+/// 'c' + digits; the char before the 'c' must not be a letter, so
+/// that a word containing the pattern — "vc2026", "sc45" — does
+/// not count). Pure: the fabricated-reference guard uses it on
+/// both sides (the answer's quotes vs. the conversation's
+/// authorities)
+fn quoted_claim_ids(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'c' {
+            let prev_letter = i > 0
+                && (bytes[i - 1].is_ascii_alphabetic()
+                    || bytes[i - 1] == b'_');
+            if !prev_letter {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    out.push(text[i..j].to_string());
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 5.16n: the claim ids the conversation's AUTHORITIES produced —
+/// the system prompt (the memory's claim lines), the session, the
+/// user's messages and the tool results; the model's own output is
+/// not an authority (a quoted id from its earlier rounds is
+/// exactly the lie path). The snapshot is taken at the loop's
+/// entry (where every assistant message is from a PREVIOUS turn)
+/// and grows with each tool result
+fn authorized_claim_ids(messages: &J) -> std::collections::HashSet<String> {
+    let mut out: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(arr) = messages.as_array() {
+        for m in arr {
+            if let Some(c) = m.get("content").and_then(|c| c.as_str()) {
+                for id in quoted_claim_ids(c) {
+                    out.insert(id);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 5.16n: the final answer's text (the empty string when the
 /// response carries none)
 fn final_answer_content(resp: &J) -> String {
@@ -11889,6 +12032,47 @@ registration did not happen and any id you gave is invented. \
 Either call gate_add NOW with the rule and answer ONLY from its \
 real result, or correct your answer and say the rule is not \
 registered yet. Never report a registration you did not perform.\n",
+    )
+}
+
+/// 5.16n: the nudge that bounces a fabricated claim id (the same
+/// mechanical pattern as 16j). The model resolves it either way:
+/// call the tool and answer from the real result, or remove the
+/// invented reference
+fn fabricated_ids_nudge_text(ids: &[String]) -> String {
+    format!(
+        "MECHANICAL RULE (you must obey it): your last answer quotes \
+the claim id(s) {} — and none of the conversation's authorities \
+(the prompt's memory lines, the user's messages, this turn's tool \
+results) ever produced them. They are invented. Either call the \
+matching tool NOW (memory_record for a new record, memory_search \
+for an existing one, the matching system's tool for its state) and \
+answer ONLY from its real result, or correct the answer and remove \
+the invented id(s). Never quote a reference you did not observe, \
+and never report an action (a record, a registration) you did not \
+perform.\n",
+        ids.join(", ")
+    )
+}
+
+/// 5.16n: the MEMORY RECORDS section — the model has the door to
+/// the graph (memory_record): durable information the user told it
+/// is RECORDED, born unverified (doxa). The confirmation quotes the
+/// claim's id from the tool result — the deterministic signal the
+/// fabricated-reference guard checks. MEASURED: without the tool
+/// the model claimed it could not write to memory; with it, it
+/// claimed "Guardado" without the call
+fn memory_records_section() -> String {
+    String::from(
+        "\n\nMEMORY RECORDS (a mechanical rule, not a suggestion): \
+when the user tells you to remember or record something durable \
+(a fact about them or their projects, a preference, a decision), \
+call the memory_record tool. The record is born unverified (doxa): \
+a candidate, not confirmed truth. Your confirmation to the user \
+MUST quote the claim's id from the tool's result. Never claim you \
+recorded or remembered something without the call, and never quote \
+a claim id that no tool result produced. Transient instructions of \
+this conversation need no record (they live in the session).\n",
     )
 }
 
@@ -12662,6 +12846,57 @@ mod tests {
         assert_eq!(final_answer_content(&r), "x");
         let r2 = json!({"choices": [{}]});
         assert_eq!(final_answer_content(&r2), "");
+    }
+
+    // 5.16n: the fabricated-reference guard — the claim ids the
+    // answer quotes must exist in the conversation's authorities
+    // (the prompt, the user, the tool results); a word containing
+    // the pattern does not count as a quote
+    #[test]
+    fn the_quoted_claim_ids_read_only_real_references() {
+        // a real id, alone or in a sentence
+        assert_eq!(quoted_claim_ids("c17954"), vec!["c17954"]);
+        assert_eq!(
+            quoted_claim_ids("Regra registada, id c17954. Corre: nous gate-approve c17954"),
+            vec!["c17954", "c17954"]
+        );
+        // a word containing the pattern is not a quote
+        assert_eq!(quoted_claim_ids("o ano vc2026 nao e um id"), Vec::<String>::new());
+        assert_eq!(quoted_claim_ids("sc45 e uma sigla"), Vec::<String>::new());
+        // several ids
+        assert_eq!(quoted_claim_ids("c1 e c22"), vec!["c1", "c22"]);
+        // the authorities: the system prompt, the user and the tool
+        // results carry ids; the model's own message is not an
+        // authority (the snapshot is taken at the entry, where the
+        // assistant messages are from PREVIOUS turns)
+        let msgs = json!([
+            {"role": "system", "content": "memoria: [c7] o user mora em lisboa"},
+            {"role": "user", "content": "fala-me da c7"},
+            {"role": "tool", "content": "Recorded in memory (id c99)"},
+        ]);
+        let auth = authorized_claim_ids(&msgs);
+        assert!(auth.contains("c7"));
+        assert!(auth.contains("c99"));
+        assert!(!auth.contains("c17954"));
+        // the nudge names the invented ids and the two exits
+        let n = fabricated_ids_nudge_text(&["c17954".to_string()]);
+        assert!(n.contains("MECHANICAL RULE"));
+        assert!(n.contains("c17954"));
+        assert!(n.contains("memory_record"));
+        assert!(n.contains("correct the answer"));
+    }
+
+    // 5.16n: the MEMORY RECORDS section — the tool for durable
+    // information, the born-unverified status, the mandatory quote
+    // of the id from the tool result (the guard's signal)
+    #[test]
+    fn the_memory_records_section_names_the_tool_and_the_id_rule() {
+        let s = memory_records_section();
+        assert!(s.contains("MEMORY RECORDS"));
+        assert!(s.contains("memory_record"));
+        assert!(s.contains("unverified (doxa)"));
+        assert!(s.contains("MUST quote the claim's id"));
+        assert!(s.contains("without the call"));
     }
 
     // 5.16n: the gate_add tool — born proposed (doxa, kind gate,
