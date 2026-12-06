@@ -78,7 +78,17 @@ pub fn find_duplicate_kind(
 
 /// a new rule is born "proposed" (doxa): out of the prompt until
 /// approval. The anti-duplicate guard blocks it unless force.
+/// The author is the USER (the CLI and the /v1/gates/add
+/// endpoint); the model's path (the gate_add tool, 5.16n) goes
+/// through propose_source with source "modelo"
 pub fn propose(g: &Graph, text: &str, force: bool) -> Result<Claim> {
+    propose_source(g, text, force, "user")
+}
+
+/// propose with an explicit author (5.16n: the gate_add tool —
+/// the MODEL registers the rule the user asked for; the graph
+/// keeps who proposed it, the approval stays the user's)
+pub fn propose_source(g: &Graph, text: &str, force: bool, source: &str) -> Result<Claim> {
     let text = text.trim();
     if text.is_empty() {
         anyhow::bail!("{}", crate::lang::ct("regra_texto"));
@@ -93,7 +103,7 @@ pub fn propose(g: &Graph, text: &str, force: bool) -> Result<Claim> {
         text: text.to_string(),
         status: "doxa".into(),
         score: 0.5,
-        source: "user".into(),
+        source: source.to_string(),
         domain: "gates".into(),
         kind: "gate".into(),
         sensitivity: "public".into(),
@@ -249,6 +259,21 @@ mod tests {
         assert_eq!(v["versao"].as_u64().unwrap(), 2);
         assert_eq!(v["supera"].as_str().unwrap(), c1.id);
         let _ = cf;
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn propose_source_marks_the_author() {
+        // 5.16n: the model's gate_add tool — the graph keeps who
+        // proposed the rule (the approval stays the user's)
+        let (d, g) = temp_graph();
+        let c = propose_source(&g, "Nunca afirmes o que nao verificaste", false, "modelo").unwrap();
+        assert_eq!(c.status, "doxa");
+        assert_eq!(c.kind, "gate");
+        assert_eq!(c.source, "modelo");
+        // the user's path keeps the author "user"
+        let u = propose(&g, "A regra do user continua a ser do user", false).unwrap();
+        assert_eq!(u.source, "user");
         std::fs::remove_dir_all(&d).ok();
     }
 

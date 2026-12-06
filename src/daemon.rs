@@ -5227,6 +5227,18 @@ tool; always send the complete list):\n");
             if self.mcp.has_elicitation() {
                 s.push_str(&approval_section());
             }
+            // 5.16n: the TOOL TRUTH section (always, chat only) —
+            // the function list is the ONLY source of truth about
+            // what exists, and the connected servers are listed
+            // PERMANENTLY (the measured "tool not available in
+            // this session" lie: the server's section was absent
+            // because the question did not mention the server)
+            s.push_str(&tool_truth_section(&self.mcp.live_servers()));
+            // 5.16n: the GATES section (always, chat only) — the
+            // user's promises/prohibitions are registered with
+            // the gate_add tool (the measured "I cannot store
+            // behavior rules": the tool did not exist)
+            s.push_str(&gates_section());
             s
         } else {
             sys_text
@@ -11087,6 +11099,11 @@ fn exec_tool(
         "process_kill" => tool_process_kill(env, args),
         // 5.12 (P1.2): the conversation's plan
         "todo" => tool_todo(env, args, log),
+        // 5.16n: the model's doors to the graph — the behavior
+        // rule (born proposed; the user approves) and the durable
+        // record (born doxa; the user confirms)
+        "gate_add" => tool_gate_add(graph, args, log),
+        "memory_record" => tool_memory_record(graph, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
@@ -11216,6 +11233,119 @@ fn tool_canvas(graph: &Graph, args: &J) -> ToolResult {
 the chat."
             .to_string(),
     )
+}
+
+/// 5.16n: the gate_add tool — the model registers the behavior
+/// rule the user asked it to keep. The lifecycle is the 4.5 one,
+/// unchanged: born PROPOSED (doxa, out of the prompt), the user's
+/// approval (`nous gate-approve <id>`) makes it verified (it
+/// enters the RULES section). MEASURED: the model claimed it
+/// "cannot store behavior rules in its own system" — the tool did
+/// not exist. The duplicate guard is surfaced as INFO (not an
+/// error): the rule may already exist and the model tells the
+/// user (no retry loop, no invented state)
+fn tool_gate_add(graph: &Graph, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let text = args
+        .get("text")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(text) = text else {
+        return ToolResult::Error("error: missing 'text' argument".to_string());
+    };
+    if let Ok(Some(d)) = taskrules::find_duplicate(graph, text, None) {
+        let approval = if d.status == "doxa" {
+            format!(
+                " It is not binding yet: the approval command is: nous gate-approve {}",
+                d.id
+            )
+        } else {
+            String::new()
+        };
+        return ToolResult::Material(format!(
+            "A gate with the same rule already exists (id {}: '{}' — \
+status {status}). Tell the user the rule is already registered.{approval}",
+            d.id,
+            d.text,
+            status = d.status
+        ));
+    }
+    match taskrules::propose_source(graph, text, false, "modelo") {
+        Ok(c) => {
+            log(&format!(
+                "gate_add: PROPOSED gate {} ({} chars)",
+                c.id,
+                c.text.chars().count()
+            ));
+            ToolResult::Material(format!(
+                "Gate PROPOSED (id {}): the rule is recorded but NOT \
+binding yet. It becomes binding (it enters the RULES section) when \
+the user runs: nous gate-approve {}. Tell the user the id, the \
+command, and that the rule is not active until approved. Do not \
+claim the rule is already in force.",
+                c.id, c.id
+            ))
+        }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.16n: the memory_record tool — the model records durable
+/// information the user told it. Born DOXA (unverified: a
+/// candidate, not truth) with source "modelo" (the graph keeps
+/// who wrote it; retrieval's alive() keeps it in the pool at the
+/// proposed weight). The user confirms it with the existing CLI
+/// (`nous set-status <id> verified`) or the consolidation does.
+/// MEASURED: the model tried a nonexistent 'memory_record' and
+/// claimed it cannot write to memory
+fn tool_memory_record(graph: &Graph, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let text = args
+        .get("text")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(text) = text else {
+        return ToolResult::Error("error: missing 'text' argument".to_string());
+    };
+    // the kind is the model's data (the claim categories that
+    // already exist in the system; the default is the common case)
+    let kind = args.get("tipo").and_then(|t| t.as_str()).unwrap_or("fact");
+    if !matches!(kind, "fact" | "preference" | "decision" | "lesson" | "cost") {
+        return ToolResult::Error(format!(
+            "error: 'tipo' must be one of: fact, preference, decision, \
+lesson, cost (got '{kind}')"
+        ));
+    }
+    let id = match graph.next_claim_id() {
+        Ok(i) => i,
+        Err(e) => return ToolResult::Error(format!("graph error: {e}")),
+    };
+    let draft = ClaimDraft {
+        text: text.to_string(),
+        status: "doxa".into(),
+        score: 0.5,
+        source: "modelo".into(),
+        domain: "geral".into(),
+        kind: kind.to_string(),
+        sensitivity: "personal".into(),
+        attrs: "{}".into(),
+        event_time: crate::raw::now_ts(),
+    };
+    if let Err(e) = graph.create_claim(&id, &draft) {
+        return ToolResult::Error(format!("graph error: {e}"));
+    }
+    log(&format!(
+        "memory_record: doxa claim {} ({kind}, {} chars)",
+        id,
+        text.chars().count()
+    ));
+    ToolResult::Material(format!(
+        "Recorded in memory (id {}, status doxa = unverified): it is a \
+candidate, not confirmed truth — it gains weight when the user \
+confirms it (the command: nous set-status {} verified). Confirm to \
+the user in 1 short sentence; do not repeat the record in full.",
+        id, id
+    ))
 }
 
 /// sleep watchdog: measures CPU/RAM, sleeps when there is sustained inactivity
@@ -11676,6 +11806,68 @@ do not retry the same action and do not call an alternative tool \
 for the same purpose, unless the user explicitly asks in a new \
 message. If the approval was given, the result is real: answer \
 from it.\n",
+    )
+}
+
+/// 5.16n: the TOOL TRUTH section — the function list and the
+/// connected servers are the ONLY source of truth about what
+/// exists. Generic on purpose (no name outside the live data).
+/// MEASURED failures it guards: the model claimed a CONNECTED
+/// tool was "not available in this session" (the server's
+/// section was absent from the prompt because the question did
+/// not mention the server — now the list is permanent) and
+/// invented a tool name that does not exist
+fn tool_truth_section(servers: &[(String, Vec<String>)]) -> String {
+    let mut s = String::from(
+        "\n\nTOOL TRUTH (a mechanical rule, not a suggestion): \
+the tools you have are EXACTLY the function list of this \
+conversation. Never claim a tool is missing, unavailable or \
+'not in my list' without a REAL error from a call to it — the \
+list is authoritative and identical on every round of this \
+conversation. Never invent a tool name: if the list does not \
+cover the capability, say the capability is not covered and \
+stop there. Report ONLY what the tool results actually said: a \
+successful call is reported as success, a failed one as failure \
+— never hide a failed call behind another explanation, never \
+drop a result, never mix the results of different calls.\n",
+    );
+    if !servers.is_empty() {
+        s.push_str(
+            "CONNECTED EXTERNAL SYSTEMS (live right now, on every round):\n",
+        );
+        for (name, tools) in servers {
+            s.push_str(&format!(
+                "- '{name}' (MCP server): example tools: {}\n",
+                tools
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    s
+}
+
+/// 5.16n: the GATES section — the user's promises/prohibitions
+/// are REGISTERED with the gate_add tool: born proposed, binding
+/// after the user's approval. The command it names is the
+/// existing CLI (4.5); the rules live in the graph, never in the
+/// code. MEASURED: the model claimed it "cannot store behavior
+/// rules in its own system" (the tool did not exist yet)
+fn gates_section() -> String {
+    String::from(
+        "\n\nBEHAVIOR GATES (a mechanical rule, not a suggestion): \
+when the user asks you to KEEP a promise, a rule or a \
+prohibition ('never lie to me', 'always answer in Portuguese'), \
+register it with the gate_add tool. The rule is born PROPOSED: \
+it becomes binding (it enters the RULES section) only when the \
+user approves it with the command: nous gate-approve <id>. \
+NEVER claim you cannot store, keep or enforce a rule: the tool \
+exists for exactly that. After registering, tell the user the \
+id, the approval command, and that the rule is not binding \
+until approved.\n",
     )
 }
 
@@ -12301,6 +12493,125 @@ mod tests {
         assert!(!s.contains("gmail"));
         assert!(!s.contains("google"));
         assert!(!s.contains("search_threads"));
+    }
+
+    // 5.16n: the TOOL TRUTH section — the rule is generic, the
+    // server list is the LIVE data (the measured failures it
+    // guards: the "not available in this session" lie and the
+    // invented tool name)
+    #[test]
+    fn the_tool_truth_section_lists_the_live_servers() {
+        let s = tool_truth_section(&[(
+            "calendar".to_string(),
+            vec!["list_events".to_string(), "create_event".to_string()],
+        )]);
+        assert!(s.contains("TOOL TRUTH"));
+        assert!(s.contains("Never claim a tool is missing"));
+        assert!(s.contains("Never invent a tool name"));
+        assert!(s.contains("never hide a failed call"));
+        // the connected systems are listed with their tools
+        assert!(s.contains("CONNECTED EXTERNAL SYSTEMS"));
+        assert!(s.contains("'calendar' (MCP server)"));
+        assert!(s.contains("list_events, create_event"));
+        // without servers: the rule stands, the list is absent
+        let s2 = tool_truth_section(&[]);
+        assert!(s2.contains("TOOL TRUTH"));
+        assert!(!s2.contains("CONNECTED EXTERNAL SYSTEMS"));
+    }
+
+    // 5.16n: the GATES section — generic (the rules live in the
+    // graph, never in the code): the tool to register, the
+    // approval command, the born-proposed status
+    #[test]
+    fn the_gates_section_names_the_tool_and_the_approval() {
+        let s = gates_section();
+        assert!(s.contains("BEHAVIOR GATES"));
+        assert!(s.contains("gate_add"));
+        assert!(s.contains("nous gate-approve"));
+        assert!(s.contains("NOT PROPOSED") || s.contains("born PROPOSED"));
+        // generic: no rule text in the code
+        assert!(!s.contains("mentir"));
+    }
+
+    // 5.16n: the gate_add tool — born proposed (doxa, kind gate,
+    // source modelo), the result carries the approval command,
+    // the duplicate is INFO (no 2nd gate, no retry loop)
+    #[test]
+    fn the_gate_add_tool_proposes_and_surfaces_the_duplicate() {
+        let g = crate::graph::Graph::open(":memory:").unwrap();
+        let r = tool_gate_add(&g, &json!({"text": "Nunca me mintas"}), &|_| {});
+        match r {
+            ToolResult::Material(s) => {
+                assert!(s.contains("PROPOSED"), "{s}");
+                assert!(s.contains("NOT binding yet"), "{s}");
+                assert!(s.contains("nous gate-approve"), "{s}");
+            }
+            other => panic!("{}", toolres_str(&other)),
+        }
+        // the claim: doxa + gate + the author is the model
+        let claims = g.list_claims(10).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].status, "doxa");
+        assert_eq!(claims[0].kind, "gate");
+        assert_eq!(claims[0].source, "modelo");
+        // the duplicate does not create a 2nd gate: the info
+        // comes back (the model tells the user, no loop)
+        let r2 = tool_gate_add(&g, &json!({"text": "nunca me mintas"}), &|_| {});
+        match r2 {
+            ToolResult::Material(s) => assert!(s.contains("already exists"), "{s}"),
+            other => panic!("{}", toolres_str(&other)),
+        }
+        assert_eq!(g.list_claims(10).unwrap().len(), 1);
+        // missing arg = error in text (the loop continues)
+        assert!(matches!(
+            tool_gate_add(&g, &json!({}), &|_| {}),
+            ToolResult::Error(_)
+        ));
+    }
+
+    // 5.16n: the memory_record tool — born doxa (unverified),
+    // source modelo, the kind is the model's data (the system's
+    // categories; the default is fact)
+    #[test]
+    fn the_memory_record_tool_creates_a_doxa_claim() {
+        let g = crate::graph::Graph::open(":memory:").unwrap();
+        let r = tool_memory_record(
+            &g,
+            &json!({"text": "O user prefere respostas curtas", "tipo": "preference"}),
+            &|_| {},
+        );
+        match r {
+            ToolResult::Material(s) => {
+                assert!(s.contains("doxa"), "{s}");
+                assert!(s.contains("set-status"), "{s}");
+            }
+            other => panic!("{}", toolres_str(&other)),
+        }
+        let c = g.list_claims(10).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].status, "doxa");
+        assert_eq!(c[0].kind, "preference");
+        assert_eq!(c[0].source, "modelo");
+        // the default kind is fact
+        let r2 = tool_memory_record(&g, &json!({"text": "O server esta em Lisboa"}), &|_| {});
+        assert!(matches!(&r2, ToolResult::Material(_)), "{}", toolres_str(&r2));
+        let c2 = g.list_claims(10).unwrap();
+        let c2 = c2
+            .into_iter()
+            .find(|c| c.text == "O server esta em Lisboa")
+            .unwrap();
+        assert_eq!(c2.kind, "fact");
+        // an unknown kind is an error (the categories are the
+        // system's — the model cannot invent one)
+        assert!(matches!(
+            tool_memory_record(&g, &json!({"text": "x", "tipo": "outro"}), &|_| {}),
+            ToolResult::Error(_)
+        ));
+        // missing text = error in text
+        assert!(matches!(
+            tool_memory_record(&g, &json!({}), &|_| {}),
+            ToolResult::Error(_)
+        ));
     }
 
     #[test]

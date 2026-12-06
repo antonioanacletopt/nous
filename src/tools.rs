@@ -400,6 +400,67 @@ return).".to_string(),
                 "required": ["request", "type"]
             }),
         },
+        // 5.16n: the model registers the BEHAVIOR RULE the user
+        // asked it to keep (a promise, a prohibition). MEASURED:
+        // the model answered "I cannot store behavior rules in my
+        // own system" (the lifecycle proposed->approved->RULES
+        // already existed in 4.5; the model was missing the door)
+        ToolDef {
+            name: "gate_add".to_string(),
+            description: "Registers a BEHAVIOR RULE the user asked you to \
+keep — a promise or a prohibition ('never lie to me', 'always \
+answer in Portuguese'). The rule is born PROPOSED: it becomes \
+binding only when the USER approves it (the command: \
+nous gate-approve <id>). Use it whenever the user asks you to \
+keep a promise, a rule or a prohibition: NEVER claim you cannot \
+store or keep a rule — this tool exists for exactly that. After \
+recording, tell the user the id, the approval command, and that \
+the rule is not binding until approved."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "the rule in one short imperative sentence (in the user's language)"
+                    }
+                },
+                "required": ["text"]
+            }),
+        },
+        // 5.16n: the model records DURABLE information the user
+        // told it (MEASURED: the model tried a nonexistent
+        // 'memory_record' and claimed it cannot write to memory —
+        // only memory_search existed). The record is born doxa
+        // (unverified: a candidate, not truth; the user confirms
+        // it with set-status or the consolidation verifies it)
+        ToolDef {
+            name: "memory_record".to_string(),
+            description: "Records durable information in the user's memory \
+(the graph): a fact the user told you, a preference, a decision — \
+anything that must survive this conversation ('remember that...', \
+'my server is in...'). The record is born unverified (doxa): a \
+candidate, not confirmed truth. Use it when the user gives durable \
+information; do NOT use it for transient instructions of this \
+conversation (they already live in the session). One short record \
+per call; call again for each distinct fact."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "the record in one short sentence (in the user's language)"
+                    },
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["fact", "preference", "decision", "lesson", "cost"],
+                        "description": "the kind of record (default: fact)"
+                    }
+                },
+                "required": ["text"]
+            }),
+        },
     ]
 }
 
@@ -586,10 +647,10 @@ mod tests {
     #[test]
     fn builtin_defs_has_all_and_valid_shape() {
         let defs = builtin_defs();
-        // web_fetch + memory_search + canvas_draw + the 5
-        // file tools (read/write/edit/search/glob) + run +
-        // process_check + process_kill + todo + task
-        assert_eq!(defs.len(), 13);
+        // web_fetch + memory_search + memory_record + canvas_draw +
+        // the 5 file tools (read/write/edit/search/glob) + run +
+        // process_check + process_kill + todo + task + gate_add
+        assert_eq!(defs.len(), 15);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -597,6 +658,7 @@ mod tests {
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for n in [
             "memory_search",
+            "memory_record",
             "canvas_draw",
             "file_read",
             "file_write",
@@ -608,6 +670,7 @@ mod tests {
             "process_kill",
             "todo",
             "task",
+            "gate_add",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

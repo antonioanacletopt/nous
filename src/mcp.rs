@@ -1006,17 +1006,25 @@ impl Drop for McpServer {
 /// directions: the server "task" matches "tasks" and vice versa).
 /// No vocabulary anywhere: the caller decides the words (the
 /// daemon passes the name the USER gave the server in the config
-/// — rename the server and the trigger follows). Pure, testable
+/// — rename the server and the trigger follows). Pure, testable.
+/// 5.16n: accents do not break the trigger (MEASURED: "calendário"
+/// split in "calend" + "rio" and the alias "calendario" never
+/// matched) — norm_pt folds the diacritics (the system's shared
+/// normalization: lowercase + no accents), on the question AND on
+/// the words (an accented alias matches too)
 pub fn question_mentions(words: &[String], question: &str) -> bool {
-    let q = question.to_lowercase();
-    let tokens: Vec<&str> = q
+    let q = crate::text::norm_pt(question);
+    let tokens: Vec<String> = q
         .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
         .collect();
     for w in words {
-        let w2 = w.trim_end_matches('s');
+        let wn = crate::text::norm_pt(w);
+        let w2 = wn.trim_end_matches('s').to_string();
         for t in &tokens {
             let t2 = t.trim_end_matches('s');
-            if *t == *w || (!w2.is_empty() && (*t == w2 || t2 == w2)) {
+            if *t == wn || (!w2.is_empty() && (*t == w2 || t2 == w2)) {
                 return true;
             }
         }
@@ -1124,6 +1132,22 @@ impl McpRegistry {
         self.servers.iter().any(|(s, _)| s.stateless())
     }
 
+    /// 5.16n: the live servers with their tool names — the
+    /// prompt's PERMANENT list (the model sees what is connected
+    /// on every round, not only when the question mentions the
+    /// server; MEASURED: the "tool not available in this session"
+    /// lie happened with the calendar connected, because the
+    /// section was absent from the prompt)
+    pub fn live_servers(&self) -> Vec<(String, Vec<String>)> {
+        self.servers
+            .iter()
+            .map(|(s, ts)| {
+                let names: Vec<String> = ts.iter().map(|t| t.name.clone()).collect();
+                (s.cfg.name.clone(), names)
+            })
+            .collect()
+    }
+
     /// the state per server (/v1/tools and the user logs).
     /// 5.16: the transport is part of the state (the user sees
     /// which servers are local processes and which are hosted)
@@ -1224,6 +1248,39 @@ mod tests {
         assert!(question_mentions(
             &["rss".to_string()],
             "qual e o rss da casa"
+        ));
+    }
+
+    // 5.16n: the accents (MEASURED in the daemon log: the question
+    // "tenho algo marcado hoje" with the accented "calendário"
+    // never triggered the alias "calendario" — the tokenizer split
+    // on the accented letter and the model invented the answer)
+    #[test]
+    fn question_mentions_16n_accents() {
+        // the motivating case: accented question, unaccented alias
+        assert!(question_mentions(
+            &["calendar".to_string(), "agenda".to_string(), "calendario".to_string()],
+            "tenho algo marcado hoje no calendário?"
+        ));
+        // accented question, exact accented alias
+        assert!(question_mentions(
+            &["Calendário".to_string()],
+            "verifica o meu calendario"
+        ));
+        // unaccented question still matches the accented alias
+        assert!(question_mentions(
+            &["Calendário".to_string()],
+            "verifica o meu calendário"
+        ));
+        // a different accented word does not false-positive
+        assert!(!question_mentions(
+            &["agenda".to_string()],
+            "tenho algo marcado hoje no calendário?"
+        ));
+        // ASCII is unchanged (the 16j behavior)
+        assert!(question_mentions(
+            &["tasks".to_string()],
+            "show my google tasks"
         ));
     }
 
