@@ -12007,23 +12007,23 @@ fn quoted_claim_ids(text: &str) -> Vec<String> {
     out
 }
 
-/// 5.16n: the claim ids the conversation's AUTHORITIES produced —
-/// the system prompt (the memory's claim lines = the claims that
-/// EXIST), the user's messages and the tool results. The model's
-/// own output is NEVER an authority: a quoted id from its earlier
-/// answers is exactly the lie path (MEASURED: "Guardado (id c17955)"
-/// quoting a STALE id from a previous answer, the memory_record tool
-/// never called, the id no longer in the graph — an earlier version
-/// that scanned the assistant's messages authorized it). The snapshot
-/// is taken at the loop's entry and grows with each tool result
+/// 5.16n: the claim ids the conversation's AUTHORITIES produced at
+/// the snapshot — the system prompt (the memory's claim lines = the
+/// claims that EXIST) and the user's messages (their references are
+/// trusted). The model's own answers and the session's PREVIOUS tool
+/// results are NOT: they could carry a stale id (MEASURED: the model
+/// quoted c17955, a claim that had been deleted, from the previous
+/// turn's memory_record result — the memory_record tool never called
+/// in this ask). This ask's tool results are added to the set as the
+/// loop runs (the loop's growth step, not the snapshot)
 fn authorized_claim_ids(messages: &J) -> std::collections::HashSet<String> {
     let mut out: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(arr) = messages.as_array() {
         for m in arr {
-            // the model's own answers are not an authority (a quoted
-            // id from an earlier answer could be stale/invented)
+            // only the system's lines (the claims that EXIST) and the
+            // user's messages are authorities at the snapshot
             let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            if role == "assistant" {
+            if role != "system" && role != "user" {
                 continue;
             }
             if let Some(c) = m.get("content").and_then(|c| c.as_str()) {
@@ -12906,11 +12906,13 @@ mod tests {
         assert_eq!(quoted_claim_ids("sc45 e uma sigla"), Vec::<String>::new());
         // several ids
         assert_eq!(quoted_claim_ids("c1 e c22"), vec!["c1", "c22"]);
-        // the authorities: the system prompt, the user and the tool
-        // results carry ids; the model's own answers (the assistant
-        // messages, even from previous turns) are NOT an authority —
-        // a quoted id from an earlier answer could be stale (the
-        // MEASURED "Guardado (id c17955)" with the tool never called)
+        // the authorities at the snapshot: the system's lines (the
+        // claims that EXIST) + the user's messages. The model's own
+        // answers AND the session's PREVIOUS tool results are NOT —
+        // they could carry a stale id (the MEASURED "Guardado (id
+        // c17955)", the claim had been deleted, quoted from the
+        // previous turn's memory_record result). This ask's tool
+        // results are added by the loop's growth step, not here
         let msgs = json!([
             {"role": "system", "content": "memoria: [c7] o user mora em lisboa"},
             {"role": "user", "content": "fala-me da c7"},
@@ -12918,9 +12920,9 @@ mod tests {
             {"role": "tool", "content": "Recorded in memory (id c99)"},
         ]);
         let auth = authorized_claim_ids(&msgs);
-        assert!(auth.contains("c7"));
-        assert!(auth.contains("c99"));
-        assert!(!auth.contains("c17955"), "the model's own answer is not an authority");
+        assert!(auth.contains("c7"), "the system's lines are an authority");
+        assert!(!auth.contains("c99"), "a previous turn's tool result is not");
+        assert!(!auth.contains("c17955"), "the model's own answer is not");
         assert!(!auth.contains("c17954"));
         // the nudge names the invented ids and the two exits
         let n = fabricated_ids_nudge_text(&["c17954".to_string()]);
