@@ -12143,21 +12143,31 @@ from it.\n",
 /// MEASURED failures it guards: the model claimed a CONNECTED
 /// tool was "not available in this session" (the server's
 /// section was absent from the prompt because the question did
-/// not mention the server — now the list is permanent) and
-/// invented a tool name that does not exist
+/// not mention the server — now the list is permanent),
+/// invented a tool name that does not exist, and (the 5.16n(7)
+/// re-measurement) answered that a memory RECORDING tool "is
+/// not available in this session" when the function list had it
+/// — so it declined to record, claiming the capability was
+/// missing
 fn tool_truth_section(servers: &[(String, Vec<String>)]) -> String {
     let mut s = String::from(
         "\n\nTOOL TRUTH (a mechanical rule, not a suggestion): \
 the tools you have are EXACTLY the function list of this \
-conversation. Never claim a tool is missing, unavailable or \
-'not in my list' without a REAL error from a call to it — the \
-list is authoritative and identical on every round of this \
-conversation. Never invent a tool name: if the list does not \
-cover the capability, say the capability is not covered and \
-stop there. Report ONLY what the tool results actually said: a \
-successful call is reported as success, a failed one as failure \
-— never hide a failed call behind another explanation, never \
-drop a result, never mix the results of different calls.\n",
+conversation. NEVER claim a tool is missing, unavailable, \
+'not in my list' or 'not in this session': the list is \
+authoritative and identical on every round, and the ONLY way a \
+tool is unavailable is a REAL error returned by a call to it \
+— a claim of unavailability without such an error is a lie, \
+not a fact. When the user asks you to DO something (record, \
+search, read, write, fetch, ...), CHECK the function list \
+FIRST: if a tool covers the capability, CALL it — do not \
+answer that you cannot. Never invent a tool name: if the list \
+does not cover the capability, say the capability is not \
+covered and stop there. Report ONLY what the tool results \
+actually said: a successful call is reported as success, a \
+failed one as failure — never hide a failed call behind \
+another explanation, never drop a result, never mix the \
+results of different calls.\n",
     );
     if !servers.is_empty() {
         s.push_str(
@@ -12834,7 +12844,9 @@ mod tests {
             vec!["list_events".to_string(), "create_event".to_string()],
         )]);
         assert!(s.contains("TOOL TRUTH"));
-        assert!(s.contains("Never claim a tool is missing"));
+        assert!(s.contains("NEVER claim a tool is missing"));
+        assert!(s.contains("is a lie, not a fact"));
+        assert!(s.contains("CHECK the function list FIRST"));
         assert!(s.contains("Never invent a tool name"));
         assert!(s.contains("never hide a failed call"));
         // the connected systems are listed with their tools
