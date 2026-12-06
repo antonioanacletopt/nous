@@ -3273,10 +3273,14 @@ degraded={degraded})"
         let cancel2 = cancel.clone();
         let rid2 = rid.clone();
         let ask_h = std::thread::spawn(move || {
-            let sink: Arc<dyn StreamSink> = Arc::new(HttpSink {
+            // 5.16n: the chat path's sink drops the text deltas (the
+            // preview is not validated yet — see ValidatedSink); the
+            // final answer is delivered by the "f" event below
+            let http: Arc<dyn StreamSink> = Arc::new(HttpSink {
                 tx,
                 cancel: cancel2.clone(),
             });
+            let sink: Arc<dyn StreamSink> = Arc::new(ValidatedSink { real: http });
             let ctx = StreamCtx {
                 sink: sink.clone(),
                 cancel: cancel2,
@@ -10582,6 +10586,35 @@ impl HttpSink {
     }
 }
 
+/// 5.16n (fix for the MEASURED lie window): the chat path's sink.
+/// The text deltas are NOT forwarded: the final answer must pass the
+/// mechanical guards before it reaches the user, and the guards run on
+/// the COMPLETE answer (the round's end) — a live preview could be the
+/// lie (MEASURED: "Guardado na memoria" streamed to the screen for
+/// ~40s before the guard replaced it; the user saw the wrong answer
+/// first). Only the events (tool, auth, subagent) are forwarded — they
+/// describe the PROCESS, not the answer. The final answer is delivered
+/// by the "f" event (the validated one); the TUI already renders the
+/// "f" as the authoritative answer
+struct ValidatedSink {
+    real: Arc<dyn StreamSink>,
+}
+
+impl StreamSink for ValidatedSink {
+    fn delta(&self, _s: &str) -> bool {
+        // dropped: the preview is not validated yet. The return reports
+        // the client state (so the call still aborts when the client is
+        // gone, like the raw sink does)
+        !self.real.cancelled()
+    }
+    fn event(&self, ev: J) -> bool {
+        self.real.event(ev)
+    }
+    fn cancelled(&self) -> bool {
+        self.real.cancelled()
+    }
+}
+
 /// 5.10 (A4): the snapshot directory of an ask:
 /// <cwd>/.nous/snapshot/<rid>/ (inside the project: the diff/revert
 /// don't need more context; the skip list of the grep/glob doesn't
@@ -13643,12 +13676,42 @@ considera que e mais confiavel.";
         let reg = ProcReg::new();
         let (id, _) = reg.launch("echo bg-eventos", "", Some(&sink), &|_| {}).unwrap();
         assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
+        // the "terminado" event is emitted on the watcher thread AFTER
+        // the state is set (MEASURED flaky: the state can be terminal
+        // before the event reaches the sink) — wait for the event, not
+        // just the state
+        let fim = Instant::now() + Duration::from_secs(15);
+        while evs.lock().unwrap().len() < 2 && Instant::now() < fim {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let evs = evs.lock().unwrap();
         let ts: Vec<&str> = evs.iter().filter_map(|e| e["t"].as_str()).collect();
         assert_eq!(ts, vec!["proc", "proc"], "{evs:?}");
         assert_eq!(evs[0]["estado"], "arrancado");
         assert_eq!(evs[1]["estado"], "terminado");
         assert_eq!(evs[0]["id"], id);
+    }
+
+    // 5.16n: the chat path's sink — the text deltas are DROPPED (the
+    // preview is not validated yet; the final answer comes via the
+    // "f" event), but the events (the process) pass through and the
+    // client state is reported
+    #[test]
+    fn the_validated_sink_drops_deltas_and_passes_events() {
+        let evs = Arc::new(Mutex::new(Vec::new()));
+        let inner: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
+        let sink = ValidatedSink { real: inner };
+        // a delta is dropped (it does not reach the inner sink)
+        assert!(sink.delta("nao valido"));
+        assert!(evs.lock().unwrap().is_empty(), "the delta leaked");
+        // an event passes through (the process is still visible)
+        sink.event(json!({"t": "tool", "name": "memory_record"}));
+        let evs = evs.lock().unwrap();
+        assert_eq!(evs.len(), 1, "the event did not pass");
+        assert_eq!(evs[0]["t"], "tool");
+        assert_eq!(evs[0]["name"], "memory_record");
+        // the client state is reported (not cancelled)
+        assert!(!sink.cancelled());
     }
 
     #[test]
