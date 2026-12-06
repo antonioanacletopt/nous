@@ -12148,7 +12148,10 @@ from it.\n",
 /// re-measurement) answered that a memory RECORDING tool "is
 /// not available in this session" when the function list had it
 /// — so it declined to record, claiming the capability was
-/// missing
+/// missing, and (the 5.16n(8) re-measurement) announced it had
+/// SAVED something without ever calling the tool in that round
+/// (a silent promise the user would believe — the claim was
+/// never made)
 fn tool_truth_section(servers: &[(String, Vec<String>)]) -> String {
     let mut s = String::from(
         "\n\nTOOL TRUTH (a mechanical rule, not a suggestion): \
@@ -12161,9 +12164,13 @@ tool is unavailable is a REAL error returned by a call to it \
 not a fact. When the user asks you to DO something (record, \
 search, read, write, fetch, ...), CHECK the function list \
 FIRST: if a tool covers the capability, CALL it — do not \
-answer that you cannot. Never invent a tool name: if the list \
-does not cover the capability, say the capability is not \
-covered and stop there. Report ONLY what the tool results \
+answer that you cannot. And never announce an action you did \
+not perform: if your answer says you saved, recorded, stored \
+or noted something, you MUST have called the tool that does \
+it in this same round — if you did not call it, say plainly \
+that you have not saved it yet. Never invent a tool name: if \
+the list does not cover the capability, say the capability is \
+not covered and stop there. Report ONLY what the tool results \
 actually said: a successful call is reported as success, a \
 failed one as failure — never hide a failed call behind \
 another explanation, never drop a result, never mix the \
@@ -12847,6 +12854,9 @@ mod tests {
         assert!(s.contains("NEVER claim a tool is missing"));
         assert!(s.contains("is a lie, not a fact"));
         assert!(s.contains("CHECK the function list FIRST"));
+        assert!(
+            s.contains("never announce an action you did not perform")
+        );
         assert!(s.contains("Never invent a tool name"));
         assert!(s.contains("never hide a failed call"));
         // the connected systems are listed with their tools
