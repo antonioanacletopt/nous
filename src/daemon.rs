@@ -5954,6 +5954,11 @@ request.".to_string()
         // how many mechanical nudges were sent (bounded: 2)
         let mut mandatory_called = mandatory.is_empty();
         let mut mandatory_nudges = 0;
+        // 5.16n: has the model called gate_add in this ask, and
+        // how many mechanical nudges were sent for a claimed-but-
+        // uncalled registration (bounded: 2, the 16j pattern)
+        let mut gate_add_called = false;
+        let mut gate_nudges = 0;
         // 5.10: the context of the new tools (files + shell).
         // The CWD comes from the body (the TUI sends the user's CWD). auth/sink
         // only exist when there is a stream (B): without a stream, the shell tool
@@ -6080,6 +6085,57 @@ retry failed ({e})"
                     }
                 }
                 if calls.is_empty() {
+                    // 5.16n: mechanical enforcement of the GATE
+                    // registration — the final answer claims a
+                    // registration (it quotes the approval command)
+                    // but gate_add was never called in this ask:
+                    // the id is invented (MEASURED: "Regra
+                    // registada. ID: 5" with zero tool calls). The
+                    // 16j pattern: 2 nudges; then the honest
+                    // warning (the house never hides)
+                    if !gate_add_called && gate_claimed(&final_answer_content(resp)) {
+                        if gate_nudges < 2 {
+                            gate_nudges += 1;
+                            self.log(&format!(
+                                "{rid}: gate registo: the model claimed a registration without calling gate_add — nudge {gate_nudges}/2"
+                            ));
+                            if let Some(ms) = b2
+                                .get_mut("messages")
+                                .and_then(|m| m.as_array_mut())
+                            {
+                                ms.push(json!({
+                                    "role": "user",
+                                    "content": gate_nudge_text()
+                                }));
+                            }
+                            match upstream_call(
+                                up,
+                                b2,
+                                stream.as_deref().map(|sc| sc.sink.as_ref()),
+                            ) {
+                                Ok(r) => *resp = r,
+                                Err(e) => {
+                                    self.log(&format!(
+                                        "{rid}: gate registo: the nudge call failed ({e})"
+                                    ));
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        self.log(&format!(
+                            "{rid}: gate registo: the model claimed a registration (2 nudges) — the answer is replaced by the warning"
+                        ));
+                        if let Some(content) = resp
+                            .get_mut("choices")
+                            .and_then(|c| c.get_mut(0))
+                            .and_then(|c| c.get_mut("message"))
+                            .and_then(|m| m.get_mut("content"))
+                        {
+                            *content =
+                                json!(crate::lang::t(self.lang(), "gate_registo_recusado"));
+                        }
+                    }
                     // 5.16j: mechanical enforcement — the question
                     // mentions a connected MCP server and the model
                     // answered WITHOUT calling any of its tools:
@@ -6182,6 +6238,13 @@ retry failed ({e})"
                 })
             {
                 mandatory_called = true;
+            }
+            // 5.16n: one call of the registration tool makes the
+            // claim check trust the answer's quote of the command
+            if !gate_add_called
+                && parsed.iter().any(|(_, name, _, _)| name == "gate_add")
+            {
+                gate_add_called = true;
             }
             if force || round >= max_rounds {
                 // the same mechanism as 5.7 (MEASURED: the 8B repeated the
@@ -11789,6 +11852,46 @@ call failed; never guess.\n",
     s
 }
 
+/// 5.16n: the final answer's text (the empty string when the
+/// response carries none)
+fn final_answer_content(resp: &J) -> String {
+    resp
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 5.16n: the deterministic signal of the GATE registration lie —
+/// the final answer quotes the approval command (system data: the
+/// CLI the section names; the result that carries it is the
+/// gate_add one). The model can claim a registration; the daemon
+/// verifies it against the loop's actual calls
+fn gate_claimed(content: &str) -> bool {
+    content.contains("gate-approve")
+}
+
+/// 5.16n: the nudge that bounces a claimed-but-uncalled gate
+/// registration (the same mechanical pattern as the mandatory
+/// tools of 16j — a buried system instruction was not enough,
+/// MEASURED: "Regra registada. ID: 5" with zero tool calls, the
+/// id invented). The model resolves it either way: call the tool
+/// and answer from the real result, or correct the answer
+fn gate_nudge_text() -> String {
+    String::from(
+        "MECHANICAL RULE (you must obey it): your last answer says a \
+behavior rule was registered (it quotes the approval command), \
+but you NEVER called the gate_add tool in this turn — the \
+registration did not happen and any id you gave is invented. \
+Either call gate_add NOW with the rule and answer ONLY from its \
+real result, or correct your answer and say the rule is not \
+registered yet. Never report a registration you did not perform.\n",
+    )
+}
+
 /// 5.16l: the TOOL APPROVALS section (the agent's behavior around
 /// the human-in-the-loop the daemon already runs mechanically).
 /// Generic on purpose: no server or tool names — it applies to any
@@ -12531,6 +12634,34 @@ mod tests {
         assert!(s.contains("NOT PROPOSED") || s.contains("born PROPOSED"));
         // generic: no rule text in the code
         assert!(!s.contains("mentir"));
+    }
+
+    // 5.16n: the mechanical guard of the gate registration —
+    // the claim signal is the quote of the approval command
+    // (system data), checked against the loop's actual calls;
+    // the nudge names the tool and the two honest exits
+    #[test]
+    fn the_gate_claim_guard_reads_the_content_and_the_nudge_is_bounded() {
+        // the claim: the answer quotes the approval command
+        assert!(gate_claimed(
+            "Regra registada. ID: 5. Para a tornar vinculativa, corre: nous gate-approve 5"
+        ));
+        assert!(gate_claimed("done — approve it with `nous gate-approve c42`"));
+        // no claim: an ordinary answer
+        assert!(!gate_claimed("Nao tens nada marcado hoje."));
+        assert!(!gate_claimed(""));
+        // the nudge: the rule, the tool, the two exits (call it or
+        // correct the answer)
+        let n = gate_nudge_text();
+        assert!(n.contains("MECHANICAL RULE"));
+        assert!(n.contains("gate_add"));
+        assert!(n.contains("NEVER called the gate_add tool"));
+        assert!(n.contains("correct your answer"));
+        // the final content reader: the text, or the empty string
+        let r = json!({"choices": [{"message": {"content": "x"}}]});
+        assert_eq!(final_answer_content(&r), "x");
+        let r2 = json!({"choices": [{}]});
+        assert_eq!(final_answer_content(&r2), "");
     }
 
     // 5.16n: the gate_add tool — born proposed (doxa, kind gate,

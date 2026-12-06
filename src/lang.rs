@@ -268,6 +268,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("agente_nao_encontrado_cli", "agente '{}' nao encontrado (.nous\\agents do projeto + %LOCALAPPDATA%\\Nous\\agents; /agente para a lista)", "agent '{}' not found (project .nous\\agents + %LOCALAPPDATA%\\Nous\\agents; /agente for the list)"),
     ("nova_sessao_ok", "nova sessao iniciada neste projeto (a conversa anterior ficou na memoria; /novo de novo para recomecar outra vez)", "new session started in this project (the previous conversation stayed in memory; /new again to start over)"),
     ("tool_obrigatoria_recusada", "o modelo nao chamou a tool obrigatoria ({}) apos 2 tentativas mecanicas; a resposta foi da memoria e nao e confivel. Tenta reformular a pergunta.", "the model did not call the mandatory tool ({}) after 2 mechanical attempts; the answer came from memory and is not reliable. Try rephrasing the question."),
+    ("gate_registo_recusado", "o modelo afirmou ter registado a regra mas nunca chamou a tool de registo (2 avisos mecanicos ignorados). A regra NAO foi registada; pede de novo.", "the model claimed it registered the rule but never called the registration tool (2 mechanical warnings ignored). The rule was NOT registered; ask again."),
     ("nova_sessao_falha", "nova sessao falhou: {}", "new session failed: {}"),
     ("daemon_ja_escuta", "ja ha um daemon a escutar na porta {} — a casa esta habitada; a sair.", "a daemon is already listening on port {} - the house is inhabited; exiting."),
     ("inicializado", "nous inicializado.", "nous initialized."),
