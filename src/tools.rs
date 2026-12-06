@@ -454,8 +454,8 @@ per call; call again for each distinct fact."
                     },
                     "tipo": {
                         "type": "string",
-                        "enum": ["fact", "preference", "decision", "lesson", "cost"],
-                        "description": "the kind of record (default: fact)"
+                        "enum": ["fact", "preference", "decision", "lesson", "cost", "idiom"],
+                        "description": "the kind of record (default: fact). 'idiom' records how THIS user says things (a phrase and what it means) — use it when the user clarifies the meaning of a request you did not fully understand"
                     }
                 },
                 "required": ["text"]

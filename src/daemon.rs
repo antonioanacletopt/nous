@@ -5002,6 +5002,19 @@ bounded probe of the catalog (max {})",
             .take(12)
             .cloned()
             .collect();
+        // 5.16o: the learned idioms — how THIS user says things.
+        // Always injected (NOT RAG): the user's phrasing varies, so
+        // relevance retrieval would miss them; the point is the model
+        // sees them on every ask and understands the user's words.
+        // Auto-accepted (doxa or verified), alive only
+        let idioms: Vec<crate::graph::Claim> = claims
+            .iter()
+            .filter(|c| {
+                c.kind == "idiom" && (c.status == "doxa" || c.status == "verified")
+            })
+            .take(20)
+            .cloned()
+            .collect();
         let errors = self.error_log.recent(feedback::ERRORS_RECENT);
         let core_text = self
             .core
@@ -5013,6 +5026,7 @@ bounded probe of the catalog (max {})",
             &primary,
             &expanded,
             &gates,
+            &idioms,
             &errors,
             ctx_label,
         ))
@@ -5255,6 +5269,11 @@ tool; always send the complete list):\n");
             // memory_record tool (the measured "I cannot write to
             // memory": the tool did not exist)
             s.push_str(&memory_records_section());
+            // 5.16o: the IDIOM section (always, chat only) — the
+            // model learns how THIS user says things (the measured
+            // "I don't understand" then the user clarifies; next
+            // time it should already know)
+            s.push_str(&idiom_section());
             s
         } else {
             sys_text
@@ -12124,6 +12143,27 @@ this conversation need no record (they live in the session).\n",
     )
 }
 
+/// 5.16o: the IDIOM section — how THIS user says things. The model
+/// learns the user's phrasing: when the user clarifies the meaning
+/// of a request it did not fully understand, it records a learned
+/// idiom (memory_record, tipo='idiom'). Generic on purpose: no user
+/// vocabulary in the code; the idioms live in the graph
+fn idiom_section() -> String {
+    String::from(
+        "\n\nHOW THIS USER COMMUNICATES (a mechanical rule, not a \
+suggestion): this user has their own way of saying things. When \
+the user CLARIFIES or CORRECTS the meaning of a request you did \
+not fully understand, record it as a learned idiom with the \
+memory_record tool (tipo='idiom'): the user's phrase, and what \
+they actually meant. Do this automatically — the user's \
+clarification IS the teaching; never ask them to repeat it. Use \
+the learned idioms to understand requests: if a request matches a \
+learned idiom, act on the intended meaning, not the literal words. \
+One idiom per distinct phrase; do not record transient one-off \
+wordings.\n",
+    )
+}
+
 /// 5.16l: the TOOL APPROVALS section (the agent's behavior around
 /// the human-in-the-loop the daemon already runs mechanically).
 /// Generic on purpose: no server or tool names — it applies to any
@@ -12255,6 +12295,7 @@ fn render_agent_sections(
     primary: &[crate::graph::Claim],
     expanded: &[crate::graph::Claim],
     gates: &[crate::graph::Claim],
+    idioms: &[crate::graph::Claim],
     errors: &[feedback::ErrorEntry],
     ctx_label: &str,
 ) -> String {
@@ -12290,6 +12331,17 @@ fn render_agent_sections(
         s.push_str("\n### RULES (binding — do not skip)\n");
         for g in gates {
             s.push_str(&format!("- {}\n", g.text));
+        }
+    }
+    // 5.16o: the learned idioms (how this user says things) — always
+    // injected so the model understands the user's words on every ask
+    if !idioms.is_empty() {
+        s.push_str(
+            "\n### LEARNED IDIOMS (this user's phrases and their \
+meaning — use to understand)\n",
+        );
+        for i in idioms {
+            s.push_str(&format!("- {}\n", i.text));
         }
     }
     if !errors.is_empty() {
@@ -12874,6 +12926,19 @@ mod tests {
         assert!(!s.contains("search_threads"));
     }
 
+    // 5.16o: the IDIOM section — generic (no user vocabulary),
+    // names the tool + the tipo + the auto-learn rule and the
+    // "use to understand" rule
+    #[test]
+    fn the_idiom_section_names_the_tool_and_the_learn_rule() {
+        let s = idiom_section();
+        assert!(s.contains("HOW THIS USER COMMUNICATES"));
+        assert!(s.contains("memory_record"));
+        assert!(s.contains("idiom"));
+        assert!(s.contains("automatically"));
+        assert!(s.contains("intended meaning, not the literal words"));
+    }
+
     // 5.16n: the TOOL TRUTH section — the rule is generic, the
     // server list is the LIVE data (the measured failures it
     // guards: the "not available in this session" lie and the
@@ -13112,6 +13177,11 @@ mod tests {
         let primary = vec![claim("c1", "fact", "facto do pedido")];
         let expanded = vec![claim("c2", "fact", "versao antiga")];
         let gates = vec![claim("g1", "gate", "regra binding de commit")];
+        let idioms = vec![claim(
+            "i1",
+            "idiom",
+            "frase X quer dizer calendario + tarefas de hoje"
+        )];
         let errors = vec![feedback::ErrorEntry {
             key: "k".into(),
             ts: 0,
@@ -13123,6 +13193,7 @@ mod tests {
             &primary,
             &expanded,
             &gates,
+            &idioms,
             &errors,
             "projeto 'CLOAK'",
         );
@@ -13137,13 +13208,18 @@ mod tests {
         assert!(s.contains("versao antiga"));
         assert!(s.contains("RULES (binding"));
         assert!(s.contains("regra binding de commit"));
+        // 5.16o: the learned idioms are always injected (the user's
+        // phrasing, to understand the user's words)
+        assert!(s.contains("LEARNED IDIOMS"));
+        assert!(s.contains("frase X quer dizer calendario + tarefas de hoje"));
         assert!(s.contains("RECENT ERRORS"));
         assert!(s.contains("usa WSL, nao PowerShell"));
         assert!(s.contains("Contexto do chamador: projeto 'CLOAK'"));
         // empty: only the framing + context (the agent keeps going)
-        let s2 = render_agent_sections("", &[], &[], &[], &[], "desconhecido");
+        let s2 = render_agent_sections("", &[], &[], &[], &[], &[], "desconhecido");
         assert!(s2.contains("LOCAL MEMORY"));
         assert!(!s2.contains("RULES (binding"));
+        assert!(!s2.contains("LEARNED IDIOMS"));
     }
 
     #[test]
