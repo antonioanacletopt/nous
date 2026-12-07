@@ -96,6 +96,15 @@ pub fn fingerprint(claims: &[Claim], embed_model: &str, template: &str, extra: &
     d.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// 5.16r (2): fingerprint of an arbitrary text — the chat cache's
+/// generation is the EXACT prompt that produced the answer (tens of
+/// k). Full sha256 in hex: with that length the 16-char prefix of
+/// `fingerprint` would be too narrow a collision surface.
+pub fn sha_text(text: &str) -> String {
+    let d = Sha256::digest(text.as_bytes());
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// 6.4: Jaccard of two sets of tokens (0 if either is empty).
 pub fn jaccard(a: &[String], b: &[String]) -> f64 {
     let sa: HashSet<&str> = a.iter().map(|s| s.as_str()).collect();
@@ -157,9 +166,16 @@ pub struct CacheStore {
 }
 
 impl CacheStore {
+    /// 6.4: the kernel's answer cache (the default file).
     pub fn open(data_dir: &Path) -> Self {
+        Self::open_named(data_dir, "answer_cache.json")
+    }
+
+    /// 5.16r (2): a cache with its OWN file (the chat path has its own
+    /// generation — its puts must never kill the kernel's entries).
+    pub fn open_named(data_dir: &Path, name: &str) -> Self {
         Self {
-            path: data_dir.join("answer_cache.json"),
+            path: data_dir.join(name),
         }
     }
 
@@ -389,6 +405,30 @@ mod tests {
         let cf = s.load().unwrap();
         assert!(cf.entries.len() <= MAX_ENTRIES);
         assert!(cf.entries.iter().all(|e| e.question != "pergunta um?"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn sha_text_is_stable_and_sensitive() {
+        let a = sha_text("o prompt exato");
+        assert_eq!(a, sha_text("o prompt exato"));
+        // any change in the prompt (one byte) = another generation
+        assert_ne!(a, sha_text("o prompt exato "));
+        assert_ne!(a, sha_text("o prompt exato\n"));
+        assert_eq!(a.len(), 64); // full sha256 in hex
+    }
+
+    #[test]
+    fn open_named_uses_its_own_file() {
+        // 5.16r (2): the chat cache must never touch the kernel's
+        // entries (separate files, separate generations)
+        let d = std::env::temp_dir().join(format!("anscache-named-{}", std::process::id()));
+        std::fs::create_dir_all(&d).ok();
+        let kernel = CacheStore::open(&d);
+        let chat = CacheStore::open_named(&d, "answer_cache_chat.json");
+        chat.put("pergunta x", "resposta x", &[], "genX", 1).unwrap();
+        assert!(kernel.load().unwrap().entries.is_empty(), "kernel intact");
+        assert_eq!(chat.load().unwrap().entries.len(), 1);
         std::fs::remove_dir_all(&d).ok();
     }
 }

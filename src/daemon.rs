@@ -786,6 +786,11 @@ pub struct Daemon {
     /// 6.4: answer cache (only real asks; the eval bypasses it;
     /// invalidated by claim generation)
     cache: crate::anscache::CacheStore,
+    /// 5.16r (2): chat answer cache (its OWN file + generation: the
+    /// fingerprint of the exact prompt — sections, tools, model,
+    /// variant; the session is not part of the generation, the kernel's
+    /// same trade-off — the matcher decides the equivalent question)
+    chat_cache: crate::anscache::CacheStore,
     /// 6.6: local embeddings (nomic-embed-text via Ollama) +
     /// persisted cache. Not available = pure lexical retrieval (fallback)
     embed: Option<std::sync::Arc<crate::embed::EmbedClient>>,
@@ -974,6 +979,10 @@ impl Daemon {
             core: crate::coremem::CoreStore::open(data_dir),
             entities: crate::entities::EntityTable::open(data_dir),
             cache: crate::anscache::CacheStore::open(data_dir),
+            chat_cache: crate::anscache::CacheStore::open_named(
+                data_dir,
+                "answer_cache_chat.json",
+            ),
             // 6.6: embed uses the Ollama root (the LLM base_url is
             // .../v1; /api/embed lives at the root). A failure at startup
             // is not fatal: retrieval stays lexical (fallback).
@@ -5528,11 +5537,64 @@ has no tools; the route passes to {m} (coding agent)"
                 });
             }
         }
+        // 5.16r (2): chat answer cache (the kernel's 6.4 pattern in the
+        // upstream path). Generation = fingerprint of the EXACT prompt
+        // minus the conversation (messages reduced to the system): any
+        // change in sections/tools/model/variant invalidates; the
+        // matcher decides the equivalent question (the question is not
+        // in the generation — kernel's same trade-off: a paraphrase
+        // still hits). Images are NOT cached (the picture rides in the
+        // user's message, outside the generation: the same text with and
+        // without an image would otherwise hit).
+        let chat_cache_gen: Option<String> = if from_chat && !has_image {
+            last_user
+                .as_deref()
+                .filter(|q| !q.trim().is_empty())
+                .map(|_| {
+                    let mut v = b2.clone();
+                    if let Some(ms) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                        ms.retain(|m| {
+                            m.get("role").and_then(|r| r.as_str()) == Some("system")
+                        });
+                    }
+                    crate::anscache::sha_text(&v.to_string())
+                })
+        } else {
+            None
+        };
+        let chat_cache_hit: Option<crate::anscache::CacheEntry> =
+            match (&last_user, &chat_cache_gen) {
+                (Some(q), Some(gen)) if !q.trim().is_empty() => self.chat_cache.get(q, gen),
+                _ => None,
+            };
+        let chat_cached = chat_cache_hit.is_some();
+        let cache_resp: Option<J> = match chat_cache_hit {
+            Some(hit) => {
+                self.log(&format!(
+                    "{rid}: cache 16r: chat hit (hits {} in total) - no LLM",
+                    hit.hits
+                ));
+                Some(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": hit.answer
+                        },
+                        "finish_reason": "stop"
+                    }]
+                }))
+            }
+            None => None,
+        };
         // 5.10 (B): with stream, the call goes in stream (the deltas
         // of the final text go to the TUI as they arrive); without,
         // the buffered `call` (byte for byte as before)
-        let (mut resp, degraded, upstream_err, used_model) =
-            match upstream_call(&up, &b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
+        let (mut resp, degraded, upstream_err, used_model) = match cache_resp {
+            // 5.16r (2): hit — no LLM round. The answer is the
+            // with-tokens version; the tail (secret resolution,
+            // payload, stream) is byte for byte the one of a miss
+            Some(r) => (r, false, None, model.clone()),
+            None => match upstream_call(&up, &b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
             Ok(r) => {
                 if let Some(m) = &self.models {
                     m.on_success(&model, t0.elapsed().as_millis() as u64);
@@ -5659,12 +5721,18 @@ has no tools; the route passes to {m} (coding agent)"
                 (r, true, Some(e.to_string()), model.clone())
                 }
             }
+            }
         };
+        // 5.16r (2): answer of the PRIMARY model (captured before the
+        // degraded warning block moves upstream_err)
+        let upstream_ok = upstream_err.is_none();
         // build 5.8: if the upstream asked for tools, the DAEMON
         // executes them and the loop closes on the final answer (the TUI doesn't
         // execute tools; the external agent executes its own — the proxy
         // returns the tool_calls as-is, OpenAI protocol)
-        if from_chat {
+        // 5.16r (2): a cache hit is ALREADY the final text (a hit never
+        // carries tool_calls) — the loop would only waste an LLM round
+        if from_chat && !chat_cached {
             self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream, None, &mandatory);
         }
         // real usage of the upstream (the fallback's 8B also
@@ -5778,6 +5846,28 @@ has no tools; the route passes to {m} (coding agent)"
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": usage,
         });
+        // 5.16r (2): store the chat's answer — only the OK answer of
+        // the PRIMARY (a degraded/fallback answer is never stored: the
+        // user never receives a degraded answer twice). The WITH-TOKEN
+        // version: the value never touches the file (the secrets
+        // invariant) and a hit re-resolves it locally, as the tail does
+        if from_chat
+            && !has_image
+            && !chat_cached
+            && !degraded
+            && upstream_ok
+            && finish == "stop"
+        {
+            if let (Some(q), Some(gen), Some(c)) =
+                (&last_user, &chat_cache_gen, &content_raw)
+            {
+                if !q.trim().is_empty() && !c.trim().is_empty() {
+                    if let Err(e) = self.chat_cache.put(q, c, &[], gen, now_ts()) {
+                        self.log(&format!("{rid}: cache 16r: store failed: {e}"));
+                    }
+                }
+            }
+        }
         if body.get("stream").and_then(|s| s.as_bool()) == Some(true) {
             (
                 sse_message(&rid, &message, &finish, &usage),
