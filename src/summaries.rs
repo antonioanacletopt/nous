@@ -90,12 +90,13 @@ impl SummaryStore {
 }
 
 /// 6.1: the living claims (same rules as retrieval: no gates,
-/// no false/superseded/deprecated).
+/// no learned routes — 5.16r (1), no false/superseded/deprecated).
 pub fn alive_claims(claims: &[Claim]) -> Vec<Claim> {
     claims
         .iter()
         .filter(|c| {
             c.kind != "gate"
+                && c.kind != crate::graph::ROUTE_KIND
                 && c.status != "false"
                 && c.status != "superseded"
                 && c.status != "deprecated"
@@ -382,6 +383,21 @@ mod tests {
         assert_eq!(map.get("canario azul").map(|v| v.len()), Some(2));
         assert_eq!(map.get("trabalho").map(|v| v.len()), Some(1));
         assert!(!map.contains_key("canario")); // alias merged into the canonical
+    }
+
+    // 5.16r (1): the learned routes do not open a domain (their
+    // data is never summarized)
+    #[test]
+    fn by_domain_keeps_the_learned_routes_out() {
+        let mut r = claim("c1", "pergunta de ontem", "rotas", "verified", 2);
+        r.kind = crate::graph::ROUTE_KIND.to_string();
+        let claims = vec![
+            claim("c2", "facto do user", "pessoal", "verified", 1),
+            r,
+        ];
+        let map = by_domain(&claims, &[]);
+        assert_eq!(map.get("pessoal").map(|v| v.len()), Some(1));
+        assert!(!map.contains_key("rotas"));
     }
 
     #[test]

@@ -4982,6 +4982,97 @@ bounded probe of the catalog (max {})",
         defs
     }
 
+    /// 5.16r (1): the LEARNED ROUTE — the consult of the graph's
+    /// records of how a SIMILAR question was routed (zero LLM: the
+    /// bge-m3 cosine over the stored questions, the same embed of
+    /// the semantic memory). The record extends the exposed set
+    /// (beyond the aliases: a question without the server's name
+    /// still finds the server it used) and, when the similar
+    /// question ran tools, it forces the deep variant (the tool
+    /// discipline the mechanical 16j rule gives to the named
+    /// servers — that rule keeps its priority: it is always
+    /// applied on top). Cold start (no records) or below the floor
+    /// (no similar question): None — the aliases-only behavior,
+    /// byte for byte. The records never enter the prompt (the
+    /// consumers filter the kind; the answer still goes through
+    /// the model — nothing is bypassed)
+    fn route_hint(&self, question: &str) -> Option<RouteHit> {
+        let q = question.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let claims = self.graph.list_claims(crate::graph::ROUTE_WINDOW).ok()?;
+        let routes: Vec<crate::graph::Claim> = claims
+            .iter()
+            .filter(|c| c.kind == crate::graph::ROUTE_KIND)
+            .cloned()
+            .collect();
+        if routes.is_empty() {
+            return None; // cold start: no records yet
+        }
+        let ec = self.embed.as_ref()?;
+        let ents = self.entities.load().unwrap_or_default();
+        let texts: Vec<(String, String)> = routes
+            .iter()
+            .map(|c| (c.id.clone(), retrieval::claim_hay_embed(c, &ents)))
+            .collect();
+        // the question's embed is normally already cached (the
+        // memory section built it for the same question, same
+        // store): the consult usually costs zero embed calls
+        let h = crate::embed::build_hybrid(ec, &self.embed_cache, q, &texts).ok()?;
+        let (c, sim) = route_best(&routes, &h)?;
+        self.log(&format!(
+            "route 16r: similar record {} (sim {:.2})",
+            c.id, sim
+        ));
+        route_parse_attrs(&c.attrs)
+    }
+
+    /// 5.16r (1): record the ROUTE of an ask — the graph's data
+    /// for the next consult (the exposed servers, the tools that
+    /// ran, the model, the variant, the latency). The guard is the
+    /// caller's: only the OK answer of the PRIMARY is recorded
+    /// (a degraded answer never poisons the next consult — the
+    /// same rule as the chat's cache)
+    fn record_route(
+        &self,
+        rid: &str,
+        q: &str,
+        exposed: &[(String, Vec<String>)],
+        tools: &[String],
+        model: &str,
+        deep: bool,
+        ms: u128,
+    ) -> Result<()> {
+        let attrs = json!({
+            "servers": exposed.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            "tools": tools,
+            "model": model,
+            "deep": deep,
+            "ms": ms,
+        });
+        let id = self.graph.next_claim_id()?;
+        self.graph.create_claim(
+            &id,
+            &crate::graph::ClaimDraft {
+                text: q.chars().take(400).collect(),
+                status: "verified".to_string(),
+                score: 1.0,
+                source: "daemon".to_string(),
+                domain: "rotas".to_string(),
+                kind: crate::graph::ROUTE_KIND.to_string(),
+                sensitivity: "public".to_string(),
+                attrs: attrs.to_string(),
+                event_time: now_ts(),
+            },
+        )?;
+        self.log(&format!(
+            "{rid}: route 16r: recorded {id} ({}ms, model={model}, deep={deep})",
+            ms
+        ));
+        Ok(())
+    }
+
     /// 8: the dynamic sections of the agent's prompt — everything comes from the
     /// graph (memory, fixed base, approved rules, recent errors):
     /// the rules do NOT live in a static file (user's decision),
@@ -5195,7 +5286,7 @@ tools={tools_s})",
         // each LLM round; measured: 20-60s per question). The answer
         // still goes through the model (nothing is bypassed); zero
         // vocabulary in the code (name + aliases from the config)
-        let exposed: Vec<(String, Vec<String>)> = if from_chat {
+        let mut exposed: Vec<(String, Vec<String>)> = if from_chat {
             let mut user_msgs: Vec<String> = Vec::new();
             for m in messages.iter().chain(sess_msgs.iter()) {
                 if m.get("role").and_then(|r| r.as_str()) != Some("user") {
@@ -5217,6 +5308,33 @@ tools={tools_s})",
                 "{rid}: exposed servers: {}",
                 exposed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
             ));
+        }
+        // 5.16r (1): the LEARNED ROUTE extends the exposed set
+        // beyond the aliases (the graph's record of how a similar
+        // question was routed — zero LLM; the record's servers
+        // that the conversation did not name by alias). The
+        // 16j mandatory rule (the question names the server) is
+        // computed next and always wins on top: it is never
+        // weakened by the learned route
+        let route: Option<RouteHit> = if from_chat {
+            self.route_hint(last_user.as_deref().unwrap_or(""))
+        } else {
+            None
+        };
+        if let Some(h) = &route {
+            for name in &h.servers {
+                if !exposed.iter().any(|(n, _)| n == name) {
+                    // the same shape as mentioned_servers: the
+                    // server's name + its tool names
+                    let names: Vec<String> = self
+                        .mcp
+                        .tools_for(name)
+                        .iter()
+                        .map(|d| d.name.clone())
+                        .collect();
+                    exposed.push((name.clone(), names));
+                }
+            }
         }
         // injection into the system message (created if the client doesn't have one);
         // the rest of the body (tools, chat_template_kwargs, ...) passes
@@ -5480,8 +5598,21 @@ has no tools; the route passes to {m} (coding agent)"
         // even after the 2 mechanical nudges; with thinking ON it
         // calls the tool. A variant the client sent is never
         // overridden
+        // 5.16r (1): the learned route can also force the deep —
+        // the stored orchestration decision (a similar question
+        // ran tools; without the discipline the model may skip
+        // them, the measured "nao sei" gap). The 16j mechanical
+        // rule (the question names the server) keeps its
+        // priority: when both fire, its log is the one
+        let route_deep = from_chat
+            && route.as_ref().is_some_and(|r| !r.tools.is_empty())
+            && variant.is_none()
+            && up.config
+                .variants
+                .as_ref()
+                .is_some_and(|v| v.contains_key("deep"));
         let mandatory_deep = from_chat
-            && !mandatory.is_empty()
+            && (!mandatory.is_empty() || route_deep)
             && variant.is_none()
             && up.config
                 .variants
@@ -5495,9 +5626,15 @@ has no tools; the route passes to {m} (coding agent)"
             None
         });
         if mandatory_deep {
-            self.log(&format!(
-                "{rid}: mandatory tools: the deep variant is forced (thinking ON — the tool discipline)"
-            ));
+            if !mandatory.is_empty() {
+                self.log(&format!(
+                    "{rid}: mandatory tools: the deep variant is forced (thinking ON — the tool discipline)"
+                ));
+            } else {
+                self.log(&format!(
+                    "{rid}: route 16r: the deep variant is forced (the learned route ran tools — thinking ON)"
+                ));
+            }
         }
         if let (Some(target), Some(variants)) =
             (b2.as_object_mut(), up.config.variants.as_ref())
@@ -5732,9 +5869,13 @@ has no tools; the route passes to {m} (coding agent)"
         // returns the tool_calls as-is, OpenAI protocol)
         // 5.16r (2): a cache hit is ALREADY the final text (a hit never
         // carries tool_calls) — the loop would only waste an LLM round
-        if from_chat && !chat_cached {
-            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream, None, &mandatory);
-        }
+        // 5.16r (1): the loop returns the tools that RAN in the ask
+        // (the route's record of what the question needed)
+        let tools_called: Vec<String> = if from_chat && !chat_cached {
+            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream, None, &mandatory)
+        } else {
+            Vec::new()
+        };
         // real usage of the upstream (the fallback's 8B also
         // returns it); without it, zeros
         let usage = resp
@@ -5864,6 +6005,33 @@ has no tools; the route passes to {m} (coding agent)"
                 if !q.trim().is_empty() && !c.trim().is_empty() {
                     if let Err(e) = self.chat_cache.put(q, c, &[], gen, now_ts()) {
                         self.log(&format!("{rid}: cache 16r: store failed: {e}"));
+                    }
+                }
+            }
+        }
+        // 5.16r (1): record the ROUTE — the same guard as the
+        // cache (only the OK answer of the primary: a degraded
+        // answer never poisons the next consult; a hit is not
+        // re-recorded: the original ask already recorded it)
+        if from_chat
+            && !has_image
+            && !chat_cached
+            && !degraded
+            && upstream_ok
+            && finish == "stop"
+        {
+            if let Some(q) = &last_user {
+                if !q.trim().is_empty() {
+                    if let Err(e) = self.record_route(
+                        &rid,
+                        q,
+                        &exposed,
+                        &tools_called,
+                        &used_model,
+                        effective_variant.as_deref() == Some("deep"),
+                        t0.elapsed().as_millis(),
+                    ) {
+                        self.log(&format!("{rid}: route 16r: store failed: {e}"));
                     }
                 }
             }
@@ -6114,7 +6282,7 @@ request.".to_string()
         stream: Option<&StreamCtx>,
         sub: Option<&SubCtx>,
         mandatory: &[(String, Vec<String>)],
-    ) {
+    ) -> Vec<String> {
         // 5.12 (P1.3): how many times each exact call has been asked for
         // (key = tool + args); the round cap is configurable
         // ([chat].rodadas, clamped) — or fixed per type in the
@@ -6124,6 +6292,10 @@ request.".to_string()
             .map(|s| s.max_rounds)
             .unwrap_or(chat_rounds(self.cfg.chat.rounds) as usize);
         let mut round = 0;
+        // 5.16r (1): the tools that RAN in this ask (the route's
+        // record of what the question needed; the sub-agents' own
+        // tools stay internal — "task" is their door)
+        let mut called: Vec<String> = Vec::new();
         // 5.16j: the mandatory servers (the question mentioned
         // them) — has the model called any of their tools yet, and
         // how many mechanical nudges were sent (bounded: 2)
@@ -6551,6 +6723,7 @@ retry failed ({e})"
                     rid,
                     stream,
                 );
+                called.push("task".to_string());
             }
             // 5.16r (3): the round's read-only calls (declared in the
             // tool's own definition — see read_only_tool_names)
@@ -6653,6 +6826,7 @@ retry failed ({e})"
                                 &mut results,
                                 k,
                             );
+                            called.push(parsed[k].1.clone());
                         }
                     });
                     i = run_end;
@@ -6735,6 +6909,7 @@ proceder."
                     &mut results,
                     i,
                 );
+                called.push(name.clone());
                 i += 1;
             }
             // 5.16n: the results that did not go through the
@@ -6787,6 +6962,15 @@ proceder."
                 }
             }
         }
+        // 5.16r (1): the deduplicated list (the order of the first
+        // call) — the route's record
+        let mut out: Vec<String> = Vec::new();
+        for t in called {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
     }
 
     /// 5.16r (3): ONE tool call — the execution + the log (the SAME
@@ -10306,6 +10490,58 @@ already did and what is missing, if anything.",
 /// any material. Now only MATERIAL disengages the gate; Empty and
 /// Error keep it (the claims + the conversation continue to be the only
 /// valid base).
+/// 5.16r (1): the hit of a LEARNED ROUTE — what a similar question
+/// used: the servers that were exposed and the tools that ran
+/// (the data of the record; the decision is made by the caller)
+struct RouteHit {
+    servers: Vec<String>,
+    tools: Vec<String>,
+}
+
+/// 5.16r (1): the attrs of a route record (fail-soft — a record
+/// with malformed attrs is skipped: the consult falls back to the
+/// aliases-only behavior, the house never guesses)
+fn route_parse_attrs(attrs: &str) -> Option<RouteHit> {
+    let v: J = serde_json::from_str(attrs).ok()?;
+    let servers = v
+        .get("servers")?
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    let tools = v
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RouteHit { servers, tools })
+}
+
+/// 5.16r (1): the most similar record (bge-m3 cosine of the
+/// question with the stored question), only if it clears the
+/// floor — zero LLM, the same embed as the semantic memory.
+/// No vector for the record (embed not cached yet) = it does not
+/// compete
+fn route_best<'a>(
+    routes: &'a [crate::graph::Claim],
+    h: &crate::embed::HybridData,
+) -> Option<(&'a crate::graph::Claim, f64)> {
+    let mut best: Option<(&crate::graph::Claim, f64)> = None;
+    for c in routes {
+        if let Some(v) = h.cemb.get(&c.id) {
+            let sim = crate::embed::cosine(&h.qemb, v);
+            if best.map_or(true, |(_, b)| sim > b) {
+                best = Some((c, sim));
+            }
+        }
+    }
+    best.and_then(|(c, sim)| (sim >= crate::graph::ROUTE_MIN_SIM).then_some((c, sim)))
+}
+
 /// 5.16r (3): the read-only tools of the registry — the set that
 /// may run in PARALLEL in a round. The declaration lives in the
 /// tool's own definition: the builtins' own hint + the MCP server's
@@ -13314,6 +13550,87 @@ mod tests {
         ] {
             assert!(!s.contains(name), "{name} must stay sequential");
         }
+    }
+
+    // 5.16r (1): the record's attrs — the parse is fail-soft
+    // (malformed = the consult falls back to the aliases-only
+    // behavior; the house never guesses)
+    #[test]
+    fn route_parse_attrs_round_trip_and_fail_soft() {
+        let v = json!({
+            "servers": ["agenda"],
+            "tools": ["list_events", "memory_search"],
+            "model": "m",
+            "deep": true,
+            "ms": 12
+        });
+        let h = route_parse_attrs(&v.to_string()).unwrap();
+        assert_eq!(h.servers, vec!["agenda".to_string()]);
+        assert_eq!(
+            h.tools,
+            vec!["list_events".to_string(), "memory_search".to_string()]
+        );
+        // no servers key = not a usable record
+        assert!(route_parse_attrs(r#"{"tools": []}"#).is_none());
+        // garbage = not a usable record
+        assert!(route_parse_attrs("not json").is_none());
+        // wrong shape = not a usable record
+        assert!(route_parse_attrs(r#"{"servers": 3}"#).is_none());
+    }
+
+    // 5.16r (1): the similarity floor — below it the record does
+    // not count (the aliases-only behavior stays, byte for byte);
+    // a record without a vector does not compete
+    #[test]
+    fn route_best_respects_the_similarity_floor() {
+        let mk = |id: &str| crate::graph::Claim {
+            id: id.to_string(),
+            text: format!("pergunta {id}"),
+            status: "verified".to_string(),
+            score: 1.0,
+            source: "daemon".to_string(),
+            created: 0,
+            updated: 0,
+            domain: "rotas".to_string(),
+            kind: crate::graph::ROUTE_KIND.to_string(),
+            sensitivity: "public".to_string(),
+            attrs: "{}".to_string(),
+            event_time: 0,
+        };
+        let hi = mk("r1");
+        let lo = mk("r2");
+        let h = crate::embed::HybridData {
+            qemb: vec![1.0, 0.0],
+            cemb: {
+                let mut m = std::collections::HashMap::new();
+                m.insert("r1".to_string(), vec![0.99, 0.14]); // sim ~0.99
+                m.insert("r2".to_string(), vec![0.0, 1.0]); // sim 0.0
+                m
+            },
+            now: 0,
+        };
+        let rs = vec![hi.clone(), lo.clone()];
+        let (c, sim) = route_best(&rs, &h).unwrap();
+        assert_eq!(c.id, "r1");
+        assert!(sim > crate::graph::ROUTE_MIN_SIM);
+        // nothing clears the floor
+        let h2 = crate::embed::HybridData {
+            qemb: vec![1.0, 0.0],
+            cemb: {
+                let mut m = std::collections::HashMap::new();
+                m.insert("r1".to_string(), vec![0.7, 0.71]); // sim ~0.70
+                m
+            },
+            now: 0,
+        };
+        assert!(route_best(&rs, &h2).is_none());
+        // no vector = no competition
+        let h3 = crate::embed::HybridData {
+            qemb: vec![1.0, 0.0],
+            cemb: std::collections::HashMap::new(),
+            now: 0,
+        };
+        assert!(route_best(&rs, &h3).is_none());
     }
 
     // 5.16n: the GATES section — generic (the rules live in the

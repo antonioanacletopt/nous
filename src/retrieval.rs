@@ -805,6 +805,9 @@ pub fn alive(claims: &[Claim]) -> Vec<Claim> {
         .iter()
         .filter(|c| {
             c.kind != "gate"
+                // 5.16r (1): the learned routes are data for the
+                // router, never memory for the model
+                && c.kind != crate::graph::ROUTE_KIND
                 && c.status != "false"
                 && c.status != "superseded"
                 && c.status != "deprecated"
@@ -1527,6 +1530,19 @@ mod tests {
         // text: projeto + rag = 4.0; domain: 1.5 ONCE (not per token)
         assert!(!r.is_empty());
         assert!((r[0].score - (2.0 * 2.0 + 1.5)).abs() < 1e-9);
+    }
+
+    // 5.16r (1): the learned routes are the router's data — they
+    // never enter the memory (the prompt)
+    #[test]
+    fn alive_excludes_the_learned_routes() {
+        let claims = vec![
+            claim("c1", "facto do user", "fact", "verified", 0),
+            claim("c2", "pergunta de ontem", crate::graph::ROUTE_KIND, "verified", 0),
+        ];
+        let out = alive(&claims);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "c1");
     }
 
     #[test]

@@ -73,6 +73,27 @@ pub struct ClaimDraft {
     pub event_time: i64,
 }
 
+/// 5.16r (1): the LEARNED ROUTES — the daemon's record of how a
+/// question was routed (the exposed servers, the tools that ran,
+/// the model, the variant, the latency). The knowledge lives in
+/// the graph (the user's flag: the orchestration decisions are
+/// stored and reused, never hardcoded in the code). The consult
+/// (zero LLM) reads the recent window below; the sleep prunes it.
+/// A route claim NEVER enters the prompt: every consumer filters
+/// it out by kind (the same rule as the gates)
+pub const ROUTE_KIND: &str = "route";
+/// the consult's window: the newest claims scanned for records
+/// (the routes are the newest of the graph: event_time = the ask)
+pub const ROUTE_WINDOW: usize = 2000;
+/// the similarity floor (bge-m3 cosine of the questions) for a
+/// record to count as "a similar question". Conservative on
+/// purpose: a false exposure costs prefill; a miss costs nothing
+/// (the aliases-only behavior stays)
+pub const ROUTE_MIN_SIM: f64 = 0.78;
+/// the cap of records (the sleep prunes to it: the consult's
+/// cost is bounded by this number of vectors)
+pub const ROUTE_MAX: usize = 100;
+
 /// How the claim is shown in the LLM context. Secrets: NEVER the value
 /// (it does not even exist here - it stays in secrets.enc), only the metadata.
 pub fn claim_line(c: &Claim) -> String {

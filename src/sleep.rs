@@ -605,6 +605,19 @@ the rest stays pending",
     // graph, not the first 400
     match g.list_claims(100_000) {
         Ok(all) => {
+            // 5.16r (1): the learned routes are pruned to the cap
+            // (the consult's window is bounded; the house keeps the
+            // newest records and drops the rest)
+            match prune_routes(g, &all) {
+                Ok(n) if n > 0 => {
+                    eprintln!(
+                        "routes: pruned {n} (kept the newest {})",
+                        crate::graph::ROUTE_MAX
+                    )
+                }
+                Err(e) => eprintln!("routes: prune failed (continues): {e}"),
+                _ => {}
+            }
             if let Ok(Some(m)) = core.replenish_from_claims(&all, now_ts()) {
                 eprintln!(
                     "core memory: replenished ({} chars, v{})",
@@ -616,8 +629,13 @@ the rest stays pending",
                 lint_path.parent().unwrap_or_else(|| Path::new("data")),
             );
             if let Ok(mut ents) = ents_table.load() {
-                let domains: Vec<String> =
-                    all.iter().map(|c| c.domain.clone()).collect();
+                // 5.16r (1): the routes' domain is not the user's
+                // vocabulary — it does not seed an entity
+                let domains: Vec<String> = all
+                    .iter()
+                    .filter(|c| c.kind != crate::graph::ROUTE_KIND)
+                    .map(|c| c.domain.clone())
+                    .collect();
                 let n = crate::entities::seed(&mut ents, &domains, now_ts());
                 if n > 0 {
                     match ents_table.save(&ents) {
@@ -658,6 +676,33 @@ the rest stays pending",
         Err(e) => eprintln!("core memory: listing claims failed: {e}"),
     }
     Ok(rep)
+}
+
+/// 5.16r (1): prune the learned routes to the cap — keeps the
+/// NEWEST ROUTE_MAX records (event_time desc, id asc: the same
+/// deterministic order as list_claims) and deletes the rest.
+/// Zero LLM, idempotent (a re-run on a pruned graph changes
+/// nothing). Returns the number of records deleted
+pub fn prune_routes(g: &Graph, all: &[Claim]) -> Result<usize> {
+    let routes: Vec<&Claim> = all
+        .iter()
+        .filter(|c| c.kind == crate::graph::ROUTE_KIND)
+        .collect();
+    if routes.len() <= crate::graph::ROUTE_MAX {
+        return Ok(0);
+    }
+    let mut order = routes;
+    order.sort_by(|a, b| {
+        b.event_time
+            .cmp(&a.event_time)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut removed = 0usize;
+    for old in &order[crate::graph::ROUTE_MAX..] {
+        g.delete_claim(&old.id)?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// How many existing claims per classification call: the prompt must
@@ -1366,6 +1411,59 @@ mod tests {
             attrs: "{}".to_string(),
             event_time: 0,
         }
+    }
+
+    // 5.16r (1): the prune keeps the NEWEST records and is
+    // idempotent (a re-run on a pruned graph changes nothing)
+    #[test]
+    fn prune_routes_keeps_the_newest() {
+        let dir = std::env::temp_dir().join(format!("sleep-routes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let g = Graph::open(&dir.join("routes.rl").to_string_lossy()).unwrap();
+        let mut all = Vec::new();
+        for i in 1..=(crate::graph::ROUTE_MAX + 5) {
+            let c = Claim {
+                id: format!("c{i:04}"),
+                text: format!("pergunta {i}"),
+                status: "verified".to_string(),
+                score: 1.0,
+                source: "daemon".to_string(),
+                created: i as i64,
+                updated: i as i64,
+                domain: "rotas".to_string(),
+                kind: crate::graph::ROUTE_KIND.to_string(),
+                sensitivity: "public".to_string(),
+                attrs: "{}".to_string(),
+                event_time: i as i64,
+            };
+            g.create_claim(
+                &c.id,
+                &crate::graph::ClaimDraft {
+                    text: c.text.clone(),
+                    status: "verified".to_string(),
+                    score: 1.0,
+                    source: "daemon".to_string(),
+                    domain: "rotas".to_string(),
+                    kind: crate::graph::ROUTE_KIND.to_string(),
+                    sensitivity: "public".to_string(),
+                    attrs: "{}".to_string(),
+                    event_time: c.event_time,
+                },
+            )
+            .unwrap();
+            all.push(c);
+        }
+        assert_eq!(prune_routes(&g, &all).unwrap(), 5);
+        let left = g.list_claims(1000).unwrap();
+        assert_eq!(left.len(), crate::graph::ROUTE_MAX);
+        // the oldest five go
+        assert!(!left.iter().any(|c| c.id == "c0001"));
+        // the newest stays
+        assert!(left
+            .iter()
+            .any(|c| c.id == format!("c{:04}", crate::graph::ROUTE_MAX + 5)));
+        // idempotent
+        assert_eq!(prune_routes(&g, &left).unwrap(), 0);
     }
 
     fn entry(text: &str, answer: Option<&str>, status: Option<&str>) -> RawEntry {

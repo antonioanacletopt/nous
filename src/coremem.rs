@@ -168,7 +168,14 @@ impl CoreStore {
         }
         let mut best: Vec<&crate::graph::Claim> = claims
             .iter()
-            .filter(|c| c.status == "verified" && c.kind != "gate" && !c.text.is_empty())
+            // 5.16r (1): the learned routes never seed the core
+            // block (routing data, not the user's memory)
+            .filter(|c| {
+                c.status == "verified"
+                    && c.kind != "gate"
+                    && c.kind != crate::graph::ROUTE_KIND
+                    && !c.text.is_empty()
+            })
             .collect();
         best.sort_by(|a, b| {
             b.score
@@ -251,5 +258,34 @@ mod tests {
         assert!(m.is_some() && m.unwrap().text.contains("Acme"));
         // now occupied -> sleep does not rewrite
         assert!(s.replenish_from_claims(&claims, 2).unwrap().is_none());
+    }
+
+    // 5.16r (1): a learned route never seeds the core block, even
+    // at the top score (routing data, not the user's memory)
+    #[test]
+    fn replenish_keeps_the_learned_routes_out() {
+        use crate::graph::Claim;
+        let d = std::env::temp_dir().join(format!("coremem-test3-{}", std::process::id()));
+        std::fs::create_dir_all(&d).ok();
+        let s = CoreStore::open(&d);
+        let mk = |id: &str, kind: &str, score: f64| Claim {
+            id: id.into(),
+            text: format!("texto de {id}"),
+            status: "verified".into(),
+            score,
+            source: "daemon".into(),
+            created: 0,
+            updated: 10,
+            domain: "rotas".into(),
+            attrs: "{}".into(),
+            kind: kind.into(),
+            sensitivity: "public".into(),
+            event_time: 0,
+        };
+        let route = mk("c1", crate::graph::ROUTE_KIND, 1.0);
+        let fact = mk("c2", "fact", 0.5);
+        let m = s.replenish_from_claims(&[route, fact], 1).unwrap().unwrap();
+        assert!(m.text.contains("c2"));
+        assert!(!m.text.contains("c1"));
     }
 }
