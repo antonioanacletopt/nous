@@ -1132,22 +1132,6 @@ impl McpRegistry {
         self.servers.iter().any(|(s, _)| s.stateless())
     }
 
-    /// 5.16n: the live servers with their tool names — the
-    /// prompt's PERMANENT list (the model sees what is connected
-    /// on every round, not only when the question mentions the
-    /// server; MEASURED: the "tool not available in this session"
-    /// lie happened with the calendar connected, because the
-    /// section was absent from the prompt)
-    pub fn live_servers(&self) -> Vec<(String, Vec<String>)> {
-        self.servers
-            .iter()
-            .map(|(s, ts)| {
-                let names: Vec<String> = ts.iter().map(|t| t.name.clone()).collect();
-                (s.cfg.name.clone(), names)
-            })
-            .collect()
-    }
-
     /// the state per server (/v1/tools and the user logs).
     /// 5.16: the transport is part of the state (the user sees
     /// which servers are local processes and which are hosted)
@@ -1182,6 +1166,37 @@ impl McpRegistry {
             if question_mentions(&words, question) {
                 let names: Vec<String> = ts.iter().map(|t| t.name.clone()).collect();
                 out.push((s.cfg.name.clone(), names));
+            }
+        }
+        out
+    }
+
+    /// 5.16q: the MCP tools of one server (the live list, the same
+    /// data as tools()). The CHAT request keeps only the builtins +
+    /// the servers the conversation touched (the 120+ definitions
+    /// sent on every ask costed prefill in each LLM round —
+    /// measured 20-60s per question)
+    pub fn tools_for(&self, server: &str) -> Vec<ToolDef> {
+        self.servers
+            .iter()
+            .find(|(s, _)| s.cfg.name == server)
+            .map(|(_, ts)| ts.clone())
+            .unwrap_or_default()
+    }
+
+    /// 5.16q: the exposed servers of a conversation — the union of
+    /// mentioned_servers over the user's messages (the current
+    /// question + the session). The follow-up keeps its tools
+    /// ("look at my schedule" ... "what about tomorrow?"). The
+    /// trigger words are the user's own (name + aliases from the
+    /// config — zero vocabulary in the code)
+    pub fn exposed_servers(&self, user_msgs: &[&str]) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for q in user_msgs {
+            for (n, ts) in self.mentioned_servers(q) {
+                if !out.iter().any(|(s, _)| s.as_str() == n) {
+                    out.push((n, ts));
+                }
             }
         }
         out
@@ -2120,6 +2135,26 @@ mod tests {
             1
         );
         assert!(reg.mentioned_servers("pergunta normal").is_empty());
+        // 5.16q: the exposed servers are the UNION over the
+        // conversation (the follow-up keeps its tools), deduped
+        let e = reg.exposed_servers(&[
+            "verifica as minhas coisas por favor",
+            "e amanha?",
+            "o que tem no mock?",
+        ]);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].0, "mock");
+        assert!(reg
+            .exposed_servers(&["pergunta normal", "e amanha?"])
+            .is_empty());
+        // tools_for: the live tools of one server
+        let mock_tools = reg.tools_for("mock");
+        let tf: Vec<&str> = mock_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(tf, vec!["h1"]);
+        assert!(reg.tools_for("dead").is_empty());
     }
 
     // 5.16l: the input_required result -> the approval the user

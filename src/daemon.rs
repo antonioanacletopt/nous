@@ -4955,6 +4955,24 @@ bounded probe of the catalog (max {})",
         defs
     }
 
+    /// 5.16q: the CHAT's exposed tools = all the builtins (the 16n9
+    /// lie protection is untouched) + the MCP tools of the exposed
+    /// servers (the conversation's touches — see the proxy). Before
+    /// 16q every ask carried ALL the MCP (111 tools in the live
+    /// config) — prefill cost in each LLM round
+    fn exposed_defs(&self, exposed: &[(String, Vec<String>)]) -> Vec<J> {
+        let mut defs: Vec<J> = tools::builtin_defs()
+            .iter()
+            .map(|d| d.to_ollama())
+            .collect();
+        for (name, _) in exposed {
+            for d in self.mcp.tools_for(name) {
+                defs.push(d.to_ollama());
+            }
+        }
+        defs
+    }
+
     /// 8: the dynamic sections of the agent's prompt — everything comes from the
     /// graph (memory, fixed base, approved rules, recent errors):
     /// the rules do NOT live in a static file (user's decision),
@@ -5160,6 +5178,37 @@ tools={tools_s})",
                 Vec::new(),
             )
         };
+        // 5.16q: the servers EXPOSED in this CHAT conversation — the
+        // union of mentioned_servers over the user's messages (the
+        // question in the body + the session). The request keeps only
+        // the builtins + these servers (before: every ask carried all
+        // the MCP — 111 tools in the live config — prefill cost in
+        // each LLM round; measured: 20-60s per question). The answer
+        // still goes through the model (nothing is bypassed); zero
+        // vocabulary in the code (name + aliases from the config)
+        let exposed: Vec<(String, Vec<String>)> = if from_chat {
+            let mut user_msgs: Vec<String> = Vec::new();
+            for m in messages.iter().chain(sess_msgs.iter()) {
+                if m.get("role").and_then(|r| r.as_str()) != Some("user") {
+                    continue;
+                }
+                if let Some(c) = m.get("content").and_then(|c| c.as_str()) {
+                    if !c.trim().is_empty() {
+                        user_msgs.push(c.to_string());
+                    }
+                }
+            }
+            let refs: Vec<&str> = user_msgs.iter().map(|s| s.as_str()).collect();
+            self.mcp.exposed_servers(&refs)
+        } else {
+            Vec::new()
+        };
+        if !exposed.is_empty() {
+            self.log(&format!(
+                "{rid}: exposed servers: {}",
+                exposed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
         // injection into the system message (created if the client doesn't have one);
         // the rest of the body (tools, chat_template_kwargs, ...) passes
         // intact to the upstream
@@ -5245,20 +5294,18 @@ tool; always send the complete list):\n");
             if self.mcp.has_elicitation() {
                 s.push_str(&approval_section());
             }
-            // 5.16n: the TOOL TRUTH section (always, chat only) —
+            // 5.16n (16q): the TOOL TRUTH section (always, chat only) —
             // the function list is the ONLY source of truth about
-            // what exists, and the connected servers are listed
-            // PERMANENTLY (the measured "tool not available in
-            // this session" lie: the server's section was absent
-            // because the question did not mention the server)
+            // what exists. 16q: the servers listed are the EXPOSED
+            // ones (the conversation's touches) — the SAME set the
+            // tools field carries (text and field can never
+            // disagree; the 16n9 lie was a builtin, and the builtins
+            // stay listed permanently)
             let builtin_names: Vec<String> = tools::builtin_defs()
                 .iter()
                 .map(|d| d.name.clone())
                 .collect();
-            s.push_str(&tool_truth_section(
-                &builtin_names,
-                &self.mcp.live_servers(),
-            ));
+            s.push_str(&tool_truth_section(&builtin_names, &exposed));
             // 5.16n: the GATES section (always, chat only) — the
             // user's promises/prohibitions are registered with
             // the gate_add tool (the measured "I cannot store
@@ -5471,10 +5518,13 @@ has no tools; the route passes to {m} (coding agent)"
             if supported {
                 // 5.12 (P2.4): the agent brings its own subset of tools
                 // (empty = all; a typo in a name is ignored — the
-                // agent keeps what exists)
+                // agent keeps what exists). 5.16q: the pool is the
+                // EXPOSED set (builtins + the conversation's servers),
+                // never all the MCP (the request's prefill)
+                let pool = self.exposed_defs(&exposed);
                 b2["tools"] = json!(match &agent {
-                    Some(a) => crate::agentes::filter_tools(&a.tools, &self.tool_defs()),
-                    None => self.tool_defs(),
+                    Some(a) => crate::agentes::filter_tools(&a.tools, &pool),
+                    None => pool,
                 });
             }
         }
@@ -12944,7 +12994,7 @@ mod tests {
     // guards: the "not available in this session" lie and the
     // invented tool name)
     #[test]
-    fn the_tool_truth_section_lists_the_live_servers() {
+    fn the_tool_truth_section_lists_the_exposed_servers() {
         let s = tool_truth_section(
             &vec!["memory_search".to_string(), "memory_record".to_string()],
             &[(
