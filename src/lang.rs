@@ -476,6 +476,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("painel_desligado", "painel de estado: desligado", "status panel: off"),
     ("a_cancelar", "a cancelar...", "cancelling..."),
     ("anexo_removido", "anexo removido", "attachment removed"),
+    ("fila_na", "fila: {} na espera", "queue: {} waiting"),
+    ("resposta_em", "resposta em {}", "answer in {}"),
     ("lbl_tu", "tu:  ", "you: "),
     ("plano_lbl", "plano", "plan"),
     ("plano_mais", "(+{} mais)", "(+{} more)"),

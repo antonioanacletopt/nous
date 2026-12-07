@@ -215,6 +215,11 @@ struct Tui {
     pending_rid: Option<String>,
     // 5.10 (B): the daemon's base (the /v1/cancel goes here)
     base: String,
+    // 5.16s: the lines sent while the brain is busy (an ask in
+    // progress) — delivered in order at the brain's next
+    // pending_input (same session). Before they were shown as
+    // sent and SILENTLY LOST (pending_input was None)
+    queue: Vec<String>,
     // 5.12 (P1.2): the conversation's plan (text, state) — the
     // fixed block between the messages and the input
     todo: Vec<(String, String)>,
@@ -260,6 +265,7 @@ impl Tui {
             in_stream: false,
             pending_rid: None,
             base: String::new(),
+            queue: Vec::new(),
             todo: Vec::new(),
             ctrl_c_armed: false,
             ctrl_c_when: Instant::now(),
@@ -336,8 +342,17 @@ impl Tui {
             // the brain asks the user for the floor: the focus
             // returns to the prompt (design 5.3.3)
             Request::Input { dev } => {
-                self.pending_input = Some(dev);
                 self.focused = false;
+                // 5.16s: the queued lines are delivered FIRST —
+                // the oldest one now; the brain asks again after
+                // this ask and the rest follow in order (the same
+                // session). Queue empty = the old behavior
+                if let Some(l) = self.queue.first().cloned() {
+                    self.queue.remove(0);
+                    dev.send(Some(l)).ok();
+                } else {
+                    self.pending_input = Some(dev);
+                }
             }
             Request::Question { label, dev } => {
                 self.question = Some((label, dev));
@@ -467,6 +482,12 @@ repaired; state: {input:?}",
         }
         if let Some(dev) = self.pending_input.take() {
             dev.send(Some(to_send)).ok();
+        } else if !to_send.is_empty() {
+            // 5.16s: the brain is busy (an ask in progress) — the
+            // line is NOT lost: it goes to the queue and is
+            // delivered at the brain's next pending_input (in
+            // order, same session). The footer shows the count
+            self.queue.push(to_send);
         }
     }
 
@@ -1839,28 +1860,46 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     } else {
         crate::lang::ct("hint_normal")
     };
+    // 5.16s: the queue is visible in the footer while non-empty
+    // (it rides the thinking/status/hint line — the question
+    // branch is exempt: with a question up, the keys go to the
+    // question and sending is not possible)
+    let q_suf = if tui.queue.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  {}",
+            crate::lang::cf1("fila_na", tui.queue.len().to_string())
+        )
+    };
     let footer = if let Some((label, _)) = &tui.question {
         Line::from(Span::styled(label.clone(), Style::default().fg(Color::Yellow)))
     } else if let Some((r, since)) = &tui.thinking {
         let t = (Instant::now().duration_since(*since).as_millis() / 400) % 4;
         Line::from(Span::styled(
-            format!("{r}{}", ".".repeat(t as usize)),
+            format!("{r}{}{}", ".".repeat(t as usize), q_suf),
             Style::default().add_modifier(Modifier::DIM),
         ))
     } else if let Some((m, _)) = &tui.status_msg {
         // build 5.5: the status hint (F8 without image) takes
         // precedence over the normal hint
-        Line::from(Span::styled(m.clone(), Style::default().add_modifier(Modifier::DIM)))
+        Line::from(Span::styled(
+            format!("{m}{q_suf}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ))
     } else if tui.attached_img.is_some() {
         // build 5.7: the active attachment has its own persistent
         // hint (only the [img] in the box; the temp detail never
         // appears)
         Line::from(Span::styled(
-            crate::lang::ct("img_anexada"),
+            format!("{}{}", crate::lang::ct("img_anexada"), q_suf),
             Style::default().add_modifier(Modifier::DIM),
         ))
     } else {
-        Line::from(Span::styled(hint, Style::default().add_modifier(Modifier::DIM)))
+        Line::from(Span::styled(
+            format!("{}{}", hint, q_suf),
+            Style::default().add_modifier(Modifier::DIM),
+        ))
     };
     // a single draw per iteration of the loop (ratatui only paints
     // inside the frame)
@@ -2752,6 +2791,70 @@ mod tests {
         t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert_eq!(t.input.len(), 2);
         assert!(t.msgs.is_empty());
+    }
+
+    // ===== 5.16s: the input queue (the brain busy, the lines are
+    // not lost — before they were shown as sent and dropped) =====
+
+    #[test]
+    fn a_send_while_busy_queues_the_line() {
+        // no pending_input (an ask in progress) — the line is
+        // queued, shown as sent, and the input is cleared
+        let mut t = Tui::new();
+        t.input = vec!["detalhe um".to_string()];
+        t.cur_line = 0;
+        t.cur_col = "detalhe um".len();
+        t.send();
+        assert_eq!(t.queue.len(), 1);
+        assert_eq!(t.queue[0], "detalhe um");
+        assert!(t.pending_input.is_none());
+        assert_eq!(t.msgs.len(), 1, "a linha e visivel como enviada");
+        assert_eq!(t.msgs[0].text, "detalhe um");
+        assert_eq!(t.input, vec![String::new()], "o input fica limpo");
+    }
+
+    #[test]
+    fn an_empty_enter_is_not_queued() {
+        let mut t = Tui::new();
+        t.input = vec![String::new()];
+        t.send();
+        assert!(t.queue.is_empty());
+        assert!(t.msgs.is_empty());
+    }
+
+    #[test]
+    fn queued_lines_are_delivered_in_order_at_the_next_inputs() {
+        // the brain asks for input (twice: one ask per line) —
+        // the queue drains in order and the LAST ask is the one
+        // that waits for the user (the old behavior)
+        let mut t = Tui::new();
+        t.queue.push("primeira".to_string());
+        t.queue.push("segunda".to_string());
+        let (d1, r1) = mpsc::channel();
+        t.request(Request::Input { dev: d1 });
+        assert!(
+            t.pending_input.is_none(),
+            "entregue da fila: nao fica a espera do user"
+        );
+        assert_eq!(r1.recv().unwrap().unwrap(), "primeira");
+        let (d2, r2) = mpsc::channel();
+        t.request(Request::Input { dev: d2 });
+        assert_eq!(r2.recv().unwrap().unwrap(), "segunda");
+        // a THIRD ask is the one that finds the queue empty and
+        // waits for the user (each queued line = one full ask)
+        let (d3, r3) = mpsc::channel();
+        t.request(Request::Input { dev: d3 });
+        assert!(t.pending_input.is_some(), "fila esvaziada: espera do user");
+        assert!(r3.try_recv().is_err(), "nada foi enviado a este");
+    }
+
+    #[test]
+    fn an_empty_queue_keeps_the_old_behavior() {
+        let mut t = Tui::new();
+        let (d, _r) = mpsc::channel();
+        t.request(Request::Input { dev: d });
+        assert!(t.pending_input.is_some());
+        assert!(t.queue.is_empty());
     }
 
     // ===== build 5.3.1: the measured panic (cursor in bytes vs chars) =====

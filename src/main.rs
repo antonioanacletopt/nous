@@ -1570,6 +1570,10 @@ fn repl_ask(
     agent: Option<&str>,
 ) -> Result<()> {
     face.thinking(ct("a_pensar"));
+    // 5.16s: the answer's wall time (the diagnostic line under the
+    // reply, like opencode: the user sees at a glance whether the
+    // cost is the LLM or the rest). The daemon also logs "proxy Xms"
+    let t0 = std::time::Instant::now();
     let mut body = serde_json::json!({ "pergunta": line, "ctx": ctx });
     if !images.is_empty() {
         body["imagens"] = serde_json::json!(images);
@@ -1616,6 +1620,15 @@ fn repl_ask(
             if !streamed {
                 face.line(face::Tone::Body, ans);
             }
+            // 5.16s: "resposta em Xs" — after the reply, in both
+            // the stream and the buffered path
+            face.line(
+                face::Tone::Meta,
+                &cf1(
+                    "resposta_em",
+                    &format!("{:.1}s", t0.elapsed().as_secs_f64()),
+                ),
+            );
         }
         None => face.line(face::Tone::Error, &cf1("erro_2", v["error"].as_str().unwrap_or(ct("falha_no_ask")))),
     }
