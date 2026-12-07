@@ -2880,8 +2880,14 @@ degraded={degraded})"
                 }
             } else {
                 // build 5.4: vision (user's design, approved)
+                // 5.16u: the vision ask is part of the SAME
+                // conversation — it carries the session (before it
+                // ran with NO context at all: the model had no
+                // memory of the chat and said so, measured in the
+                // TUI: "não tenho memória entre conversas separadas")
+                let session_entries = self.session_for(cwd.as_deref());
                 let (ans, ok, ids, status, error, model) =
-                    self.ask_vision(&q, &images, &rid);
+                    self.ask_vision(&q, &images, &rid, &session_entries);
                 if ok {
                     self.routing_vision.fetch_add(1, Ordering::SeqCst);
                 }
@@ -2896,7 +2902,15 @@ degraded={degraded})"
                 )
             };
         // Trail B (h): store the exchange WITH the answer (the
-        // session in the RAW); a failed ask stays with just the question.
+        // session in the RAW); a failed ask stays with just the
+        // question — but MARKED (status "error"): the session block
+        // shows the model the question was asked and NOT answered
+        // (5.16u: before the mark, a failed ask VANISHED from the
+        // model's context — the next follow-up only knew the last
+        // successful answer and "lost the thread", measured in the
+        // TUI: the user asked to evaluate the project, the upstream
+        // returned empty, and "continua" was answered as if the
+        // project question never happened)
         // step 2: the answer is the WITH-TOKEN version (the value
         // never touches the plain file, nor enters the prompt of the
         // following sessions via the session block)
@@ -2916,7 +2930,9 @@ degraded={degraded})"
                 .append_answer("cli", Some(&ctx_raw), &raw_q, Some(&raw), Some(&status))
                 .ok();
         } else {
-            self.raw.append("cli", Some(&ctx_raw), &raw_q).ok();
+            self.raw
+                .append_answer("cli", Some(&ctx_raw), &raw_q, None, Some("error"))
+                .ok();
         }
         if ok {
             (
@@ -3697,6 +3713,7 @@ new exchanges, {} covered, {} chars) via {}",
         q: &str,
         imgs: &[String],
         rid: &str,
+        session: &[crate::raw::RawEntry],
     ) -> (String, bool, Vec<String>, String, Option<String>, String) {
         let fail =
             |msg: String| -> (String, bool, Vec<String>, String, Option<String>, String) {
@@ -3732,6 +3749,10 @@ new exchanges, {} covered, {} chars) via {}",
                 Err(e) => return fail(e.to_string()),
             }
         }
+        // 5.16u: the conversation (the same drafting as the chat
+        // path, fail-soft on secrets): the vision ask sees what was
+        // said before (before: a fresh context, no memory of the chat)
+        let sess_msgs = session_messages(&self.secrets, Some(session));
         // the order of the candidates (the user's design)
         let cands = self
             .models
@@ -3741,9 +3762,16 @@ new exchanges, {} covered, {} chars) via {}",
         let t0 = Instant::now();
         let mut last_err: String = String::new();
         let mut attempt = |m: &str| -> Option<String> {
-            match try_vision(&up, self.models.as_deref(), q, &imgs_b64, m, &t0, &|msg| {
-                self.log(msg)
-            }) {
+            match try_vision(
+                &up,
+                self.models.as_deref(),
+                q,
+                &imgs_b64,
+                m,
+                &t0,
+                &sess_msgs,
+                &|msg| self.log(msg),
+            ) {
                 Ok(txt) => {
                     // build 5.5: the same guard as the kernel
                     let (t, was) = cut_repetition(&txt);
@@ -8064,13 +8092,21 @@ fn session_messages(
         Some(es) => es,
         None => return Vec::new(),
     };
-    let with_answer: Vec<&crate::raw::RawEntry> =
-        es.iter().filter(|e| e.answer.is_some()).collect();
-    if with_answer.is_empty() {
+    // the conversation: the answered turns + the FAILED asks
+    // (status "error", no answer). A failed ask is a turn too —
+    // without it the model's context jumps over the question and
+    // the next follow-up loses the thread (5.16u, measured in the
+    // TUI). Other entries without an answer (old captures,
+    // ingestions) are not turns: they stay out
+    let in_conv: Vec<&crate::raw::RawEntry> = es
+        .iter()
+        .filter(|e| e.answer.is_some() || e.status.as_deref() == Some("error"))
+        .collect();
+    if in_conv.is_empty() {
         return Vec::new();
     }
     // the most recent ones, in chronological order
-    let mut recent: Vec<&crate::raw::RawEntry> = with_answer
+    let mut recent: Vec<&crate::raw::RawEntry> = in_conv
         .iter()
         .rev()
         .take(SESSION_RECENT_LIMIT)
@@ -8083,15 +8119,25 @@ fn session_messages(
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        let a = match secrets.redact(&plain_truncate(
-            e.answer.as_deref().unwrap_or(""),
-            400,
-        )) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
         msgs.push(json!({"role": "user", "content": q}));
-        msgs.push(json!({"role": "assistant", "content": a}));
+        match e.answer.as_deref() {
+            Some(a) => {
+                let a = match secrets.redact(&plain_truncate(a, 400)) {
+                    Ok(r) => r,
+                    Err(_) => return Vec::new(),
+                };
+                msgs.push(json!({"role": "assistant", "content": a}));
+            }
+            None => {
+                // the failed ask: the question stands and the model
+                // sees it was not answered (the marker keeps the
+                // conversation's user/assistant alternation)
+                msgs.push(json!({
+                    "role": "assistant",
+                    "content": crate::lang::ct("sessao_sem_resposta")
+                }));
+            }
+        }
     }
     msgs
 }
@@ -13150,12 +13196,14 @@ fn load_image(p: &str) -> Result<(String, String)> {
     Ok((mime.to_string(), b64))
 }
 
-/// the OpenAI multimodal body (pure function): text + one
-/// image_url part per image, in a data-URL (the base64 already came encoded).
-/// build 5.7 (the user's design): image WITHOUT a request = the model does NOT
-/// describe the image — it asks in 1 sentence what it wants you to do
-/// with it (the description only goes when the user asks for it explicitly)
-fn vision_body(q: &str, imgs: &[(String, String)]) -> serde_json::Value {
+/// the OpenAI multimodal body (pure function): the conversation
+/// (the session's real messages, 5.16u) + the final user message
+/// (text + one image_url part per image, in a data-URL — the base64
+/// already came encoded). build 5.7 (the user's design): image
+/// WITHOUT a request = the model does NOT describe the image — it
+/// asks in 1 sentence what it wants you to do with it (the
+/// description only goes when the user asks for it explicitly)
+fn vision_body(q: &str, imgs: &[(String, String)], sess: &[serde_json::Value]) -> serde_json::Value {
     let text = if q.trim().is_empty() {
         "The user sent the image without asking anything. Do not describe it (the description only goes when the user asks for it): respond in ONE sentence, in European Portuguese (pt-PT), plain text, asking what to do with the image."
             .to_string()
@@ -13170,10 +13218,14 @@ fn vision_body(q: &str, imgs: &[(String, String)]) -> serde_json::Value {
             "image_url": {"url": format!("data:{mime};base64,{b64}")}
         }));
     }
+    // the session first (the conversation in progress), then the
+    // image's message (the current turn)
+    let mut messages: Vec<serde_json::Value> = sess.to_vec();
+    messages.push(serde_json::json!({"role": "user", "content": parts}));
     serde_json::json!({
         "model": "",
         "stream": false,
-        "messages": [{"role": "user", "content": parts}]
+        "messages": messages
     })
 }
 
@@ -13206,9 +13258,10 @@ fn try_vision(
     imgs: &[(String, String)],
     m: &str,
     t0: &Instant,
+    sess: &[serde_json::Value],
     log: &dyn Fn(&str),
 ) -> Result<String> {
-    let mut b = vision_body(q, imgs);
+    let mut b = vision_body(q, imgs, sess);
     b["model"] = serde_json::json!(m);
     b["stream"] = serde_json::json!(false);
     if let (Some(target), Some(extra)) = (b.as_object_mut(), up.config.body.as_ref()) {
@@ -15545,7 +15598,7 @@ considera que e mais confiavel.";
             ("image/png".to_string(), "AAA".to_string()),
             ("image/jpeg".to_string(), "BBB".to_string()),
         ];
-        let b = vision_body("que ha aqui?", &imgs);
+        let b = vision_body("que ha aqui?", &imgs, &[]);
         let msg = &b["messages"][0];
         assert_eq!(msg["role"], "user");
         let parts = msg["content"].as_array().unwrap();
@@ -15684,15 +15737,36 @@ considera que e mais confiavel.";
     fn vision_body_without_a_question_asks_what_to_do() {
         // build 5.7 (the user's design): image without a request = the model
         // doesn't describe, it asks (1 sentence) what to do with it
-        let v = vision_body("", &[("image/png".into(), "abcd".into())]);
+        let v = vision_body("", &[("image/png".into(), "abcd".into())], &[]);
         let parts = &v["messages"][0]["content"];
         let text = parts[0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("Do not describe it"));
         assert!(text.contains("asking what to do"));
         // with a request: the user's text passes whole (without the bridge)
-        let v2 = vision_body("que erro e este?", &[("image/png".into(), "abcd".into())]);
+        let v2 = vision_body("que erro e este?", &[("image/png".into(), "abcd".into())], &[]);
         let t2 = v2["messages"][0]["content"][0]["text"].as_str().unwrap();
         assert_eq!(t2, "que erro e este?");
+    }
+
+    #[test]
+    fn vision_body_puts_the_session_before_the_image_message() {
+        // 5.16u: the vision ask is part of the SAME conversation —
+        // the session's messages come first, the image's message is
+        // the last turn
+        let sess = vec![
+            serde_json::json!({"role": "user", "content": "olá"}),
+            serde_json::json!({"role": "assistant", "content": "oi"}),
+        ];
+        let v = vision_body("que ha aqui?", &[("image/png".into(), "abcd".into())], &sess);
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "session (2) + image message (1)");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "olá");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "oi");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"][0]["text"], "que ha aqui?");
+        assert_eq!(msgs[2]["content"][1]["type"], "image_url");
     }
 
     // ===== build 5.7: compaction (pure functions) =====
@@ -15858,6 +15932,86 @@ considera que e mais confiavel.";
         assert_eq!(
             ms3[0]["content"].as_str().unwrap(),
             "a chave e [[SEGREDO:c1]]"
+        );
+    }
+
+    // 5.16u: the FAILED ask is a turn too — the model sees the
+    // question was asked and NOT answered (the follow-up "continua"
+    // keeps the thread; before it vanished from the context)
+    #[test]
+    fn session_messages_keeps_the_failed_ask_with_a_marker() {
+        use crate::raw::RawEntry;
+        let d = std::env::temp_dir()
+            .join(format!("nous-smf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let store = crate::secrets::SecretStore::open(&d).unwrap();
+        let answered = RawEntry {
+            ts: 100,
+            source: "cli".into(),
+            text: "onde moro?".into(),
+            context: None,
+            answer: Some("Almada".into()),
+            status: Some("ok".into()),
+        };
+        let failed = RawEntry {
+            ts: 200,
+            source: "cli".into(),
+            text: "o que achas deste projecto?".into(),
+            context: None,
+            answer: None,
+            status: Some("error".into()),
+        };
+        // a failed ask in the middle: user q, then the marker, then
+        // the next turn keeps its place
+        let es = vec![answered, failed.clone()];
+        let ms = session_messages(&store, Some(&es));
+        assert_eq!(ms.len(), 4, "2 turns x (user + assistant)");
+        assert_eq!(ms[0]["content"], "onde moro?");
+        assert_eq!(ms[1]["content"], "Almada");
+        assert_eq!(ms[2]["role"], "user");
+        assert_eq!(ms[2]["content"], "o que achas deste projecto?");
+        assert_eq!(ms[3]["role"], "assistant");
+        assert_eq!(
+            ms[3]["content"].as_str().unwrap(),
+            crate::lang::ct("sessao_sem_resposta")
+        );
+        // a failed ask ALONE is a conversation (before: empty)
+        let es2 = vec![failed.clone()];
+        let ms2 = session_messages(&store, Some(&es2));
+        assert_eq!(ms2.len(), 2);
+        assert_eq!(ms2[1]["content"].as_str().unwrap(), crate::lang::ct("sessao_sem_resposta"));
+        // an entry WITHOUT an answer and WITHOUT the error mark
+        // (an old capture / ingestion) is NOT a turn: stays out
+        let orphan = RawEntry {
+            ts: 300,
+            source: "cli".into(),
+            text: "uma ingestao sem resposta".into(),
+            context: None,
+            answer: None,
+            status: None,
+        };
+        assert!(session_messages(&store, Some(&[orphan])).is_empty());
+        // the failed ask counts toward the window (8 turns): 11
+        // entries, the 3 oldest fall, the failed one (newest) is
+        // kept
+        let many: Vec<RawEntry> = (0..10)
+            .map(|i| RawEntry {
+                ts: 1000 + i,
+                source: "cli".into(),
+                text: format!("pergunta {i}"),
+                context: None,
+                answer: Some(format!("resposta {i}")),
+                status: Some("ok".into()),
+            })
+            .chain(std::iter::once(failed))
+            .collect();
+        let ms4 = session_messages(&store, Some(&many));
+        assert_eq!(ms4.len(), 16, "8 turns x 2 messages");
+        assert_eq!(ms4[0]["content"], "pergunta 3");
+        assert_eq!(
+            ms4.last().unwrap()["content"].as_str().unwrap(),
+            crate::lang::ct("sessao_sem_resposta")
         );
     }
 

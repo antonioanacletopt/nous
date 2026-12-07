@@ -99,6 +99,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("local_falhou", "local (o {} falhou)", "local ({} failed)"),
     ("falha_no_upstream", "falha no upstream", "upstream failure"),
     ("falha_no_ask", "falha no ask", "ask failure"),
+    ("sessao_sem_resposta", "(pedido falhou: sem resposta)", "(request failed: no answer)"),
     ("pedido_cancelado", "pedido cancelado", "request cancelled"),
     ("aviso_degradado", "[aviso] O LLM principal ({}) falhou: {}. Esta resposta e do modelo local 8B (modo degradado).\n\n", "[warning] The main LLM ({}) failed: {}. This answer is from the local 8B model (degraded mode).\n\n"),
     ("aviso_fallback", "[aviso] O modelo {} falhou: {}. Esta resposta e do modelo {} (fallback automatico).\n\n", "[warning] The model {} failed: {}. This answer is from model {} (automatic fallback).\n\n"),
