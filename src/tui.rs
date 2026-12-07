@@ -2035,6 +2035,20 @@ fn info_lines_from_data(
     if let Some(a) = stats["asks"].as_u64() {
         l.push(crate::lang::cf1("pn_asks", a.to_string()));
     }
+    // 5.16t: the scheduled tasks (only when non-zero: the panel
+    // is for the state that matters; the details are in `tarefas`).
+    // Absent field = the line drops out (the same fail-soft as the
+    // other sections: the panel never panics)
+    if let Some(n) = stats["tarefas"].as_u64() {
+        if n > 0 {
+            l.push(crate::lang::cf1("pn_tarefas", n.to_string()));
+        }
+    }
+    if let Some(n) = stats["alertas"].as_u64() {
+        if n > 0 {
+            l.push(crate::lang::cf1("pn_alertas", n.to_string()));
+        }
+    }
     l.push(String::new());
     match tools["mcp"].as_array() {
         None => l.push(crate::lang::ct("pn_mcp_sem").to_string()),
@@ -3346,6 +3360,26 @@ mod tests {
         let s = l.join("\n");
         assert!(s.contains("mcp: (sem dados)"), "{s}");
         assert!(s.contains("projeto: p"), "{s}");
+    }
+
+    // 5.16t: the tasks/alerts lines — shown only when non-zero,
+    // and absent fields (an old daemon) drop out silently
+    #[test]
+    fn info_lines_from_data_shows_tarefas_e_alertas_somente_nao_zeros() {
+        let stats = serde_json::json!({"tarefas": 2, "alertas": 1});
+        let l = info_lines_from_data(&stats, &serde_json::json!({}), "p", "c");
+        let s = l.join("\n");
+        assert!(s.contains("tarefas: 2"), "{s}");
+        assert!(s.contains("alertas: 1"), "{s}");
+        // zero = the lines stay out (the panel is for the state
+        // that matters)
+        let l2 = info_lines_from_data(&serde_json::json!({"tarefas": 0, "alertas": 0}), &serde_json::json!({}), "p", "c");
+        let s2 = l2.join("\n");
+        assert!(!s2.contains("tarefas:"), "{s2}");
+        assert!(!s2.contains("alertas:"), "{s2}");
+        // absent = out (the old daemon's payload)
+        let l3 = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
+        assert!(!l3.join("\n").contains("tarefas:"));
     }
 
     #[test]

@@ -101,6 +101,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("falha_no_ask", "falha no ask", "ask failure"),
     ("sessao_sem_resposta", "(pedido falhou: sem resposta)", "(request failed: no answer)"),
     ("pedido_cancelado", "pedido cancelado", "request cancelled"),
+    // daemon: the scheduled tasks (16t)
+    ("tarefa_nao_existe", "tarefa nao encontrada: {}", "task not found: {}"),
     ("aviso_degradado", "[aviso] O LLM principal ({}) falhou: {}. Esta resposta e do modelo local 8B (modo degradado).\n\n", "[warning] The main LLM ({}) failed: {}. This answer is from the local 8B model (degraded mode).\n\n"),
     ("aviso_fallback", "[aviso] O modelo {} falhou: {}. Esta resposta e do modelo {} (fallback automatico).\n\n", "[warning] The model {} failed: {}. This answer is from model {} (automatic fallback).\n\n"),
     // daemon: authorization
@@ -479,6 +481,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("anexo_removido", "anexo removido", "attachment removed"),
     ("fila_na", "fila: {} na espera", "queue: {} waiting"),
     ("resposta_em", "resposta em {}", "answer in {}"),
+    // 5.16t: the scheduled tasks (the TUI's panel + the commands)
+    ("pn_tarefas", "tarefas: {}", "tasks: {}"),
+    ("pn_alertas", "alertas: {}", "alerts: {}"),
+    ("tarefas_sem", "sem tarefas agendadas. No chat: pede (ex.: 'fica atento ao X a cada 15 min e avisa-me') — para parar: tarefa parar <id>", "no scheduled tasks. In the chat: ask (e.g. 'watch X every 15 min and alert me') - to stop: task stop <id>"),
+    ("tarefa_item", "{} — {} (ultima {})", "{} - {} (last {})"),
+    ("tarefa_obs", "  obs: {}", "  obs: {}"),
+    ("tarefa_nunca", "nunca", "never"),
+    ("alerta_item", "alerta [{}]: {}", "alert [{}]: {}"),
+    ("tarefa_parada", "tarefa parada: {}", "task stopped: {}"),
     ("lbl_tu", "tu:  ", "you: "),
     ("plano_lbl", "plano", "plan"),
     ("plano_mais", "(+{} mais)", "(+{} more)"),

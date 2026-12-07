@@ -485,6 +485,54 @@ per call; call again for each distinct fact."
                 "required": ["text"]
             }),
         },
+        // 5.16t: the scheduled tasks — the user asked for the long-
+        // duration work ("fica atento ao meu inbox e avisa-me").
+        // The daemon (always alive) runs the task on its own: the
+        // model's job is to CREATE it (this tool) and, while a task
+        // runs, to ALERT (notify). Zero vocabulary in the prompt:
+        // the actions are the calls
+        ToolDef {
+            name: "schedule_task".to_string(),
+            read_only_hint: None,
+            description: "Schedules a RECURRING task that the daemon runs on its own (it survives the window closed and the restarts). Use when the user asks for something that happens AGAIN and AGAIN or to WATCH something ('fica atento ao ...', 'avisa-me a cada ...', 'todos os dias as ...'). 'texto' is the instruction sent on EVERY run: write it complete by itself, in the user's language (the run has no other context than the previous runs of this SAME task). 'frequencia' is 'a cada 15 min', 'a cada 2 h' or 'diario 09:00'. After creating it, confirm in 1 sentence (the id is in the result; the user stops it with the command `tarefa parar <id>`)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "texto": {
+                        "type": "string",
+                        "description": "the instruction of each run (complete by itself, in the user's language)"
+                    },
+                    "frequencia": {
+                        "type": "string",
+                        "description": "'a cada 15 min', 'a cada 2 h' or 'diario 09:00' (the Portuguese forms; the English ones are accepted too)"
+                    }
+                },
+                "required": ["texto", "frequencia"]
+            }),
+        },
+        // 5.16t: the alert — while a SCHEDULED TASK runs, this is
+        // how the model reaches the user: the daemon enqueues the
+        // message (the TUI's panel shows it when open; when the
+        // TUI is closed a page opens in the browser). The signal is
+        // the call itself — never write "I will alert you later":
+        // either the alert happens now (the call) or it does not
+        ToolDef {
+            name: "notify".to_string(),
+            read_only_hint: None,
+            description: "Sends an ALERT to the user (the TUI's status panel while it is open, a page in the browser otherwise). Use while RUNNING A SCHEDULED TASK when something needs the user's attention (a new email arrived, a failure, a value out of the range, the thing to check is done). The message is SHORT and COMPLETE: it is read without the conversation. Do not use it for normal chat replies (the answer already reaches the user)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mensagem": {
+                        "type": "string",
+                        "description": "the alert's text (short and complete, in the user's language)"
+                    }
+                },
+                "required": ["mensagem"]
+            }),
+        },
     ]
 }
 
@@ -673,8 +721,9 @@ mod tests {
         let defs = builtin_defs();
         // web_fetch + memory_search + memory_record + canvas_draw +
         // the 5 file tools (read/write/edit/search/glob) + run +
-        // process_check + process_kill + todo + task + gate_add
-        assert_eq!(defs.len(), 15);
+        // process_check + process_kill + todo + task + gate_add +
+        // schedule_task + notify (5.16t)
+        assert_eq!(defs.len(), 17);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -695,6 +744,8 @@ mod tests {
             "todo",
             "task",
             "gate_add",
+            "schedule_task",
+            "notify",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

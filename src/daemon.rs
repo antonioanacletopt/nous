@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -791,6 +791,18 @@ pub struct Daemon {
     /// variant; the session is not part of the generation, the kernel's
     /// same trade-off — the matcher decides the equivalent question)
     chat_cache: crate::anscache::CacheStore,
+    /// 5.16t: the scheduled tasks (tasks.json in the data dir;
+    /// loaded at startup -> they survive a restart)
+    tasks: Arc<Mutex<crate::tasks::TaskStore>>,
+    /// 5.16t: the alerts' queue (the `notify` tool enqueues; the
+    /// TUI's panel shows them while open, and the scheduler's
+    /// canvas page delivers them when the TUI is closed)
+    alerts: Arc<Mutex<Vec<crate::tasks::Alert>>>,
+    /// 5.16t: the last UI poll (the TUI's panel does /v1/stats
+    /// every 10s; >30s without a poll = closed)
+    ui_seen: Arc<AtomicI64>,
+    /// the data dir (the task CWDs + tasks.json live here)
+    data_dir: PathBuf,
     /// 6.6: local embeddings (nomic-embed-text via Ollama) +
     /// persisted cache. Not available = pure lexical retrieval (fallback)
     embed: Option<std::sync::Arc<crate::embed::EmbedClient>>,
@@ -983,6 +995,12 @@ impl Daemon {
                 data_dir,
                 "answer_cache_chat.json",
             ),
+            // 5.16t: the scheduled tasks (the file is loaded here:
+            // a restart never loses the user's tasks)
+            tasks: Arc::new(Mutex::new(crate::tasks::TaskStore::open(data_dir))),
+            alerts: Arc::new(Mutex::new(Vec::new())),
+            ui_seen: Arc::new(AtomicI64::new(0)),
+            data_dir: data_dir.to_path_buf(),
             // 6.6: embed uses the Ollama root (the LLM base_url is
             // .../v1; /api/embed lives at the root). A failure at startup
             // is not fatal: retrieval stays lexical (fallback).
@@ -1492,6 +1510,23 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // is what limits parallel generation (num_parallel) — the
         // threads only wait on HTTP.
         let daemon = std::sync::Arc::new(self);
+        // 5.16t: the scheduler of the scheduled tasks — the daemon
+        // stays alive (the sleep is a background run), so the tasks
+        // fire even with no window open. A pure-code loop: every
+        // 30s "which task is due?" (one normal ask each, in an
+        // isolated session) + the alerts' delivery (a canvas page
+        // when the TUI is closed)
+        if let Err(e) = std::thread::Builder::new()
+            .name("nous-tarefas".into())
+            .spawn({
+                let d = std::sync::Arc::clone(&daemon);
+                move || loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    d.tick_tasks();
+                }
+            }) {
+            daemon.log(&format!("tarefas: falha ao arrancar o scheduler: {e}"));
+        }
         loop {
             let server = match tiny_http::Server::http(("127.0.0.1", port)) {
                 Ok(s) => s,
@@ -1705,6 +1740,23 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 }
             };
             self.handle_ask_stream(request, &body);
+        } else if url == "/v1/tarefas" {
+            // 5.16t: the scheduled tasks — GET = the list (the TUI's
+            // panel + the `tarefas` command); POST = management
+            // ({"lido": true} / {"parar": "<id>"}). Any poll marks
+            // the UI as open (the alerts' delivery uses this)
+            self.ui_seen.store(now_ts(), Ordering::SeqCst);
+            let (payload, status) = if is_post {
+                match Self::read_body(&mut request) {
+                    Some(b) => self.handle_tarefas_post(&b),
+                    None => {
+                        (json!({"error": crate::lang::t(self.lang(), "corpo_ilegivel")}), 400)
+                    }
+                }
+            } else {
+                self.handle_tarefas_list()
+            };
+            Self::respond_json(request, payload, status);
         } else if is_post && url == "/v1/auth" {
             // 5.10 (A3): the user's answer to a shell authorization
             // request ({"id", "resposta": "s"|"sempre"|"n"})
@@ -1924,6 +1976,11 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 .respond(tiny_http::Response::from_string(payload.to_string()))
                 .ok();
         } else if url == "/v1/stats" {
+            // 5.16t: the TUI's panel polls this every 10s — the
+            // poll is the "the UI is open" signal (the alerts'
+            // delivery delivers by canvas page only when no poll
+            // came in the last 30s)
+            self.ui_seen.store(now_ts(), Ordering::SeqCst);
             let m = self.metrics.lock().unwrap().clone();
             let pending = self
                 .raw
@@ -1987,6 +2044,11 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         .load(Ordering::SeqCst),
                     "visao": self.routing_vision.load(Ordering::SeqCst)
                 },
+                // 5.16t: the scheduled tasks (the panel shows the
+                // counts only when non-zero; the details are in
+                // /v1/tarefas)
+                "tarefas": self.tasks.lock().unwrap().len(),
+                "alertas": self.alerts.lock().unwrap().len(),
                 // 6.6: the semantic path (local embeds via Ollama)
                 "embed": {
                     "disponivel": self.embed.is_some(),
@@ -2837,6 +2899,9 @@ degraded={degraded})"
                         procs: None, // no stream: no background
                         todos: None, // only in the chat
                         todo_key: None,
+                        // 5.16t: the user's door has the tasks' tools
+                        tasks: Some(&self.tasks),
+                        alerts: Some(&self.alerts),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -2952,6 +3017,209 @@ degraded={degraded})"
                 500,
             )
         }
+    }
+
+    // 5.16t: the scheduled tasks (the user's approved design): ONE
+    // scheduler thread (run()) ticks every 30s; each due task = ONE
+    // NORMAL ASK (the exact same path as the chat: tools, routes,
+    // cache, RAW) in an ISOLATED session — the task's dedicated
+    // CWD (data/tasks/<id>): it sees its own previous runs and
+    // nothing of the user's conversation. The cost of a run = one
+    // round of the proxy (measured in 16q: a round WITH tools goes
+    // to the 27b — the only model that does tool calling)
+
+    /// the scheduler's tick (run()'s thread): the due tasks (in
+    /// order, one at a time — no parallel LLM rounds) + the alerts'
+    /// delivery
+    fn tick_tasks(self: &Arc<Daemon>) {
+        let due: Vec<String> = {
+            let store = self.tasks.lock().unwrap();
+            store.due(now_ts())
+        };
+        for id in due {
+            self.run_task(&id);
+        }
+        self.deliver_alerts();
+    }
+
+    /// run one task: the normal ask (buffered, no stream — there is
+    /// no TUI here) with the task's own CWD. `ultima` is stamped at
+    /// the START (a long run never double-triggers on the next
+    /// tick); the observation (answer or error) is what the next
+    /// run sees in the session and what the TUI's `tarefas` shows
+    fn run_task(self: &Arc<Daemon>, id: &str) {
+        let (texto, freq_disp) = {
+            let store = self.tasks.lock().unwrap();
+            match store.get(id) {
+                Some(t) => (t.texto.clone(), crate::tasks::freq_display(&t.freq)),
+                None => return,
+            }
+        };
+        let cwd = crate::tasks::task_cwd(&self.data_dir, id);
+        if let Err(e) = std::fs::create_dir_all(&cwd) {
+            self.log(&format!("task {id}: could not create the CWD: {e}"));
+            return;
+        }
+        let now = now_ts();
+        {
+            let mut store = self.tasks.lock().unwrap();
+            if let Some(t) = store.get_mut(id) {
+                t.ultima = now;
+            }
+            let _ = store.save();
+        }
+        // the run's time in the ctx: (1) the 16r cache's
+        // fingerprint includes the context -> each run is its own
+        // prompt (a watch task never hits a previous run's cache);
+        // (2) the RAW's dedupe (600s) keys on the context -> the
+        // repeated text is not dropped
+        let execucao = chrono::Local::now().format("%d/%m %H:%M").to_string();
+        let rid = format!("task-{id}-{now}");
+        let v = json!({
+            "pergunta": &texto,
+            "ctx": format!("Tarefa {id} ({freq_disp}), execucao {execucao}"),
+            "cwd": cwd.to_string_lossy().to_string(),
+            "rid": rid,
+            "snap": false,
+        });
+        let t0 = Instant::now();
+        let (payload, status) = self.handle_ask_core(&v, &rid, None);
+        let obs = if status == 200 {
+            payload
+                .get("resposta")
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            format!(
+                "erro: {}",
+                payload
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("desconhecido")
+            )
+        };
+        self.log(&format!(
+            "task {id}: run {}ms status={status} obs='{}'",
+            t0.elapsed().as_millis(),
+            obs.lines().next().unwrap_or("").chars().take(120).collect::<String>()
+        ));
+        {
+            let mut store = self.tasks.lock().unwrap();
+            if let Some(t) = store.get_mut(id) {
+                t.obs = obs.chars().take(500).collect();
+            }
+            let _ = store.save();
+        }
+    }
+
+    /// the alerts' delivery (the scheduler's tick): TUI open (a
+    /// poll in the last 30s) = the panel shows them (its 10s poll);
+    /// TUI closed = a canvas page in the browser (the existing
+    /// mechanism) and the queue is cleared (delivered; in the TUI
+    /// the read is the `tarefas` command)
+    fn deliver_alerts(self: &Arc<Daemon>) {
+        let now = now_ts();
+        if now - self.ui_seen.load(Ordering::SeqCst) < 30 {
+            return; // the TUI is open: the panel takes care of it
+        }
+        let pending: Vec<crate::tasks::Alert> = {
+            let q = self.alerts.lock().unwrap();
+            q.clone()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let name = identity_display_name(&self.graph);
+        let msg = pending
+            .iter()
+            .map(|a| format!("[{}] {}", crate::tasks::hms(a.ts), a.texto))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let path = std::env::temp_dir().join("nous-alerta.html");
+        if let Err(e) = std::fs::write(&path, canvas_page(&name, &msg, SMILEY_SVG)) {
+            self.log(&format!("tarefas: could not write the alert page: {e}"));
+            return;
+        }
+        match open_in_browser(&path.to_string_lossy()) {
+            Ok(()) => {
+                self.alerts.lock().unwrap().clear();
+                self.log(&format!(
+                    "tarefas: {} alert(s) delivered (canvas page)",
+                    pending.len()
+                ));
+            }
+            Err(e) => self.log(&format!(
+                "tarefas: could not open the browser: {e} (the alerts stay in the queue)"
+            )),
+        }
+    }
+
+    /// 5.16t: GET /v1/tarefas — the scheduled tasks (id, texto,
+    /// frequency, last run, the last observation) + the pending
+    /// alerts
+    fn handle_tarefas_list(&self) -> (J, u16) {
+        let tarefas: Vec<J> = {
+            let store = self.tasks.lock().unwrap();
+            store
+                .list()
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "texto": t.texto,
+                        "frequencia": crate::tasks::freq_display(&t.freq),
+                        "ultima": t.ultima,
+                        "obs": t.obs,
+                    })
+                })
+                .collect()
+        };
+        let alertas: Vec<J> = {
+            let q = self.alerts.lock().unwrap();
+            q.iter()
+                .map(|a| json!({"ts": a.ts, "texto": a.texto}))
+                .collect()
+        };
+        (json!({"tarefas": tarefas, "alertas": alertas}), 200)
+    }
+
+    /// 5.16t: POST /v1/tarefas — the user's management: {"lido":
+    /// true} (the alerts were read: the queue clears) or {"parar":
+    /// "<id>"} (the task stops: it leaves the file). No recognized
+    /// op = the list (a wrong body never breaks the command)
+    fn handle_tarefas_post(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    json!({"error": crate::lang::tf1(self.lang(), "json_invalido", e.to_string())}),
+                    400,
+                )
+            }
+        };
+        if v.get("lido").and_then(|x| x.as_bool()) == Some(true) {
+            self.alerts.lock().unwrap().clear();
+            return (json!({"ok": true}), 200);
+        }
+        if let Some(id) = v
+            .get("parar")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut store = self.tasks.lock().unwrap();
+            if store.remove(id) {
+                let _ = store.save();
+                self.log(&format!("tarefas: task {id} stopped (by the user)"));
+                return (json!({"ok": true, "parada": id}), 200);
+            }
+            return (
+                json!({"error": crate::lang::tf1(self.lang(), "tarefa_nao_existe", id.to_string())}),
+                404,
+            );
+        }
+        self.handle_tarefas_list()
     }
 
     /// 5.10 (A3): the user's answer to a shell authorization
@@ -6460,6 +6728,10 @@ request.".to_string()
             // it never touches the parent's)
             todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
             todo_key,
+            // 5.16t: the chat (and the sub-agents) have the tasks'
+            // tools — the model creates the task the user asked for
+            tasks: Some(&self.tasks),
+            alerts: Some(&self.alerts),
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -11215,6 +11487,11 @@ struct ToolEnv<'a> {
     /// the ask (the body's cwd). Chat only (CODING_AGENT is the chat's)
     todos: Option<&'a Mutex<HashMap<String, Vec<Task>>>>,
     todo_key: Option<String>,
+    /// 5.16t: the scheduled tasks (the `schedule_task` tool; None
+    /// outside the daemon's ask paths = the tool answers the error)
+    tasks: Option<&'a Arc<Mutex<crate::tasks::TaskStore>>>,
+    /// 5.16t: the alerts' queue (the `notify` tool)
+    alerts: Option<&'a Arc<Mutex<Vec<crate::tasks::Alert>>>>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
@@ -11984,6 +12261,12 @@ fn exec_tool(
         // record (born doxa; the user confirms)
         "gate_add" => tool_gate_add(graph, args, log),
         "memory_record" => tool_memory_record(graph, args, log),
+        // 5.16t: the scheduled tasks — the model creates the task
+        // the user asked for and, while running a task, alerts.
+        // Both need the daemon's state (the env): without it, an
+        // error in TEXT (the loop continues, the model can react)
+        "schedule_task" => tool_schedule_task(env, args, log),
+        "notify" => tool_notify(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
@@ -12226,6 +12509,87 @@ confirms it (the command: nous set-status {} verified). Confirm to \
 the user in 1 short sentence; do not repeat the record in full.",
         id, id
     ))
+}
+
+/// 5.16t: the schedule_task tool — the model creates the task the
+/// user asked for (the recurring work: "fica atento ao ...",
+/// "avisa-me a cada ..."). The daemon runs it on its own (the
+/// scheduler's thread; one normal ask per run, in the task's own
+/// session). The result carries the id: the user stops it with
+/// `tarefa parar <id>`
+fn tool_schedule_task(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let texto = args
+        .get("texto")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let freq_s = args
+        .get("frequencia")
+        .and_then(|f| f.as_str())
+        .unwrap_or("");
+    if texto.is_empty() {
+        return ToolResult::Error(
+            "error: missing 'texto' argument (the instruction of each run)".to_string(),
+        );
+    }
+    let Some(freq) = crate::tasks::parse_freq(freq_s) else {
+        return ToolResult::Error(format!(
+            "error: unrecognized frequency '{freq_s}' (use 'a cada 15 min', 'a cada 2 h' or 'diario 09:00')"
+        ));
+    };
+    let Some(store) = env.and_then(|e| e.tasks) else {
+        return ToolResult::Error(
+            "error: schedule_task needs the daemon's context (the chat)".to_string(),
+        );
+    };
+    let mut s = store.lock().unwrap();
+    let t = s.add(texto, freq);
+    let id = t.id.clone();
+    let freq_disp = crate::tasks::freq_display(&t.freq);
+    if let Err(e) = s.save() {
+        return ToolResult::Error(format!("error: could not save the task: {e}"));
+    }
+    log(&format!(
+        "tarefas: task {id} created by the model: '{}' ({freq_disp})",
+        texto.chars().take(120).collect::<String>()
+    ));
+    ToolResult::Material(format!(
+        "Task created: id {id} — {texto} ({freq_disp}). The daemon runs it on its own (it survives the window closed and the restarts). Confirm in 1 sentence; to stop it the user has the command `tarefa parar {id}`."
+    ))
+}
+
+/// 5.16t: the notify tool — the alert's signal is the tool call
+/// ITSELF (zero vocabulary in the prompt, the house's rule): the
+/// daemon enqueues the message; the TUI's panel shows it while
+/// open, and when the TUI is closed the scheduler opens a canvas
+/// page in the browser (the alerts stay in the queue until read)
+fn tool_notify(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let msg = args
+        .get("mensagem")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if msg.is_empty() {
+        return ToolResult::Error(
+            "error: missing 'mensagem' argument (the alert's text)".to_string(),
+        );
+    }
+    let Some(q) = env.and_then(|e| e.alerts) else {
+        return ToolResult::Error(
+            "error: notify needs the daemon's context (the chat)".to_string(),
+        );
+    };
+    q.lock()
+        .unwrap()
+        .push(crate::tasks::Alert { ts: now_ts(), texto: msg.to_string() });
+    log(&format!(
+        "notify: alert enqueued: '{}'",
+        msg.chars().take(120).collect::<String>()
+    ));
+    ToolResult::Material(
+        "The alert was sent to the user (the TUI's panel, or a page in the browser if the TUI is closed). Finish with 1 short sentence; do not repeat the alert's text at length."
+            .to_string(),
+    )
 }
 
 /// sleep watchdog: measures CPU/RAM, sleeps when there is sustained inactivity
@@ -14598,6 +14962,8 @@ considera que e mais confiavel.";
             procs: Some(reg),
             todos: Some(todos),
             todo_key: Some("c:\\projeto-teste".to_string()),
+            tasks: None,
+            alerts: None,
         }
     }
 
@@ -14732,6 +15098,8 @@ considera que e mais confiavel.";
             procs: None, // no stream: no background
             todos: None,
             todo_key: None,
+            tasks: None,
+            alerts: None,
         };
         let args = json!({"cmd": "echo x", "background": true});
         let r = tool_run(Some(&env), &args, &|_| {});
@@ -15050,6 +15418,8 @@ considera que e mais confiavel.";
             procs: Some(&reg),
             todos: Some(&todos),
             todo_key: Some("c:\\projeto-a".to_string()),
+            tasks: None,
+            alerts: None,
         };
         // creates the plan
         let r = tool_todo(
@@ -15117,6 +15487,8 @@ considera que e mais confiavel.";
             procs: Some(&reg),
             todos: Some(&todos),
             todo_key: Some("c:\\projeto-b".to_string()),
+            tasks: None,
+            alerts: None,
         };
         let _ = tool_todo(
             Some(&mut env_b),
