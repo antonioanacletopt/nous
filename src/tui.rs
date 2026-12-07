@@ -1581,7 +1581,7 @@ fn message_lines(msgs: &[Msg]) -> Vec<Line<'static>> {
                     Some(first) => {
                         let mut spans = vec![
                             Span::styled(
-                                "nous",
+                                "nous:",
                                 Style::default()
                                     .fg(Color::Green)
                                     .add_modifier(Modifier::BOLD),
@@ -1594,7 +1594,7 @@ fn message_lines(msgs: &[Msg]) -> Vec<Line<'static>> {
                     }
                     None => {
                         logical.push(Line::from(vec![Span::styled(
-                            "nous ",
+                            "nous:",
                             Style::default()
                                 .fg(Color::Green)
                                 .add_modifier(Modifier::BOLD),
@@ -2878,6 +2878,37 @@ mod tests {
         let one = vec![Msg { tone: Tone::User, text: "ola".into() }];
         assert_eq!(message_lines(&one).len(), 1);
         assert!(message_lines(&[]).is_empty());
+    }
+
+    // 5.16p: the label and the text are separated by ':' (the user
+    // measured it on screen: "you" glued to the text — a short
+    // reply like "nao" was unreadable after the label)
+    #[test]
+    fn the_labels_are_separated_from_the_text_by_a_colon() {
+        let two = vec![
+            Msg { tone: Tone::User, text: "ola".into() },
+            Msg { tone: Tone::Body, text: "tudo bem".into() },
+        ];
+        let l = message_lines(&two);
+        let user_txt: String = l[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            user_txt == "tu:  ola" || user_txt == "you: ola",
+            "a etiqueta tu/you e separada do texto por ':': {user_txt:?}"
+        );
+        let body_txt: String = l[2]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            body_txt.starts_with("nous: "),
+            "a etiqueta nous e separada do texto por ':': {body_txt:?}"
+        );
+        assert!(body_txt.ends_with("tudo bem"));
     }
 
     // ===== build 5.3.3: focus (user design) =====
