@@ -5020,12 +5020,51 @@ bounded probe of the catalog (max {})",
         // memory section built it for the same question, same
         // store): the consult usually costs zero embed calls
         let h = crate::embed::build_hybrid(ec, &self.embed_cache, q, &texts).ok()?;
-        let (c, sim) = route_best(&routes, &h)?;
+        let hits = route_hits(&routes, &h);
+        if hits.is_empty() {
+            // the consult is VISIBLE even on a miss (the user sees
+            // what the house considered, with the margin — the
+            // floor is calibrated on the log, never a mystery)
+            if let Some((c, sim)) = route_best(&routes, &h) {
+                self.log(&format!(
+                    "route 16r: best record {} (sim {:.2} < {:.2}) — aliases only",
+                    c.id,
+                    sim,
+                    crate::graph::ROUTE_MIN_SIM
+                ));
+            }
+            return None;
+        }
+        // the union of the similar records (the order of first
+        // call, no duplicates): the good record re-exposes its
+        // servers even when a failed one is closer
+        let mut servers: Vec<String> = Vec::new();
+        let mut tools: Vec<String> = Vec::new();
+        for (c, _) in &hits {
+            if let Some(rh) = route_parse_attrs(&c.attrs) {
+                for s in rh.servers {
+                    if !servers.contains(&s) {
+                        servers.push(s);
+                    }
+                }
+                for t in rh.tools {
+                    if !tools.contains(&t) {
+                        tools.push(t);
+                    }
+                }
+            }
+        }
+        let (best, best_sim) = hits
+            .iter()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap();
         self.log(&format!(
-            "route 16r: similar record {} (sim {:.2})",
-            c.id, sim
+            "route 16r: {} similar record(s), best {} (sim {:.2})",
+            hits.len(),
+            best.id,
+            best_sim
         ));
-        route_parse_attrs(&c.attrs)
+        Some(RouteHit { servers, tools })
     }
 
     /// 5.16r (1): record the ROUTE of an ask — the graph's data
@@ -6012,13 +6051,17 @@ has no tools; the route passes to {m} (coding agent)"
         // 5.16r (1): record the ROUTE — the same guard as the
         // cache (only the OK answer of the primary: a degraded
         // answer never poisons the next consult; a hit is not
-        // re-recorded: the original ask already recorded it)
+        // re-recorded: the original ask already recorded it).
+        // A route with nothing to reuse (no server, no tool)
+        // teaches the next consult nothing — it does not spend a
+        // slot of the window
         if from_chat
             && !has_image
             && !chat_cached
             && !degraded
             && upstream_ok
             && finish == "stop"
+            && !(exposed.is_empty() && tools_called.is_empty())
         {
             if let Some(q) = &last_user {
                 if !q.trim().is_empty() {
@@ -10522,10 +10565,9 @@ fn route_parse_attrs(attrs: &str) -> Option<RouteHit> {
 }
 
 /// 5.16r (1): the most similar record (bge-m3 cosine of the
-/// question with the stored question), only if it clears the
-/// floor — zero LLM, the same embed as the semantic memory.
-/// No vector for the record (embed not cached yet) = it does not
-/// compete
+/// question with the stored question) — zero LLM, the same embed
+/// as the semantic memory. No vector for the record (embed not
+/// cached yet) = it does not compete
 fn route_best<'a>(
     routes: &'a [crate::graph::Claim],
     h: &crate::embed::HybridData,
@@ -10539,7 +10581,31 @@ fn route_best<'a>(
             }
         }
     }
-    best.and_then(|(c, sim)| (sim >= crate::graph::ROUTE_MIN_SIM).then_some((c, sim)))
+    best
+}
+
+/// 5.16r (1): ALL the records that clear the floor (not just the
+/// best). Measured in the live smoke: a question can be most
+/// similar to a prior FAILED one (it exposed no server — the
+/// model had no tools) while the record that DID expose the
+/// servers is a hair less similar. The consult takes the UNION
+/// (a similar question that used the calendar re-exposes it);
+/// the best is only the one logged
+fn route_hits<'a>(
+    routes: &'a [crate::graph::Claim],
+    h: &crate::embed::HybridData,
+) -> Vec<(&'a crate::graph::Claim, f64)> {
+    routes
+        .iter()
+        .filter_map(|c| {
+            h.cemb
+                .get(&c.id)
+                .map(|v| crate::embed::cosine(&h.qemb, v))
+                .and_then(|sim| {
+                    (sim >= crate::graph::ROUTE_MIN_SIM).then_some((c, sim))
+                })
+        })
+        .collect()
 }
 
 /// 5.16r (3): the read-only tools of the registry — the set that
@@ -13578,11 +13644,11 @@ mod tests {
         assert!(route_parse_attrs(r#"{"servers": 3}"#).is_none());
     }
 
-    // 5.16r (1): the similarity floor — below it the record does
-    // not count (the aliases-only behavior stays, byte for byte);
-    // a record without a vector does not compete
+    // 5.16r (1): the best record by cosine (the floor is the
+    // CALLER's decision — the consult logs the margin); a record
+    // without a vector does not compete
     #[test]
-    fn route_best_respects_the_similarity_floor() {
+    fn route_best_picks_the_highest_sim() {
         let mk = |id: &str| crate::graph::Claim {
             id: id.to_string(),
             text: format!("pergunta {id}"),
@@ -13612,8 +13678,9 @@ mod tests {
         let rs = vec![hi.clone(), lo.clone()];
         let (c, sim) = route_best(&rs, &h).unwrap();
         assert_eq!(c.id, "r1");
-        assert!(sim > crate::graph::ROUTE_MIN_SIM);
-        // nothing clears the floor
+        assert!(sim > 0.99);
+        // a low sim is still RETURNED (the caller applies the
+        // floor and logs the margin)
         let h2 = crate::embed::HybridData {
             qemb: vec![1.0, 0.0],
             cemb: {
@@ -13623,7 +13690,9 @@ mod tests {
             },
             now: 0,
         };
-        assert!(route_best(&rs, &h2).is_none());
+        let (c2, sim2) = route_best(&rs, &h2).unwrap();
+        assert_eq!(c2.id, "r1");
+        assert!(sim2 < 0.75);
         // no vector = no competition
         let h3 = crate::embed::HybridData {
             qemb: vec![1.0, 0.0],
@@ -13631,6 +13700,61 @@ mod tests {
             now: 0,
         };
         assert!(route_best(&rs, &h3).is_none());
+    }
+
+    // 5.16r (1): the consult takes ALL the records above the
+    // floor (the union), not only the best — the measured live
+    // case: the question is closest to a failed record (no
+    // server) while the good one (the servers) is a hair less
+    // similar; both must count
+    #[test]
+    fn route_hits_keeps_every_record_above_the_floor() {
+        let mk = |id: &str| crate::graph::Claim {
+            id: id.to_string(),
+            text: format!("pergunta {id}"),
+            status: "verified".to_string(),
+            score: 1.0,
+            source: "daemon".to_string(),
+            created: 0,
+            updated: 0,
+            domain: "rotas".to_string(),
+            kind: crate::graph::ROUTE_KIND.to_string(),
+            sensitivity: "public".to_string(),
+            attrs: "{}".to_string(),
+            event_time: 0,
+        };
+        let r1 = mk("r1"); // good record (the servers)
+        let r2 = mk("r2"); // the failed one (closest)
+        let r3 = mk("r3"); // far away
+        let h = crate::embed::HybridData {
+            qemb: vec![1.0, 0.0],
+            cemb: {
+                let mut m = std::collections::HashMap::new();
+                m.insert("r1".to_string(), vec![0.85, 0.526]); // sim ~0.85
+                m.insert("r2".to_string(), vec![0.95, 0.312]); // sim ~0.95
+                m.insert("r3".to_string(), vec![0.5, 0.866]); // sim ~0.5
+                m
+            },
+            now: 0,
+        };
+        let rs = vec![r1, r2, r3];
+        let hits = route_hits(&rs, &h);
+        assert_eq!(hits.len(), 2); // r3 (below the floor) stays out
+        let ids: Vec<&str> = hits.iter().map(|(c, _)| c.id.as_str()).collect();
+        assert!(ids.contains(&"r1"));
+        assert!(ids.contains(&"r2"));
+        // nothing above the floor = empty (the aliases-only path)
+        let h2 = crate::embed::HybridData {
+            qemb: vec![1.0, 0.0],
+            cemb: {
+                let mut m = std::collections::HashMap::new();
+                m.insert("r1".to_string(), vec![0.6, 0.8]); // sim 0.6
+                m
+            },
+            now: 0,
+        };
+        let rs2 = vec![mk("r1")];
+        assert!(route_hits(&rs2, &h2).is_empty());
     }
 
     // 5.16n: the GATES section — generic (the rules live in the

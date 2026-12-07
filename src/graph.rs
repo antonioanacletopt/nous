@@ -86,10 +86,12 @@ pub const ROUTE_KIND: &str = "route";
 /// (the routes are the newest of the graph: event_time = the ask)
 pub const ROUTE_WINDOW: usize = 2000;
 /// the similarity floor (bge-m3 cosine of the questions) for a
-/// record to count as "a similar question". Conservative on
-/// purpose: a false exposure costs prefill; a miss costs nothing
-/// (the aliases-only behavior stays)
-pub const ROUTE_MIN_SIM: f64 = 0.78;
+/// record to count as "a similar question". MEASURED (2026-12-07,
+/// bge-m3-cpu, live questions): same intent 0.73-0.92, different
+/// intents 0.34-0.54 — 0.70 sits in the middle of the gap (a
+/// false exposure costs prefill; a miss costs nothing: the
+/// aliases-only behavior stays)
+pub const ROUTE_MIN_SIM: f64 = 0.70;
 /// the cap of records (the sleep prunes to it: the consult's
 /// cost is bounded by this number of vectors)
 pub const ROUTE_MAX: usize = 100;
