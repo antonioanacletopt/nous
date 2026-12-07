@@ -1152,7 +1152,9 @@ impl Daemon {
             // The SAME text the ask embeds (claim_hay_embed): the
             // cache stays coherent with the semantic path; gates and
             // dead claims do not spend vectors (they never enter the
-            // ranking)
+            // ranking). 5.16r (1): the routes are the exception —
+            // the route's consult embeds the raw QUESTION (the
+            // record's attrs dilute the vector; see route_hint)
             let texts: Vec<(String, String)> = claims
                 .iter()
                 .filter(|c| {
@@ -1162,7 +1164,14 @@ impl Daemon {
                         && c.status != "superseded"
                         && c.status != "deprecated"
                 })
-                .map(|c| (c.id.clone(), retrieval::claim_hay_embed(c, &ents)))
+                .map(|c| {
+                    let t = if c.kind == crate::graph::ROUTE_KIND {
+                        c.text.clone()
+                    } else {
+                        retrieval::claim_hay_embed(c, &ents)
+                    };
+                    (c.id.clone(), t)
+                })
                 .collect();
             let (done, left) = crate::embed::warmup(&embed, &cache, &texts);
             let secs = now_ts().saturating_sub(started);
@@ -5011,11 +5020,16 @@ bounded probe of the catalog (max {})",
             return None; // cold start: no records yet
         }
         let ec = self.embed.as_ref()?;
-        let ents = self.entities.load().unwrap_or_default();
-        let texts: Vec<(String, String)> = routes
-            .iter()
-            .map(|c| (c.id.clone(), retrieval::claim_hay_embed(c, &ents)))
-            .collect();
+        // the route's similarity text is the QUESTION ITSELF (the
+        // record's payload). NOT the general haystack: the record's
+        // attrs (the servers, the tools, the model) are data for
+        // the router, and their technical tokens DILUTE the
+        // question's vector (measured in the live smoke: the same
+        // pair scored 0.813 on the raw question and 0.68 with the
+        // haystack — the floor would have seen nothing). The
+        // warmup embeds the same text (the cache is coherent)
+        let texts: Vec<(String, String)> =
+            routes.iter().map(|c| (c.id.clone(), c.text.clone())).collect();
         // the question's embed is normally already cached (the
         // memory section built it for the same question, same
         // store): the consult usually costs zero embed calls
