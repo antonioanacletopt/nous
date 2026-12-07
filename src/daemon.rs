@@ -2813,7 +2813,7 @@ degraded={degraded})"
                         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                     let proj_always =
                         cwd_p.join(".nous").join("shell-always.json");
-                    let mut env = ToolEnv {
+                    let env = ToolEnv {
                         cwd: cwd_p,
                         allow: self.shell_allow.clone(),
                         always: shell_always_load(&self.shell_always_path),
@@ -2841,7 +2841,7 @@ degraded={degraded})"
                         &self.tool_defs(),
                         Some(&self.mcp),
                         // 5.10: context of the new tools
-                        Some(&mut env),
+                        Some(&env),
                         // build 5.7 (compaction): the rolling summary
                         // of the conversation that aged beyond the
                         // verbatim window (None = no long conversation)
@@ -6182,7 +6182,7 @@ request.".to_string()
                 .and_then(rid_safe)
                 .unwrap_or_else(|| rid.to_string())
         });
-        let mut env = ToolEnv {
+        let env = ToolEnv {
             cwd,
             allow: self.shell_allow.clone(),
             always,
@@ -6552,8 +6552,14 @@ retry failed ({e})"
                     stream,
                 );
             }
-            for (i, (_id, name, args, n)) in parsed.iter().enumerate() {
+            // 5.16r (3): the round's read-only calls (declared in the
+            // tool's own definition — see read_only_tool_names)
+            let read_only = read_only_tool_names(&self.mcp);
+            let mut i = 0usize;
+            while i < parsed.len() {
+                let (_id, name, args, n) = &parsed[i];
                 if name == "task" {
+                    i += 1;
                     continue; // ran in the batch above (or nudge)
                 }
                 // 5.12 (P1.3): the 2nd identical call does NOT run — the
@@ -6573,8 +6579,88 @@ retry failed ({e})"
                         }));
                     }
                     results[i] = Some(NUDGE_REPEAT.to_string());
+                    i += 1;
                     continue;
                 }
+                // 5.16r (3): the RUN of consecutive read-only calls
+                // (the model's order): they run in PARALLEL (the round
+                // is the SLOWEST call, not the sum of them — the Codex's
+                // parallel_tool_calls). Any mutation breaks the run:
+                // a read never overtakes the write it may depend on
+                let is_read = read_only.contains(name.as_str());
+                let mut run_end = i + 1;
+                if is_read {
+                    while run_end < parsed.len() {
+                        let (_id2, name2, _args2, n2) = &parsed[run_end];
+                        if name2 == "task" || *n2 == 2 || !read_only.contains(name2.as_str()) {
+                            break;
+                        }
+                        run_end += 1;
+                    }
+                }
+                if is_read && run_end - i > 1 {
+                    // the TUI sees the calls starting (in the model's
+                    // order), then the parallel execution, then the
+                    // results in the same order (the OpenAI protocol)
+                    let mut aborted = false;
+                    for k in i..run_end {
+                        let (_idk, namek, argsk, _nk) = &parsed[k];
+                        if let Some(sc) = stream {
+                            if !sc.sink.event(json!({
+                                "t": "tool",
+                                "name": namek,
+                                "alvo": tool_target(namek, argsk),
+                            })) {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if aborted {
+                        break; // the client left: the rest stays empty
+                    }
+                    self.log(&format!(
+                        "{rid}: tools: {} read-only calls in parallel",
+                        run_end - i
+                    ));
+                    std::thread::scope(|s| {
+                        // the threads SHARE the env (reference): the
+                        // read-only tools never write to it (the shell
+                        // session and the plans are interior-mutable)
+                        let env_ref = &env;
+                        let handles: Vec<_> = (i..run_end)
+                            .map(|k| {
+                                let namek = parsed[k].1.clone();
+                                let argsk = parsed[k].2.clone();
+                                s.spawn(move || self.run_tool(env_ref, &namek, &argsk, rid))
+                            })
+                            .collect();
+                        for (k, h) in (i..run_end).zip(handles) {
+                            let res = h
+                                .join()
+                                .unwrap_or_else(|_| {
+                                    ToolRun::Done(
+                                        "error: the tool thread failed".to_string(),
+                                    )
+                                });
+                            self.finish_tool_call(
+                                rid,
+                                &parsed[k].1,
+                                &parsed[k].2,
+                                stream,
+                                res,
+                                &mut authorized,
+                                &mut results,
+                                k,
+                            );
+                        }
+                    });
+                    i = run_end;
+                    continue;
+                }
+                // a single call (a lone read or a mutation): inline,
+                // exactly the old path (the event, the optional
+                // review, the execution)
                 // 5.10 (B): the TUI sees the tool starting (without waiting
                 // for the end of the round); 5.11 (S7): with the TARGET (the
                 // file/command) — the user sees what the agent
@@ -6634,46 +6720,22 @@ Nao a faças; explica o que querias fazer e pede ao user como \
 proceder."
                                 .to_string(),
                         );
+                        i += 1;
                         continue;
                     }
                 }
-                let t0 = Instant::now();
-                let res = exec_tool(
-                    Some(&self.mcp),
-                    &self.graph,
-                    &self.entities,
-                    self.embed.as_deref(),
-                    &self.embed_cache,
-                    Some(&mut env),
+                let res = self.run_tool(&env, name, args, rid);
+                self.finish_tool_call(
+                    rid,
                     name,
                     args,
-                    &|m| self.log(m),
+                    stream,
+                    res,
+                    &mut authorized,
+                    &mut results,
+                    i,
                 );
-                let txt = match res {
-                    ToolResult::Material(t) => t,
-                    ToolResult::Empty(t) => t,
-                    ToolResult::Error(t) => t,
-                    // 5.16l: the server paused the call for a
-                    // human — the daemon shows the card, the user
-                    // decides, the identical call is retried with
-                    // the decision (or it ends as a refusal)
-                    ToolResult::Approval { server, request } => {
-                        self.resolve_approval(rid, &server, name, args, &request, stream)
-                    }
-                };
-                // 5.10 (C1): truncate the MIDDLE (head+tail), like the rest
-                let txt = tools::truncate_result(&txt);
-                self.log(&format!(
-                    "{rid}: tool {name}: {}ms, {} chars",
-                    t0.elapsed().as_millis(),
-                    txt.chars().count()
-                ));
-                // 5.16n: the result's claim ids are authorized
-                // (the answer may quote what the tool really said)
-                for id in quoted_claim_ids(&txt) {
-                    authorized.insert(id);
-                }
-                results[i] = Some(txt);
+                i += 1;
             }
             // 5.16n: the results that did not go through the
             // sequential execution (the sub-agents) authorize their
@@ -6725,6 +6787,76 @@ proceder."
                 }
             }
         }
+    }
+
+    /// 5.16r (3): ONE tool call — the execution + the log (the SAME
+    /// body as the old sequential path, extracted so the parallel run
+    /// shares it byte for byte). The Approval comes back UNRESOLVED:
+    /// the user's card is shown by the MAIN thread (one card at a
+    /// time, in the model's order — never two cards at once)
+    fn run_tool(&self, env: &ToolEnv, name: &str, args: &J, rid: &str) -> ToolRun {
+        let t0 = Instant::now();
+        let res = exec_tool(
+            Some(&self.mcp),
+            &self.graph,
+            &self.entities,
+            self.embed.as_deref(),
+            &self.embed_cache,
+            Some(env),
+            name,
+            args,
+            &|m| self.log(m),
+        );
+        match res {
+            ToolResult::Approval { server, request } => {
+                ToolRun::Approval { server, request }
+            }
+            other => {
+                let txt = match other {
+                    ToolResult::Material(t) => t,
+                    ToolResult::Empty(t) => t,
+                    ToolResult::Error(t) => t,
+                    ToolResult::Approval { .. } => unreachable!(),
+                };
+                // the log shows the truncated size (what the model
+                // will actually receive)
+                self.log(&format!(
+                    "{rid}: tool {name}: {}ms, {} chars",
+                    t0.elapsed().as_millis(),
+                    tools::truncate_result(&txt).chars().count()
+                ));
+                ToolRun::Done(txt)
+            }
+        }
+    }
+
+    /// 5.16r (3): the call's outcome — the approval (if any) is
+    /// resolved HERE (the main thread), the truncated text is
+    /// authorized (the answer may quote what the tool really said —
+    /// 5.16n) and stored at the call's index (the OpenAI protocol)
+    fn finish_tool_call(
+        &self,
+        rid: &str,
+        name: &str,
+        args: &J,
+        stream: Option<&StreamCtx>,
+        run: ToolRun,
+        authorized: &mut std::collections::HashSet<String>,
+        results: &mut Vec<Option<String>>,
+        idx: usize,
+    ) {
+        let txt = match run {
+            ToolRun::Done(t) => t,
+            ToolRun::Approval { server, request } => {
+                self.resolve_approval(rid, &server, name, args, &request, stream)
+            }
+        };
+        // 5.10 (C1): truncate the MIDDLE (head+tail), like the rest
+        let txt = tools::truncate_result(&txt);
+        for id in quoted_claim_ids(&txt) {
+            authorized.insert(id);
+        }
+        results[idx] = Some(txt);
     }
 
     /// 5.12 (P1.4): the round's task calls — the repeated one
@@ -9369,7 +9501,7 @@ fn ask_once(
     // of the caller + the shell policy. None = no context (the
     // local path of the chat passes Some; eval/debug/fallback pass
     // None — those pass tools=[] and never reach the new tools)
-    tool_env: Option<&mut ToolEnv>,
+    tool_env: Option<&ToolEnv>,
     // build 5.7: the ROLLING SUMMARY of the conversation (compaction, the
     // concept from opencode) — the part that aged beyond the
     // verbatim window. None = no summary (no long session). It enters
@@ -10007,7 +10139,7 @@ fn tool_loop(
     // 5.10: the context of the new tools (files + shell). None =
     // no context (eval/debug/fallback — paths with tools=[] that
     // never reach the new tools; the guard is fail-soft)
-    mut tool_env: Option<&mut ToolEnv>,
+    tool_env: Option<&ToolEnv>,
     rid: &str,
     messages: &[J],
     tools_defs: &[J],
@@ -10094,7 +10226,7 @@ force final answer with the material already obtained",
                 entities,
                 embed,
                 embed_cache,
-                tool_env.as_deref_mut(),
+                tool_env.as_deref(),
                 &tc.name,
                 &tc.arguments,
                 log,
@@ -10174,6 +10306,37 @@ already did and what is missing, if anything.",
 /// any material. Now only MATERIAL disengages the gate; Empty and
 /// Error keep it (the claims + the conversation continue to be the only
 /// valid base).
+/// 5.16r (3): the read-only tools of the registry — the set that
+/// may run in PARALLEL in a round. The declaration lives in the
+/// tool's own definition: the builtins' own hint + the MCP server's
+/// protocol annotation (the data comes from the server, the code
+/// never guesses). Unknown = not in the set = sequential
+/// (conservative)
+fn read_only_tool_names(mcp: &mcp::McpRegistry) -> std::collections::HashSet<String> {
+    let mut s: std::collections::HashSet<String> = tools::builtin_defs()
+        .into_iter()
+        .filter(|d| d.read_only_hint == Some(true))
+        .map(|d| d.name)
+        .collect();
+    for d in mcp.tools() {
+        if d.read_only_hint == Some(true) {
+            s.insert(d.name.clone());
+        }
+    }
+    s
+}
+
+/// 5.16r (3): the result of ONE tool call in the loop — the text,
+/// or the UNRESOLVED approval (the user's card is the main
+/// thread's; a worker only returns the request)
+enum ToolRun {
+    Done(String),
+    Approval {
+        server: String,
+        request: crate::mcp::McpApproval,
+    },
+}
+
 enum ToolResult {
     Material(String),
     Empty(String),
@@ -10508,8 +10671,11 @@ struct SubCtx<'a> {
 /// 5.10 (A3): the authorization channel — the Daemon implements it:
 /// it registers the pending authorization, emits the event in the stream and
 /// blocks until /v1/auth (or the timeout). Execution is thread per
-/// request, so blocking here does NOT prevent /v1/auth from arriving
-trait AskAuth {
+/// request, so blocking here does NOT prevent /v1/auth from arriving.
+/// 5.16r (3): Send + Sync (like StreamSink) — the parallel read-only
+/// tool threads share the Daemon, and the shell tool may ask the user
+/// from one of them
+trait AskAuth: Send + Sync {
     /// asks the user (via stream); returns the normalized answer:
     /// "s" | "sempre" | "n" (timeout / no stream = "n")
     fn ask(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String;
@@ -10951,7 +11117,7 @@ fn rid_safe(s: &str) -> Option<String> {
 }
 
 /// 5.10 (A2): read — the file with a line prefix + footer
-fn tool_file_read(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+fn tool_file_read(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
     };
@@ -10968,7 +11134,7 @@ fn tool_file_read(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
 }
 
 /// 5.10 (A2): write — creates/rewrites the file
-fn tool_file_write(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+fn tool_file_write(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
     };
@@ -11004,7 +11170,7 @@ fn tool_file_write(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
 }
 
 /// 5.10 (A2): edit — old_string/new_string (exact + unique match)
-fn tool_file_edit(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+fn tool_file_edit(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
     };
@@ -11025,7 +11191,7 @@ fn tool_file_edit(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
 }
 
 /// 5.10 (A2): file_search (grep) — case-insensitive substring
-fn tool_file_search(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+fn tool_file_search(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
     };
@@ -11042,7 +11208,7 @@ fn tool_file_search(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
 }
 
 /// 5.10 (A2): glob — the paths that match the pattern
-fn tool_file_glob(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+fn tool_file_glob(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
     };
@@ -11060,7 +11226,7 @@ fn tool_file_glob(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
 /// 5.10 (A3): run — the shell as a tool. The policy holds:
 /// allowlist/"sempre" run; the rest ASKS the user (via stream)
 /// first. The output comes back truncated in the middle (head+tail, like codex)
-fn tool_run(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+fn tool_run(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the shell tool needs the user's CWD".to_string());
     };
@@ -11205,7 +11371,7 @@ to kill it, process_kill (id: \"{id}\").",
 /// 5.12 (P1.1): query the background processes. Without `id`
 /// = the table; with `id` = state + retained output (the output
 /// arrives live: a build in progress already shows what it has said)
-fn tool_process_check(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+fn tool_process_check(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let Some(reg) = env.and_then(|e| e.procs) else {
         return ToolResult::Error(
             "the process table only exists in an interactive session"
@@ -11248,7 +11414,7 @@ process_check without id to see the table)"
 }
 
 /// 5.12 (P1.1): kill a background process
-fn tool_process_kill(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
+fn tool_process_kill(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let Some(reg) = env.and_then(|e| e.procs) else {
         return ToolResult::Error(
             "the process table only exists in an interactive session"
@@ -11274,7 +11440,7 @@ fn tool_process_kill(env: Option<&mut ToolEnv>, args: &J) -> ToolResult {
 /// COMPLETE list (replacement); the daemon stores it per CWD (the session is per
 /// project), emits the event to the TUI (the fixed block) and returns the
 /// rendered plan (the model checks what was left)
-fn tool_todo(env: Option<&mut ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+fn tool_todo(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
     let (todos, key, sink) = match env {
         Some(e) => match (e.todos, e.todo_key.clone(), e.sink.clone()) {
             (Some(t), Some(k), s) => (t, k, s),
@@ -11408,7 +11574,7 @@ fn exec_tool(
     entities: &crate::entities::EntityTable,
     embed: Option<&crate::embed::EmbedClient>,
     embed_cache: &crate::embed::EmbedCacheStore,
-    env: Option<&mut ToolEnv>,
+    env: Option<&ToolEnv>,
     name: &str,
     args: &J,
     log: &dyn Fn(&str),
@@ -13117,6 +13283,39 @@ mod tests {
         assert!(!s2.contains("CONNECTED EXTERNAL SYSTEMS"));
     }
 
+    // 5.16r (3): the parallel-read classification — the declaration
+    // lives in the tool's OWN definition (one source of truth): the
+    // builtins that only read + the MCP tools the server marked
+    // read-only. The mutators and the unknowns stay OUT (sequential)
+    #[test]
+    fn the_read_only_set_covers_the_builtin_readers_only() {
+        let reg = crate::mcp::McpRegistry::start(&[], "en", &|_| {});
+        let s = read_only_tool_names(&reg);
+        for name in [
+            "memory_search",
+            "web_fetch",
+            "file_read",
+            "file_search",
+            "file_glob",
+            "process_check",
+        ] {
+            assert!(s.contains(name), "{name} must be read-only");
+        }
+        for name in [
+            "file_write",
+            "file_edit",
+            "run",
+            "process_kill",
+            "todo",
+            "task",
+            "gate_add",
+            "memory_record",
+            "canvas_draw",
+        ] {
+            assert!(!s.contains(name), "{name} must stay sequential");
+        }
+    }
+
     // 5.16n: the GATES section — generic (the rules live in the
     // graph, never in the code): the tool to register, the
     // approval command, the born-proposed status
@@ -14010,7 +14209,7 @@ considera que e mais confiavel.";
 
     #[test]
     fn run_background_without_an_interactive_session_is_an_error() {
-        let mut env = ToolEnv {
+        let env = ToolEnv {
             cwd: PathBuf::from("."),
             allow: vec!["echo".to_string()],
             always: vec![],
@@ -14027,7 +14226,7 @@ considera que e mais confiavel.";
             todo_key: None,
         };
         let args = json!({"cmd": "echo x", "background": true});
-        let r = tool_run(Some(&mut env), &args, &|_| {});
+        let r = tool_run(Some(&env), &args, &|_| {});
         assert!(
             matches!(&r, ToolResult::Error(_)),
             "{}",
@@ -14050,9 +14249,9 @@ considera que e mais confiavel.";
     fn run_background_registers_and_consults_process() {
         let reg = ProcReg::new();
         let todos = Mutex::new(HashMap::new());
-        let mut env = test_toolenv(&reg, &todos);
+        let env = test_toolenv(&reg, &todos);
         let args = json!({"cmd": "echo bg-da-tool", "background": true});
-        let r = tool_run(Some(&mut env), &args, &|_| {});
+        let r = tool_run(Some(&env), &args, &|_| {});
         match r {
             ToolResult::Material(s) => {
                 assert!(s.contains("proc-1"), "{s}");
@@ -14328,7 +14527,7 @@ considera que e mais confiavel.";
         let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
         // the tool doesn't have a shared env to inject the sink:
         // it builds one with the capture sink (the same path as the chat)
-        let mut env = ToolEnv {
+        let env = ToolEnv {
             cwd: PathBuf::from("."),
             allow: vec![],
             always: vec![],
@@ -14346,7 +14545,7 @@ considera que e mais confiavel.";
         };
         // creates the plan
         let r = tool_todo(
-            Some(&mut env),
+            Some(&env),
             &json!({"tasks": [
                 {"text": "ler", "state": "in_progress"},
                 {"text": "editar", "state": "pending"},
@@ -14372,7 +14571,7 @@ considera que e mais confiavel.";
         drop(evs);
         // the second call REPLACES (the complete list)
         let r = tool_todo(
-            Some(&mut env),
+            Some(&env),
             &json!({"tasks": [
                 {"text": "ler", "state": "done"},
                 {"text": "editar", "state": "in_progress"}
@@ -14388,7 +14587,7 @@ considera que e mais confiavel.";
             2
         );
         // empty list = clear
-        let r = tool_todo(Some(&mut env), &json!({"tasks": []}), &|_| {});
+        let r = tool_todo(Some(&env), &json!({"tasks": []}), &|_| {});
         match r {
             ToolResult::Material(s) => assert!(s == "plan cleared", "{s}"),
             other => panic!("expected material, got: {}", toolres_str(&other)),

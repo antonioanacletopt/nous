@@ -46,6 +46,15 @@ pub struct ToolDef {
     /// JSON Schema of parameters (Ollama: "parameters")
     #[serde(default)]
     pub parameters: J,
+    /// 5.16r (3): does the tool only READ (no state the rest of the
+    /// round can observe)? Builtins declare it here, in their own
+    /// definition; MCP takes it from the protocol's own annotation
+    /// (the server's `annotations.readOnlyHint` — data from the
+    /// server, the code never guesses). None = unknown: the call
+    /// stays sequential (conservative). Daemon-side data: not
+    /// serialized (the wire formats build their fields manually)
+    #[serde(default, skip_serializing)]
+    pub read_only_hint: Option<bool>,
 }
 
 impl ToolDef {
@@ -69,6 +78,7 @@ pub fn builtin_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "web_fetch".to_string(),
+            read_only_hint: Some(true),
             description: "Fetches the content of a web page and returns \
 the extracted text (no HTML). Use when memory does not have \
 the requested fact and a URL is available (or you know which URL might have it)."
@@ -86,6 +96,7 @@ the requested fact and a URL is available (or you know which URL might have it).
         },
         ToolDef {
             name: "memory_search".to_string(),
+            read_only_hint: Some(true),
             description: "Searches the user's memory (the graph) with a \
 free-text query and returns the most relevant memories. Use \
 when the claims in the prompt are not enough and the question touches memory."
@@ -103,6 +114,7 @@ when the claims in the prompt are not enough and the question touches memory."
         },
         ToolDef {
             name: "canvas_draw".to_string(),
+            read_only_hint: None,
             description: "Opens the Nous canvas in the user's browser with an \
 SVG drawing (the agent's visual surface). Use when the user \
 asks to SEE something: a drawing, an image, a figure, a flower, \
@@ -131,6 +143,7 @@ tool, and your response is just 1 confirming sentence.".to_string(),
         // paths resolve against the user's CWD (the daemon knows it)
         ToolDef {
             name: "file_read".to_string(),
+            read_only_hint: Some(true),
             description: "Reads a text file and returns the lines \
 numbered ('N: '). Use BEFORE editing or when you do not know the exact \
 content. 'offset' is the first line (1-based), 'limit' how many lines \
@@ -160,6 +173,7 @@ file_edit."
         },
         ToolDef {
             name: "file_write".to_string(),
+            read_only_hint: None,
             description: "Creates or REWRITES a text file in \
 full (creates any missing directories). Only for new files the \
 user asked for (NEVER documents/README on your own initiative) or \
@@ -183,6 +197,7 @@ change a piece, prefer file_edit."
         },
         ToolDef {
             name: "file_edit".to_string(),
+            read_only_hint: None,
             description: "Replaces an EXACT snippet of a file (old_string \
 -> new_string). old_string must match exactly once in the file (with \
 the right indentation); if it appears several times, add more context to the \
@@ -215,6 +230,7 @@ file_read in old_string/new_string."
         },
         ToolDef {
             name: "file_search".to_string(),
+            read_only_hint: Some(true),
             description: "Searches for a text (substring, case-insensitive) in a file or in \
 all the files of a directory and returns \
 'path:line: text'. Empty 'path' = the user's CWD. Use to find \
@@ -237,6 +253,7 @@ where something is defined/used."
         },
         ToolDef {
             name: "file_glob".to_string(),
+            read_only_hint: Some(true),
             description: "Lists the paths that match a \
 glob pattern (* = any sequence, ** = any directory, ? = one char) \
 relative to the user's CWD. Ex.: 'src/**/*.rs'. Use to discover which \
@@ -259,6 +276,7 @@ files exist before reading."
         // the user (yes/no/always) before running
         ToolDef {
             name: "run".to_string(),
+            read_only_hint: None,
             description: "Executes a command in the user's shell (in their \
 CWD) and returns the output (head+tail). Use for git, cargo, builds, \
 tests, and any terminal command. Commands outside the allowlist \
@@ -295,6 +313,7 @@ check later with process_check (default false)"
         // and kill
         ToolDef {
             name: "process_check".to_string(),
+            read_only_hint: Some(true),
             description: "Checks the processes you launched in \
 the background (run with background=true). Without 'id' returns the \
 table (id, state, pid, command); with 'id' returns the state and the \
@@ -315,6 +334,7 @@ omit = the table of all"
         },
         ToolDef {
             name: "process_kill".to_string(),
+            read_only_hint: None,
             description: "Kills a background process by id \
 (process_check without id to see the ids). Use when the build/test \
 stalled or the user asked to stop."
@@ -334,6 +354,7 @@ stalled or the user asked to stop."
         // a block on screen; the model creates/updates it)
         ToolDef {
             name: "todo".to_string(),
+            read_only_hint: None,
             description: "The conversation's work plan (the user sees \
 it in a block on the screen). Tasks with more than 3 steps: create the plan \
 BEFORE starting (all 'pending') and keep updating: 1 step \
@@ -372,6 +393,7 @@ call replaces the previous one); empty list = clear the plan."
         // conversation's context stays clean
         ToolDef {
             name: "task".to_string(),
+            read_only_hint: None,
             description: "Launches a sub-agent: a CHILD conversation, \
 isolated from the main conversation, that executes the request and returns \
 a concise summary. Use when the task would spend a lot of context \
@@ -407,6 +429,7 @@ return).".to_string(),
         // already existed in 4.5; the model was missing the door)
         ToolDef {
             name: "gate_add".to_string(),
+            read_only_hint: None,
             description: "Registers a BEHAVIOR RULE the user asked you to \
 keep — a promise or a prohibition ('never lie to me', 'always \
 answer in Portuguese'). The rule is born PROPOSED: it becomes \
@@ -436,6 +459,7 @@ the rule is not binding until approved."
         // it with set-status or the consolidation verifies it)
         ToolDef {
             name: "memory_record".to_string(),
+            read_only_hint: None,
             description: "Records durable information in the user's memory \
 (the graph): a fact the user told you, a preference, a decision — \
 anything that must survive this conversation ('remember that...', \

@@ -172,6 +172,14 @@ pub fn parse_tool_list(result: &J) -> Vec<ToolDef> {
                         parameters: t.get("inputSchema").cloned().unwrap_or_else(|| {
                             json!({"type": "object", "properties": {}})
                         }),
+                        // 5.16r (3): the SERVER'S own declaration
+                        // (the protocol's annotation). Data from the
+                        // server, the code never guesses: absent =
+                        // unknown (the call stays sequential)
+                        read_only_hint: t
+                            .get("annotations")
+                            .and_then(|a| a.get("readOnlyHint"))
+                            .and_then(|h| h.as_bool()),
                     })
                 })
                 .collect()
@@ -1297,6 +1305,35 @@ mod tests {
             &["tasks".to_string()],
             "show my google tasks"
         ));
+    }
+
+    // 5.16r (3): the protocol's read-only annotation — the SERVER's
+    // own declaration (the data, not the code's guess). Absent = None
+    // (the daemon keeps the call sequential — conservative)
+    #[test]
+    fn parse_tool_list_reads_the_read_only_annotation() {
+        let v = json!({
+            "tools": [
+                {
+                    "name": "list_x",
+                    "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": true}
+                },
+                {
+                    "name": "make_x",
+                    "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": false}
+                },
+                {
+                    "name": "unknown_x",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }
+            ]
+        });
+        let ts = parse_tool_list(&v);
+        assert_eq!(ts[0].read_only_hint, Some(true));
+        assert_eq!(ts[1].read_only_hint, Some(false));
+        assert_eq!(ts[2].read_only_hint, None);
     }
 
     #[test]
