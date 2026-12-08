@@ -22,3 +22,7 @@ aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.22"
 sha2 = "0.10"
+# 5.17: the generic tabular layer (SQLite). `bundled` compiles the
+# SQLite from source: no external DLL, same behavior on Windows
+# (MSVC) and Linux (gcc)
+rusqlite = { version = "0.43", features = ["bundled"] }

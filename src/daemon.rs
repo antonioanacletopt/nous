@@ -801,6 +801,10 @@ pub struct Daemon {
     /// 5.16t: the last UI poll (the TUI's panel does /v1/stats
     /// every 10s; >30s without a poll = closed)
     ui_seen: Arc<AtomicI64>,
+    /// 5.17: the generic tabular layer (nous.db in the data dir;
+    /// the versioned migrations). None = it did not open (corrupt):
+    /// the daemon continues without the tabular features
+    db: Option<crate::db::Db>,
     /// the data dir (the task CWDs + tasks.json live here)
     data_dir: PathBuf,
     /// 6.6: local embeddings (nomic-embed-text via Ollama) +
@@ -1000,6 +1004,38 @@ impl Daemon {
             tasks: Arc::new(Mutex::new(crate::tasks::TaskStore::open(data_dir))),
             alerts: Arc::new(Mutex::new(Vec::new())),
             ui_seen: Arc::new(AtomicI64::new(0)),
+            // 5.17: the generic tabular layer (nous.db in the data
+            // dir; the migrations are versioned). Fail-soft: if it
+            // cannot open (a corrupt file), the daemon continues
+            // without the tabular features
+            db: match crate::db::Db::open(data_dir) {
+                Ok(d) => {
+                    let last = d.get("last_start").ok().flatten();
+                    append_log(
+                        &data_dir.join("daemon.log"),
+                        &format!(
+                            "db ok: {} (v{}){}",
+                            d.path().display(),
+                            d.version(),
+                            last.as_deref()
+                                .map(|l| format!(", last start: {l}"))
+                                .unwrap_or_default()
+                        ),
+                    );
+                    let _ = d.note(
+                        "last_start",
+                        &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    );
+                    Some(d)
+                }
+                Err(e) => {
+                    append_log(
+                        &data_dir.join("daemon.log"),
+                        &format!("db: nous.db did not open: {e} (tabular features off)"),
+                    );
+                    None
+                }
+            },
             data_dir: data_dir.to_path_buf(),
             // 6.6: embed uses the Ollama root (the LLM base_url is
             // .../v1; /api/embed lives at the root). A failure at startup
@@ -2049,6 +2085,18 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 // /v1/tarefas)
                 "tarefas": self.tasks.lock().unwrap().len(),
                 "alertas": self.alerts.lock().unwrap().len(),
+                // 5.17: the generic tabular layer (state only; Null
+                // = it did not open, the daemon runs without it)
+                "db": self
+                    .db
+                    .as_ref()
+                    .map(|d| {
+                        json!({
+                            "arquivo": d.path().display().to_string(),
+                            "versao": d.version()
+                        })
+                    })
+                    .unwrap_or(serde_json::Value::Null),
                 // 6.6: the semantic path (local embeds via Ollama)
                 "embed": {
                     "disponivel": self.embed.is_some(),

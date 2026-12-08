@@ -415,9 +415,34 @@ fn default_data_dir() -> PathBuf {
 }
 
 /// build 4: home of the config in installed mode (per user, no
-/// administrators): %LOCALAPPDATA%\Nous
+/// administrators): %LOCALAPPDATA%\Nous on Windows; 5.17: the
+/// XDG config home on the rest ($XDG_CONFIG_HOME/nous, or
+/// ~/.config/nous) — the daemon must find its config the same
+/// way on every platform
 pub fn installed_home() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Nous"))
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Nous"))
+    }
+    #[cfg(not(windows))]
+    {
+        installed_home_from(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+    }
+}
+
+/// 5.17 (not windows): the pure core of the installed home
+/// (testable without touching the process env)
+#[cfg(not(windows))]
+pub fn installed_home_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(x) = xdg {
+        if !x.is_empty() {
+            return Some(PathBuf::from(x).join("nous"));
+        }
+    }
+    home.map(|h| PathBuf::from(h).join(".config").join("nous"))
 }
 
 /// build 4: where `nous install` drops the exe (next to the config
@@ -488,6 +513,32 @@ config.example.toml para config.toml",
 #[cfg(test)]
 mod tests {
     use super::default_shell_allow;
+
+    // 5.17: the installed home on the non-Windows platforms (the
+    // pure core: no process env in the test)
+    #[cfg(not(windows))]
+    mod not_windows {
+        use super::super::installed_home_from;
+        use std::path::PathBuf;
+
+        #[test]
+        fn installed_home_from_xdg_then_home() {
+            assert_eq!(
+                installed_home_from(Some("/cfg"), None),
+                Some(PathBuf::from("/cfg/nous"))
+            );
+            // an EMPTY xdg falls back to the home
+            assert_eq!(
+                installed_home_from(Some(""), Some("/home/u")),
+                Some(PathBuf::from("/home/u/.config/nous"))
+            );
+            assert_eq!(
+                installed_home_from(None, Some("/home/u")),
+                Some(PathBuf::from("/home/u/.config/nous"))
+            );
+            assert_eq!(installed_home_from(None, None), None);
+        }
+    }
 
     // 5.16 (fix, found in the live google smoke): the config key is
     // [[mcp.server]] (singular) — the struct field is `servers`.

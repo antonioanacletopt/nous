@@ -13,6 +13,7 @@ mod comandos;
 mod config;
 mod coremem;
 mod daemon;
+mod db;
 mod diff;
 mod arbitration;
 mod dedupe;

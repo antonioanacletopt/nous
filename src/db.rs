@@ -1,0 +1,193 @@
+/// BUILD 5.17: the generic tabular data layer.
+///
+/// One file in the data dir (nous.db): ANY feature that needs
+/// tabular data uses this same layer — the finances of 5.17
+/// (accounts, transactions, budgets, credits) and whatever comes
+/// after. The stable contract is the SCHEMA (the migrations),
+/// never the source format of the data: importers (bank PDFs,
+/// credit PDFs, a future API) are swappable modules that write
+/// the same tables.
+///
+/// Multi-platform: rusqlite with the `bundled` feature compiles
+/// the SQLite from source (no external DLLs; MSVC on Windows,
+/// gcc on Linux — the same binary behavior).
+///
+/// Fail-soft (the house rule): a corrupt file is an Err at open
+/// and the daemon continues WITHOUT the tabular features. The
+/// open is idempotent; the migrations run once, in a transaction.
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// 5.17: the migrations. The index + 1 is the version: step N
+/// runs when user_version < N. A step runs exactly once (a
+/// half-run is impossible: they commit in one transaction).
+const MIGRATIONS: &[&str] = &[
+    // v1: the generic key/value (the daemon's own metadata; the
+    // domain tables register their steps here as they arrive)
+    "CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );",
+];
+
+pub struct Db {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    /// open (or create) <data_dir>/nous.db and apply the pending
+    /// migrations. A corrupt file = Err (the caller degrades).
+    pub fn open(data_dir: &Path) -> Result<Db> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("data dir not creatable: {}", data_dir.display()))?;
+        let path = data_dir.join("nous.db");
+        let mut conn = Connection::open(&path)
+            .with_context(|| format!("nous.db not openable: {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // the daemon's threads (asks, the scheduler) share the
+        // connection behind the mutex; a slow writer never blocks
+        // the whole house for long
+        conn.pragma_update(None, "busy_timeout", "5000")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Self::migrate(&mut conn)?;
+        Ok(Db {
+            path,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// the pending migrations (user_version < step index + 1), in
+    /// ONE transaction: an interrupted run is never left half
+    /// migrated.
+    fn migrate(conn: &mut Connection) -> Result<()> {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if (version as usize) >= MIGRATIONS.len() {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        for (i, step) in MIGRATIONS.iter().enumerate() {
+            if (i as i64) >= version {
+                tx.execute_batch(step)?;
+            }
+        }
+        tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// the schema version of this build (MIGRATIONS.len()).
+    pub fn version(&self) -> i64 {
+        MIGRATIONS.len() as i64
+    }
+
+    /// the file's path (the logs and the user see where it lives).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// generic key/value: the upsert (the daemon's own metadata,
+    /// e.g. the last start).
+    pub fn note(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// read a generic key/value (absent = None).
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        match conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(s) => Ok(Some(s)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("nous.db: poisoned mutex: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("nous-db-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn open_creates_and_migrates() {
+        let dir = tmp("create");
+        let db = Db::open(&dir).expect("open");
+        assert_eq!(db.version(), 1);
+        assert!(dir.join("nous.db").exists());
+        assert!(db.get("nope").expect("get").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_get_roundtrip_and_upsert() {
+        let dir = tmp("upsert");
+        let db = Db::open(&dir).expect("open");
+        db.note("k", "v1").expect("note");
+        assert_eq!(db.get("k").expect("get").as_deref(), Some("v1"));
+        db.note("k", "v2").expect("note 2");
+        assert_eq!(db.get("k").expect("get").as_deref(), Some("v2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_persists_version_and_data() {
+        let dir = tmp("reopen");
+        {
+            let db = Db::open(&dir).expect("open");
+            db.note("k", "v").expect("note");
+        }
+        let db = Db::open(&dir).expect("reopen");
+        assert_eq!(db.version(), 1);
+        assert_eq!(db.get("k").expect("get").as_deref(), Some("v"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_an_error_not_a_panic() {
+        let dir = tmp("corrupt");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("nous.db"), b"this is not a sqlite file at all")
+            .expect("write");
+        assert!(Db::open(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_file_migrates_from_zero() {
+        // simulate a db written by an OLDER build (no tables,
+        // user_version 0): open must run the migration
+        let dir = tmp("old");
+        std::fs::create_dir_all(&dir).expect("dir");
+        {
+            let conn = Connection::open(dir.join("nous.db")).expect("raw");
+            conn.execute_batch("PRAGMA user_version = 0;").expect("pragma");
+        }
+        let db = Db::open(&dir).expect("open");
+        assert_eq!(db.version(), 1);
+        // the migration ran: the meta table exists and accepts data
+        db.note("k", "v").expect("note");
+        assert_eq!(db.get("k").expect("get").as_deref(), Some("v"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
