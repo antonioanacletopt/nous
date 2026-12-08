@@ -318,12 +318,55 @@ impl Upstream {
     }
 
     /// one attempt (buffered): the body goes out, the response comes back.
-    /// The failure triage decides whether it is worth 1 retry (C3)
+    /// The failure triage decides whether it is worth 1 retry (C3).
+    /// 5.17 (500 fix): the attempt runs in a WATCHDOG thread bounded by a
+    /// hard wall-clock deadline. MEASURED in the 5.17 smoke: a deep-variant
+    /// (thinking ON) ask on a complex tool prompt hung the request thread
+    /// for HOURS — the reqwest client-level `.timeout()` did not fire for
+    /// the in-flight body (the C3 retry and the oracle fallback only engage
+    /// when the call RETURNS an error; a hang never triggers them). The
+    /// deadline is the reliable bound: on expiry the attempt is abandoned
+    /// (the thread finishes on its own and exits — bounded, the reqwest
+    /// inner timeout still caps it) and a transient timeout error is
+    /// returned so C3/oracle can take over.
     fn call_1(&self, body: &J) -> Result<J, UpFail> {
-        let resp = match self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
+        let secs = self.config.timeout_secs.max(10);
+        let client = self.client.clone();
+        let base = self.base_url.clone();
+        let key = self.api_key.clone();
+        let b = body.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("nous-upstream".into())
+            .spawn(move || {
+                let _ = tx.send(Self::http_chat(&client, &base, &key, &b));
+            })
+            .ok();
+        match rx.recv_timeout(Duration::from_secs(secs)) {
+            Ok(r) => r,
+            Err(_) => Err(UpFail {
+                msg: format!(
+                    "upstream: deadline de {secs}s excedido \
+(the call was abandoned)"
+                ),
+                retry: true,
+                wait: None,
+            }),
+        }
+    }
+
+    /// the actual HTTP request of one buffered attempt (moved out so it
+    /// can run in the watchdog thread). The failure triage is byte for
+    /// byte the old inline logic
+    fn http_chat(
+        client: &reqwest::blocking::Client,
+        base: &str,
+        key: &str,
+        body: &J,
+    ) -> Result<J, UpFail> {
+        let resp = match client
+            .post(format!("{}/chat/completions", base))
+            .bearer_auth(key)
             .json(body)
             .send()
         {
