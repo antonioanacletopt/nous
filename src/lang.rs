@@ -275,6 +275,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("id_inventado_recusado", "o modelo citou um id de memoria que nenhuma fonte da conversa produziu (2 avisos mecanicos ignorados); a referencia e inventada e a resposta foi descartada. Pede de novo.", "the model quoted a memory id that no source in the conversation produced (2 mechanical warnings ignored); the reference is invented and the answer was discarded. Ask again."),
     ("nova_sessao_falha", "nova sessao falhou: {}", "new session failed: {}"),
     ("daemon_ja_escuta", "ja ha um daemon a escutar na porta {} — a casa esta habitada; a sair.", "a daemon is already listening on port {} - the house is inhabited; exiting."),
+    ("casa_a_arrancar", "{} (a casa pode estar a arrancar ou a reiniciar: espera uns 10s e tenta de novo)", "{} (the house may be starting up or restarting: wait about 10s and try again)"),
     ("inicializado", "nous inicializado.", "nous initialized."),
     ("init_grafo", "  grafo:   {}", "  graph:   {}"),
     ("init_metricas", "  metricas: {}", "  metrics: {}"),

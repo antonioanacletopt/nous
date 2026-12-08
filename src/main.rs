@@ -294,12 +294,25 @@ enum Cmd {
 
 /// Is the house running? If so, the CLI operates THROUGH the API: the
 /// graph store has a single writer (the daemon), so the CLI cannot open it.
+/// 5.17: bounded retries — the probe can lose the race with the house
+/// (the daemon binds the port only after the kernel check, seconds
+/// after start): a single shot turns a starting house into "no house"
+/// and the CLI dies on the storage lock with a misleading error
 fn daemon_base(cfg: &config::Config) -> Option<String> {
-    let base = format!("http://localhost:{}", cfg.api.port);
-    let ok = reqwest::blocking::get(format!("{base}/health"))
-        .ok()
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
+    // 127.0.0.1, not localhost: the daemon binds 127.0.0.1 (IPv4 only),
+    // and localhost can resolve to ::1 first on some systems
+    let base = format!("http://127.0.0.1:{}", cfg.api.port);
+    let mut ok = false;
+    for _ in 0..3 {
+        ok = reqwest::blocking::get(format!("{base}/health"))
+            .ok()
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if ok {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     if ok {
         Some(base)
     } else {
@@ -2383,7 +2396,25 @@ fn main() -> Result<()> {
             if house.is_some() {
                 None
             } else {
-                Some(graph::Graph::open(&data.join("nous.rl").to_string_lossy())?)
+                // 5.17: the probe and the store can disagree for an
+                // instant (the house holds the store but the probe just
+                // failed — MEASURED: the user's TUI died on "storage
+                // locked" while the house was up). When the store is
+                // locked, the house owns it: re-probe and go through
+                // the API instead of dying with a misleading error
+                match graph::Graph::open(&data.join("nous.rl").to_string_lossy()) {
+                    Ok(g) => Some(g),
+                    Err(e) if e.to_string().contains("storage locked") => {
+                        if daemon_base(&cfg).is_some() {
+                            None
+                        } else {
+                            return Err(anyhow::anyhow!(
+                                cf1("casa_a_arrancar", e.to_string())
+                            ))
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
     };
