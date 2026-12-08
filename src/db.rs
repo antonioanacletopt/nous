@@ -30,6 +30,38 @@ const MIGRATIONS: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );",
+    // v2: the finances (5.17 — the first user of the layer). The
+    // amounts are CENTS (integer; never float). The UNIQUE on
+    // fin_transaction makes the re-import of a statement
+    // idempotent (no duplicates)
+    "CREATE TABLE IF NOT EXISTS fin_account (
+        id TEXT PRIMARY KEY,
+        nome TEXT NOT NULL,
+        tipo TEXT NOT NULL CHECK (tipo IN ('conta','cartao','credito','outro')),
+        iban TEXT
+    );
+    CREATE TABLE IF NOT EXISTS fin_category (
+        id TEXT PRIMARY KEY,
+        nome TEXT NOT NULL UNIQUE,
+        tipo TEXT NOT NULL CHECK (tipo IN ('receita','despesa'))
+    );
+    CREATE TABLE IF NOT EXISTS fin_transaction (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conta TEXT NOT NULL REFERENCES fin_account(id),
+        data TEXT NOT NULL,
+        descricao TEXT NOT NULL,
+        montante INTEGER NOT NULL,
+        saldo INTEGER,
+        categoria TEXT REFERENCES fin_category(id),
+        origem TEXT NOT NULL,
+        UNIQUE (conta, data, descricao, montante)
+    );
+    CREATE TABLE IF NOT EXISTS fin_rule (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        padrao TEXT NOT NULL,
+        categoria TEXT NOT NULL REFERENCES fin_category(id),
+        conta TEXT REFERENCES fin_account(id)
+    );",
 ];
 
 pub struct Db {
@@ -114,6 +146,14 @@ impl Db {
         }
     }
 
+    /// the connection, for the modules that use this layer (the
+    /// domain tables run their own SQL here). The closure returns
+    /// the module's result
+    pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.lock()?;
+        f(&conn)
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
@@ -133,7 +173,7 @@ mod tests {
     fn open_creates_and_migrates() {
         let dir = tmp("create");
         let db = Db::open(&dir).expect("open");
-        assert_eq!(db.version(), 1);
+        assert_eq!(db.version(), MIGRATIONS.len() as i64);
         assert!(dir.join("nous.db").exists());
         assert!(db.get("nope").expect("get").is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -158,7 +198,7 @@ mod tests {
             db.note("k", "v").expect("note");
         }
         let db = Db::open(&dir).expect("reopen");
-        assert_eq!(db.version(), 1);
+        assert_eq!(db.version(), MIGRATIONS.len() as i64);
         assert_eq!(db.get("k").expect("get").as_deref(), Some("v"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -184,7 +224,7 @@ mod tests {
             conn.execute_batch("PRAGMA user_version = 0;").expect("pragma");
         }
         let db = Db::open(&dir).expect("open");
-        assert_eq!(db.version(), 1);
+        assert_eq!(db.version(), MIGRATIONS.len() as i64);
         // the migration ran: the meta table exists and accepts data
         db.note("k", "v").expect("note");
         assert_eq!(db.get("k").expect("get").as_deref(), Some("v"));

@@ -2950,6 +2950,7 @@ degraded={degraded})"
                         // 5.16t: the user's door has the tasks' tools
                         tasks: Some(&self.tasks),
                         alerts: Some(&self.alerts),
+                        db: self.db.as_ref(),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -6780,6 +6781,8 @@ request.".to_string()
             // tools — the model creates the task the user asked for
             tasks: Some(&self.tasks),
             alerts: Some(&self.alerts),
+            // 5.17: the finances (the tabular layer)
+            db: self.db.as_ref(),
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -11540,6 +11543,9 @@ struct ToolEnv<'a> {
     tasks: Option<&'a Arc<Mutex<crate::tasks::TaskStore>>>,
     /// 5.16t: the alerts' queue (the `notify` tool)
     alerts: Option<&'a Arc<Mutex<Vec<crate::tasks::Alert>>>>,
+    /// 5.17: the generic tabular layer (the fin_* tools; None = the
+    /// DB did not open, or outside the daemon's ask paths)
+    db: Option<&'a crate::db::Db>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
@@ -12315,6 +12321,17 @@ fn exec_tool(
         // error in TEXT (the loop continues, the model can react)
         "schedule_task" => tool_schedule_task(env, args, log),
         "notify" => tool_notify(env, args, log),
+        // 5.17: the finances — read_pdf (the model's eyes on any
+        // PDF) + the fin_* tools (the tabular layer: the code
+        // parses and stores, the model classifies and teaches the
+        // rules)
+        "read_pdf" => tool_read_pdf(env, args, log),
+        "fin_ingest" => tool_fin_ingest(env, args, log),
+        "fin_add" => tool_fin_add(env, args, log),
+        "fin_list" => tool_fin_list(env, args, log),
+        "fin_set_category" => tool_fin_set_category(env, args, log),
+        "fin_rule_add" => tool_fin_rule_add(env, args, log),
+        "fin_accounts" => tool_fin_accounts(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
@@ -12638,6 +12655,249 @@ fn tool_notify(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResul
         "The alert was sent to the user (the TUI's panel, or a page in the browser if the TUI is closed). Finish with 1 short sentence; do not repeat the alert's text at length."
             .to_string(),
     )
+}
+
+/// 5.17: the read_pdf tool — the model's eyes on any PDF (the
+/// statements, the contracts). The result is capped (the prompt is
+/// not a dump): for the IMPORT use fin_ingest
+fn tool_read_pdf(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let path = args
+        .get("path")
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if path.is_empty() {
+        return ToolResult::Error("error: missing 'path' argument (the .pdf file)".to_string());
+    }
+    let p = PathBuf::from(path);
+    let p = if p.is_absolute() {
+        p
+    } else {
+        env.map(|e| e.cwd.join(&p)).unwrap_or(p)
+    };
+    match crate::pdf::extract_text(&p) {
+        Ok(t) if t.trim().is_empty() => {
+            ToolResult::Empty("(the pdf returned no text)".to_string())
+        }
+        Ok(t) => {
+            let cap = tools::READ_PDF_CAP;
+            let (t, cut) = if t.len() > cap {
+                (t.chars().take(cap).collect::<String>(), true)
+            } else {
+                (t, false)
+            };
+            log(&format!(
+                "read_pdf: {} ({} chars{})",
+                p.display(),
+                t.len(),
+                if cut { ", cut at the cap" } else { "" }
+            ));
+            ToolResult::Material(if cut {
+                format!("{t}\n...(the text was cut at {cap} chars; for the import use fin_ingest)")
+            } else {
+                t
+            })
+        }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17: the fin tools' common door — the tabular layer (None = it
+/// did not open, or outside the daemon's ask paths)
+fn fin_db<'a>(env: Option<&'a ToolEnv>) -> Option<&'a crate::db::Db> {
+    env.and_then(|e| e.db)
+}
+
+/// 5.17: the fin_ingest tool — imports a statement's PDF (the
+/// code's parse + the idempotent insert + the learned rules). The
+/// result says what arrived and what is still WITHOUT a category
+/// (the model's part: fin_set_category + fin_rule_add)
+fn tool_fin_ingest(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let path = args
+        .get("caminho")
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let conta = args
+        .get("conta")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let tipo = args
+        .get("tipo")
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    if path.is_empty() || conta.is_empty() {
+        return ToolResult::Error(
+            "error: missing 'caminho' (the .pdf) or 'conta' (the account's name)".to_string(),
+        );
+    }
+    let p = PathBuf::from(path);
+    let p = if p.is_absolute() {
+        p
+    } else {
+        env.map(|e| e.cwd.join(&p)).unwrap_or(p)
+    };
+    let iban = args
+        .get("iban")
+        .and_then(|i| i.as_str())
+        .map(str::trim)
+        .filter(|i| !i.is_empty())
+        .map(str::to_string);
+    match crate::fin::ingest(db, &p, conta, tipo, iban.as_deref()) {
+        Ok(v) => {
+            log(&format!(
+                "fin: ingest {}: {} new, {} duplicates, {} without category",
+                p.display(),
+                v["novas"].as_u64().unwrap_or(0),
+                v["duplicadas"].as_u64().unwrap_or(0),
+                v["sem_categoria_total"].as_u64().unwrap_or(0)
+            ));
+            ToolResult::Material(v.to_string())
+        }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17: the fin_add tool — one line by hand (the model's fallback
+/// for a line the parse did not see)
+fn tool_fin_add(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let conta = args.get("conta").and_then(|c| c.as_str()).unwrap_or("");
+    let tipo = args.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+    let data = args.get("data").and_then(|d| d.as_str()).unwrap_or("");
+    let descricao = args.get("descricao").and_then(|d| d.as_str()).unwrap_or("");
+    let montante = args.get("montante").and_then(|m| m.as_i64());
+    if conta.is_empty() || data.is_empty() || descricao.is_empty() || montante.is_none() {
+        return ToolResult::Error(
+            "error: missing 'conta', 'data' (YYYY-MM-DD), 'descricao' or 'montante' (cents)".to_string(),
+        );
+    }
+    let categoria = args
+        .get("categoria")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    match crate::fin::add_row(
+        db,
+        conta,
+        tipo,
+        data,
+        descricao,
+        montante.unwrap(),
+        categoria.as_deref(),
+    ) {
+        Ok(v) => ToolResult::Material(v.to_string()),
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17: the fin_list tool — the registered lines (the filters are
+/// optional) + the totals + the categories
+fn tool_fin_list(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let opt = |k: &str| -> Option<String> {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let (conta, mes, categoria) = (opt("conta"), opt("mes"), opt("categoria"));
+    match crate::fin::list_rows(db, conta.as_deref(), mes.as_deref(), categoria.as_deref()) {
+        Ok(v) => ToolResult::Material(v.to_string()),
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17: the fin_set_category tool — assigns a category to the
+/// lines (by the ids of fin_ingest/fin_list)
+fn tool_fin_set_category(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let ids: Vec<i64> = args
+        .get("ids")
+        .and_then(|i| i.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    let categoria = args
+        .get("categoria")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let tipo = args.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+    if ids.is_empty() || categoria.is_empty() {
+        return ToolResult::Error(
+            "error: missing 'ids' (the lines' ids) or 'categoria'".to_string(),
+        );
+    }
+    match crate::fin::set_category(db, &ids, categoria, tipo) {
+        Ok(v) => ToolResult::Material(v.to_string()),
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17: the fin_rule_add tool — teaches a classification rule (a
+/// description's fragment -> the category): the next imports
+/// classify themselves
+fn tool_fin_rule_add(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let padrao = args.get("padrao").and_then(|p| p.as_str()).unwrap_or("");
+    let categoria = args
+        .get("categoria")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let tipo = args.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+    if padrao.is_empty() || categoria.is_empty() {
+        return ToolResult::Error(
+            "error: missing 'padrao' (a fragment of the description) or 'categoria'".to_string(),
+        );
+    }
+    let conta = args
+        .get("conta")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    match crate::fin::add_rule(db, padrao, categoria, tipo, conta.as_deref()) {
+        Ok(v) => ToolResult::Material(v.to_string()),
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17: the fin_accounts tool — the registered accounts
+fn tool_fin_accounts(env: Option<&ToolEnv>, _args: &J, _log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    match crate::fin::accounts(db) {
+        Ok(v) => ToolResult::Material(v.to_string()),
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
 }
 
 /// sleep watchdog: measures CPU/RAM, sleeps when there is sustained inactivity
@@ -15012,6 +15272,7 @@ considera que e mais confiavel.";
             todo_key: Some("c:\\projeto-teste".to_string()),
             tasks: None,
             alerts: None,
+            db: None,
         }
     }
 
@@ -15148,6 +15409,7 @@ considera que e mais confiavel.";
             todo_key: None,
             tasks: None,
             alerts: None,
+            db: None,
         };
         let args = json!({"cmd": "echo x", "background": true});
         let r = tool_run(Some(&env), &args, &|_| {});
@@ -15468,6 +15730,7 @@ considera que e mais confiavel.";
             todo_key: Some("c:\\projeto-a".to_string()),
             tasks: None,
             alerts: None,
+            db: None,
         };
         // creates the plan
         let r = tool_todo(
@@ -15537,6 +15800,7 @@ considera que e mais confiavel.";
             todo_key: Some("c:\\projeto-b".to_string()),
             tasks: None,
             alerts: None,
+            db: None,
         };
         let _ = tool_todo(
             Some(&mut env_b),

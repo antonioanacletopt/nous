@@ -22,8 +22,10 @@ use std::time::Duration;
 
 /// 5.7: maximum tool rounds per question (the loop is
 /// bounded: the model can go back and forth, but the kernel is not
-/// a while).
-pub const MAX_TOOL_ROUNDS: usize = 3;
+/// a while). 5.17: 5 (a statement's import needs the rounds:
+/// ingest + the classification + the learned rules; the loop stays
+/// bounded either way)
+pub const MAX_TOOL_ROUNDS: usize = 5;
 /// 5.7: character cap of a tool result (enters the
 /// next round's prompt).
 pub const TOOL_RESULT_CAP: usize = 4000;
@@ -36,6 +38,10 @@ pub const WEB_FETCH_MAX_BYTES: usize = 5 * 1024 * 1024;
 /// 5.9: character cap of the canvas tool's SVG (the page is light;
 /// the model's output is bounded like everything else).
 pub const CANVAS_SVG_MAX: usize = 20_000;
+/// 5.17: character cap of read_pdf's result (a statement's pages
+/// are long; the prompt is not a dump — for the IMPORT use
+/// fin_ingest, which keeps everything in the DB)
+pub const READ_PDF_CAP: usize = 20_000;
 
 /// A tool (name + description + JSON Schema of parameters) —
 /// the form the Ollama API and the prompt use.
@@ -533,6 +539,129 @@ per call; call again for each distinct fact."
                 "required": ["mensagem"]
             }),
         },
+        // 5.17: the finances (the user's money). read_pdf is the
+        // model's eyes on any PDF (the statements, the contracts);
+        // the fin_* tools are the model's hands on the tabular
+        // layer (the code parses and stores; the model classifies
+        // the first time and then TEACHES the rules)
+        ToolDef {
+            name: "read_pdf".to_string(),
+            read_only_hint: Some(true),
+            description: "Extracts the TEXT of a PDF file (bank statements, contracts, invoices, any document). Use when you need to READ a .pdf; the path may be absolute. The result is capped (long statements are cut at the end). To IMPORT a statement's lines into the finances use fin_ingest (it stores everything in the database); use this tool to read the document with your own eyes."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "the path of the .pdf file (absolute or relative to the working directory)"
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "fin_ingest".to_string(),
+            read_only_hint: None,
+            description: "Imports a BANK STATEMENT (a .pdf) into the financial database: the code recognizes the lines (date, description, amount, balance) and stores them; importing the same file again never creates duplicates. Use when the user gives you a statement to register (a checking account or a credit card). The result lists the lines WITHOUT a category: classify them with fin_set_category (the ids are in the result) and, for the recurring merchants, teach the system with fin_rule_add (a description's fragment, e.g. 'continente') so the NEXT statements classify themselves."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "caminho": {
+                        "type": "string",
+                        "description": "the path of the statement's .pdf file"
+                    },
+                    "conta": {
+                        "type": "string",
+                        "description": "the account's name (created if it does not exist yet, e.g. 'Santander')"
+                    },
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["conta", "cartao"],
+                        "description": "the account's type: 'conta' (checking) or 'cartao' (credit card)"
+                    },
+                    "iban": {
+                        "type": "string",
+                        "description": "the account's IBAN, when the statement shows it (optional, first import only)"
+                    }
+                },
+                "required": ["caminho", "conta", "tipo"]
+            }),
+        },
+        ToolDef {
+            name: "fin_add".to_string(),
+            read_only_hint: None,
+            description: "Registers ONE financial line by hand (a payment the statement's parse did not see, a line you read with read_pdf, a manual entry the user asked for). Use as the fallback when fin_ingest did not capture a line. The amount is in CENTS (15.30 EUR = 1530; a debit/expense is negative)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "conta": { "type": "string", "description": "the account's name" },
+                    "tipo": { "type": "string", "enum": ["conta", "cartao"], "description": "the account's type" },
+                    "data": { "type": "string", "description": "the line's date, YYYY-MM-DD" },
+                    "descricao": { "type": "string", "description": "what it was (as in the document)" },
+                    "montante": { "type": "integer", "description": "the amount in CENTS (negative = a debit/an expense)" },
+                    "categoria": { "type": "string", "description": "the category's name, when known (optional)" }
+                },
+                "required": ["conta", "tipo", "data", "descricao", "montante"]
+            }),
+        },
+        ToolDef {
+            name: "fin_list".to_string(),
+            read_only_hint: Some(true),
+            description: "Lists the registered financial lines (filter by account, month YYYY-MM or category — all optional) with the period's totals and the existing categories. Use when the user asks about their expenses, their month, a merchant or a category."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "conta": { "type": "string", "description": "filter by the account's name (optional)" },
+                    "mes": { "type": "string", "description": "filter by the month, YYYY-MM (optional)" },
+                    "categoria": { "type": "string", "description": "filter by the category's name (optional)" }
+                }
+            }),
+        },
+        ToolDef {
+            name: "fin_set_category".to_string(),
+            read_only_hint: None,
+            description: "Assigns a category to lines (by their ids, the ones fin_ingest and fin_list return). Use to classify the lines that arrived WITHOUT a category (fin_ingest's result lists them). One call per category group: pass ALL the ids that belong to the same category."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ids": { "type": "array", "items": { "type": "integer" }, "description": "the lines' ids" },
+                    "categoria": { "type": "string", "description": "the category's name (created if new, e.g. 'Mercados', 'Energia', 'Salario')" },
+                    "tipo": { "type": "string", "enum": ["receita", "despesa"], "description": "the category's type" }
+                },
+                "required": ["ids", "categoria", "tipo"]
+            }),
+        },
+        ToolDef {
+            name: "fin_rule_add".to_string(),
+            read_only_hint: None,
+            description: "Teaches the system a CLASSIFICATION RULE: a description containing the pattern (a lowercase fragment, e.g. 'continente', 'mb way', 'edp') receives the category on the NEXT imports — the next statements classify themselves without your help. Use after classifying a recurring merchant, so the user does not classify it again."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "padrao": { "type": "string", "description": "a fragment of the description, lowercase (e.g. 'continente')" },
+                    "categoria": { "type": "string", "description": "the category's name" },
+                    "tipo": { "type": "string", "enum": ["receita", "despesa"], "description": "the category's type" },
+                    "conta": { "type": "string", "description": "restrict the rule to one account's name (optional; without it the rule applies to all)" }
+                },
+                "required": ["padrao", "categoria", "tipo"]
+            }),
+        },
+        ToolDef {
+            name: "fin_accounts".to_string(),
+            read_only_hint: Some(true),
+            description: "Lists the registered financial accounts (checking, credit card, loan) with how many lines each has. Use when the user asks which accounts exist, or before an import to confirm the account's name."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
     ]
 }
 
@@ -723,7 +852,8 @@ mod tests {
         // the 5 file tools (read/write/edit/search/glob) + run +
         // process_check + process_kill + todo + task + gate_add +
         // schedule_task + notify (5.16t)
-        assert_eq!(defs.len(), 17);
+        // 5.17: +7 (read_pdf + the six fin_ tools)
+        assert_eq!(defs.len(), 24);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
