@@ -21,10 +21,13 @@
 /// personal data and never enter the repo; the live smoke checks
 /// the real ones).
 ///
-/// The contract: a line starts with TWO consecutive dates (or a
-/// date+description line) and ends with ONE amount (two: amount +
-/// balance). Everything else (headers, marketing, the account
-/// summary) never matches the state machine and is dropped.
+/// The contract (on the ATOMS, not on the lines): a row starts
+/// with a date (the account's layouts repeat it twice: the
+/// operation and the value — the last one wins), takes the text
+/// atoms as the description, the first money atom as the amount
+/// and the second as the balance (absent on the card). Everything
+/// else (headers, marketing, the account summary — all BEFORE the
+/// detail section) never reaches the machine and is dropped.
 pub struct Row {
     /// the value date, ISO YYYY-MM-DD (in the account's layouts
     /// the line shows two dates: the operation and the value — the
@@ -47,57 +50,56 @@ pub struct Parsed {
     pub saldo_final: Option<i64>,
 }
 
-/// the amount to CENTS. The Portuguese form: the comma is the
-/// decimal, the dot the thousands ("1.569,22" = 156 922). Without
-/// a comma, a dot with 2 decimals is the decimal ("658.20"); a dot
-/// with 3 is the thousands ("1.569"). The sign is leading
-pub fn money_cents(s: &str) -> Option<i64> {
-    let t = s
-        .trim()
-        .trim_end_matches(|c| c == ' ' || c == '\u{20ac}');
-    let t = t.strip_suffix("EUR").unwrap_or(t);
-    let t = t.trim();
-    if t.is_empty() {
-        return None;
-    }
+/// a WORD as an amount, to CENTS. Measured on the real statements:
+/// every amount has its 2 decimals ("148,65", "1.281,05", "658.20";
+/// the comma is the PT decimal, the dot the thousands). Without a
+/// separator a word is NEVER an amount here: the bare numbers that
+/// appear are references inside descriptions ("8651459 Dep.Notas",
+/// "5415" of the card's section line) and must stay text
+fn money_word(w: &str) -> Option<i64> {
+    let t = w.trim().trim_end_matches('\u{20ac}');
     let neg = t.starts_with('-');
-    let t = t.strip_prefix('-').unwrap_or(t);
-    let t = t.trim();
-    // a pure text is not an amount (the "EUR" line of the
-    // consolidated statement, a number inside a description)
-    if !t.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.') {
+    let body = t.strip_prefix('-').unwrap_or(t);
+    if body.is_empty()
+        || !body.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+    {
         return None;
     }
-    let (int, dec): (String, String) = if let Some(i) = t.rfind(',') {
-        let (a, b) = t.split_at(i);
-        (a.to_string(), b[1..].to_string())
-    } else if let Some(i) = t.rfind('.') {
-        let (a, b) = t.split_at(i);
+    let v = if let Some(ci) = body.rfind(',') {
+        // the comma is the decimal; before it the dots are
+        // the thousands ("1.281,05")
+        let (a, b) = body.split_at(ci);
+        let int_s: String = a.chars().filter(|c| c.is_ascii_digit()).collect();
+        if b.len() != 3
+            || int_s.is_empty()
+            || !b[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let int: i64 = int_s.parse().ok()?;
+        let dec: i64 = b[1..].parse().ok()?;
+        int * 100 + dec
+    } else if let Some(di) = body.rfind('.') {
+        // no comma: a dot with 2 decimals is the decimal
+        // ("658.20"); with 3 it is the thousands ("1.569")
+        let (a, b) = body.split_at(di);
         let after = &b[1..];
         if after.len() == 3 {
-            // "1.569" = one thousand five hundred sixty-nine
-            (t.to_string(), String::new())
+            let int_s: String = body.chars().filter(|c| c.is_ascii_digit()).collect();
+            int_s.parse::<i64>().ok()? * 100
+        } else if after.len() == 2
+            && a.chars().all(|c| c.is_ascii_digit())
+            && after.chars().all(|c| c.is_ascii_digit())
+        {
+            let int: i64 = a.parse().ok()?;
+            let dec: i64 = after.parse().ok()?;
+            int * 100 + dec
         } else {
-            (a.to_string(), after.to_string())
+            return None;
         }
     } else {
-        (t.to_string(), String::new())
+        return None;
     };
-    let int: i64 = int
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    let dec: i64 = {
-        let d: String = dec.chars().filter(|c| c.is_ascii_digit()).take(2).collect();
-        if d.is_empty() {
-            0
-        } else {
-            d.parse().unwrap_or(0)
-        }
-    };
-    let v = int.checked_mul(100).and_then(|a| a.checked_add(dec))?;
     Some(if neg { -v } else { v })
 }
 
@@ -131,16 +133,6 @@ fn date_short(l: &str) -> Option<(i32, i32)> {
     }
 }
 
-/// "26/10 COMPRA TPA*5107 ..." = a short date + a description on
-/// the SAME line (the card's layout)
-fn date_inline(l: &str) -> Option<((i32, i32), String)> {
-    let rest = l.splitn(2, |c| c == ' ' || c == '\t').collect::<Vec<_>>();
-    if rest.len() != 2 || rest[1].trim().is_empty() {
-        return None;
-    }
-    Some((date_short(rest[0])?, rest[1].trim().to_string()))
-}
-
 fn iso(d: i32, m: i32, y: i32) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -166,6 +158,66 @@ fn year_for(month: i32, periodo: Option<(&str, &str)>, year_ctx: Option<i32>) ->
         }
     }
     year_ctx.unwrap_or(chrono::Local::now().year())
+}
+
+/// an atom of the token stream (the machine's input). The
+/// extraction MERGES the statement's columns into one or a few
+/// lines (measured with pdf-extract on the real files:
+/// "09-12-2026 09-12-2026 Irs Reembolso -2,96 EUR 148,65 EUR"
+/// may arrive in ONE line or in THREE, depending on the page), so
+/// the machine works on the atoms, never on the raw lines
+#[derive(Debug, Clone, PartialEq)]
+enum Atom {
+    /// (day, month, year)
+    DateFull(i32, i32, i32),
+    /// (day, month)
+    DateShort(i32, i32),
+    /// the amount, in cents
+    Money(i64),
+    /// a run of words that is neither a date nor an amount
+    Text(String),
+}
+
+/// the lines to atoms (the dates, the amounts, the rest as text —
+/// in reading order). The "EUR" that follows an amount is
+/// consumed (it is the currency, not text)
+fn tokenize(lines: &[String]) -> Vec<Atom> {
+    let mut out: Vec<Atom> = Vec::new();
+    for l in lines {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let mut desc: Vec<&str> = Vec::new();
+        let mut i = 0usize;
+        while i < words.len() {
+            let w = words[i];
+            let atom = if let Some((d, m, y)) = date_full(w) {
+                Some(Atom::DateFull(d, m, y))
+            } else if let Some((d, m)) = date_short(w) {
+                Some(Atom::DateShort(d, m))
+            } else if let Some(c) = money_word(w) {
+                if i + 1 < words.len() && words[i + 1].eq_ignore_ascii_case("eur") {
+                    i += 1;
+                }
+                Some(Atom::Money(c))
+            } else {
+                None
+            };
+            match atom {
+                Some(a) => {
+                    if !desc.is_empty() {
+                        out.push(Atom::Text(desc.join(" ")));
+                        desc.clear();
+                    }
+                    out.push(a);
+                }
+                None => desc.push(w),
+            }
+            i += 1;
+        }
+        if !desc.is_empty() {
+            out.push(Atom::Text(desc.join(" ")));
+        }
+    }
+    out
 }
 
 pub fn parse(pages: &[String]) -> Parsed {
@@ -268,111 +320,105 @@ pub fn parse(pages: &[String]) -> Parsed {
         }};
     }
 
-    for l in &lines {
-        let up = l.to_uppercase();
-        if up.contains("SALDO INICIAL") {
-            flush!();
-            st = St::Idle;
-            expect = Expect::SaldoInicial;
-            continue;
-        }
-        if up.contains("SALDO EM D") {
-            // "Saldo em Divida" (the accents never survive the
-            // extraction: match on the stable core)
-            flush!();
-            st = St::Idle;
-            expect = Expect::SaldoFinal;
-            continue;
-        }
-        if matches!(expect, Expect::SaldoInicial | Expect::SaldoFinal) {
-            if let Some(c) = money_cents(l) {
-                match expect {
-                    Expect::SaldoInicial => out.saldo_inicial = Some(c),
-                    Expect::SaldoFinal => out.saldo_final = Some(c),
-                    Expect::None => {}
+    // the machine only runs inside the DETAIL section. Measured on
+    // the three layouts: the numbers of the headers and the summary
+    // blocks BEFORE it (the consolidated's "Resumo das Contas", the
+    // card's "Limite / Saldo em Divida" block) would otherwise
+    // produce phantom rows. The section opens at the first text atom
+    // with "MOVIMENTOS" ("Listagem de Movimentos", "Detalhe de
+    // Movimentos", "*Movimentos de Cartao*"). The saldo captures run
+    // regardless (the card's "Saldo em Divida" sits in its header,
+    // before the gate)
+    for atom in tokenize(&lines) {
+        match &atom {
+            Atom::Text(t) => {
+                let up = t.to_uppercase();
+                if up.contains("SALDO INICIAL") {
+                    flush!();
+                    st = St::Idle;
+                    expect = Expect::SaldoInicial;
+                    continue;
                 }
-                expect = Expect::None;
-                continue;
-            }
-        }
-
-        // the machine only runs inside the DETAIL section. Measured
-        // on the three layouts: the numbers of the headers and the
-        // summary blocks BEFORE it (the consolidated's "Resumo das
-        // Contas", the card's "Limite / Saldo em Divida" block)
-        // would otherwise produce phantom rows. The section opens at
-        // the first line with "MOVIMENTOS" ("Listagem de
-        // Movimentos", "Detalhe de Movimentos", "*Movimentos de
-        // Cartao*"). The saldo captures above run regardless (the
-        // card's "Saldo em Divida" sits in its header, before the
-        // gate)
-        if !detail {
-            if up.contains("MOVIMENTOS") {
-                detail = true;
-            } else {
-                continue;
-            }
-        }
-
-        if let Some((d, m, y)) = date_full(l) {
-            let d = iso(d, m, y);
-            flush!();
-            st = St::Pair1(d);
-            continue;
-        }
-        if let Some((d, m)) = date_short(l) {
-            let per = out.periodo.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-            let d = iso(d, m, year_for(m, per, year_ctx));
-            flush!();
-            st = St::Pair1(d);
-            continue;
-        }
-        if let Some((dm, rest)) = date_inline(l) {
-            let per = out.periodo.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-            let d = iso(dm.0, dm.1, year_for(dm.1, per, year_ctx));
-            flush!();
-            st = St::Desc {
-                d,
-                desc: vec![rest],
-            };
-            continue;
-        }
-        if let Some(m) = money_cents(l) {
-            match std::mem::replace(&mut st, St::Idle) {
-                St::Desc { d, desc } => {
-                    st = St::Amt { d, desc, m };
+                if up.contains("SALDO EM D") {
+                    // "Saldo em Divida" (the accents never survive
+                    // the extraction: match on the stable core)
+                    flush!();
+                    st = St::Idle;
+                    expect = Expect::SaldoFinal;
+                    continue;
                 }
-                St::Amt { d, desc, m: m1 } => {
-                    // the second number is the balance (the
-                    // account's layouts)
-                    out.rows.push(Row {
-                        data: d,
-                        descricao: desc.join(" "),
-                        montante: m1,
-                        saldo: Some(m),
-                    });
+                if !detail {
+                    if up.contains("MOVIMENTOS") {
+                        detail = true;
+                    }
+                    continue;
                 }
-                _ => {}
+                match std::mem::replace(&mut st, St::Idle) {
+                    St::Desc { d, mut desc } => {
+                        // the description continues (it can span
+                        // lines)
+                        desc.push(t.clone());
+                        st = St::Desc { d, desc };
+                    }
+                    St::Pair1(d) => {
+                        // the description starts (the account's
+                        // layouts: the two date lines, then the
+                        // text)
+                        st = St::Desc {
+                            d,
+                            desc: vec![t.clone()],
+                        };
+                    }
+                    _ => {}
+                }
             }
-            continue;
-        }
-
-        // a plain text line
-        match std::mem::replace(&mut st, St::Idle) {
-            St::Desc { d, mut desc } => {
-                // the description continues (it can span lines)
-                desc.push(l.clone());
-                st = St::Desc { d, desc };
+            Atom::Money(c) => {
+                if matches!(expect, Expect::SaldoInicial | Expect::SaldoFinal) {
+                    match expect {
+                        Expect::SaldoInicial => out.saldo_inicial = Some(*c),
+                        Expect::SaldoFinal => out.saldo_final = Some(*c),
+                        Expect::None => {}
+                    }
+                    expect = Expect::None;
+                    continue;
+                }
+                if !detail {
+                    continue;
+                }
+                match std::mem::replace(&mut st, St::Idle) {
+                    St::Desc { d, desc } => {
+                        st = St::Amt { d, desc, m: *c };
+                    }
+                    St::Amt { d, desc, m: m1 } => {
+                        // the second number is the balance (the
+                        // account's layouts)
+                        out.rows.push(Row {
+                            data: d,
+                            descricao: desc.join(" "),
+                            montante: m1,
+                            saldo: Some(*c),
+                        });
+                    }
+                    _ => {}
+                }
             }
-            St::Pair1(d) => {
-                // the description starts (the account's layouts:
-                // the two date lines, then the text)
-                st = St::Desc {
-                    d,
-                    desc: vec![l.clone()],
-                };
+            Atom::DateFull(d, m, y) => {
+                if !detail {
+                    continue;
+                }
+                let d = iso(*d, *m, *y);
+                flush!();
+                st = St::Pair1(d);
             }
-            _ => {}
+            Atom::DateShort(d, m) => {
+                if !detail {
+                    continue;
+                }
+                let per = out.periodo.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                let d = iso(*d, *m, year_for(*m, per, year_ctx));
+                flush!();
+                st = St::Pair1(d);
+            }
         }
     }
     flush!();
@@ -542,19 +588,68 @@ mod tests {
         // (the year came from the document: 2026)
     }
 
+    // the SAME listagem layout as it arrives from pdf-extract:
+    // the columns merged into shared lines (measured on the real
+    // file). The machine must not care how many fields a line
+    // carries: it works on the atoms
     #[test]
-    fn the_money_forms() {
-        assert_eq!(money_cents("1.569,22"), Some(156922));
-        assert_eq!(money_cents("-2,96 EUR"), Some(-296));
-        assert_eq!(money_cents("658.20"), Some(65820));
-        assert_eq!(money_cents("1.569"), Some(156900));
-        assert_eq!(money_cents("300,86"), Some(30086));
-        assert_eq!(money_cents("25"), Some(2500));
-        assert_eq!(money_cents("0,00"), Some(0));
-        assert_eq!(money_cents("-633,55"), Some(-63355));
-        // not amounts
-        assert_eq!(money_cents("EUR"), None);
-        assert_eq!(money_cents("8651459 Dep.Notas Cova da Piedade"), None);
-        assert_eq!(money_cents(""), None);
+    fn the_merged_lines_layout() {
+        let p = one(&[
+            "Saldos e movimentos",
+            "Listagem de Movimentos",
+            "Data Operacao Data valor Descricao Montante Saldo Contabilistico",
+            "09-12-2026 09-12-2026 Irs Reembolso Santander",
+            "Rewards",
+            "-2,96 EUR 148,65 EUR",
+            "09-12-2026 09-12-2026 Aliexpress -27,96 EUR 128,05 EUR",
+            "09-12-2026 08-12-2026 Trf. MB WAY de Brites",
+            "Maria Graca Manteiga",
+            "13,00 EUR 141,05 EUR",
+            "04-12-2026 04-12-2026 8651459 Dep.Notas Cova",
+            "da Piedade / Al",
+            "100,00 EUR 189,55 EUR",
+            "Terca-feira, 8 de Dezembro de 2026",
+            "ANTONIO MARIA DA ROSA ANACLETO",
+        ]);
+        assert_eq!(p.rows.len(), 4);
+        let r0 = &p.rows[0];
+        assert_eq!(r0.data, "2026-12-09");
+        assert_eq!(r0.descricao, "Irs Reembolso Santander Rewards");
+        assert_eq!(r0.montante, -296);
+        assert_eq!(r0.saldo, Some(14865));
+        let r1 = &p.rows[1];
+        assert_eq!(r1.descricao, "Aliexpress");
+        assert_eq!(r1.montante, -2796);
+        assert_eq!(r1.saldo, Some(12805));
+        let r2 = &p.rows[2];
+        assert_eq!(r2.data, "2026-12-08");
+        assert_eq!(r2.descricao, "Trf. MB WAY de Brites Maria Graca Manteiga");
+        assert_eq!(r2.montante, 1300);
+        // the "8651459" is a reference inside the description,
+        // never an amount (it has no 2 decimals)
+        let r3 = &p.rows[3];
+        assert_eq!(r3.descricao, "8651459 Dep.Notas Cova da Piedade / Al");
+        assert_eq!(r3.montante, 10000);
+        assert_eq!(r3.saldo, Some(18955));
+    }
+
+    #[test]
+    fn the_money_word_forms() {
+        assert_eq!(money_word("1.569,22"), Some(156922));
+        assert_eq!(money_word("-2,96"), Some(-296));
+        assert_eq!(money_word("658.20"), Some(65820));
+        assert_eq!(money_word("1.569"), Some(156900));
+        assert_eq!(money_word("300,86"), Some(30086));
+        assert_eq!(money_word("0,00"), Some(0));
+        assert_eq!(money_word("-633,55"), Some(-63355));
+        assert_eq!(money_word("1.281,05"), Some(128105));
+        // not amounts: the bare numbers of the statements are
+        // references in the descriptions (no 2 decimals)
+        assert_eq!(money_word("25"), None);
+        assert_eq!(money_word("5415"), None);
+        assert_eq!(money_word("8651459"), None);
+        assert_eq!(money_word("EUR"), None);
+        assert_eq!(money_word("2784-510"), None);
+        assert_eq!(money_word(""), None);
     }
 }
