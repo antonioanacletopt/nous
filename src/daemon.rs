@@ -349,7 +349,11 @@ impl Upstream {
                     "upstream: deadline de {secs}s excedido \
 (the call was abandoned)"
                 ),
-                retry: true,
+                // a call that HUNG the whole budget is not the kind of
+                // failure a repeat fixes — retrying would just hang the
+                // budget again (the user's bound is one deadline, then
+                // fallback/oracle take over)
+                retry: false,
                 wait: None,
             }),
         }
@@ -1456,6 +1460,34 @@ impl Daemon {
 
     pub fn run(self) -> Result<()> {
         let port = self.cfg.api.port;
+        // 5.17: a panic in a request thread drops the Request — tiny_http
+        // then sends its automatic EMPTY 500, and the panic itself goes to
+        // stderr (nowhere, in the detached deploy). MEASURED: the 5.17 smoke
+        // 500 was exactly that orphan. The hook keeps every panic in the
+        // daemon log (message + location + backtrace), so an empty 500 is
+        // never unexplained
+        let log_path = self.log_path.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "sem mensagem".to_string());
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_default();
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("<sem nome>")
+                .to_string();
+            let bt = std::backtrace::Backtrace::force_capture();
+            append_log(
+                &log_path,
+                &format!("PANIC in thread {name}: {msg} at {loc}\n{bt}"),
+            );
+        }));
         // level 1 gates (v5): validate the configuration before serving.
         // The user owns the list ([gates] in config.toml); the model
         // proposes, the user approves.
@@ -1802,6 +1834,18 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 Some(b) => self.handle_ask(&b),
                 None => (json!({"error": crate::lang::t(self.lang(), "corpo_ilegivel")}), 400),
             };
+            // 5.17: the buffered ask's outcome in one line (status +
+            // payload head) — the 5.17 500 came back as an ORPHAN (an
+            // empty body from a dropped request, not from this handler):
+            // when this line is absent for a request that got a 500,
+            // the answer died BEFORE reaching the response (PANIC line
+            // in the log)
+            let dbg = payload.to_string();
+            self.log(&format!(
+                "v1/ask: status={status} len={} head={}",
+                dbg.len(),
+                dbg.chars().take(120).collect::<String>()
+            ));
             Self::respond_json(request, payload, status);
         } else if is_post && url == "/v1/ask-stream" {
             // 5.10 (B): the ask IN STREAM (the TUI's door) — JSON
@@ -12304,7 +12348,36 @@ fn shell_always_add(path: &Path, prog: &str, log: &dyn Fn(&str)) {
 /// the model (the loop continues; the model can correct the call,
 /// try another URL or answer anyway — the same contract as
 /// opencode: the tool's failure returns to the model, it never kills the ask).
+/// 5.17 (500 fix): no tool may ever kill a request. A panic (a bug in a
+/// dependency, an unusual input) is caught here and becomes an error in
+/// TEXT: the agent loop survives, the model reports it to the user, and
+/// the backtrace stays in the daemon log (the panic hook). MEASURED: a
+/// bank PDF with the legacy "StandardEncoding" made pdf-extract panic
+/// inside fin_ingest — the request thread died and the client got an
+/// orphan empty 500
 fn exec_tool(
+    mcp: Option<&mcp::McpRegistry>,
+    graph: &Graph,
+    entities: &crate::entities::EntityTable,
+    embed: Option<&crate::embed::EmbedClient>,
+    embed_cache: &crate::embed::EmbedCacheStore,
+    env: Option<&ToolEnv>,
+    name: &str,
+    args: &J,
+    log: &dyn Fn(&str),
+) -> ToolResult {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exec_tool_1(mcp, graph, entities, embed, embed_cache, env, name, args, log)
+    })) {
+        Ok(r) => r,
+        Err(_) => ToolResult::Error(format!(
+            "error: the tool {name} failed unexpectedly (the panic is in \
+the daemon log); try again or report it"
+        )),
+    }
+}
+
+fn exec_tool_1(
     mcp: Option<&mcp::McpRegistry>,
     graph: &Graph,
     entities: &crate::entities::EntityTable,

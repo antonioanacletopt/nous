@@ -29,3 +29,13 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # 5.17: PDF reading (pure Rust; the bank statements and any
 # document the model needs to read). Multi-platform
 pdf-extract = "0.12"
+
+# 5.17: the upstream pdf-extract 0.12.1 PANICS on font encodings
+# outside MacRoman/MacExpert/WinAnsi — MEASURED on a real bank
+# statement with the legacy StandardEncoding (a panic in a request
+# thread dies as an orphan empty 500). The vendored copy (MIT,
+# jrmuizel/pdf-extract) adds the well-known encodings (the tables
+# already existed in the crate) and falls back gracefully; a panic
+# can never kill a request again (catch_unwind in pdf.rs + exec_tool)
+[patch.crates-io]
+pdf-extract = { path = "vendor/pdf-extract" }
