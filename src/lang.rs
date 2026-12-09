@@ -42,6 +42,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("json_invalido", "JSON invalido: {}", "invalid JSON: {}"),
     ("corpo_ilegivel", "corpo ilegivel", "unreadable body"),
     ("rota_desconhecida", "rota desconhecida", "unknown route"),
+    ("token_necessario", "token necessario (Authorization: Bearer <token> ou entra em /)", "token required (Authorization: Bearer <token> or log in at /)"),
     ("claim_ou_embed_ausente", "claim ou embed ausente (id_a ou id_b)", "claim or embed missing (id_a or id_b)"),
     ("sem_id", "sem id (ex.: /v1/relations?id=c38)", "missing id (e.g.: /v1/relations?id=c38)"),
     ("faltam_ids", "faltam os parametros id_a= e id_b=", "missing the id_a= and id_b= parameters"),

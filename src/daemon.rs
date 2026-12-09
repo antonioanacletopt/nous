@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as J};
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::arbitration;
@@ -782,6 +783,50 @@ fn agents_md(cwd: &str) -> Option<String> {
     Some(s)
 }
 
+/// 5.17 remote: constant-time string comparison (no early-exit timing
+/// leak on the public endpoint).
+fn token_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// 5.17 remote: the pure decision — does this set of headers present a
+/// valid token (by `Authorization: Bearer <t>` or the `nous_token`
+/// cookie)? Pure over header pairs, so it is unit-testable without a live
+/// request.
+fn headers_present_token(headers: &[(String, String)], token: &str) -> bool {
+    for (name, val) in headers {
+        let name = name.to_ascii_lowercase();
+        if name == "authorization" {
+            if let Some(b) = val
+                .strip_prefix("Bearer ")
+                .or_else(|| val.strip_prefix("bearer "))
+            {
+                if token_eq(b.trim(), token) {
+                    return true;
+                }
+            }
+        } else if name == "cookie" {
+            for c in val.split(';') {
+                if let Some(v) = c.trim().strip_prefix("nous_token=") {
+                    if token_eq(v, token) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub struct Daemon {
     cfg: Arc<Config>,
     graph: Arc<Graph>,
@@ -854,6 +899,12 @@ pub struct Daemon {
     db: Option<crate::db::Db>,
     /// the data dir (the task CWDs + tasks.json live here)
     data_dir: PathBuf,
+    /// 5.17 remote: the shared API token (data/api-token, generated on
+    /// first start, never in git). The house is public via the Cloudflare
+    /// tunnel; a REMOTE /v1/* (the tunnel's headers mark it) must present
+    /// it — by Bearer header (CLI/clients) or the nous_token cookie (the
+    /// browser, set at /login)
+    api_token: String,
     /// 6.6: local embeddings (nomic-embed-text via Ollama) +
     /// persisted cache. Not available = pure lexical retrieval (fallback)
     embed: Option<std::sync::Arc<crate::embed::EmbedClient>>,
@@ -1084,6 +1135,7 @@ impl Daemon {
                 }
             },
             data_dir: data_dir.to_path_buf(),
+            api_token: Self::load_or_new_api_token(data_dir),
             // 6.6: embed uses the Ollama root (the LLM base_url is
             // .../v1; /api/embed lives at the root). A failure at startup
             // is not fatal: retrieval stays lexical (fallback).
@@ -1735,13 +1787,221 @@ raw-archive.jsonl (buffer keeps only the pending)"
         }
     }
 
+    /// 5.17 remote: the API token (data/api-token). Loaded if it already
+    /// exists (a stable secret across restarts); otherwise generated
+    /// (32 bytes of entropy, hex) and persisted. It is a SECRET: it lives
+    /// in the local data dir (gitignored) and never in the repo.
+    fn load_or_new_api_token(data_dir: &Path) -> String {
+        let p = data_dir.join("api-token");
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            let t = t.trim().to_string();
+            if t.len() >= 16 {
+                return t;
+            }
+        }
+        let mut buf = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut buf);
+        let t: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        if std::fs::write(&p, &t).is_ok() {
+            // best effort: the owner-only permission (the file is a
+            // secret). Ignored on platforms without chmod semantics
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &p,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        }
+        t
+    }
+
+    /// 5.17 remote: does the request carry a valid token? Two doors: the
+    /// `Authorization: Bearer <token>` header (the CLI, any API client)
+    /// and the `nous_token` cookie (the browser, set by /login). Delegates
+    /// to the pure `headers_present_token` (unit-testable).
+    fn api_auth_ok(&self, request: &tiny_http::Request) -> bool {
+        let headers: Vec<(String, String)> = request
+            .headers()
+            .iter()
+            .map(|h| (
+                h.field.as_str().to_string(),
+                h.value.as_str().to_string(),
+            ))
+            .collect();
+        headers_present_token(&headers, &self.api_token)
+    }
+
+    /// 5.17 remote: the browser door (GET /). Already in (a valid
+    /// cookie): a small status page + logout. Not in: the token form
+    /// (POST /login). Served with or without the tunnel markers — it is
+    /// not a /v1/* route, so it is never gated.
+    fn handle_root(&self, request: tiny_http::Request) {
+        let html = if self.api_auth_ok(&request) {
+            r#"<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;line-height:1.5">
+<h1 style="font-size:1.4rem">Nous</h1>
+<p>Casinha ligada. A cookie de sessao esta activa neste browser.</p>
+<p>A API fala em <code>/v1/*</code>. Rotas uteis:</p>
+<ul>
+<li><a href="/health">/health</a> — estado dos componentes</li>
+<li><code>POST /v1/ask</code> — perguntar (o corpo tem <code>pergunta</code>)</li>
+</ul>
+<p><a href="/logout">sair</a></p>
+</body></html>"#
+                .to_string()
+        } else {
+            r#"<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous — entrar</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:420px;margin:4rem auto;padding:0 1rem;line-height:1.5">
+<h1 style="font-size:1.4rem">Nous</h1>
+<p>Para entrar, cola o token da casa (o ficheiro <code>api-token</code> na pasta de dados).</p>
+<form method="post" action="/login">
+<input name="token" type="password" placeholder="token" autofocus
+ style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">
+<br><br>
+<button type="submit" style="padding:.6rem 1.4rem;font-size:1rem">entrar</button>
+</form>
+</body></html>"#
+                .to_string()
+        };
+        let header = tiny_http::Header::from_bytes(
+            &b"Content-Type"[..],
+            &b"text/html; charset=utf-8"[..],
+        )
+        .expect("header estatico valido");
+        request
+            .respond(tiny_http::Response::from_string(html).with_header(header))
+            .ok();
+    }
+
+    /// 5.17 remote: the login (POST /login, form body `token=...`). A
+    /// valid token sets the session cookie (HttpOnly + Secure +
+    /// SameSite=Strict) and redirects to /. An invalid one is a 401 with
+    /// the form again (the message tells what failed).
+    fn handle_login(&self, mut request: tiny_http::Request) {
+        let mut body = String::new();
+        let _ = request.as_reader().read_to_string(&mut body);
+        // form-encoded: token=<value> (the token is hex, so no percent
+        // escapes to worry about; trim is enough)
+        let token = body
+            .split(|c| c == '&' || c == '\r' || c == '\n')
+            .filter_map(|kv| kv.trim().strip_prefix("token="))
+            .map(|v| v.trim().to_string())
+            .next()
+            .unwrap_or_default();
+        if token_eq(&token, &self.api_token) {
+            let cookie = format!(
+                "nous_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000",
+                self.api_token
+            );
+            let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
+                .expect("header estatico valido");
+            let ck = tiny_http::Header::from_bytes(
+                &b"Set-Cookie"[..],
+                cookie.as_bytes(),
+            )
+            .expect("header valido");
+            request
+                .respond(
+                    tiny_http::Response::from_string(String::new())
+                        .with_status_code(302)
+                        .with_header(loc)
+                        .with_header(ck),
+                )
+                .ok();
+        } else {
+            let html = r#"<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous — entrar</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:420px;margin:4rem auto;padding:0 1rem;line-height:1.5">
+<h1 style="font-size:1.4rem">Nous</h1>
+<p style="color:#b00">token invalido. cola o conteudo do ficheiro <code>api-token</code>.</p>
+<form method="post" action="/login">
+<input name="token" type="password" placeholder="token" autofocus
+ style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">
+<br><br>
+<button type="submit" style="padding:.6rem 1.4rem;font-size:1rem">entrar</button>
+</form>
+</body></html>"#
+                .to_string();
+            let header = tiny_http::Header::from_bytes(
+                &b"Content-Type"[..],
+                &b"text/html; charset=utf-8"[..],
+            )
+            .expect("header estatico valido");
+            request
+                .respond(
+                    tiny_http::Response::from_string(html)
+                        .with_status_code(401)
+                        .with_header(header),
+                )
+                .ok();
+        }
+    }
+
+    /// 5.17 remote: the logout (GET /logout) — clears the session cookie
+    /// and redirects to the (now anonymous) login page.
+    fn handle_logout(&self, request: tiny_http::Request) {
+        let cookie =
+            "nous_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0";
+        let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
+            .expect("header estatico valido");
+        let ck = tiny_http::Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes())
+            .expect("header valido");
+        request
+            .respond(
+                tiny_http::Response::from_string(String::new())
+                    .with_status_code(302)
+                    .with_header(loc)
+                    .with_header(ck),
+            )
+            .ok();
+    }
+
     fn handle(self: &Arc<Daemon>, mut request: tiny_http::Request) {
         let url = request.url().to_string();
+        let path = url.split('?').next().unwrap_or("").to_string();
+        let is_post = request.method().to_string() == "POST";
+        // 5.17 remote: the API gate. The house is now reachable from the
+        // internet (the Cloudflare tunnel forwards to 127.0.0.1), so every
+        // /v1/* route demands the shared token — by `Authorization: Bearer
+        // <token>` (the CLI, any API client) or the `nous_token` cookie
+        // (the browser, set at /login). No exceptions, no heuristics: the
+        // same rule applies to the owner on this machine and to the phone
+        // over the tunnel. Only the login door (/, /login, /logout) and
+        // the public /health probe are ungated (a health endpoint is
+        // conventionally open; it exposes no secret and allows no action).
+        if path.starts_with("/v1/") && !self.api_auth_ok(&request) {
+            Self::respond_json(
+                request,
+                json!({"error": crate::lang::t(self.lang(), "token_necessario")}),
+                401,
+            );
+            return;
+        }
         if url.starts_with("/v1/lint") {
             self.handle_lint(request);
             return;
         }
-        let is_post = request.method().to_string() == "POST";
+        // 5.17 remote: the browser door (the phone opens the hostname).
+        // These are not /v1/* routes, so they are never gated.
+        if !is_post && path == "/" {
+            self.handle_root(request);
+            return;
+        }
+        if is_post && path == "/login" {
+            self.handle_login(request);
+            return;
+        }
+        if !is_post && path == "/logout" {
+            self.handle_logout(request);
+            return;
+        }
         if is_post && url == "/v1/chat/completions" {
             // v8 (step 2): the context can come in a header before reading
             // the body (reading the body consumes the reader)
@@ -14286,6 +14546,96 @@ fn leaf_project(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 5.17 remote: the token is generated once (32 bytes, 64 hex chars),
+    // persisted, and STABLE across reloads (the secret must not change on
+    // every restart or the phone/CLI would lose the door)
+    #[test]
+    fn api_token_is_generated_persisted_and_stable() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nous-tok-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t1 = Daemon::load_or_new_api_token(&dir);
+        assert_eq!(t1.len(), 64, "32 bytes = 64 hex chars: {t1}");
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()), "hex: {t1}");
+        // a second load reads the SAME token (it does not regenerate)
+        let t2 = Daemon::load_or_new_api_token(&dir);
+        assert_eq!(t1, t2, "the token is stable across reloads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.17 remote: a corrupt/short persisted token is regenerated (the
+    // gate must never run with a too-weak secret)
+    #[test]
+    fn api_token_regenerates_when_too_short() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nous-tok-short-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("api-token"), "abc").unwrap();
+        let t = Daemon::load_or_new_api_token(&dir);
+        assert_eq!(t.len(), 64, "a short token is replaced: {t}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.17 remote: constant-time comparison — equal / different / length
+    #[test]
+    fn token_eq_is_exact() {
+        assert!(token_eq("deadbeef", "deadbeef"));
+        assert!(!token_eq("deadbeef", "deadbeef0"));
+        assert!(!token_eq("deadbeef", "deadbeef1"));
+        assert!(token_eq("", ""));
+    }
+
+    // 5.17 remote: the two doors (Bearer header, nous_token cookie) and
+    // the rejections (missing, wrong, other cookie)
+    #[test]
+    fn headers_present_token_covers_both_doors() {
+        let tok = "0123456789abcdef0123456789abcdef";
+        // a valid Bearer (the CLI / API clients)
+        assert!(headers_present_token(
+            &[("Authorization".into(), format!("Bearer {tok}"))],
+            tok
+        ));
+        // lowercase "bearer" is accepted too (clients vary)
+        assert!(headers_present_token(
+            &[("authorization".into(), format!("bearer {tok}"))],
+            tok
+        ));
+        // a valid cookie (the browser) — among other cookies
+        assert!(headers_present_token(
+            &[("Cookie".into(), format!("theme=dark; nous_token={tok}; x=1"))],
+            tok
+        ));
+        // no headers at all
+        assert!(!headers_present_token(&[], tok));
+        // a wrong Bearer
+        assert!(!headers_present_token(
+            &[("Authorization".into(), "Bearer wrongtoken".into())],
+            tok
+        ));
+        // the cookie present but with the WRONG value
+        assert!(!headers_present_token(
+            &[("Cookie".into(), "nous_token=wrong".into())],
+            tok
+        ));
+        // an unrelated header set
+        assert!(!headers_present_token(
+            &[("Content-Type".into(), "application/json".into())],
+            tok
+        ));
+    }
 
     #[test]
     fn the_question_is_the_last_user_message() {

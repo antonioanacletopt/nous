@@ -292,6 +292,63 @@ enum Cmd {
     Chat,
 }
 
+/// 5.17 remote: the house's shared API token, read once at startup
+/// (data/api-token, written by the daemon on its first start) and sent on
+/// every daemon call. The house is public via the Cloudflare tunnel, so
+/// the /v1/* gate is universal: the CLI presents the token exactly like
+/// any other client (the browser uses the same token, via a cookie).
+static HOUSE_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn house_token() -> Option<&'static str> {
+    HOUSE_TOKEN.get().map(|s| s.as_str())
+}
+
+/// 5.17 remote: read the token from the data dir (once, early in main,
+/// before any daemon call). A missing/empty file (the daemon has never
+/// started) leaves it unset: the daemon generates the token on its first
+/// start, and the CLI picks it up on the next run.
+fn load_house_token(data: &std::path::Path) {
+    let p = data.join("api-token");
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            let _ = HOUSE_TOKEN.set(t);
+        }
+    }
+}
+
+/// 5.17 remote: the single client for the house API — the shared token is
+/// baked in as a default header, so every call (the JSON helpers and the
+/// one-liners) presents it. One client per process (a shared connection
+/// pool); a wide default timeout (a real ask takes 15-25s on the 8B).
+static HOUSE_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+    std::sync::OnceLock::new();
+
+/// 5.17 remote: the house's default headers (the shared token as a
+/// Bearer). A small client that needs its OWN timeout profile (the
+/// stream: connect-timeout only, no total) still carries the token this
+/// way.
+fn house_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(tok) = house_token() {
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {tok}").parse().expect("token header valido"),
+        );
+    }
+    headers
+}
+
+fn house_client() -> &'static reqwest::blocking::Client {
+    HOUSE_CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .default_headers(house_headers())
+            .timeout(std::time::Duration::from_secs(180))
+            .build()
+            .expect("house client")
+    })
+}
+
 /// Is the house running? If so, the CLI operates THROUGH the API: the
 /// graph store has a single writer (the daemon), so the CLI cannot open it.
 /// 5.17: bounded retries — the probe can lose the race with the house
@@ -323,9 +380,7 @@ fn daemon_base(cfg: &config::Config) -> Option<String> {
 /// track B: POST JSON to the house (the REPL's native routes). Wide
 /// timeout: a real ask takes 15-25s on the 8B.
 fn post_json(base: &str, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
-    let v: serde_json::Value = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .build()?
+    let v: serde_json::Value = house_client()
         .post(format!("{base}{path}"))
         .json(body)
         .send()?
@@ -343,9 +398,7 @@ fn post_json_soft(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let resp = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .build()?
+    let resp = house_client()
         .post(format!("{base}{path}"))
         .json(body)
         .send()?;
@@ -365,9 +418,7 @@ fn post_json_soft(
 
 /// build 5.7: simple GET (the listing of the kernel's tools)
 fn get_json(base: &str, path: &str) -> Result<serde_json::Value> {
-    let v: serde_json::Value = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?
+    let v: serde_json::Value = house_client()
         .get(format!("{base}{path}"))
         .send()?
         .error_for_status()?
@@ -871,8 +922,9 @@ fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
     std::fs::write(&bat, &content)?;
     println!("{}", cf1("arranque_ok", bat.display().to_string()));
 
-    // 5. start the daemon now, if the house is not inhabited
-    let probe = format!("http://127.0.0.1:{}/v1/stats", cfg.api.port);
+    // 5. start the daemon now, if the house is not inhabited. The probe
+    // is /health (public): a liveness check, no token needed
+    let probe = format!("http://127.0.0.1:{}/health", cfg.api.port);
     if reqwest::blocking::get(&probe)
         .and_then(|r| r.error_for_status())
         .is_ok()
@@ -1336,6 +1388,8 @@ fn ask_stream(
         let mut acc = String::new();
         let client = match reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
+            // 5.17 remote: the shared token (the gate is universal)
+            .default_headers(house_headers())
             // NO total timeout: the stream lives until the answer
             // ends (Esc cuts it in the daemon, not here)
             .build()
@@ -2333,15 +2387,35 @@ fn main() -> Result<()> {
     // config [linguagem]); every user-visible string below
     // reads it (the daemon keeps its own lang(): same value)
     crate::lang::set_cli(crate::lang::Idioma::parse(&cfg.linguagem.lingua));
+    // relative data_dir = relative to the config file (not the CWD), so
+    // the executable works from any location. Resolved EARLY (before the
+    // daemon guard): the 5.17 remote token lives in the data dir, and
+    // every daemon call must present it
+    let mut data = cfg.data_dir.clone();
+    if !data.is_absolute() {
+        if let Some(parent) = std::path::Path::new(&cli.config).parent() {
+            if !parent.as_os_str().is_empty() {
+                data = parent.join(data);
+            }
+        }
+    }
+    std::fs::create_dir_all(&data)?;
+    // 5.17 remote: the shared API token (data/api-token), read once before
+    // any daemon call. The house is public via the Cloudflare tunnel and
+    // the /v1/* gate is universal, so the CLI presents the token exactly
+    // like any other client
+    load_house_token(&data);
     // build 4: guard against a duplicated daemon start — and it
     // MUST be before opening the graph: the second opening dies on
     // the storage lock (misleading error) and, worse, MEASURED:
     // with a single probe on the destination, the 2nd daemon did
     // not see the 1st binding and the two houses ran at the same
     // time. The auto-start on logon is the real scenario: the
-    // Startup .bat may run with the house already coming up
+    // Startup .bat may run with the house already coming up. The probe
+    // is /health (public): it only asks "is something listening", which is
+    // the question here — no token, no API
     if matches!(cli.cmd, Cmd::Daemon) {
-        let probe = format!("http://127.0.0.1:{}/v1/stats", cfg.api.port);
+        let probe = format!("http://127.0.0.1:{}/health", cfg.api.port);
         let mut occupied = false;
         for _ in 0..15 {
             if reqwest::blocking::get(&probe)
@@ -2358,17 +2432,6 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
-    // relative data_dir = relative to the config file (not the CWD),
-    // so the executable works from any location
-    let mut data = cfg.data_dir.clone();
-    if !data.is_absolute() {
-        if let Some(parent) = std::path::Path::new(&cli.config).parent() {
-            if !parent.as_os_str().is_empty() {
-                data = parent.join(data);
-            }
-        }
-    }
-    std::fs::create_dir_all(&data)?;
     let raw = raw::RawLog::open(data.join("raw.jsonl"));
     let mpath = data.join("metrics.json");
     // The house running = it holds the store (single writer). The CLI
@@ -2470,6 +2533,8 @@ fn main() -> Result<()> {
                 // already in progress) will always have a higher ts.
                 let stats_client = reqwest::blocking::Client::builder()
                     .timeout(std::time::Duration::from_secs(30))
+                    // 5.17 remote: the shared token (the gate is universal)
+                    .default_headers(house_headers())
                     .build()?;
                 let prev = stats_client
                     .get(format!("{base}/v1/stats"))
@@ -2586,7 +2651,7 @@ fn main() -> Result<()> {
         Cmd::Claims { status } => {
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/claims"))?
+                    house_client().get(format!("{base}/v1/claims")).send()?
                         .error_for_status()?
                         .json()?;
                 for line in v["claims"].as_array().cloned().unwrap_or_default() {
@@ -2618,7 +2683,7 @@ fn main() -> Result<()> {
             // a claim by id (the list only reaches the most recent)
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/claims?id={id}"))?
+                    house_client().get(format!("{base}/v1/claims?id={id}")).send()?
                         .error_for_status()?
                         .json()?;
                 if let Some(e) = v["error"].as_str() {
@@ -2638,7 +2703,7 @@ fn main() -> Result<()> {
         Cmd::Sources => {
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/sources"))?
+                    house_client().get(format!("{base}/v1/sources")).send()?
                         .error_for_status()?
                         .json()?;
                 let items = v["sources"].as_array().cloned().unwrap_or_default();
@@ -2719,7 +2784,7 @@ fn main() -> Result<()> {
         Cmd::Relates { id } => {
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/relations?id={id}"))?
+                    house_client().get(format!("{base}/v1/relations?id={id}")).send()?
                         .error_for_status()?
                         .json()?;
                 for r in v["relations"].as_array().cloned().unwrap_or_default() {
@@ -2745,7 +2810,7 @@ fn main() -> Result<()> {
                     format!("{base}/v1/secrets?status={}", status.as_deref().unwrap_or(""))
                 };
                 let v: serde_json::Value =
-                    reqwest::blocking::get(url)?.error_for_status()?.json()?;
+                    house_client().get(url).send()?.error_for_status()?.json()?;
                 let items = v["secrets"].as_array().cloned().unwrap_or_default();
                 if items.is_empty() {
                     println!("{}", ct("nenhum_segredo"));
@@ -2840,7 +2905,7 @@ fn main() -> Result<()> {
                 "status" => {
                     if let Some(base) = daemon_base(&cfg) {
                         let v: serde_json::Value =
-                            reqwest::blocking::get(format!("{base}/v1/vault"))?
+                            house_client().get(format!("{base}/v1/vault")).send()?
                                 .error_for_status()?
                                 .json()?;
                         println!("{}", cf1("modo_lbl", v["modo"].as_str().unwrap_or("?")));
@@ -2889,7 +2954,7 @@ fn main() -> Result<()> {
                         .ok_or_else(|| {
                             anyhow::anyhow!("{}", ct("falta_pp_unlock"))
                         })?;
-                    let v: serde_json::Value = reqwest::blocking::Client::new()
+                    let v: serde_json::Value = house_client()
                         .post(format!("{base}/v1/vault/unlock"))
                         .json(&serde_json::json!({"passphrase": pp}))
                         .send()?
@@ -2900,7 +2965,7 @@ fn main() -> Result<()> {
                 "rotate" => {
                     if let Some(base) = daemon_base(&cfg) {
                         // the house re-encrypts (single writer of the vault)
-                        let v: serde_json::Value = reqwest::blocking::Client::new()
+                        let v: serde_json::Value = house_client()
                             .post(format!("{base}/v1/vault/rotate"))
                             .json(&serde_json::json!({
                                 "passphrase": passphrase.as_deref().unwrap_or("")
@@ -2935,7 +3000,7 @@ fn main() -> Result<()> {
             let base = daemon_base(&cfg).ok_or_else(|| {
                 anyhow::anyhow!("{}", ct("daemon_para_warm"))
             })?;
-            let v: serde_json::Value = reqwest::blocking::Client::new()
+            let v: serde_json::Value = house_client()
                 .post(format!("{base}/v1/embed-warm"))
                 .send()?
                 .error_for_status()?
@@ -3009,7 +3074,7 @@ fn main() -> Result<()> {
         Cmd::Gates => {
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/gates"))?
+                    house_client().get(format!("{base}/v1/gates")).send()?
                         .error_for_status()?
                         .json()?;
                 println!("{}", ct("gates_n1"));
@@ -3066,7 +3131,7 @@ fn main() -> Result<()> {
         Cmd::Rules => {
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/claims?limit=100000"))?
+                    house_client().get(format!("{base}/v1/claims?limit=100000")).send()?
                         .error_for_status()?
                         .json()?;
                 let claims: Vec<serde_json::Value> = v["claims"]
@@ -3108,7 +3173,7 @@ fn main() -> Result<()> {
                 )
             })?;
             let v: serde_json::Value =
-                reqwest::blocking::get(format!("{base}/v1/model-catalog"))?
+                house_client().get(format!("{base}/v1/model-catalog")).send()?
                     .error_for_status()?
                     .json()?;
             if let Some(e) = v.get("erro") {
@@ -3159,7 +3224,7 @@ fn main() -> Result<()> {
         }
         Cmd::GateAdd { text, force } => {
             if let Some(base) = daemon_base(&cfg) {
-                let v: serde_json::Value = reqwest::blocking::Client::new()
+                let v: serde_json::Value = house_client()
                     .post(format!("{base}/v1/gates/add"))
                     .json(&serde_json::json!({"text": text, "force": force}))
                     .send()?
@@ -3182,7 +3247,7 @@ fn main() -> Result<()> {
         }
         Cmd::GateApprove { id } => {
             if let Some(base) = daemon_base(&cfg) {
-                let v: serde_json::Value = reqwest::blocking::Client::new()
+                let v: serde_json::Value = house_client()
                     .post(format!("{base}/v1/gates/approve"))
                     .json(&serde_json::json!({"id": id}))
                     .send()?
@@ -3201,7 +3266,7 @@ fn main() -> Result<()> {
         }
         Cmd::GateFix { id, text } => {
             if let Some(base) = daemon_base(&cfg) {
-                let v: serde_json::Value = reqwest::blocking::Client::new()
+                let v: serde_json::Value = house_client()
                     .post(format!("{base}/v1/gates/fix"))
                     .json(&serde_json::json!({"id": id, "text": text}))
                     .send()?
@@ -3220,7 +3285,7 @@ fn main() -> Result<()> {
         }
         Cmd::Feedback { ask_id, action, reason, edited } => {
             if let Some(base) = daemon_base(&cfg) {
-                let v: serde_json::Value = reqwest::blocking::Client::new()
+                let v: serde_json::Value = house_client()
                     .post(format!("{base}/v1/feedback"))
                     .json(&serde_json::json!({
                         "ask_id": ask_id,
@@ -3306,7 +3371,7 @@ fn main() -> Result<()> {
         Cmd::Conflicts => {
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/conflicts"))?
+                    house_client().get(format!("{base}/v1/conflicts")).send()?
                         .error_for_status()?
                         .json()?;
                 let open = v["abertos"].as_array().cloned().unwrap_or_default();
@@ -3339,7 +3404,7 @@ fn main() -> Result<()> {
         }
         Cmd::Arbitrate { winner, loser, motivo } => {
             if let Some(base) = daemon_base(&cfg) {
-                let v: serde_json::Value = reqwest::blocking::Client::new()
+                let v: serde_json::Value = house_client()
                     .post(format!("{base}/v1/conflicts/resolve"))
                     .json(&serde_json::json!({
                         "winner": winner, "loser": loser,
@@ -3362,7 +3427,7 @@ fn main() -> Result<()> {
         Cmd::Stats => {
             if let Some(base) = daemon_base(&cfg) {
                 let v: serde_json::Value =
-                    reqwest::blocking::get(format!("{base}/v1/stats"))?
+                    house_client().get(format!("{base}/v1/stats")).send()?
                         .error_for_status()?
                         .json()?;
                 println!("{}", cf1("st_raw", v["raw_entries"].to_string()));
@@ -3432,7 +3497,7 @@ fn main() -> Result<()> {
             if let Some(base) = daemon_base(&cfg) {
                 // the house is the graph's writer: the lint runs at the
                 // end of each sleep; here the last report is shown
-                let v: serde_json::Value = reqwest::blocking::get(format!("{base}/v1/lint"))?
+                let v: serde_json::Value = house_client().get(format!("{base}/v1/lint")).send()?
                     .error_for_status()?
                     .json()?;
                 print_lint_report(&v);
@@ -3453,6 +3518,8 @@ fn main() -> Result<()> {
             };
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                // 5.17 remote: the shared token (the gate is universal)
+                .default_headers(house_headers())
                 .build()?;
             // the ts of the last eval before the POST: the new run (or
             // the one already in progress) will always have a higher ts
@@ -3527,7 +3594,7 @@ fn main() -> Result<()> {
             if op == "show" {
                 if let Some(base) = daemon_base(&cfg) {
                     let v: serde_json::Value =
-                        reqwest::blocking::get(format!("{base}/v1/core_memory"))?
+                        house_client().get(format!("{base}/v1/core_memory")).send()?
                             .error_for_status()?
                             .json()?;
                     print_core_view(
@@ -3547,7 +3614,7 @@ fn main() -> Result<()> {
                     "old": old,
                     "new": new,
                 });
-                let v: serde_json::Value = reqwest::blocking::Client::new()
+                let v: serde_json::Value = house_client()
                     .post(format!("{base}/v1/core_memory"))
                     .json(&body)
                     .send()?

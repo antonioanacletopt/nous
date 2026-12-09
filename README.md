@@ -272,12 +272,31 @@ Talk to the baby through the API (curl):
 ```
 curl http://localhost:8642/v1/chat/completions ^
   -H "Content-Type: application/json" ^
+  -H "Authorization: Bearer <token>" ^
   -d "{\"model\":\"nous\",\"messages\":[{\"role\":\"user\",\"content\":\"what do you know about me?\"}]}"
 ```
 
+### The API token (remote access)
+
+The house can be reached from the phone over a Cloudflare Tunnel
+(forwarding a public hostname to 127.0.0.1:8642). Because of that,
+every `/v1/*` route demands a SHARED TOKEN (no exceptions, local or
+remote - the tunnel also arrives on loopback, so there is no "local
+bypass"):
+
+- The daemon generates a random token (32 bytes, 64 hex) on first
+  start and stores it in `data/api-token` (never in git; it is
+  stable across restarts).
+- Present it as `Authorization: Bearer <token>` (any API client) or
+  the `nous_token=<token>` cookie (the browser, set at `/login`).
+- Only `/health` (public probe) and the login door (`/`, `/login`,
+  `/logout`) are ungated.
+- The `nous` CLI reads `data/api-token` at start and sends it
+  automatically, so the local flow is unchanged.
+
 Any tool with OpenAI provider support points to
-`http://localhost:8642/v1` with the model `nous` (any key).
-Other routes: `/v1/models`, `/health` - and the operation,
+`http://localhost:8642/v1` with the model `nous` and the token as
+the key. Other routes: `/v1/models`, `/health` - and the operation,
 measurement and administration routes listed in "The house is
 the only writer" below.
 
