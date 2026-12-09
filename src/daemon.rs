@@ -2101,11 +2101,17 @@ raw-archive.jsonl (buffer keeps only the pending)"
             );
             return;
         }
+        // the REAL stored name (uniquified: name, name_1, name_2) - the
+        // reply says what actually happened, never what was asked
+        let real_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.clone());
         let p = path.to_string_lossy().to_string();
-        self.log(&format!("v1/upload: {name} ({} bytes) -> {p}", bytes.len()));
+        self.log(&format!("v1/upload: {real_name} ({} bytes) -> {p}", bytes.len()));
         Self::respond_json(
             request,
-            json!({"ok": true, "nome": name, "bytes": bytes.len(), "caminho": p}),
+            json!({"ok": true, "nome": real_name, "bytes": bytes.len(), "caminho": p}),
             200,
         );
     }
