@@ -1988,6 +1988,20 @@ fn path_tail(p: &str) -> String {
     }
 }
 
+/// 5.17.2: seconds in human form for the panel (short, always fits
+/// the 28-char line): 45s, 3m, 2h, 3d
+fn dur_disp(segs: u64) -> String {
+    if segs < 60 {
+        format!("{segs}s")
+    } else if segs < 3600 {
+        format!("{}m", segs / 60)
+    } else if segs < 86400 {
+        format!("{}h", segs / 3600)
+    } else {
+        format!("{}d", segs / 86400)
+    }
+}
+
 /// 5.13 (T4): the panel's lines from the daemon's data (pure,
 /// testable): brain + breaker + embed + graph + sleep + asks +
 /// MCP + project/cwd. Each section is fail-soft (absent field =
@@ -2035,6 +2049,86 @@ fn info_lines_from_data(
     if let Some(a) = stats["asks"].as_u64() {
         l.push(crate::lang::cf1("pn_asks", a.to_string()));
     }
+    // 5.17.2: the background — what is running NOW and the last
+    // results (the user does not have to ask "is it still working
+    // or did it crash?"). Absent field (an old daemon) = the
+    // section drops out (the same fail-soft as the other sections)
+    let fundo = &stats["fundo"];
+    if fundo.is_object() {
+        let asks_cur = fundo["asks"].as_u64().unwrap_or(0);
+        let tarefa = fundo["tarefa"].as_object();
+        let eval_cor = fundo["eval"].as_bool().unwrap_or(false);
+        let warm_cor = fundo["warmup"].as_bool().unwrap_or(false);
+        let procs: Vec<&serde_json::Value> = fundo["procs"]
+            .as_array()
+            .map(|a| a.iter().collect())
+            .unwrap_or_default();
+        let procs_cor: Vec<&serde_json::Value> = procs
+            .iter()
+            .copied()
+            .filter(|p| p["estado"].as_str() == Some("a_correr"))
+            .collect();
+        let n_act = asks_cur as usize
+            + usize::from(tarefa.is_some())
+            + usize::from(eval_cor)
+            + usize::from(warm_cor)
+            + procs_cor.len();
+        if n_act > 0 {
+            l.push(crate::lang::cf1("pn_fundo", n_act.to_string()));
+            if asks_cur > 0 {
+                l.push(crate::lang::cf1("pn_f_asks", asks_cur.to_string()));
+            }
+            if let Some(t) = tarefa {
+                l.push(crate::lang::cf2(
+                    "pn_f_tarefa",
+                    t["id"].as_str().unwrap_or("?"),
+                    dur_disp(t["segs"].as_u64().unwrap_or(0)),
+                ));
+            }
+            if eval_cor {
+                l.push(crate::lang::ct("pn_f_eval").to_string());
+            }
+            if warm_cor {
+                l.push(crate::lang::ct("pn_f_warmup").to_string());
+            }
+            for p in &procs_cor {
+                l.push(crate::lang::cf2(
+                    "pn_f_proc",
+                    p["id"].as_str().unwrap_or("?"),
+                    dur_disp(p["segs"].as_u64().unwrap_or(0)),
+                ));
+            }
+        } else {
+            l.push(crate::lang::ct("pn_fundo_quieto").to_string());
+        }
+        // the last results of the background processes (the "did it
+        // crash?" answer): at most the 2 most recent (the daemon
+        // sends them newest first)
+        for p in procs
+            .iter()
+            .filter(|p| p["estado"].as_str() != Some("a_correr"))
+            .take(2)
+        {
+            if p["estado"].as_str() == Some("morto") {
+                l.push(crate::lang::cf1(
+                    "pn_f_proc_morto",
+                    p["id"].as_str().unwrap_or("?"),
+                ));
+            } else {
+                l.push(crate::lang::cf2(
+                    "pn_f_proc_fim",
+                    p["id"].as_str().unwrap_or("?"),
+                    p["codigo"].as_i64().unwrap_or(-1).to_string(),
+                ));
+            }
+        }
+    }
+    // 5.17.2: the heartbeat (when the house last moved)
+    if let Some(ts) = stats["ultima_actividade"].as_i64() {
+        if ts > 0 {
+            l.push(crate::lang::cf1("pn_ultimo", crate::tasks::hms(ts)));
+        }
+    }
     // 5.16t: the scheduled tasks (only when non-zero: the panel
     // is for the state that matters; the details are in `tarefas`).
     // Absent field = the line drops out (the same fail-soft as the
@@ -2042,6 +2136,19 @@ fn info_lines_from_data(
     if let Some(n) = stats["tarefas"].as_u64() {
         if n > 0 {
             l.push(crate::lang::cf1("pn_tarefas", n.to_string()));
+            // 5.17.2: when the tasks last ran (and whether they
+            // succeeded) — a sub-line under the count
+            if let Some(ut) = stats["ultima_tarefa"].as_object() {
+                l.push(crate::lang::cf2(
+                    "pn_f_ultima",
+                    crate::tasks::hms(ut["ts"].as_i64().unwrap_or(0)),
+                    if ut["ok"].as_bool().unwrap_or(false) {
+                        crate::lang::ct("pn_ok")
+                    } else {
+                        crate::lang::ct("pn_w_erro")
+                    },
+                ));
+            }
         }
     }
     if let Some(n) = stats["alertas"].as_u64() {
@@ -2111,11 +2218,13 @@ fn panel_lines(lines: &[String]) -> Vec<Line<'static>> {
                         Some(Color::Red)
                     } else if value.contains(crate::lang::ct("pn_w_open"))
                         || value == crate::lang::ct("pn_w_dormir")
+                        || value.contains(crate::lang::ct("pn_w_ativos"))
                     {
                         Some(Color::Yellow)
                     } else if value == crate::lang::ct("pn_w_fechado")
                         || value == crate::lang::ct("pn_ok")
                         || value.ends_with(" ok")
+                        || value == crate::lang::ct("pn_w_quieto")
                     {
                         Some(Color::Green)
                     } else {
@@ -3380,6 +3489,84 @@ mod tests {
         // absent = out (the old daemon's payload)
         let l3 = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
         assert!(!l3.join("\n").contains("tarefas:"));
+    }
+
+    // 5.17.2: the background section (what is running now + the
+    // last results + the heartbeat). Active = one line per item;
+    // quiet = only the header; absent field (an old daemon) = the
+    // section drops out (fail-soft)
+    #[test]
+    fn info_lines_from_data_shows_the_background_section() {
+        let stats = serde_json::json!({
+            "fundo": {
+                "asks": 2,
+                "tarefa": {"id": "t1", "segs": 45},
+                "eval": true,
+                "warmup": false,
+                "procs": [
+                    {"id": "proc-2", "estado": "a_correr", "codigo": -1, "segs": 180},
+                    {"id": "proc-1", "estado": "terminado", "codigo": 0, "segs": 600},
+                    {"id": "proc-0", "estado": "morto", "codigo": -1, "segs": 700}
+                ]
+            },
+            "ultima_tarefa": {"id": "t1", "ts": 1700000000, "ok": true},
+            "tarefas": 1,
+            "ultima_actividade": 1700000123
+        });
+        let l = info_lines_from_data(&stats, &serde_json::json!({}), "p", "c");
+        let s = l.join("\n");
+        // 2 asks + 1 task + eval + 1 running proc = 5
+        assert!(s.contains("fundo: 5 ativo(s)"), "{s}");
+        assert!(s.contains("  asks em curso: 2"), "{s}");
+        assert!(s.contains("  tarefa t1: 45s"), "{s}");
+        assert!(s.contains("  eval a correr"), "{s}");
+        assert!(s.contains("  proc-2: 3m"), "{s}");
+        // the last results (at most the 2 most recent)
+        assert!(s.contains("  proc-1: fim c=0"), "{s}");
+        assert!(s.contains("  proc-0: morto"), "{s}");
+        // the heartbeat (the HH:MM is timezone-local: the prefix
+        // only)
+        assert!(s.contains("ultimo: "), "{s}");
+        // the last task run, under the count
+        assert!(s.contains("tarefas: 1"), "{s}");
+        assert!(s.contains("  ultima: "), "{s}");
+        assert!(
+            l.iter().all(|x| x.chars().count() <= 28),
+            "uma linha passa de 28: {s}"
+        );
+        // quiet: nothing running = only the header (no items)
+        let stats2 = serde_json::json!({
+            "fundo": {"asks": 0, "tarefa": null, "eval": false, "warmup": false, "procs": []}
+        });
+        let l2 = info_lines_from_data(&stats2, &serde_json::json!({}), "p", "c");
+        let s2 = l2.join("\n");
+        assert!(s2.contains("fundo: quieto"), "{s2}");
+        assert!(!s2.contains("em curso"), "{s2}");
+        // a failed last task run shows the error word
+        let stats3 = serde_json::json!({
+            "fundo": {"asks": 0, "tarefa": null, "eval": false, "warmup": false, "procs": []},
+            "ultima_tarefa": {"id": "t9", "ts": 1700000000, "ok": false},
+            "tarefas": 1
+        });
+        let l3 = info_lines_from_data(&stats3, &serde_json::json!({}), "p", "c");
+        assert!(l3.join("\n").contains("  ultima: "), "{}", l3.join("\n"));
+        assert!(l3.join("\n").contains("erro"), "{}", l3.join("\n"));
+        // fail-soft: the field is absent (an old daemon) = no section
+        let l4 = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
+        assert!(!l4.join("\n").contains("fundo:"));
+    }
+
+    // 5.17.2: the compact durations (the panel's lines never grow)
+    #[test]
+    fn dur_disp_is_compact() {
+        assert_eq!(dur_disp(0), "0s");
+        assert_eq!(dur_disp(59), "59s");
+        assert_eq!(dur_disp(60), "1m");
+        assert_eq!(dur_disp(180), "3m");
+        assert_eq!(dur_disp(3599), "59m");
+        assert_eq!(dur_disp(3600), "1h");
+        assert_eq!(dur_disp(86400), "1d");
+        assert_eq!(dur_disp(200_000), "2d");
     }
 
     #[test]

@@ -959,6 +959,14 @@ pub struct Daemon {
     /// 5.16t: the last UI poll (the TUI's panel does /v1/stats
     /// every 10s; >30s without a poll = closed)
     ui_seen: Arc<AtomicI64>,
+    /// 5.17.2: the task running NOW (id + start). The scheduler's
+    /// run_task sets it; the panel shows what is running in the
+    /// background without the user having to ask
+    task_running: Arc<Mutex<Option<(String, Instant)>>>,
+    /// 5.17.2: the heartbeat — the unix ts of the last activity (an
+    /// ask starting, a sleep ending). A crash shows "daemon: fora"
+    /// (the poll fails); this shows how FRESH the house is
+    last_activity: Arc<AtomicI64>,
     /// 5.17: the generic tabular layer (nous.db in the data dir;
     /// the versioned migrations). None = it did not open (corrupt):
     /// the daemon continues without the tabular features
@@ -1168,6 +1176,8 @@ impl Daemon {
             tasks: Arc::new(Mutex::new(crate::tasks::TaskStore::open(data_dir))),
             alerts: Arc::new(Mutex::new(Vec::new())),
             ui_seen: Arc::new(AtomicI64::new(0)),
+            task_running: Arc::new(Mutex::new(None)),
+            last_activity: Arc::new(AtomicI64::new(0)),
             // 5.17: the generic tabular layer (nous.db in the data
             // dir; the migrations are versioned). Fail-soft: if it
             // cannot open (a corrupt file), the daemon continues
@@ -1244,6 +1254,7 @@ impl Daemon {
         let mpath = self.mpath.clone();
         let log_path = self.log_path.clone();
         let last = self.last_sleep.clone();
+        let last_activity = self.last_activity.clone();
         let lock = self.sleep_guard.clone();
         let ops = self.ops.clone();
         let max_entries = self.cfg.idle.sleep_max_entries;
@@ -1317,6 +1328,8 @@ impl Daemon {
                         // phase 5 (RAG plan): guardrails
                         "doom_loops": rep.doom_loops,
                     }));
+                    // 5.17.2: the heartbeat (the sleep just ended)
+                    last_activity.store(now_ts(), Ordering::Relaxed);
                     // phase 1.3: eval at the end of sleep (config [eval])
                     if eval_on_sleep {
                         spawn_eval_from_parts(
@@ -1335,6 +1348,9 @@ impl Daemon {
                         "ts": started,
                         "erro": format!("{e}"),
                     }));
+                    // 5.17.2: the heartbeat (the sleep just ended,
+                    // even failed: the house moved)
+                    last_activity.store(now_ts(), Ordering::Relaxed);
                 }
             }
         });
@@ -1707,6 +1723,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
             gates: self.gates.clone(),
             sleep_guard: self.sleep_guard.clone(),
             last_sleep: self.last_sleep.clone(),
+            last_activity: self.last_activity.clone(),
             call_log: self.call_log.clone(),
             ops: self.ops.clone(),
             traces: self.traces.clone(),
@@ -2590,6 +2607,47 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 .unwrap_or(0)
                 .saturating_sub(self.graph.meta_value("raw_cursor").unwrap_or(0) as u64);
             let last_sleep = self.last_sleep.lock().unwrap().clone();
+            // 5.17.2: the background's processes (running first, then
+            // newest — deterministic, for the panel)
+            let procs_map = self.procs.map.lock().unwrap();
+            let mut ps: Vec<&Arc<Proc>> = procs_map.values().collect();
+            ps.sort_by(|a, b| {
+                let ra = a.state.load(Ordering::Relaxed) == 0;
+                let rb = b.state.load(Ordering::Relaxed) == 0;
+                rb.cmp(&ra)
+                    .then_with(|| {
+                        b.created
+                            .partial_cmp(&a.created)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            let procs_json: Vec<J> = ps
+                .iter()
+                .map(|p| {
+                    let st = p.state.load(Ordering::Relaxed);
+                    json!({
+                        "id": p.id,
+                        "cmd": p.cmd,
+                        "estado": if st == 0 { "a_correr" } else if st == 2 { "morto" } else { "terminado" },
+                        "codigo": p.code.load(Ordering::Relaxed),
+                        "segs": p.created.elapsed().as_secs()
+                    })
+                })
+                .collect();
+            drop(procs_map); // the snapshot is taken; release it
+            // 5.17.2: the last task that RAN (the panel: when it last
+            // ran and whether it succeeded)
+            let ultima_tarefa = self
+                .tasks
+                .lock()
+                .unwrap()
+                .list()
+                .iter()
+                .filter(|t| t.ultima > 0)
+                .max_by_key(|t| t.ultima)
+                .map(|t| {
+                    json!({"id": t.id, "ts": t.ultima, "ok": !t.obs.starts_with("erro:")})
+                });
             let payload = json!({
                 "raw_entries": m.raw_entries,
                 "sleep_runs": m.sleep_runs,
@@ -2610,6 +2668,28 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 "feedback_edit": m.feedback_edit,
                 "a_dormir": self.sleep_guard.try_lock().is_err(),
                 "ultimo_sono": last_sleep,
+                // 5.17.2: what is running in the background (the
+                // panel: the user does not have to ask "is it still
+                // working or did it crash?") — the asks in progress,
+                // the task running (the scheduler), the eval, the
+                // embed warm-up, the background processes
+                "fundo": {
+                    "asks": self.cancel_flags.lock().unwrap().len(),
+                    "tarefa": self
+                        .task_running
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(id, t0)| {
+                            json!({"id": id, "segs": t0.elapsed().as_secs()})
+                        }),
+                    "eval": *self.eval_running.lock().unwrap(),
+                    "warmup": self.embed_warm_running.load(Ordering::Relaxed),
+                    "procs": procs_json
+                },
+                // 5.17.2: the last task that ran + the heartbeat
+                "ultima_tarefa": ultima_tarefa,
+                "ultima_actividade": self.last_activity.load(Ordering::Relaxed),
                 "pending_raw": pending,
                 "claims_total": self.graph.total_claims().unwrap_or(0),
                 "by_status": {
@@ -3279,6 +3359,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
         rid: &str,
         stream: Option<&StreamCtx>,
     ) -> (J, u16) {
+        // 5.17.2: the heartbeat (the panel shows when the house
+        // last moved; one stamp, at the single entry of every ask)
+        self.last_activity.store(now_ts(), Ordering::Relaxed);
         let q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
         // build 5.4: attached images (local paths; the client already
         // verified their existence). The local kernel has no vision, so
@@ -3697,8 +3780,12 @@ degraded={degraded})"
             "rid": rid,
             "snap": false,
         });
+        // 5.17.2: the panel's "a task is running" (the scheduler
+        // runs one task at a time, so the flag is unambiguous)
+        *self.task_running.lock().unwrap() = Some((id.to_string(), Instant::now()));
         let t0 = Instant::now();
         let (payload, status) = self.handle_ask_core(&v, &rid, None);
+        *self.task_running.lock().unwrap() = None;
         let obs = if status == 200 {
             payload
                 .get("resposta")
@@ -13774,6 +13861,9 @@ struct SleepWatcher {
     gates: Gates,
     sleep_guard: Arc<Mutex<()>>,
     last_sleep: Arc<Mutex<Option<J>>>,
+    /// 5.17.2: the daemon's heartbeat (the same Arc: a sleep
+    /// ending is also an activity)
+    last_activity: Arc<AtomicI64>,
     // ----- phase 1 (RAG plan): measurement (same Arcs as the daemon) -----
     call_log: Arc<CallLog>,
     ops: Arc<OpTracker>,
@@ -13997,6 +14087,8 @@ impl SleepWatcher {
                     // phase 5 (RAG plan): guardrails
                     "doom_loops": rep.doom_loops,
                 }));
+                // 5.17.2: the heartbeat (the sleep just ended)
+                self.last_activity.store(now_ts(), Ordering::Relaxed);
                 // phase 1.3: eval at the end of the sleep (config [eval])
                 if self.cfg.eval.on_sleep {
                     spawn_eval_from_parts(
@@ -14025,6 +14117,9 @@ impl SleepWatcher {
                     "ts": started,
                     "erro": format!("{e}"),
                 }));
+                // 5.17.2: the heartbeat (the sleep just ended, even
+                // failed: the house moved)
+                self.last_activity.store(now_ts(), Ordering::Relaxed);
             }
         }
     }
