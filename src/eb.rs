@@ -43,19 +43,7 @@ pub struct Aspsp {
     pub country: String,
 }
 
-/// one of the session's accounts, as the CREATE's reply sends it.
-/// Measured: GET /sessions/{id} returns only the uids (the names are
-/// hashed, for privacy) — the creation's reply is the ONLY place the
-/// bank's name/product appear, so it is persisted at the link
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct AccountMeta {
-    /// the account's uid (the key of /accounts/{uid}/...)
-    pub uid: String,
-    /// the bank's display name (may be the holder's, for cards)
-    pub nome: String,
-    /// the product (e.g. "CARTAO DE CREDITO SANTANDER")
-    pub produto: String,
-}
+
 
 /// the app's state (data/eb.json — local only, never in git).
 /// Absent or corrupt file = not linked (fail-soft: the daemon and
@@ -89,10 +77,6 @@ pub struct EbState {
     /// most once a day)
     #[serde(default)]
     pub last_alert: i64,
-    /// the session's accounts at the link (the names' only source —
-    /// see AccountMeta)
-    #[serde(default)]
-    pub contas: Vec<AccountMeta>,
 }
 
 impl EbState {
@@ -254,21 +238,28 @@ pub fn eur_to_cents(s: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
-/// the account's type in the finances, from the bank's name (the
-/// mapping of display: a card is a card)
-pub fn tipo_from_name(nome: &str) -> &'static str {
-    let low = nome.to_lowercase();
-    if low.contains("cartao")
-        || low.contains("cartão")
-        || low.contains("card")
-        || low.contains("credito")
-        || low.contains("crédito")
-        || low.contains("credit")
-    {
-        "cartao"
+/// the API's account details (GET /accounts/{uid}/details — measured
+/// with Santander: the name, the product and the cash_account_type
+/// come back on EVERY call, unlike the creation's reply, where some
+/// details are shown only once) -> (display name, kind, is a debit
+/// card)
+fn account_from_details(d: &J, uid: &str) -> (String, &'static str, bool) {
+    let produto = d["product"].as_str().unwrap_or("").trim().to_string();
+    let nome = d["name"].as_str().unwrap_or("").trim().to_string();
+    let is_card = d["cash_account_type"].as_str() == Some("CARD");
+    // a debit card: its movements post to the account itself (the
+    // double-count) — recognized by the bank's own product label
+    let low = produto.to_lowercase();
+    let debit = is_card && (low.contains("debit") || low.contains("débito"));
+    let tipo = if is_card { "cartao" } else { "conta" };
+    let nome = if !produto.is_empty() {
+        produto
+    } else if !nome.is_empty() {
+        nome
     } else {
-        "conta"
-    }
+        format!("Conta {}", &uid[..uid.len().min(8)])
+    };
+    (nome, tipo, debit)
 }
 
 /// the sync's window's start (YYYY-MM-DD, UTC): the first sync takes
@@ -544,25 +535,9 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
     let mut sem_cat: Vec<J> = Vec::new();
     let mut ignoradas = 0u64;
     for uid in &uids {
-        let meta = st.contas.iter().find(|m| &m.uid == uid);
-        // the display name: the persisted product (it describes the
-        // account) > the persisted name > the short uid
-        let nome = meta
-            .map(|m| {
-                if !m.produto.trim().is_empty() {
-                    m.produto.clone()
-                } else {
-                    m.nome.clone()
-                }
-            })
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("Conta {}", &uid[..uid.len().min(8)]));
-        let tipo = tipo_from_name(&nome);
-        // a debit card: its movements post to the account (the
-        // double-count)
-        let debit = meta
-            .map(|m| format!("{} {}", m.nome, m.produto).to_lowercase())
-            .map_or(false, |low| low.contains("debit"));
+        let det = get_json(&format!("{API}/accounts/{uid}/details"), &tok)
+            .with_context(|| "a leitura dos detalhes da conta falhou (o consentimento pode ter expirado)")?;
+        let (nome, tipo, debit) = account_from_details(&det, uid);
         if debit {
             log(&format!(
                 "eb: pulada a conta {nome} (cartao de debito: os movimentos caem na conta)"
@@ -611,14 +586,16 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
             }));
         }
         // the balance (fail-soft: a balance's failure does not kill
-        // the sync)
-        // measured: balances[0].balance_amount.amount
+        // the sync). Measured: the array starts with the "interim
+        // available" (for a card: the CREDIT AVAILABLE, not the
+        // balance) — the real one is the CLBD ("accounting balance")
         let saldo_eur: Option<String> = get_json(&format!("{API}/accounts/{uid}/balances"), &tok)
             .ok()
             .and_then(|v| {
-                v["balances"]
-                    .as_array()
-                    .and_then(|a| a.first())
+                let a = v["balances"].as_array().cloned().unwrap_or_default();
+                a.iter()
+                    .find(|b| b["balance_type"].as_str() == Some("CLBD"))
+                    .or_else(|| a.first())
                     .and_then(|b| b["balance_amount"]["amount"].as_str())
                     .map(str::to_string)
             })
@@ -698,21 +675,6 @@ pub fn link_or_sync(
     }
     st.session_id = Some(sid);
     st.linked_at = now_ts();
-    // the ONLY reply where the bank's names/products appear
-    st.contas = session["accounts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|a| {
-            let uid = a["uid"].as_str()?.to_string();
-            Some(AccountMeta {
-                uid,
-                nome: a["name"].as_str().unwrap_or("").to_string(),
-                produto: a["product"].as_str().unwrap_or("").to_string(),
-            })
-        })
-        .collect();
     if st.valid_until <= 0 {
         st.valid_until = now_ts() + CONSENT_DAYS * 86_400;
     }
@@ -810,12 +772,46 @@ mod tests {
     }
 
     #[test]
-    fn tipo_from_name_maps_the_cards() {
-        assert_eq!(tipo_from_name("Santander Debit Card"), "cartao");
-        assert_eq!(tipo_from_name("Cartao de Credito Santander"), "cartao");
-        assert_eq!(tipo_from_name("Cartão Crédito"), "cartao");
-        assert_eq!(tipo_from_name("Conta Corrente Santander"), "conta");
-        assert_eq!(tipo_from_name("abc123"), "conta");
+    fn account_from_details_maps_the_real_schema() {
+        // the real details of the three Santander's accounts
+        // (measured 2026-12): the two current accounts carry the
+        // holder's name + the IBAN, the card the product's label
+        let conta = json!({
+            "name": "ANTONIO MARIA DA ROSA ANACLETO",
+            "product": null,
+            "cash_account_type": "CACC"
+        });
+        assert_eq!(
+            account_from_details(&conta, "239632e3-xxxx"),
+            (
+                "ANTONIO MARIA DA ROSA ANACLETO".to_string(),
+                "conta",
+                false
+            )
+        );
+        let cartao = json!({
+            "name": "ANTONIO MARIA DA ROSA ANACLETO",
+            "product": "CARTAO DE CREDITO SANTANDER",
+            "cash_account_type": "CARD"
+        });
+        assert_eq!(
+            account_from_details(&cartao, "dc87ca94-xxxx"),
+            ("CARTAO DE CREDITO SANTANDER".to_string(), "cartao", false)
+        );
+        let debito = json!({
+            "name": "ANTONIO MARIA DA ROSA ANACLETO",
+            "product": "CARTAO DE DEBITO SANTANDER",
+            "cash_account_type": "CARD"
+        });
+        assert_eq!(
+            account_from_details(&debito, "00000000-xxxx"),
+            ("CARTAO DE DEBITO SANTANDER".to_string(), "cartao", true)
+        );
+        // unreadable: no name, no product -> the short uid as the name
+        assert_eq!(
+            account_from_details(&json!({}), "99999999-xxxx"),
+            ("Conta 99999999".to_string(), "conta", false)
+        );
     }
 
     #[test]
