@@ -967,6 +967,12 @@ pub struct Daemon {
     /// ask starting, a sleep ending). A crash shows "daemon: fora"
     /// (the poll fails); this shows how FRESH the house is
     last_activity: Arc<AtomicI64>,
+    /// 5.17.2: the asks IN FLIGHT right now (the panel's
+    /// "asks em curso"). A counter — NOT the cancel_flags (those
+    /// are only the stream's cancels; the buffered asks, the phone's
+    /// future client, would stay invisible). +1 at the entry of
+    /// handle_ask_core, -1 by the guard's Drop (every return path)
+    asks_active: Arc<AtomicI64>,
     /// 5.17: the generic tabular layer (nous.db in the data dir;
     /// the versioned migrations). None = it did not open (corrupt):
     /// the daemon continues without the tabular features
@@ -1048,6 +1054,17 @@ impl AuthSlot {
         Self {
             ans: Mutex::new(None),
         }
+    }
+}
+
+/// 5.17.2: the in-flight ask's decrement — by Drop, EVERY return
+/// path of handle_ask_core (the 400, the errors, the success)
+/// un-counts the ask; a panic never leaks the counter
+struct AskGuard(Arc<AtomicI64>);
+
+impl Drop for AskGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1178,6 +1195,7 @@ impl Daemon {
             ui_seen: Arc::new(AtomicI64::new(0)),
             task_running: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicI64::new(0)),
+            asks_active: Arc::new(AtomicI64::new(0)),
             // 5.17: the generic tabular layer (nous.db in the data
             // dir; the migrations are versioned). Fail-soft: if it
             // cannot open (a corrupt file), the daemon continues
@@ -2674,7 +2692,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 // the task running (the scheduler), the eval, the
                 // embed warm-up, the background processes
                 "fundo": {
-                    "asks": self.cancel_flags.lock().unwrap().len(),
+                    // every door (the stream, the buffered, the
+                    // tasks): the in-flight counter, not the cancels
+                    "asks": self.asks_active.load(Ordering::Relaxed),
                     "tarefa": self
                         .task_running
                         .lock()
@@ -3360,8 +3380,11 @@ raw-archive.jsonl (buffer keeps only the pending)"
         stream: Option<&StreamCtx>,
     ) -> (J, u16) {
         // 5.17.2: the heartbeat (the panel shows when the house
-        // last moved; one stamp, at the single entry of every ask)
+        // last moved; one stamp, at the single entry of every ask) +
+        // the in-flight count (the guard un-counts on every return)
         self.last_activity.store(now_ts(), Ordering::Relaxed);
+        self.asks_active.fetch_add(1, Ordering::Relaxed);
+        let _in_flight = AskGuard(self.asks_active.clone());
         let q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
         // build 5.4: attached images (local paths; the client already
         // verified their existence). The local kernel has no vision, so
