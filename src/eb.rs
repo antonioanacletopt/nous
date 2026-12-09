@@ -43,6 +43,20 @@ pub struct Aspsp {
     pub country: String,
 }
 
+/// one of the session's accounts, as the CREATE's reply sends it.
+/// Measured: GET /sessions/{id} returns only the uids (the names are
+/// hashed, for privacy) — the creation's reply is the ONLY place the
+/// bank's name/product appear, so it is persisted at the link
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct AccountMeta {
+    /// the account's uid (the key of /accounts/{uid}/...)
+    pub uid: String,
+    /// the bank's display name (may be the holder's, for cards)
+    pub nome: String,
+    /// the product (e.g. "CARTAO DE CREDITO SANTANDER")
+    pub produto: String,
+}
+
 /// the app's state (data/eb.json — local only, never in git).
 /// Absent or corrupt file = not linked (fail-soft: the daemon and
 /// the sync never die for this)
@@ -75,6 +89,10 @@ pub struct EbState {
     /// most once a day)
     #[serde(default)]
     pub last_alert: i64,
+    /// the session's accounts at the link (the names' only source —
+    /// see AccountMeta)
+    #[serde(default)]
+    pub contas: Vec<AccountMeta>,
 }
 
 impl EbState {
@@ -445,9 +463,56 @@ fn list_aspsps(tok: &str) -> Result<Vec<Aspsp>> {
         .collect())
 }
 
+/// one transaction of the API (the REAL schema, measured with
+/// Santander: `transaction_date`, `remittance_information` as an
+/// ARRAY, the amount ABSOLUTE + the `credit_debit_indicator`) ->
+/// (date, description, signed cents, optional balance cents).
+/// None = not a line (counted, never silently dropped)
+fn row_from_transaction(t: &J) -> Option<(String, String, i64, Option<i64>)> {
+    let data = t["transaction_date"]
+        .as_str()
+        .or_else(|| t["booking_date"].as_str())
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect::<String>();
+    if !valid_date(&data) {
+        return None;
+    }
+    let descricao = t["remittance_information"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+        .or_else(|| t["remittance_information"].as_str().map(str::to_string))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if descricao.is_empty() {
+        return None;
+    }
+    let m = eur_to_cents(t["transaction_amount"]["amount"].as_str().unwrap_or(""))?;
+    // DBIT = the money goes out (the expense), CRDT = it comes in;
+    // without the indicator, the amount's own sign is trusted
+    let montante = match t["credit_debit_indicator"].as_str() {
+        Some("DBIT") => -m.abs(),
+        Some("CRDT") => m.abs(),
+        _ => m,
+    };
+    let saldo = t["balance_after_transaction"]
+        .as_str()
+        .and_then(|s| eur_to_cents(s))
+        .or_else(|| {
+            t["balance_after_transaction"]["amount"]
+                .as_str()
+                .and_then(|s| eur_to_cents(s))
+        });
+    Some((data, descricao, montante, saldo))
+}
+
 /// the SYNC (the session's accounts -> transactions paged +
 /// balances -> the tabular layer). Idempotent by construction (the
-/// UNIQUE of fin_transaction): a re-sync never duplicates
+/// UNIQUE of fin_transaction): a re-sync never duplicates.
+/// A debit card is SKIPPED: its movements post to the account
+/// itself (syncing both would double-count the same expense)
 pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
     let st = EbState::load(data_dir);
     if !st.linked() {
@@ -459,8 +524,16 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
     let sid = st.session_id.clone().unwrap_or_default();
     let session = get_json(&format!("{API}/sessions/{sid}"), &tok)
         .with_context(|| "a leitura da sessao falhou (o consentimento pode ter expirado)")?;
-    let accounts = session["accounts"].as_array().cloned().unwrap_or_default();
-    if accounts.is_empty() {
+    // measured: "accounts" is a LIST OF UID STRINGS (the details are
+    // in accounts_data, names hashed)
+    let uids: Vec<String> = session["accounts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| a.as_str().map(str::to_string))
+        .collect();
+    if uids.is_empty() {
         return Err(anyhow!("a sessao nao tem contas (a ligacao pode ter expirado)"));
     }
     let now = now_ts();
@@ -470,17 +543,32 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
     let mut dups = 0u64;
     let mut sem_cat: Vec<J> = Vec::new();
     let mut ignoradas = 0u64;
-    for acc in &accounts {
-        let uid = acc["uid"].as_str().unwrap_or("").to_string();
-        if uid.is_empty() {
+    for uid in &uids {
+        let meta = st.contas.iter().find(|m| &m.uid == uid);
+        // the display name: the persisted product (it describes the
+        // account) > the persisted name > the short uid
+        let nome = meta
+            .map(|m| {
+                if !m.produto.trim().is_empty() {
+                    m.produto.clone()
+                } else {
+                    m.nome.clone()
+                }
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Conta {}", &uid[..uid.len().min(8)]));
+        let tipo = tipo_from_name(&nome);
+        // a debit card: its movements post to the account (the
+        // double-count)
+        let debit = meta
+            .map(|m| format!("{} {}", m.nome, m.produto).to_lowercase())
+            .map_or(false, |low| low.contains("debit"));
+        if debit {
+            log(&format!(
+                "eb: pulada a conta {nome} (cartao de debito: os movimentos caem na conta)"
+            ));
             continue;
         }
-        let nome = acc["name"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&uid)
-            .to_string();
-        let tipo = tipo_from_name(&nome);
         // the transactions (paged by continuation_key)
         let mut page: Vec<J> = Vec::new();
         let mut ck: Option<String> = None;
@@ -504,21 +592,10 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
         // counted, never silently dropped)
         let mut rows: Vec<(String, String, i64, Option<i64>)> = Vec::new();
         for t in &page {
-            let data = t["date"].as_str().unwrap_or("").chars().take(10).collect::<String>();
-            let descricao = t["description"].as_str().unwrap_or("").trim().to_string();
-            if !valid_date(&data) || descricao.is_empty() {
-                ignoradas += 1;
-                continue;
+            match row_from_transaction(t) {
+                Some(r) => rows.push(r),
+                None => ignoradas += 1,
             }
-            let montante = match eur_to_cents(t["amount"].as_str().unwrap_or("")) {
-                Some(m) => m,
-                None => {
-                    ignoradas += 1;
-                    continue;
-                }
-            };
-            let saldo = eur_to_cents(t["balance"].as_str().unwrap_or(""));
-            rows.push((data, descricao, montante, saldo));
         }
         let r = fin::sync_rows(db, &nome, tipo, &rows)
             .with_context(|| format!("o import falhou na conta {nome}"))?;
@@ -535,13 +612,14 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
         }
         // the balance (fail-soft: a balance's failure does not kill
         // the sync)
+        // measured: balances[0].balance_amount.amount
         let saldo_eur: Option<String> = get_json(&format!("{API}/accounts/{uid}/balances"), &tok)
             .ok()
             .and_then(|v| {
                 v["balances"]
                     .as_array()
                     .and_then(|a| a.first())
-                    .and_then(|b| b["balance"].as_str())
+                    .and_then(|b| b["balance_amount"]["amount"].as_str())
                     .map(str::to_string)
             })
             .and_then(|s| eur_to_cents(&s))
@@ -620,6 +698,21 @@ pub fn link_or_sync(
     }
     st.session_id = Some(sid);
     st.linked_at = now_ts();
+    // the ONLY reply where the bank's names/products appear
+    st.contas = session["accounts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| {
+            let uid = a["uid"].as_str()?.to_string();
+            Some(AccountMeta {
+                uid,
+                nome: a["name"].as_str().unwrap_or("").to_string(),
+                produto: a["product"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect();
     if st.valid_until <= 0 {
         st.valid_until = now_ts() + CONSENT_DAYS * 86_400;
     }
@@ -653,6 +746,67 @@ mod tests {
         assert_eq!(eur_to_cents("1.2.3"), None);
         assert_eq!(eur_to_cents("1.2345"), None);
         assert_eq!(eur_to_cents("-0.005"), None);
+    }
+
+    #[test]
+    fn a_real_transaction_converts_to_a_row() {
+        // the schema measured with Santander (2026-12): the date,
+        // the remittance as an ARRAY, the amount ABSOLUTE + the
+        // DBIT/CRDT's indicator
+        let dbit = json!({
+            "transaction_date": "2026-12-06",
+            "credit_debit_indicator": "DBIT",
+            "transaction_amount": {"currency": "EUR", "amount": "9.08"},
+            "remittance_information": ["COMPRA TPA 5107 CONTINENTE BOM DIA 2809-006 ALMA"],
+            "balance_after_transaction": null
+        });
+        assert_eq!(
+            row_from_transaction(&dbit),
+            Some((
+                "2026-12-06".to_string(),
+                "COMPRA TPA 5107 CONTINENTE BOM DIA 2809-006 ALMA".to_string(),
+                -908,
+                None
+            ))
+        );
+        let crdt = json!({
+            "transaction_date": "2026-12-01",
+            "credit_debit_indicator": "CRDT",
+            "transaction_amount": {"currency": "EUR", "amount": "1234.56"},
+            "remittance_information": ["SALARIO", "NOS S.A."]
+        });
+        assert_eq!(
+            row_from_transaction(&crdt),
+            Some(("2026-12-01".to_string(), "SALARIO NOS S.A.".to_string(), 123456, None))
+        );
+        // not a line: a bad date, no description, no amount
+        assert_eq!(
+            row_from_transaction(&json!({
+                "transaction_date": "2026-13-99",
+                "credit_debit_indicator": "DBIT",
+                "transaction_amount": {"amount": "1.00"},
+                "remittance_information": ["x"]
+            })),
+            None
+        );
+        assert_eq!(
+            row_from_transaction(&json!({
+                "transaction_date": "2026-12-06",
+                "credit_debit_indicator": "DBIT",
+                "transaction_amount": {"amount": "1.00"},
+                "remittance_information": []
+            })),
+            None
+        );
+        assert_eq!(
+            row_from_transaction(&json!({
+                "transaction_date": "2026-12-06",
+                "credit_debit_indicator": "DBIT",
+                "transaction_amount": {"amount": "abc"},
+                "remittance_information": ["x"]
+            })),
+            None
+        );
     }
 
     #[test]
