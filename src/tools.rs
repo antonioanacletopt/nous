@@ -662,6 +662,45 @@ per call; call again for each distinct fact."
                 "properties": {}
             }),
         },
+        // 5.17d: the credits (the loans). The statement's layout is
+        // FREE (key-value, table, other — each bank writes its own),
+        // so the model READS the pdf (read_pdf) and calls
+        // fin_credit_set with what it saw; the code stores the
+        // contract's state + the monthly snapshots and compares the
+        // balance with the previous statement
+        ToolDef {
+            name: "fin_credit_set".to_string(),
+            read_only_hint: None,
+            description: "Registers or updates a CREDIT (a loan: car, house, personal) from its statement. First read the statement's pdf with read_pdf, then call this with what you saw: the institution, the current balance, the monthly installment, the rate, the next due date, the contract end — and, when the statement shows them, the statement's date plus the amount paid and amortized in the period (the monthly snapshot; the history is what makes the amortization curve). Amounts are in CENTS (153.81 EUR = 15381). The same statement imported again never duplicates (upsert). If the user has several credits of the same bank, pass the contract's number."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "instituicao": { "type": "string", "description": "the bank/institution's name (e.g. 'Credibom')" },
+                    "contrato": { "type": "string", "description": "the contract's number, when the statement shows it (disambiguates several credits of the same bank)" },
+                    "produto": { "type": "string", "description": "the product, when shown (e.g. 'credito automovel', 'credito habitação')" },
+                    "saldo": { "type": "integer", "description": "the current balance (what is still owed), in CENTS" },
+                    "prestacao": { "type": "integer", "description": "the monthly installment, in CENTS" },
+                    "taxa": { "type": "string", "description": "the rate, as shown (e.g. 'TAN 8.3%')" },
+                    "vencimento": { "type": "string", "description": "the next installment's due date, YYYY-MM-DD" },
+                    "fim_contrato": { "type": "string", "description": "the contract's end date, YYYY-MM-DD" },
+                    "data_extrato": { "type": "string", "description": "the statement's date, YYYY-MM-DD (when shown: it registers the monthly snapshot)" },
+                    "pago": { "type": "integer", "description": "the amount paid in the period, in CENTS (when the statement shows it)" },
+                    "amortizado": { "type": "integer", "description": "the amount amortized in the period, in CENTS (when the statement shows it)" }
+                },
+                "required": ["instituicao", "saldo", "prestacao"]
+            }),
+        },
+        ToolDef {
+            name: "fin_credit_list".to_string(),
+            read_only_hint: Some(true),
+            description: "Lists the registered credits (loans): each contract's current balance, installment, rate, next due date, contract end, the last statement and the total owed. Use when the user asks what they owe, about a loan or an installment."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
     ]
 }
 
@@ -853,7 +892,8 @@ mod tests {
         // process_check + process_kill + todo + task + gate_add +
         // schedule_task + notify (5.16t)
         // 5.17: +7 (read_pdf + the six fin_ tools)
-        assert_eq!(defs.len(), 24);
+        // 5.17d: +2 (fin_credit_set + fin_credit_list)
+        assert_eq!(defs.len(), 26);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -876,6 +916,15 @@ mod tests {
             "gate_add",
             "schedule_task",
             "notify",
+            "read_pdf",
+            "fin_ingest",
+            "fin_add",
+            "fin_list",
+            "fin_set_category",
+            "fin_rule_add",
+            "fin_accounts",
+            "fin_credit_set",
+            "fin_credit_list",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

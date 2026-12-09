@@ -12708,6 +12708,11 @@ fn exec_tool_1(
         "fin_set_category" => tool_fin_set_category(env, args, log),
         "fin_rule_add" => tool_fin_rule_add(env, args, log),
         "fin_accounts" => tool_fin_accounts(env, args, log),
+        // 5.17d: the credits — the model reads the statement's pdf
+        // (read_pdf) and stores what it saw (the layout is free; the
+        // code only stores and compares)
+        "fin_credit_set" => tool_fin_credit_set(env, args, log),
+        "fin_credit_list" => tool_fin_credit_list(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
@@ -13271,6 +13276,80 @@ fn tool_fin_accounts(env: Option<&ToolEnv>, _args: &J, _log: &dyn Fn(&str)) -> T
         );
     };
     match crate::fin::accounts(db) {
+        Ok(v) => ToolResult::Material(v.to_string()),
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17d: the fin_credit_set tool — the model's registration of a
+/// credit from its statement (it read the pdf with read_pdf). The
+/// amounts arrive in CENTS; the dates in ISO (the validation is the
+/// code's)
+fn tool_fin_credit_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let opt_s = |k: &str| -> Option<String> {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let instituicao = args
+        .get("instituicao")
+        .and_then(|i| i.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let saldo = args.get("saldo").and_then(|s| s.as_i64());
+    let prestacao = args.get("prestacao").and_then(|s| s.as_i64());
+    if instituicao.is_empty() || saldo.is_none() || prestacao.is_none() {
+        return ToolResult::Error(
+            "error: missing 'instituicao', 'saldo' or 'prestacao' (the amounts, in cents)".to_string(),
+        );
+    }
+    let v = crate::fin::credit_set(
+        db,
+        instituicao,
+        opt_s("contrato").as_deref(),
+        opt_s("produto").as_deref(),
+        saldo.unwrap(),
+        prestacao.unwrap(),
+        opt_s("taxa").as_deref(),
+        opt_s("vencimento").as_deref(),
+        opt_s("fim_contrato").as_deref(),
+        opt_s("data_extrato").as_deref(),
+        args.get("pago").and_then(|p| p.as_i64()),
+        args.get("amortizado").and_then(|p| p.as_i64()),
+    );
+    match v {
+        Ok(j) => {
+            log(&format!(
+                "fin: credit {} ({}), saldo {} EUR",
+                j["instituicao"].as_str().unwrap_or("?"),
+                if j["criado"].as_bool().unwrap_or(false) {
+                    "criado"
+                } else {
+                    "atualizado"
+                },
+                j["saldo_eur"].as_str().unwrap_or("?")
+            ));
+            ToolResult::Material(j.to_string())
+        }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17d: the fin_credit_list tool — the registered credits
+fn tool_fin_credit_list(env: Option<&ToolEnv>, _args: &J, _log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    match crate::fin::credit_list(db) {
         Ok(v) => ToolResult::Material(v.to_string()),
         Err(e) => ToolResult::Error(format!("error: {e}")),
     }

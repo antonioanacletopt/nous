@@ -62,6 +62,43 @@ const MIGRATIONS: &[&str] = &[
         categoria TEXT NOT NULL REFERENCES fin_category(id),
         conta TEXT REFERENCES fin_account(id)
     );",
+    // v3: the credits (5.17d — the first one: a car loan, the
+    // statement's layout is key-value, read by the model with
+    // read_pdf and stored with fin_credit_set). fin_credit = the
+    // contract's CURRENT state (the last statement wins);
+    // fin_credit_stmt = the monthly SNAPSHOTS (the amortization
+    // curve is the real history, never a projection). Amounts in
+    // CENTS as everywhere
+    "CREATE TABLE IF NOT EXISTS fin_credit (
+        id TEXT PRIMARY KEY,
+        instituicao TEXT NOT NULL,
+        contrato TEXT,
+        produto TEXT,
+        saldo INTEGER NOT NULL,
+        prestacao INTEGER NOT NULL,
+        taxa TEXT,
+        vencimento TEXT,
+        fim_contrato TEXT
+    );
+    CREATE TABLE IF NOT EXISTS fin_credit_stmt (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        credit TEXT NOT NULL REFERENCES fin_credit(id),
+        data TEXT NOT NULL,
+        saldo INTEGER NOT NULL,
+        pago INTEGER,
+        amortizado INTEGER,
+        UNIQUE (credit, data)
+    );",
+    // v4: the budget (5.17e) — the monthly PLAN per category. The
+    // report (the code) compares plan vs real for a month: the
+    // categories that have a plan and/or real spending of the month
+    // appear in the table. Amounts in CENTS
+    "CREATE TABLE IF NOT EXISTS fin_budget (
+        mes TEXT NOT NULL,
+        categoria TEXT NOT NULL REFERENCES fin_category(id),
+        valor INTEGER NOT NULL,
+        PRIMARY KEY (mes, categoria)
+    );",
 ];
 
 pub struct Db {

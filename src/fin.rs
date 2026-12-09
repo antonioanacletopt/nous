@@ -411,6 +411,459 @@ pub fn categories(db: &Db) -> Result<J> {
     Ok(json!({"categorias": rows}))
 }
 
+/// 5.17d: registers or updates a CREDIT (a loan) from its statement.
+/// The layout of the statements is FREE (key-value, table, other —
+/// each bank writes its own), so the EXTRACTION is the model's (it
+/// reads the pdf with read_pdf and calls this tool with what it saw).
+/// The code only STORES and COMPARES: the contract's current state is
+/// the last statement (fin_credit, the upsert), and each statement
+/// date adds a snapshot (fin_credit_stmt) — the amortization curve is
+/// the real history. Amounts in CENTS
+pub fn credit_set(
+    db: &Db,
+    instituicao: &str,
+    contrato: Option<&str>,
+    produto: Option<&str>,
+    saldo_cents: i64,
+    prestacao_cents: i64,
+    taxa: Option<&str>,
+    vencimento: Option<&str>,
+    fim_contrato: Option<&str>,
+    data_extrato: Option<&str>,
+    pago_cents: Option<i64>,
+    amortizado_cents: Option<i64>,
+) -> Result<J> {
+    let instituicao = instituicao.trim();
+    if instituicao.is_empty() {
+        return Err(anyhow!("instituicao vazia (o banco, ex. 'Credibom')"));
+    }
+    for (nome, d) in [
+        ("vencimento", vencimento),
+        ("fim_contrato", fim_contrato),
+        ("data_extrato", data_extrato),
+    ] {
+        if let Some(d) = d {
+            if !valid_iso_date(d) {
+                return Err(anyhow!("data invalida em {nome}: {d} (usa YYYY-MM-DD)"));
+            }
+        }
+    }
+    // the existing contract. With the contract's number: the exact
+    // pair (institution, contract). Without it: the bank's single
+    // contract (several = the error says to pass the number)
+    let c = contrato.map(str::trim).filter(|x| !x.is_empty());
+    let (id, criado): (String, bool) = db.with_conn(|conn| -> Result<_> {
+        let found: Option<String> = match c {
+            Some(c) => conn
+                .query_row(
+                    "SELECT id FROM fin_credit
+                     WHERE lower(instituicao) = lower(?1) AND contrato = ?2",
+                    params![instituicao, c],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten(),
+            None => {
+                let mut ps = conn.prepare(
+                    "SELECT id FROM fin_credit WHERE lower(instituicao) = lower(?1)",
+                )?;
+                let ids: Vec<String> = ps
+                    .query_map(params![instituicao], |r| r.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                match ids.len() {
+                    0 => None,
+                    1 => ids.into_iter().next(),
+                    n => return Err(anyhow!(
+                        "{n} creditos com a instituicao '{instituicao}': passa o numero do contrato"
+                    )),
+                }
+            }
+        };
+        let (id, criado) = match found {
+            Some(id) => (id, false),
+            None => {
+                let base = slug(instituicao);
+                let base = if base.is_empty() { "credito".to_string() } else { base };
+                let id = match c {
+                    Some(c) => format!("{base}-{}", slug(c)),
+                    None => base,
+                };
+                conn.execute(
+                    "INSERT INTO fin_credit
+                     (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        instituicao,
+                        c,
+                        produto,
+                        saldo_cents,
+                        prestacao_cents,
+                        taxa,
+                        vencimento,
+                        fim_contrato
+                    ],
+                )?;
+                (id, true)
+            }
+        };
+        conn.execute(
+            "UPDATE fin_credit SET
+                 produto = COALESCE(?2, produto),
+                 contrato = COALESCE(?3, contrato),
+                 saldo = ?4,
+                 prestacao = ?5,
+                 taxa = COALESCE(?6, taxa),
+                 vencimento = COALESCE(?7, vencimento),
+                 fim_contrato = COALESCE(?8, fim_contrato)
+             WHERE id = ?1",
+            params![
+                id,
+                produto,
+                c,
+                saldo_cents,
+                prestacao_cents,
+                taxa,
+                vencimento,
+                fim_contrato
+            ],
+        )?;
+        Ok((id, criado))
+    })?;
+    // the snapshot (the statement's date) + the comparison with the
+    // previous one (the code's "guarda e compara": the balance moved
+    // by X since the last statement)
+    let mut extrato: Option<J> = None;
+    if let Some(d) = data_extrato {
+        let snap = db.with_conn(|conn| -> Result<_> {
+            let prev: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT data, saldo FROM fin_credit_stmt
+                     WHERE credit = ?1 AND data < ?2
+                     ORDER BY data DESC LIMIT 1",
+                    params![id, d],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            conn.execute(
+                "INSERT INTO fin_credit_stmt (credit, data, saldo, pago, amortizado)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(credit, data) DO UPDATE SET
+                   saldo = excluded.saldo,
+                   pago = excluded.pago,
+                   amortizado = excluded.amortizado",
+                params![id, d, saldo_cents, pago_cents, amortizado_cents],
+            )?;
+            Ok(prev)
+        })?;
+        let mut j = json!({
+            "data": d,
+            "saldo_eur": euros(saldo_cents),
+            "pago_eur": pago_cents.map(euros),
+            "amortizado_eur": amortizado_cents.map(euros),
+        });
+        if let Some((pd, ps)) = snap {
+            j["comparacao"] = json!({
+                "data_anterior": pd,
+                "saldo_anterior_eur": euros(ps),
+                "var_saldo_eur": euros(ps - saldo_cents),
+            });
+        }
+        extrato = Some(j);
+    }
+    Ok(json!({
+        "ok": true,
+        "credit": id,
+        "instituicao": instituicao,
+        "criado": criado,
+        "saldo_eur": euros(saldo_cents),
+        "prestacao_eur": euros(prestacao_cents),
+        "extrato": extrato,
+    }))
+}
+
+/// 5.17d: the registered credits (the current state of each contract
+/// + the last snapshot + how many statements the history has)
+pub fn credit_list(db: &Db) -> Result<J> {
+    let rows = db.with_conn(|conn| -> Result<Vec<J>> {
+        let mut ps = conn.prepare(
+            "SELECT c.id, c.instituicao, c.contrato, c.produto, c.saldo, c.prestacao,
+                    c.taxa, c.vencimento, c.fim_contrato,
+                    s.data, s.pago,
+                    (SELECT COUNT(*) FROM fin_credit_stmt t WHERE t.credit = c.id)
+             FROM fin_credit c
+             LEFT JOIN fin_credit_stmt s
+               ON s.credit = c.id AND s.data = (
+                    SELECT MAX(data) FROM fin_credit_stmt t WHERE t.credit = c.id)
+             ORDER BY c.instituicao",
+        )?;
+        let v: Vec<J> = ps
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "instituicao": r.get::<_, String>(1)?,
+                    "contrato": r.get::<_, Option<String>>(2)?,
+                    "produto": r.get::<_, Option<String>>(3)?,
+                    "saldo_eur": euros(r.get::<_, i64>(4)?),
+                    "prestacao_eur": euros(r.get::<_, i64>(5)?),
+                    "taxa": r.get::<_, Option<String>>(6)?,
+                    "vencimento": r.get::<_, Option<String>>(7)?,
+                    "fim_contrato": r.get::<_, Option<String>>(8)?,
+                    "ultimo_extrato": r.get::<_, Option<String>>(9)?,
+                    "pago_ultimo_eur": r.get::<_, Option<i64>>(10)?.map(euros),
+                    "extratos": r.get::<_, i64>(11)?,
+                }))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(v)
+    })?;
+    let total: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(saldo), 0) FROM fin_credit",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    Ok(json!({"creditos": rows, "saldo_total_eur": euros(total)}))
+}
+
+/// 5.17e: a valid month (YYYY-MM)
+fn valid_mes(s: &str) -> bool {
+    if s.len() != 7 || s.as_bytes().get(4) != Some(&b'-') {
+        return false;
+    }
+    match (s[..4].parse::<i32>(), s[5..].parse::<i32>()) {
+        (Ok(y), Ok(m)) => (1900..=2100).contains(&y) && (1..=12).contains(&m),
+        _ => false,
+    }
+}
+
+/// 5.17e: sets (or changes) the monthly PLAN of a category — the
+/// budget. The report (the code) compares this plan with the real
+/// spending of the month
+pub fn budget_set(db: &Db, mes: &str, categoria: &str, valor_cents: i64) -> Result<J> {
+    if !valid_mes(mes) {
+        return Err(anyhow!("mes invalido: {mes} (usa YYYY-MM)"));
+    }
+    let categoria = categoria.trim();
+    if categoria.is_empty() {
+        return Err(anyhow!("categoria vazia (o nome, ex. 'Mercados')"));
+    }
+    if valor_cents < 0 {
+        return Err(anyhow!("valor negativo: {valor_cents} (o plano e um valor positivo)"));
+    }
+    db.with_conn(|conn| -> Result<()> {
+        // the plan is of the expenses: a new category is born
+        // despesa (the user/model can retype it later)
+        let cat = find_or_create_category(conn, categoria, "despesa")?;
+        conn.execute(
+            "INSERT INTO fin_budget (mes, categoria, valor) VALUES (?1, ?2, ?3)
+             ON CONFLICT(mes, categoria) DO UPDATE SET valor = excluded.valor",
+            params![mes, cat, valor_cents],
+        )?;
+        Ok(())
+    })?;
+    Ok(json!({
+        "ok": true,
+        "mes": mes,
+        "categoria": categoria,
+        "valor_eur": euros(valor_cents)
+    }))
+}
+
+/// 5.17e: the month's REPORT (the CODE computes; the model only asks
+/// for it): plan vs real per category, the incomes, the expenses,
+/// the credits (the month's due installments + the balance owed)
+pub fn report(db: &Db, mes: &str) -> Result<J> {
+    if !valid_mes(mes) {
+        return Err(anyhow!("mes invalido: {mes} (usa YYYY-MM)"));
+    }
+    let like = format!("{mes}%");
+    db.with_conn(|conn| -> Result<J> {
+        let (receitas, despesas): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN montante > 0 THEN montante END), 0),
+                        COALESCE(SUM(CASE WHEN montante < 0 THEN -montante END), 0)
+                 FROM fin_transaction WHERE data LIKE ?1",
+                params![like],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+        // the real spending of the month, per category (the
+        // uncategorized one groups under its own name: it appears,
+        // it is never hidden)
+        let mut real: BTreeMap<String, i64> = BTreeMap::new();
+        {
+            let mut ps = conn.prepare(
+                "SELECT COALESCE(c.nome, '(sem categoria)'), COALESCE(SUM(-t.montante), 0)
+                 FROM fin_transaction t
+                 LEFT JOIN fin_category c ON c.id = t.categoria
+                 WHERE t.data LIKE ?1 AND t.montante < 0
+                 GROUP BY t.categoria",
+            )?;
+            for r in ps
+                .query_map(params![like], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+            .filter_map(|r| r.ok())
+            {
+                real.insert(r.0, r.1);
+            }
+        }
+        // the plan of the month, per category
+        let mut plano: BTreeMap<String, i64> = BTreeMap::new();
+        {
+            let mut ps = conn.prepare(
+                "SELECT c.nome, b.valor
+                 FROM fin_budget b
+                 JOIN fin_category c ON c.id = b.categoria
+                 WHERE b.mes = ?1",
+            )?;
+            for r in ps
+                .query_map(params![mes], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+            {
+                plano.insert(r.0, r.1);
+            }
+        }
+        // the report's categories = the union (a planned category
+        // with zero real still appears; a real one without plan too)
+        let mut cats: BTreeSet<String> = BTreeSet::new();
+        cats.extend(plano.keys());
+        cats.extend(real.keys());
+        let mut categorias: Vec<J> = Vec::new();
+        let mut total_plano = 0i64;
+        let mut total_real = 0i64;
+        for n in cats {
+            let p = plano.get(&n).copied().unwrap_or(0);
+            let r = real.get(&n).copied().unwrap_or(0);
+            total_plano += p;
+            total_real += r;
+            categorias.push(json!({
+                "categoria": n,
+                "plano_eur": euros(p),
+                "real_eur": euros(r),
+                "resta_eur": euros(p - r),
+            }));
+        }
+        // the credits: the current state of each contract + the
+        // installments due THIS month (the due date in the month)
+        let mut creditos: Vec<J> = Vec::new();
+        let mut saldo_cred = 0i64;
+        let mut prest_mes = 0i64;
+        {
+            let mut ps = conn.prepare(
+                "SELECT instituicao, contrato, produto, saldo, prestacao, taxa,
+                        vencimento, fim_contrato
+                 FROM fin_credit ORDER BY instituicao, id",
+            )?;
+            for r in ps
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
+                })?
+                .filter_map(|r| r.ok())
+            {
+                let (inst, contrato, produto, saldo, prest, taxa, venc, fim) = r;
+                saldo_cred += saldo;
+                if let Some(v) = &venc {
+                    if v.starts_with(mes) {
+                        prest_mes += prest;
+                    }
+                }
+                creditos.push(json!({
+                    "instituicao": inst,
+                    "contrato": contrato,
+                    "produto": produto,
+                    "saldo_eur": euros(saldo),
+                    "prestacao_eur": euros(prest),
+                    "taxa": taxa,
+                    "vencimento": venc,
+                    "fim_contrato": fim,
+                }));
+            }
+        }
+        Ok(json!({
+            "mes": mes,
+            "receitas_eur": euros(receitas),
+            "despesas_eur": euros(despesas),
+            "orcamento": {
+                "plano_eur": euros(total_plano),
+                "real_eur": euros(total_real),
+                "resta_eur": euros(total_plano - total_real),
+            },
+            "categorias": categorias,
+            "creditos": creditos,
+            "saldo_creditos_eur": euros(saldo_cred),
+            "prestacoes_mes_eur": euros(prest_mes),
+        }))
+    })
+}
+
+/// 5.17e: the SHORT summary (the TUI's `financas` door): the month's
+/// totals, the budget's margin, the credits' position (the balance +
+/// the next due date) and how much the month moved
+pub fn summary(db: &Db, mes: Option<&str>) -> Result<J> {
+    let mes = match mes {
+        Some(m) => {
+            if !valid_mes(m) {
+                return Err(anyhow!("mes invalido: {m} (usa YYYY-MM)"));
+            }
+            m.to_string()
+        }
+        None => chrono::Local::now().format("%Y-%m").to_string(),
+    };
+    let rep = report(db, &mes)?;
+    let like = format!("{mes}%");
+    let (linhas, contas): (i64, i64) = db.with_conn(|conn| -> Result<_> {
+        let l: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM fin_transaction WHERE data LIKE ?1",
+            params![like],
+            |r| r.get(0),
+        )?;
+        let c: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT conta) FROM fin_transaction WHERE data LIKE ?1",
+            params![like],
+            |r| r.get(0),
+        )?;
+        Ok((l, c))
+    })?;
+    let hoje = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let prox: Option<String> = db.with_conn(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT vencimento FROM fin_credit
+                 WHERE vencimento IS NOT NULL AND vencimento >= ?1
+                 ORDER BY vencimento LIMIT 1",
+                params![hoje],
+                |r| r.get(0),
+            )
+            .ok())
+    })?;
+    Ok(json!({
+        "mes": mes,
+        "receitas_eur": rep["receitas_eur"],
+        "despesas_eur": rep["despesas_eur"],
+        "orcamento": rep["orcamento"],
+        "saldo_creditos_eur": rep["saldo_creditos_eur"],
+        "creditos_n": rep["creditos"].as_array().map(|a| a.len()).unwrap_or(0),
+        "proximo_vencimento": prox,
+        "linhas_mes": linhas,
+        "contas_mes": contas,
+    }))
+}
+
 fn valid_iso_date(s: &str) -> bool {
     if s.len() != 10 {
         return false;
@@ -562,5 +1015,70 @@ mod tests {
         assert_eq!(l["total_linhas"], 1);
         // the duplicate is an error (the model knows)
         assert!(add_row(&db, "Santander", "conta", "2026-01-05", "Pagamento cartao", -30086, None).is_err());
+    }
+
+    // 5.17d: the credit is stored (the upsert) and the snapshots are
+    // the history (the comparison is the code's)
+    #[test]
+    fn the_credit_set_stores_updates_and_snapshots() {
+        let (_dir, db) = tmp_db("credit");
+        // first statement: the contract is created + the snapshot
+        let v = credit_set(
+            &db, "Credibom", Some("20261009123"), Some("auto"),
+            992116, 15381, Some("8.3% TAN"), Some("2026-12-09"), Some("2033-12-09"),
+            Some("2026-10-09"), Some(15381), Some(112),
+        )
+        .expect("credit 1");
+        assert_eq!(v["criado"], true);
+        assert_eq!(v["saldo_eur"], "9921.16");
+        assert_eq!(v["extrato"]["comparacao"].is_null(), true, "sem anterior: {v}");
+        // the next statement: the SAME contract (updated, not a 2nd
+        // one) + the comparison with the previous snapshot
+        let v = credit_set(
+            &db, "Credibom", Some("20261009123"), Some("auto"),
+            976623, 15381, Some("8.3% TAN"), Some("2026-11-09"), Some("2033-12-09"),
+            Some("2026-11-09"), Some(15381), Some(154),
+        )
+        .expect("credit 2");
+        assert_eq!(v["criado"], false, "o contrato ja existia: {v}");
+        assert_eq!(v["extrato"]["comparacao"]["var_saldo_eur"], "154.93");
+        assert_eq!(v["extrato"]["comparacao"]["saldo_anterior_eur"], "9921.16");
+        // re-running the same statement (the model reads the pdf
+        // again): the snapshot is an upsert (no duplicate)
+        let _ = credit_set(
+            &db, "Credibom", Some("20261009123"), None,
+            976623, 15381, None, Some("2026-11-09"), None,
+            Some("2026-11-09"), Some(15381), Some(154),
+        )
+        .expect("re-snapshot");
+        let l = credit_list(&db).expect("list");
+        assert_eq!(l["creditos"].as_array().unwrap().len(), 1, "{l}");
+        assert_eq!(l["creditos"][0]["extratos"], 2);
+        assert_eq!(l["saldo_total_eur"], "9766.23");
+        assert_eq!(l["creditos"][0]["pago_ultimo_eur"], "153.81");
+    }
+
+    #[test]
+    fn the_credit_set_validates_and_disambiguates() {
+        let (_dir, db) = tmp_db("credit2");
+        // bad dates are errors (the model fixes the call)
+        assert!(credit_set(
+            &db, "X", None, None, 100, 100, None, Some("09/12/2026"), None, None, None, None
+        )
+        .is_err());
+        // several credits of the same bank = the contract disambiguates
+        credit_set(&db, "Santander", Some("A"), None, 1000, 100, None, None, None, None, None, None).expect("c a");
+        credit_set(&db, "Santander", Some("B"), None, 2000, 200, None, None, None, None, None, None).expect("c b");
+        let e = credit_set(&db, "Santander", None, None, 100, 100, None, None, None, None, None, None)
+            .expect_err("ambiguo");
+        assert!(e.to_string().contains("contrato"), "{e}");
+        // with the contract, the right one is updated (the saldo
+        // moves; the other stays)
+        let v = credit_set(&db, "Santander", Some("B"), None, 1900, 200, None, None, None, None, None, None)
+            .expect("update b");
+        assert_eq!(v["saldo_eur"], "19.00");
+        let l = credit_list(&db).expect("list");
+        assert_eq!(l["creditos"].as_array().unwrap().len(), 2);
+        assert_eq!(l["saldo_total_eur"], "29.00");
     }
 }
