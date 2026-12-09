@@ -41,6 +41,22 @@ fn find_or_create_account(
     tipo: &str,
     iban: Option<&str>,
 ) -> Result<String> {
+    // the canonical identity: the SAME physical account must map to
+    // ONE row no matter which display name is used (a bank account
+    // is its IBAN; a card is its masked PAN, stored in the same
+    // column). The name match is the fallback
+    if let Some(ident) = iban.map(str::trim).filter(|s| !s.is_empty()) {
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM fin_account WHERE iban = ?1",
+                params![ident],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(id) = id {
+            return Ok(id);
+        }
+    }
     let id: Option<String> = conn
         .query_row(
             "SELECT id FROM fin_account WHERE lower(nome) = lower(?1)",
@@ -206,12 +222,16 @@ pub fn ingest(
 /// 5.17.3: the bulk insert of the Enable Banking sync — the SAME
 /// contract as ingest: the account (created if new), the LEARNED
 /// rules (a rule taught by a statement classifies the bank's lines)
-/// and the idempotent insert (a re-sync never duplicates). `rows` =
-/// (data YYYY-MM-DD, descricao, montante_cents, saldo_cents?)
+/// and the idempotent insert (a re-sync never duplicates). `iban`
+/// is the account's canonical identifier (IBAN, or the masked PAN
+/// for a card) and is what keeps a re-sync from creating a second
+/// row for the same physical account. `rows` = (data YYYY-MM-DD,
+/// descricao, montante_cents, saldo_cents?)
 pub fn sync_rows(
     db: &Db,
     conta: &str,
     tipo: &str,
+    iban: Option<&str>,
     rows: &[(String, String, i64, Option<i64>)],
 ) -> Result<J> {
     if tipo != "conta" && tipo != "cartao" {
@@ -221,7 +241,7 @@ pub fn sync_rows(
     let mut dup = 0usize;
     let mut sem_cat: Vec<J> = Vec::new();
     db.with_conn(|conn| -> Result<()> {
-        let acc = find_or_create_account(conn, conta, tipo, None)?;
+        let acc = find_or_create_account(conn, conta, tipo, iban)?;
         for (data, descricao, montante, saldo) in rows {
             let cat = match_rule(conn, &acc, descricao)?;
             let r = conn.execute(
@@ -1071,6 +1091,42 @@ mod tests {
         assert_eq!(l["total_linhas"], 1);
         // the duplicate is an error (the model knows)
         assert!(add_row(&db, "Santander", "conta", "2026-01-05", "Pagamento cartao", -30086, None).is_err());
+    }
+
+    // 5.17.3: the SAME physical account (IBAN) must map to ONE row
+    // no matter which display name each source uses. The bank's name
+    // (the holder's) and a friendly name are the SAME account
+    #[test]
+    fn sync_rows_keeps_one_account_per_canonical_identity() {
+        let (_dir, db) = tmp_db("eb-identity");
+        let iban = "PT50001800036065833302034";
+        let rows_a = vec![
+            ("2026-09-10".to_string(), "Uber Trip".to_string(), -2399, None),
+            ("2026-09-11".to_string(), "SALARIO".to_string(), 150000, None),
+        ];
+        let r1 = sync_rows(&db, "Santander", "conta", Some(iban), &rows_a).expect("a");
+        assert_eq!(r1["novas"].as_u64().unwrap(), 2);
+        // the bank's own name for the SAME account (same IBAN): it
+        // must merge into the existing account, not create a second
+        // one. A different description is a different row (the UNIQUE
+        // includes the description)
+        let rows_b = vec![
+            ("2026-09-10".to_string(), "UBER N.V. TRIP 12345".to_string(), -2399, None),
+            ("2026-09-12".to_string(), "COMPRA CONTINENTE".to_string(), -510, None),
+        ];
+        let r2 = sync_rows(
+            &db, "ANTONIO MARIA DA ROSA ANACLETO", "conta", Some(iban), &rows_b,
+        )
+        .expect("b");
+        assert_eq!(r2["novas"].as_u64().unwrap(), 2);
+        // ONE account (matched by IBAN), FOUR lines
+        let a = accounts(&db).expect("accounts");
+        assert_eq!(a["contas"].as_array().unwrap().len(), 1);
+        let n: i64 = db.with_conn(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM fin_transaction", [], |r| r.get(0))?)
+        })
+        .expect("count");
+        assert_eq!(n, 4);
     }
 
     // 5.17d: the credit is stored (the upsert) and the snapshots are

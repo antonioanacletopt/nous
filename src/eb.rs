@@ -538,6 +538,14 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
         let det = get_json(&format!("{API}/accounts/{uid}/details"), &tok)
             .with_context(|| "a leitura dos detalhes da conta falhou (o consentimento pode ter expirado)")?;
         let (nome, tipo, debit) = account_from_details(&det, uid);
+        // the canonical identifier (IBAN for a bank account, the
+        // masked PAN for a card): the key that keeps the same
+        // physical account from being created twice under different
+        // display names
+        let ident = det["account_id"]["iban"]
+            .as_str()
+            .or_else(|| det["account_id"]["other"]["identification"].as_str())
+            .map(str::to_string);
         if debit {
             log(&format!(
                 "eb: pulada a conta {nome} (cartao de debito: os movimentos caem na conta)"
@@ -572,7 +580,7 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
                 None => ignoradas += 1,
             }
         }
-        let r = fin::sync_rows(db, &nome, tipo, &rows)
+        let r = fin::sync_rows(db, &nome, tipo, ident.as_deref(), &rows)
             .with_context(|| format!("o import falhou na conta {nome}"))?;
         novas += r["novas"].as_u64().unwrap_or(0);
         dups += r["duplicadas"].as_u64().unwrap_or(0);
