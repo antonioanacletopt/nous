@@ -10796,27 +10796,65 @@ padding:.8rem 1rem;min-width:150px;flex:1;}}\
     )
 }
 
-/// trail B: open a file or URL in the user's browser. Detached
-/// (spawn without wait): the surface opens and the route answers right away.
+/// trail B: open a file or URL with the system's handler (the
+/// browser, for URLs; the associated app, for files). Fire and
+/// forget: the surface opens and the route answers right away.
+///
+/// Windows: ShellExecuteW (the shell's own "open with the default
+/// program" — exactly what a double-click does). MEASURED on this
+/// machine: `explorer <url>` (the previous way) opens the BROWSER
+/// for plain URLs but SILENTLY FALLS BACK TO THE DOCUMENTS FOLDER
+/// when the URL carries a query string (`?sessionid=...` — the
+/// bank's approval URL): the PSD2's link died there. No shell, no
+/// command line, no quoting at all: the URL is a wide string.
+#[cfg(windows)]
 pub fn open_in_browser(target: &str) -> Result<()> {
-    #[cfg(windows)]
-    let out = {
-        // MEASURED: `cmd /C start` with manual quotes on the target failed —
-        // Rust re-escapes the quotes for the cmd (which treats them as
-        // literals) and the path arrived with extra backslashes
-        // ("nao encontra \C:\...html\"). explorer opens the file
-        // with the associated app (the browser, for .html) and the escaping
-        // is done right by CreateProcess (paths with spaces
-        // included), without an intermediate shell
-        std::process::Command::new("explorer").arg(target).spawn()
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let op = wide("open");
+    let file = wide(target);
+    // SW_SHOWNORMAL: the handler decides how to present
+    let hr = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
     };
-    #[cfg(not(windows))]
-    let out = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(target);
-        c.spawn()
-    };
-    out.map_err(|e| anyhow!("nao consegui abrir o browser: {e}"))?;
+    // ShellExecuteW returns an HWND (or an error code <= 32 on failure)
+    if (hr as u32) > 32 {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "nao consegui abrir no browser (ShellExecuteW {hr})"
+        ))
+    }
+}
+
+/// the unix side: xdg-open (the freedesktop's convention)
+#[cfg(not(windows))]
+pub fn open_in_browser(target: &str) -> Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(target)
+        .spawn()
+        .map_err(|e| anyhow!("nao consegui abrir o browser: {e}"))?;
     Ok(())
 }
 
