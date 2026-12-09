@@ -827,6 +827,72 @@ fn headers_present_token(headers: &[(String, String)], token: &str) -> bool {
     false
 }
 
+/// 5.17.1: a safe filename for an upload. Basename only (any path,
+/// windows or unix, is stripped), only safe characters survive, no
+/// leading dots (no hidden names, no relative names). Pure
+fn sanitize_upload_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return "documento".to_string();
+    }
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_start_matches('.').to_string();
+    if cleaned.is_empty() {
+        "documento".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 5.17.1: the path under `dir` for an uploaded file, made unique so
+/// an earlier upload is never overwritten (name, name_1, name_2, ...).
+/// `name` is already sanitized (ascii), so the string round-trip is safe
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(name);
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| name.to_string());
+    let mut i = 1u32;
+    loop {
+        let n = if ext.is_empty() {
+            format!("{stem}_{i}")
+        } else {
+            format!("{stem}_{i}.{ext}")
+        };
+        let c = dir.join(&n);
+        if !c.exists() {
+            return c;
+        }
+        i += 1;
+        if i > 1_000_000 {
+            // practically unreachable; still, the function must end
+            return dir.join(format!("{stem}_{}_{i}", std::process::id()));
+        }
+    }
+}
+
 pub struct Daemon {
     cfg: Arc<Config>,
     graph: Arc<Graph>,
@@ -1895,8 +1961,12 @@ raw-archive.jsonl (buffer keeps only the pending)"
             .next()
             .unwrap_or_default();
         if token_eq(&token, &self.api_token) {
+            // 5.17.1: effectively permanent (10 years). The user pastes
+            // the token ONCE per browser; "sair" still clears it. A 30d
+            // cookie re-asked for the token far from the computer, which
+            // is not usable for the phone
             let cookie = format!(
-                "nous_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000",
+                "nous_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=315360000",
                 self.api_token
             );
             let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
@@ -1961,6 +2031,83 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     .with_header(ck),
             )
             .ok();
+    }
+
+    /// 5.17.1: the phone's PDF door. The phone (or any client) sends a
+    /// statement's raw bytes to POST /v1/upload?nome=... and the house
+    /// stores them in data/uploads/ (a unique name, never overwriting an
+    /// earlier upload). The reply is the absolute path; the model
+    /// references it with read_pdf / fin_ingest. Token-gated like the
+    /// rest of /v1/*
+    fn handle_upload(&self, mut request: tiny_http::Request, url: &str) {
+        use std::io::Read as _;
+        // the name from the query (?nome=..., ?filename=... as a fallback)
+        let q = url.split('?').nth(1).unwrap_or_default();
+        let raw_name = q
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("nome="))
+            .or_else(|| q.split('&').find_map(|kv| kv.strip_prefix("filename=")))
+            .unwrap_or("")
+            .trim();
+        let name = sanitize_upload_name(raw_name);
+        // the raw bytes, capped (statements are small; 50MB is generous)
+        const CAP: u64 = 50 * 1024 * 1024;
+        let mut bytes: Vec<u8> = Vec::new();
+        if request
+            .as_reader()
+            .take(CAP + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            Self::respond_json(
+                request,
+                json!({"error": "corpo ilegivel (envia os bytes do PDF)"}),
+                400,
+            );
+            return;
+        }
+        if bytes.len() as u64 > CAP {
+            Self::respond_json(
+                request,
+                json!({"error": "ficheiro demasiado grande (limite 50MB)"}),
+                413,
+            );
+            return;
+        }
+        if bytes.is_empty() {
+            Self::respond_json(
+                request,
+                json!({"error": "corpo vazio (envia os bytes do PDF)"}),
+                400,
+            );
+            return;
+        }
+        // the uploads dir (created if it does not exist)
+        let dir = self.data_dir.join("uploads");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            Self::respond_json(
+                request,
+                json!({"error": format!("nao consegui criar a pasta de uploads: {e}")}),
+                500,
+            );
+            return;
+        }
+        let path = unique_path(&dir, &name);
+        if let Err(e) = std::fs::write(&path, &bytes) {
+            Self::respond_json(
+                request,
+                json!({"error": format!("nao consegui guardar o ficheiro: {e}")}),
+                500,
+            );
+            return;
+        }
+        let p = path.to_string_lossy().to_string();
+        self.log(&format!("v1/upload: {name} ({} bytes) -> {p}", bytes.len()));
+        Self::respond_json(
+            request,
+            json!({"ok": true, "nome": name, "bytes": bytes.len(), "caminho": p}),
+            200,
+        );
     }
 
     fn handle(self: &Arc<Daemon>, mut request: tiny_http::Request) {
@@ -2107,6 +2254,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 dbg.chars().take(120).collect::<String>()
             ));
             Self::respond_json(request, payload, status);
+        } else if is_post && path == "/v1/upload" {
+            // 5.17.1: the phone's PDF door (the raw bytes in the body,
+            // the name in ?nome=)
+            self.handle_upload(request, &url);
         } else if is_post && url == "/v1/ask-stream" {
             // 5.10 (B): the ask IN STREAM (the TUI's door) — JSON
             // lines: {"t":"d","s"} (delta), {"t":"tool","name"},
@@ -14874,6 +15025,42 @@ fn leaf_project(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 5.17.1: the upload's name is sanitized (no path, no unsafe chars,
+    // no leading dots) and the path is unique (never overwrites)
+    #[test]
+    fn the_upload_name_is_sanitized_and_the_path_unique() {
+        assert_eq!(sanitize_upload_name("extrato.pdf"), "extrato.pdf");
+        assert_eq!(sanitize_upload_name("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_upload_name("C:\\x\\y\\extrato santander.pdf"),
+            "extrato_santander.pdf"
+        );
+        assert_eq!(sanitize_upload_name("/a/b/.hidden.pdf"), "hidden.pdf");
+        assert_eq!(sanitize_upload_name("a/b/../nome.pdf"), "nome.pdf");
+        assert_eq!(sanitize_upload_name(""), "documento");
+        assert_eq!(sanitize_upload_name("..."), "documento");
+
+        // clean slate (a crashed earlier run must not leak files); the
+        // name is process-unique and windows-safe (no ':' in a thread
+        // name would break the path)
+        let dir =
+            std::env::temp_dir().join(format!("nous-upload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = "extrato.pdf";
+        assert_eq!(unique_path(&dir, n), dir.join("extrato.pdf"));
+        std::fs::write(dir.join("extrato.pdf"), b"x").unwrap();
+        assert_eq!(unique_path(&dir, n), dir.join("extrato_1.pdf"));
+        std::fs::write(dir.join("extrato_1.pdf"), b"x").unwrap();
+        assert_eq!(unique_path(&dir, n), dir.join("extrato_2.pdf"));
+        // no extension: name_1, name_2
+        let m = "semext";
+        assert_eq!(unique_path(&dir, m), dir.join("semext"));
+        std::fs::write(dir.join("semext"), b"x").unwrap();
+        assert_eq!(unique_path(&dir, m), dir.join("semext_1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // 5.17e: the report's page (the code's numbers drawn; the month
     // and the values appear, the empty sections say so, the
