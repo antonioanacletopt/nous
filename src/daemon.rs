@@ -13989,7 +13989,12 @@ fn tool_fin_sync(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolRes
         .and_then(|c| c.as_str())
         .map(str::trim)
         .unwrap_or("");
-    match crate::eb::link_or_sync(db, data_dir, codigo, log, &|url| {
+    let aspsp_choice = args
+        .get("aspsp")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    match crate::eb::link_or_sync(db, data_dir, codigo, aspsp_choice, log, &|url| {
         // fail-soft: a browser failure does not kill the link — the
         // URL is in the reply (the user opens it where they are)
         if let Err(e) = open_in_browser(url) {

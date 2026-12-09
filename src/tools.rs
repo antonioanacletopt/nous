@@ -740,12 +740,13 @@ per call; call again for each distinct fact."
         ToolDef {
             name: "fin_sync".to_string(),
             read_only_hint: None,
-            description: "The BANK'S door (Enable Banking, PSD2): fetches the linked accounts' transactions and balances from the bank and stores them in the financial database (the learned rules classify them; re-syncing never duplicates). WITHOUT the 'codigo' argument: if the bank is not linked yet it opens the bank's approval page in the browser and returns the instructions (the user logs in at the bank and approves; the browser then lands on a page with a one-time code that the user gives you); if it is already linked it runs a sync NOW. WITH the 'codigo' argument (the one-time code the user gives you after approving): it finishes the link and runs the first sync. Use when the user asks to sync the bank, to link the bank, or when they give you the bank's code. The bank syncs by itself periodically; use this tool for the link and for an on-demand sync."
+            description: "The BANK'S door (Enable Banking, PSD2): fetches the linked accounts' transactions and balances from the bank and stores them in the financial database (the learned rules classify them; re-syncing never duplicates). WITHOUT the 'codigo' argument: if the bank is not linked yet it opens the bank's approval page in the browser and returns the instructions (the user logs in at the bank and approves; the browser then lands on a page with a one-time code that the user gives you); if it is already linked it runs a sync NOW. WITH the 'aspsp' argument (the bank's name, e.g. 'Santander'): used when several banks are available and the user chooses one. WITH the 'codigo' argument (the one-time code the user gives you after approving): it finishes the link and runs the first sync. Use when the user asks to link the bank ('liga o banco'), to sync the bank ('sincroniza o banco', 'busca os meus movimentos bancarios'), when they choose the bank among several, or when they give you the bank's code. The bank syncs by itself periodically; use this tool for the link and for an on-demand sync."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "codigo": { "type": "string", "description": "the one-time code the user gives you after approving at the bank (ONLY for the link's 2nd step; absent for a normal sync)" }
+                    "codigo": { "type": "string", "description": "the one-time code the user gives you after approving at the bank (ONLY for the link's 2nd step; absent for a normal sync)" },
+                    "aspsp": { "type": "string", "description": "the bank's name when several are available and the user chooses one (e.g. 'Santander'); absent for a normal sync or the code's step" }
                 }
             }),
         },

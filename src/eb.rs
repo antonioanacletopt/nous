@@ -328,6 +328,7 @@ fn link_start(
     st: &mut EbState,
     data_dir: &Path,
     tok: &str,
+    choice: &str,
     log: &dyn Fn(&str),
     open_url: &dyn Fn(&str),
 ) -> Result<J> {
@@ -356,18 +357,43 @@ fn link_start(
                 return Err(anyhow!(
                     "o app nao tem bancos ligados (no painel Enable Banking: ligue as suas contas)"
                 ));
+            } else if !choice.is_empty() {
+                // the user's choice (the model passes it when several
+                // banks are available)
+                let low = choice.to_lowercase();
+                let Some(pos) = list.iter().position(|a| {
+                    a.name.to_lowercase().contains(&low)
+                        || low.contains(&a.name.to_lowercase())
+                }) else {
+                    let nomes: Vec<String> = list
+                        .iter()
+                        .map(|a| format!("{} ({})", a.name, a.country))
+                        .collect();
+                    return Err(anyhow!(
+                        "o banco '{}' nao consta na lista: {}. Pergunta a qual ligar",
+                        choice,
+                        nomes.join(", ")
+                    ));
+                };
+                let a = list.remove(pos);
+                st.aspsp = Some(a.clone());
+                a
             } else {
                 let nomes: Vec<String> = list
                     .iter()
                     .map(|a| format!("{} ({})", a.name, a.country))
                     .collect();
                 return Err(anyhow!(
-                    "vários bancos disponiveis: {}. Pergunta a qual ligar",
+                    "vários bancos disponiveis: {}. Pergunta a qual ligar; quando o utilizador escolher, chama fin_sync de novo com o argumento 'aspsp' (o nome do banco)",
                     nomes.join(", ")
                 ));
             }
         }
     };
+    // persist the choice now (if the /auth fails, the next call does
+    // not ask the bank again)
+    st.aspsp = Some(aspsp.clone());
+    st.save(data_dir).ok();
     let valid_until = now_ts() + CONSENT_DAYS * 86_400;
     use rand::RngCore as _;
     let mut rng = rand::thread_rng();
@@ -566,6 +592,7 @@ pub fn link_or_sync(
     db: &Db,
     data_dir: &Path,
     codigo: &str,
+    aspsp_choice: &str,
     log: &dyn Fn(&str),
     open_url: &dyn Fn(&str),
 ) -> Result<J> {
@@ -582,7 +609,7 @@ pub fn link_or_sync(
         if st.linked() {
             return sync(db, data_dir, log);
         }
-        return link_start(&mut st, data_dir, &tok, log, open_url);
+        return link_start(&mut st, data_dir, &tok, aspsp_choice, log, open_url);
     }
     // the link's step 2: the code -> the session
     let session = post_json(&format!("{API}/sessions"), &tok, &json!({"code": codigo}))
