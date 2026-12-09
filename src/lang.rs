@@ -528,6 +528,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("plano_limpo", "plano limpo", "plan cleared"),
     ("plano_progresso", "plano ({}/{})", "plan ({}/{})"),
     ("matar_erro", "matar: {}", "kill: {}"),
+    // 5.17e: the `financas` door (the month's short summary)
+    ("fin_mes", "financas ({})", "finances ({})"),
+    ("fin_receitas", "  receitas:     {}", "  incomes:     {}"),
+    ("fin_despesas", "  despesas:     {}", "  expenses:     {}"),
+    ("fin_orc", "  orcamento:    {} planejado | {} gasto | resta {}", "  budget:       {} planned | {} spent | left {}"),
+    ("fin_orc_sem", "  orcamento:    (sem plano) | gasto {}", "  budget:       (no plan) | spent {}"),
+    ("fin_creditos", "  creditos:     {} em {} contrato(s) | proximo venc. {}", "  credits:      {} in {} contract(s) | next due {}"),
+    ("fin_creditos_sem", "  creditos:     (nenhum registado)", "  credits:      (none registered)"),
+    ("fin_linhas", "  mes:          {} linha(s) em {} conta(s)", "  month:        {} line(s) in {} account(s)"),
+    ("fin_erro", "financas: {}", "finances: {}"),
 ];
 
 /// the pt or en template of the key. Unknown key = the key itself

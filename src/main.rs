@@ -1108,6 +1108,71 @@ fn parar_tarefa_action(base: &str, face: &mut dyn face::Face, id: &str) -> Resul
     Ok(())
 }
 
+/// 5.17e: the `financas` door (the TUI) — the month's SHORT summary
+/// (the code's numbers, through the house's API; `financas
+/// YYYY-MM` = that month). The full report is the model's door
+/// (fin_report: the user asks in the chat and the browser opens)
+fn financas_action(base: &str, face: &mut dyn face::Face, mes: Option<&str>) -> Result<()> {
+    let path = match mes {
+        Some(m) => format!("/v1/financas?mes={m}"),
+        None => "/v1/financas".to_string(),
+    };
+    let v = get_json(base, &path)?;
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        face.line(face::Tone::Error, &cf1("fin_erro", err));
+        return Ok(());
+    }
+    let mes = v["mes"].as_str().unwrap_or("?");
+    face.line(face::Tone::Title, &cf1("fin_mes", mes));
+    face.line(
+        face::Tone::Meta,
+        &cf1("fin_receitas", v["receitas_eur"].as_str().unwrap_or("0.00")),
+    );
+    face.line(
+        face::Tone::Meta,
+        &cf1("fin_despesas", v["despesas_eur"].as_str().unwrap_or("0.00")),
+    );
+    let orc = &v["orcamento"];
+    let plano = orc["plano_eur"].as_str().unwrap_or("0.00");
+    let real = orc["real_eur"].as_str().unwrap_or("0.00");
+    if plano == "0.00" {
+        face.line(face::Tone::Meta, &cf1("fin_orc_sem", real));
+    } else {
+        face.line(
+            face::Tone::Meta,
+            &cf3(
+                "fin_orc",
+                plano,
+                real,
+                orc["resta_eur"].as_str().unwrap_or("0.00"),
+            ),
+        );
+    }
+    let n = v["creditos_n"].as_u64().unwrap_or(0);
+    if n == 0 {
+        face.line(face::Tone::Meta, ct("fin_creditos_sem"));
+    } else {
+        face.line(
+            face::Tone::Meta,
+            &cf3(
+                "fin_creditos",
+                v["saldo_creditos_eur"].as_str().unwrap_or("0.00"),
+                &n.to_string(),
+                v["proximo_vencimento"].as_str().unwrap_or("-"),
+            ),
+        );
+    }
+    face.line(
+        face::Tone::Meta,
+        &cf2(
+            "fin_linhas",
+            &v["linhas_mes"].as_u64().unwrap_or(0).to_string(),
+            &v["contas_mes"].as_u64().unwrap_or(0).to_string(),
+        ),
+    );
+    Ok(())
+}
+
 fn tools_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
     let v = get_json(base, "/v1/tools")?;
     match v["ferramentas"].as_array() {
@@ -2171,6 +2236,20 @@ fn conversation(
                 .filter(|s| !s.is_empty())
             {
                 parar_tarefa_action(base, face, id)?;
+                continue;
+            }
+        }
+        // 5.17e: the month's finances (the short summary — the full
+        // report is the model's door: ask in the chat). `financas` =
+        // the current month; `financas YYYY-MM` = that month; any
+        // other argument = a normal question (zero surprise)
+        if let Some(rest) = cmd_bil(&line, "finances", "financas") {
+            if rest.is_empty() {
+                financas_action(base, face, None)?;
+                continue;
+            }
+            if crate::fin::valid_mes(&rest) {
+                financas_action(base, face, Some(&rest))?;
                 continue;
             }
         }

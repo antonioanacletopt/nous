@@ -2358,6 +2358,68 @@ raw-archive.jsonl (buffer keeps only the pending)"
             request
                 .respond(tiny_http::Response::from_string(payload.to_string()))
                 .ok();
+        } else if !is_post && path == "/v1/financas" {
+            // 5.17e: the month's finances (the TUI's `financas` door +
+            // any API client, e.g. the phone over the tunnel): the
+            // SHORT summary. `?mes=YYYY-MM` (without it, the current
+            // month). The numbers are the code's (the db), never the
+            // model's
+            let q = url.split('?').nth(1).unwrap_or_default();
+            let mes = q
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("mes="))
+                .map(str::to_string)
+                .filter(|m| !m.is_empty());
+            let (payload, status) = match &self.db {
+                Some(db) => match crate::fin::summary(db, mes.as_deref()) {
+                    Ok(v) => (v, 200),
+                    Err(e) => (json!({"error": e.to_string()}), 400),
+                },
+                None => (
+                    json!({"error": "the financial database is not available (nous.db did not open)"}),
+                    503,
+                ),
+            };
+            Self::respond_json(request, payload, status);
+        } else if !is_post && path == "/v1/financas/relatorio" {
+            // 5.17e: the month's REPORT as a PAGE (the phone's browser
+            // opens it through the tunnel — the same HTML the
+            // fin_report tool renders and opens on the machine).
+            // `?mes=YYYY-MM` (without it, the current month)
+            let q = url.split('?').nth(1).unwrap_or_default();
+            let mes = q
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("mes="))
+                .map(str::to_string)
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
+            match &self.db {
+                Some(db) => match crate::fin::report(db, &mes) {
+                    Ok(v) => {
+                        let html = fin_report_html(&v);
+                        let header = tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"text/html; charset=utf-8"[..],
+                        )
+                        .expect("header estatico valido");
+                        request
+                            .respond(
+                                tiny_http::Response::from_string(html)
+                                    .with_status_code(200)
+                                    .with_header(header),
+                            )
+                            .ok();
+                    }
+                    Err(e) => {
+                        Self::respond_json(request, json!({"error": e.to_string()}), 400);
+                    }
+                },
+                None => Self::respond_json(
+                    request,
+                    json!({"error": "the financial database is not available (nous.db did not open)"}),
+                    503,
+                ),
+            }
         } else if url == "/v1/stats" {
             // 5.16t: the TUI's panel polls this every 10s — the
             // poll is the "the UI is open" signal (the alerts'
@@ -10289,6 +10351,112 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
     canvas_page(name, msg, SMILEY_SVG)
 }
 
+/// 5.17e: the month's financial REPORT as a page. The data is the
+/// CODE's (fin::report: plan vs real per category, incomes,
+/// expenses, the credits); this only DRAWS it — the same rules as
+/// the canvas (one file, no external resource, inline styles).
+/// Served at GET /v1/financas/relatorio (the phone, through the
+/// tunnel) and opened locally by the fin_report tool
+pub fn fin_report_html(data: &J) -> String {
+    let mes = data["mes"].as_str().unwrap_or("?");
+    let mes_e = html_escape(mes);
+    let s = |k: &str| data[k].as_str().unwrap_or("-").to_string();
+    let orc = &data["orcamento"];
+    let cats = data["categorias"].as_array().cloned().unwrap_or_default();
+    let creditos = data["creditos"].as_array().cloned().unwrap_or_default();
+    let resta_orc: i64 = orc["resta_eur"].as_str().and_then(|x| x.parse::<f64>().ok()).map(|e| (e * 100.0).round() as i64).unwrap_or(0);
+    let mut cat_rows = String::new();
+    for c in &cats {
+        let resta: i64 = c["resta_eur"].as_str().and_then(|x| x.parse::<f64>().ok()).map(|e| (e * 100.0).round() as i64).unwrap_or(0);
+        let cls = if resta < 0 { " class=\"neg\"" } else { "" };
+        cat_rows.push_str(&format!(
+            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num{}\">{}</td></tr>",
+            html_escape(c["categoria"].as_str().unwrap_or("?")),
+            html_escape(c["plano_eur"].as_str().unwrap_or("0.00")),
+            html_escape(c["real_eur"].as_str().unwrap_or("0.00")),
+            cls,
+            html_escape(c["resta_eur"].as_str().unwrap_or("0.00")),
+        ));
+    }
+    if cat_rows.is_empty() {
+        cat_rows.push_str("<tr><td colspan=\"4\">(sem orcamento nem despesas no mes)</td></tr>");
+    }
+    let mut cr_rows = String::new();
+    for c in &creditos {
+        let nome = c["instituicao"].as_str().unwrap_or("?");
+        let prod = c["produto"].as_str().unwrap_or("");
+        let rotulo = if prod.is_empty() {
+            nome.to_string()
+        } else {
+            format!("{nome} — {prod}")
+        };
+        cr_rows.push_str(&format!(
+            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            html_escape(&rotulo),
+            html_escape(c["saldo_eur"].as_str().unwrap_or("0.00")),
+            html_escape(c["prestacao_eur"].as_str().unwrap_or("0.00")),
+            html_escape(c["vencimento"].as_str().unwrap_or("-")),
+            html_escape(c["fim_contrato"].as_str().unwrap_or("-")),
+            html_escape(c["taxa"].as_str().unwrap_or("-")),
+        ));
+    }
+    if cr_rows.is_empty() {
+        cr_rows.push_str("<tr><td colspan=\"6\">(sem creditos registados)</td></tr>");
+    }
+    format!(
+        "<!doctype html><html lang=\"pt\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Nous — financas ({mes_e})</title><style>\
+body{{font-family:system-ui,sans-serif;background:#101418;color:#e8eef4;\
+margin:0;padding:1.5rem;max-width:900px;margin-inline:auto;}}\
+h1{{font-weight:500;font-size:1.4rem;margin:0 0 .3rem}}\
+h2{{font-weight:500;font-size:.95rem;margin:1.6rem 0 .5rem;color:#9fb4c8;\
+text-transform:uppercase;letter-spacing:.04em}}\
+.sub{{color:#8fa3b5;margin:0 0 1.2rem}}\
+table{{width:100%;border-collapse:collapse}}\
+th,td{{padding:.45rem .5rem;text-align:left;border-bottom:1px solid #24313d;font-size:.95rem}}\
+th{{color:#8fa3b5;font-weight:500;font-size:.82rem}}\
+td.num,th.num{{text-align:right;font-variant-numeric:tabular-nums}}\
+.neg{{color:#e07a7a}} .pos{{color:#7ac48f}}\
+.tot td{{border-top:2px solid #24313d;border-bottom:none;font-weight:600}}\
+.cards{{display:flex;gap:.8rem;flex-wrap:wrap}}\
+.card{{background:#161d24;border:1px solid #24313d;border-radius:8px;\
+padding:.8rem 1rem;min-width:150px;flex:1;}}\
+.card .l{{color:#8fa3b5;font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}}\
+.card .v{{font-size:1.25rem;font-weight:600;margin-top:.25rem;font-variant-numeric:tabular-nums}}\
+</style></head><body>\
+<h1>Financas — {mes_e}</h1>\
+<p class=\"sub\">plano vs real, receitas, despesas e creditos — os numeros saem da base de dados</p>\
+<div class=\"cards\">\
+<div class=\"card\"><div class=\"l\">receitas</div><div class=\"v pos\">{}</div></div>\
+<div class=\"card\"><div class=\"l\">despesas</div><div class=\"v neg\">{}</div></div>\
+<div class=\"card\"><div class=\"l\">orcamento: resta</div><div class=\"v{}\">{}</div></div>\
+<div class=\"card\"><div class=\"l\">creditos: saldo</div><div class=\"v\">{}</div></div>\
+</div>\
+<h2>orcamento por categoria</h2>\
+<table><tr><th>categoria</th><th class=\"num\">plano</th><th class=\"num\">real</th><th class=\"num\">resta</th></tr>\
+{cat_rows}\
+<tr class=\"tot\"><td>total</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>\
+</table>\
+<h2>creditos</h2>\
+<table><tr><th>credito</th><th class=\"num\">saldo</th><th class=\"num\">prestacao</th><th>vencimento</th><th>fim contrato</th><th>taxa</th></tr>\
+{cr_rows}\
+<tr class=\"tot\"><td>saldo total</td><td class=\"num\">{}</td><td class=\"num\">prestacoes do mes: {}</td><td colspan=\"3\"></td></tr>\
+</table>\
+</body></html>",
+        s("receitas_eur"),
+        s("despesas_eur"),
+        if resta_orc < 0 { "neg" } else { "" },
+        s("resta_eur"),
+        s("saldo_creditos_eur"),
+        orc["plano_eur"].as_str().unwrap_or("0.00"),
+        orc["real_eur"].as_str().unwrap_or("0.00"),
+        orc["resta_eur"].as_str().unwrap_or("0.00"),
+        s("saldo_creditos_eur"),
+        s("prestacoes_mes_eur"),
+    )
+}
+
 /// trail B: open a file or URL in the user's browser. Detached
 /// (spawn without wait): the surface opens and the route answers right away.
 pub fn open_in_browser(target: &str) -> Result<()> {
@@ -12713,6 +12881,10 @@ fn exec_tool_1(
         // code only stores and compares)
         "fin_credit_set" => tool_fin_credit_set(env, args, log),
         "fin_credit_list" => tool_fin_credit_list(env, args, log),
+        // 5.17e: the budget (the monthly plan) + the report (the code
+        // computes; the daemon renders the HTML and opens the browser)
+        "fin_budget_set" => tool_fin_budget_set(env, args, log),
+        "fin_report" => tool_fin_report(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
@@ -13351,6 +13523,83 @@ fn tool_fin_credit_list(env: Option<&ToolEnv>, _args: &J, _log: &dyn Fn(&str)) -
     };
     match crate::fin::credit_list(db) {
         Ok(v) => ToolResult::Material(v.to_string()),
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17e: the fin_budget_set tool — the monthly plan of a category
+/// (the budget; the report compares it with the real spending)
+fn tool_fin_budget_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let mes = args.get("mes").and_then(|m| m.as_str()).map(str::trim).unwrap_or("");
+    let categoria = args.get("categoria").and_then(|c| c.as_str()).map(str::trim).unwrap_or("");
+    let valor = args.get("valor").and_then(|v| v.as_i64());
+    if mes.is_empty() || categoria.is_empty() || valor.is_none() {
+        return ToolResult::Error(
+            "error: missing 'mes' (YYYY-MM), 'categoria' or 'valor' (the plan, in cents)".to_string(),
+        );
+    }
+    match crate::fin::budget_set(db, mes, categoria, valor.unwrap()) {
+        Ok(v) => {
+            log(&format!(
+                "fin: budget {} {} = {} EUR",
+                v["mes"].as_str().unwrap_or("?"),
+                v["categoria"].as_str().unwrap_or("?"),
+                v["valor_eur"].as_str().unwrap_or("?")
+            ));
+            ToolResult::Material(v.to_string())
+        }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17e: the fin_report tool — the CODE computes the month (plan
+/// vs real per category, incomes, expenses, the credits); the
+/// daemon renders the HTML and opens it in the browser (the
+/// canvas' mechanics). The numbers never come from the model
+fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let mes: String = args
+        .get("mes")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
+    match crate::fin::report(db, &mes) {
+        Ok(j) => {
+            let html = fin_report_html(&j);
+            let path = std::env::temp_dir().join("nous-financas.html");
+            if let Err(e) = std::fs::write(&path, html) {
+                return ToolResult::Error(format!(
+                    "error: could not write the report: {e}"
+                ));
+            }
+            if let Err(e) = open_in_browser(&path.to_string_lossy()) {
+                return ToolResult::Error(format!("error: {e}"));
+            }
+            log(&format!(
+                "fin: report {mes} opened in the browser ({})",
+                path.display()
+            ));
+            ToolResult::Material(format!(
+                "The report of {mes} is open in the user's browser (plan vs real per category, incomes, expenses, credits). \
+The numbers came from the database: incomes {}, expenses {}, budget remaining {}, credits balance {}.\n\
+Respond in 1-2 sentences summarizing the month; the full table is in the page — do not repeat every number.",
+                j["receitas_eur"].as_str().unwrap_or("?"),
+                j["despesas_eur"].as_str().unwrap_or("?"),
+                j["orcamento"]["resta_eur"].as_str().unwrap_or("?"),
+                j["saldo_creditos_eur"].as_str().unwrap_or("?"),
+            ))
+        }
         Err(e) => ToolResult::Error(format!("error: {e}")),
     }
 }
@@ -14625,6 +14874,53 @@ fn leaf_project(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 5.17e: the report's page (the code's numbers drawn; the month
+    // and the values appear, the empty sections say so, the
+    // escaping applies to the model's data)
+    #[test]
+    fn the_fin_report_html_draws_the_data() {
+        let data = json!({
+            "mes": "2026-03",
+            "receitas_eur": "2500.00",
+            "despesas_eur": "48.70",
+            "orcamento": {"plano_eur": "600.00", "real_eur": "48.70", "resta_eur": "551.30"},
+            "categorias": [
+                {"categoria": "Mercados <x>", "plano_eur": "500.00", "real_eur": "45.20", "resta_eur": "454.80"},
+                {"categoria": "Energia", "plano_eur": "100.00", "real_eur": "0.00", "resta_eur": "100.00"}
+            ],
+            "creditos": [
+                {"instituicao": "Credibom", "produto": "auto", "saldo_eur": "9921.16",
+                 "prestacao_eur": "153.81", "taxa": "TAN 8.3%", "vencimento": "2026-03-09",
+                 "fim_contrato": "2033-12-09"}
+            ],
+            "saldo_creditos_eur": "9921.16",
+            "prestacoes_mes_eur": "153.81"
+        });
+        let html = fin_report_html(&data);
+        assert!(html.contains("Financas — 2026-03"), "o mes: {html}");
+        assert!(html.contains("2500.00") && html.contains("48.70") && html.contains("551.30"));
+        assert!(html.contains("9921.16") && html.contains("153.81"));
+        // the model's data is escaped (never raw html)
+        assert!(html.contains("Mercados &lt;x&gt;"));
+        assert!(!html.contains("<x>"));
+        // the credit's label joins institution + product
+        assert!(html.contains("Credibom — auto"));
+        // the empty variants (a month with nothing)
+        let vazio = json!({
+            "mes": "2030-01",
+            "receitas_eur": "0.00",
+            "despesas_eur": "0.00",
+            "orcamento": {"plano_eur": "0.00", "real_eur": "0.00", "resta_eur": "0.00"},
+            "categorias": [],
+            "creditos": [],
+            "saldo_creditos_eur": "0.00",
+            "prestacoes_mes_eur": "0.00"
+        });
+        let hv = fin_report_html(&vazio);
+        assert!(hv.contains("(sem orcamento nem despesas no mes)"));
+        assert!(hv.contains("(sem creditos registados)"));
+    }
 
     // 5.17 remote: the token is generated once (32 bytes, 64 hex chars),
     // persisted, and STABLE across reloads (the secret must not change on

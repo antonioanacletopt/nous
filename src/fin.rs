@@ -15,6 +15,7 @@ use crate::stmt;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value as J};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// the id in the DB (only [a-z0-9-]: the slug keeps it safe)
@@ -630,7 +631,7 @@ pub fn credit_list(db: &Db) -> Result<J> {
 }
 
 /// 5.17e: a valid month (YYYY-MM)
-fn valid_mes(s: &str) -> bool {
+pub fn valid_mes(s: &str) -> bool {
     if s.len() != 7 || s.as_bytes().get(4) != Some(&b'-') {
         return false;
     }
@@ -732,8 +733,8 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
         // the report's categories = the union (a planned category
         // with zero real still appears; a real one without plan too)
         let mut cats: BTreeSet<String> = BTreeSet::new();
-        cats.extend(plano.keys());
-        cats.extend(real.keys());
+        cats.extend(plano.keys().cloned());
+        cats.extend(real.keys().cloned());
         let mut categorias: Vec<J> = Vec::new();
         let mut total_plano = 0i64;
         let mut total_real = 0i64;
@@ -1056,6 +1057,74 @@ mod tests {
         assert_eq!(l["creditos"][0]["extratos"], 2);
         assert_eq!(l["saldo_total_eur"], "9766.23");
         assert_eq!(l["creditos"][0]["pago_ultimo_eur"], "153.81");
+    }
+
+    // 5.17e: the budget (the plan) + the report (the CODE's plan vs
+    // real: the categories are the union of plan and real; the
+    // credits' month = the due date in the month)
+    #[test]
+    fn the_budget_and_report_compare_plan_with_real() {
+        let (_dir, db) = tmp_db("report");
+        // the month's lines (one income, two expenses: one with a
+        // category, one without) + one line OUTSIDE the month
+        add_row(&db, "Santander", "conta", "2026-03-05", "Salario Acme", 250000, Some("Salario")).expect("salario");
+        add_row(&db, "Santander", "conta", "2026-03-06", "COMPRA CONTINENTE", -4520, Some("Mercados")).expect("mercado");
+        add_row(&db, "Santander", "conta", "2026-03-07", "Cafe", -350, None).expect("cafe");
+        add_row(&db, "Santander", "conta", "2026-02-10", "Antiga", -1000, None).expect("antiga");
+        // the plan of the month (Mercados with real, Energia without)
+        budget_set(&db, "2026-03", "Mercados", 50000).expect("orc 1");
+        budget_set(&db, "2026-03", "Energia", 10000).expect("orc 2");
+        // the credits (one due in the month, one due after)
+        credit_set(&db, "Credibom", Some("1"), None, 992116, 15381, None, Some("2026-03-09"), None, None, None, None).expect("cred");
+        credit_set(&db, "Santander", Some("2"), None, 500000, 25000, None, Some("2026-04-15"), None, None, None, None).expect("cred2");
+        let v = report(&db, "2026-03").expect("report");
+        assert_eq!(v["mes"], "2026-03");
+        assert_eq!(v["receitas_eur"], "2500.00");
+        assert_eq!(v["despesas_eur"], "48.70");
+        assert_eq!(v["orcamento"]["plano_eur"], "600.00");
+        assert_eq!(v["orcamento"]["real_eur"], "48.70");
+        assert_eq!(v["orcamento"]["resta_eur"], "551.30");
+        // the categories = the union (planned without real, real
+        // without plan — the uncategorized one appears under its name)
+        let cats = v["categorias"].as_array().unwrap();
+        assert_eq!(cats.len(), 3, "{cats:?}");
+        let mercados = cats.iter().find(|c| c["categoria"] == "Mercados").expect("mercados");
+        assert_eq!(mercados["plano_eur"], "500.00");
+        assert_eq!(mercados["real_eur"], "45.20");
+        assert_eq!(mercados["resta_eur"], "454.80");
+        let energia = cats.iter().find(|c| c["categoria"] == "Energia").expect("energia");
+        assert_eq!(energia["real_eur"], "0.00");
+        let sem = cats.iter().find(|c| c["categoria"] == "(sem categoria)").expect("sem");
+        assert_eq!(sem["real_eur"], "3.50");
+        // the credits: both contracts; only the one due in the
+        // month counts in the month's installments
+        assert_eq!(v["creditos"].as_array().unwrap().len(), 2);
+        assert_eq!(v["saldo_creditos_eur"], "14921.16");
+        assert_eq!(v["prestacoes_mes_eur"], "153.81");
+        // the summary: the same numbers + the month's movement
+        let s = summary(&db, Some("2026-03")).expect("summary");
+        assert_eq!(s["mes"], "2026-03");
+        assert_eq!(s["creditos_n"], 2);
+        assert_eq!(s["linhas_mes"], 3);
+        assert_eq!(s["contas_mes"], 1);
+        // an invalid month is an error (the model fixes the call)
+        assert!(report(&db, "2026-3").is_err());
+        assert!(summary(&db, Some("2026-13")).is_err());
+        // the budget is an upsert (setting again = changing, not
+        // duplicating)
+        budget_set(&db, "2026-03", "Mercados", 40000).expect("orc 1b");
+        let v = report(&db, "2026-03").expect("report 2");
+        assert_eq!(v["orcamento"]["plano_eur"], "500.00");
+    }
+
+    #[test]
+    fn the_budget_set_validates() {
+        let (_dir, db) = tmp_db("budget");
+        assert!(budget_set(&db, "2026-3", "X", 100).is_err());
+        assert!(budget_set(&db, "2026-03", "X", -1).is_err());
+        assert!(budget_set(&db, "2026-03", "  ", 100).is_err());
+        let v = budget_set(&db, "2026-03", "Mercados", 40000).expect("set");
+        assert_eq!(v["valor_eur"], "400.00");
     }
 
     #[test]

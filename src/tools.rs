@@ -701,6 +701,37 @@ per call; call again for each distinct fact."
                 "properties": {}
             }),
         },
+        // 5.17e: the budget (the monthly plan per category) + the
+        // report (the CODE computes the plan vs real, the incomes,
+        // the expenses, the credits; the daemon renders the HTML and
+        // opens it in the browser)
+        ToolDef {
+            name: "fin_budget_set".to_string(),
+            read_only_hint: None,
+            description: "Sets the MONTHLY BUDGET (the plan) of a category: how much the user wants to spend on it in a month (e.g. 'Mercados' 400 EUR). Use when the user says they want to plan/limit a monthly spending ('o meu orcamento de mercados e 400 por mes'). Setting it again changes the value (upsert). The month is YYYY-MM (when the user does not say, use the current month)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mes": { "type": "string", "description": "the month, YYYY-MM (default in practice: the current month)" },
+                    "categoria": { "type": "string", "description": "the category's name (created if new, e.g. 'Mercados', 'Energia')" },
+                    "valor": { "type": "integer", "description": "the planned amount for the month, in CENTS (400.00 EUR = 40000)" }
+                },
+                "required": ["mes", "categoria", "valor"]
+            }),
+        },
+        ToolDef {
+            name: "fin_report".to_string(),
+            read_only_hint: Some(true),
+            description: "Generates the month's FINANCIAL REPORT and opens it in the user's browser: the plan vs real per category (the budget), the incomes, the expenses, and the credits (the installments due in the month + the balance owed). The numbers are computed by the code from the database (never invented). Use when the user asks for the monthly report, how the month is going, or a financial review. The month is YYYY-MM (default: the current month)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mes": { "type": "string", "description": "the month, YYYY-MM (optional; without it the current month)" }
+                }
+            }),
+        },
     ]
 }
 
@@ -893,7 +924,8 @@ mod tests {
         // schedule_task + notify (5.16t)
         // 5.17: +7 (read_pdf + the six fin_ tools)
         // 5.17d: +2 (fin_credit_set + fin_credit_list)
-        assert_eq!(defs.len(), 26);
+        // 5.17e: +2 (fin_budget_set + fin_report)
+        assert_eq!(defs.len(), 28);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -925,6 +957,8 @@ mod tests {
             "fin_accounts",
             "fin_credit_set",
             "fin_credit_list",
+            "fin_budget_set",
+            "fin_report",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }
