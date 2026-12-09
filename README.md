@@ -1034,6 +1034,71 @@ the point of the connection. A server that fails at
 start is shown in mcps with the reason; the daemon
 never falls because of it.
 
+## Finances (build 5.17)
+
+The personal finances: the budget, the statements, the
+credits. The same rules of the house apply -
+ORCHESTRATION is code, EXTRACTION of free formats is
+the model, and the SIGNAL is the tool call (zero
+vocabulary in the prompt).
+
+The generic layer (17a). One file in the data dir
+(nous.db, SQLite in WAL): ANY feature that needs
+tabular data uses this same layer - the finances of
+5.17 and whatever comes after. The stable contract is
+the SCHEMA (the versioned migrations), never the
+source format: the importers (a bank's PDF, a credit's
+PDF, a future API) are swappable modules that write
+the same tables. Multi-platform (rusqlite bundled: the
+SQLite compiles from source, no external DLL; Windows
+and Linux). Fail-soft: a corrupt file is an error at
+open and the daemon continues WITHOUT the tabular
+features (it never falls).
+
+The finances (17b-17e). The model's doors (the tools):
+
+- read_pdf: reads ANY pdf with its own eyes (the
+  statements, the contracts, the invoices)
+- fin_ingest: imports a STATEMENT's pdf (the code
+  parses the tabular lines: date, description, amount,
+  balance; importing the same file again never
+  duplicates - the insert is UNIQUE)
+- fin_add: one line by hand (a line the parse did not
+  see; the model reads it from the pdf's text)
+- fin_list / fin_accounts: what is registered
+- fin_set_category / fin_rule_add: the classification
+  - the first time it is the user/model, and the rule
+  (a fragment of the description, e.g. "continente")
+  stays in the code: the next statements classify
+  themselves
+- fin_credit_set / fin_credit_list: the CREDITS (the
+  loans). The statements' layouts are free (each bank
+  writes its own), so the model reads the pdf and
+  stores what it saw: the contract's current state +
+  the monthly snapshots (the real amortization history;
+  the code stores and compares)
+- fin_budget_set: the monthly PLAN of a category (the
+  budget)
+- fin_report: the month's REPORT - the CODE computes
+  (plan vs real per category, the incomes, the
+  expenses, the credits: the month's due installments +
+  the balance) and the daemon renders the HTML and
+  opens it in the browser (the numbers never come from
+  the model)
+
+The amounts are CENTS everywhere (integer, never
+float); the dates are ISO YYYY-MM-DD.
+
+The user's doors: in the chat, ask (import this
+statement, what did I spend in markets, set the budget
+of X, show me the report) and the command `financas`
+(the month's short summary; `financas YYYY-MM` for
+another month). The API: GET /v1/financas[?mes=]
+(the short summary, JSON) and GET
+/v1/financas/relatorio[?mes=] (the report as a page -
+the phone opens it through the tunnel, the same page
+the fin_report tool renders).
+
 ## License
 
 [MIT](LICENSE) - the full text in [LICENSE](LICENSE).
