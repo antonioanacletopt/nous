@@ -15,6 +15,7 @@ mod coremem;
 mod daemon;
 mod db;
 mod diff;
+mod eb;
 mod fin;
 mod pdf;
 mod stmt;

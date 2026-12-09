@@ -2129,6 +2129,27 @@ fn info_lines_from_data(
             l.push(crate::lang::cf1("pn_ultimo", crate::tasks::hms(ts)));
         }
     }
+    // 5.17.3: the bank (the auto-import's state: when it last
+    // synced + the consent's end, a warning when it nears). Absent
+    // field (an old daemon) = the line drops out (fail-soft)
+    if let Some(b) = stats["banco"].as_object() {
+        if b["ligado"].as_bool().unwrap_or(false) {
+            if let Some(ts) = b["ultimo_sync"].as_i64() {
+                if ts > 0 {
+                    l.push(crate::lang::cf1("pn_banco", crate::tasks::hms(ts)));
+                }
+            }
+            let vu = b["valid_until"].as_i64().unwrap_or(0);
+            if vu > 0 {
+                let dias = vu.saturating_sub(chrono::Utc::now().timestamp()) / 86_400;
+                if dias < 14 {
+                    l.push(crate::lang::cf1("pn_banco_exp", dias.to_string()));
+                }
+            }
+        } else {
+            l.push(crate::lang::ct("pn_banco_sem").to_string());
+        }
+    }
     // 5.16t: the scheduled tasks (only when non-zero: the panel
     // is for the state that matters; the details are in `tarefas`).
     // Absent field = the line drops out (the same fail-soft as the
@@ -3554,6 +3575,40 @@ mod tests {
         // fail-soft: the field is absent (an old daemon) = no section
         let l4 = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
         assert!(!l4.join("\n").contains("fundo:"));
+    }
+
+    // 5.17.3: the bank's line (the auto-import's state: the last
+    // sync's time, the consent's warning when it nears, the not
+    // linked, the absent field = no line)
+    #[test]
+    fn info_lines_from_data_shows_the_bank_line() {
+        let now = chrono::Utc::now().timestamp();
+        // linked + a far consent: only the sync's time
+        let stats = serde_json::json!({
+            "banco": {
+                "ligado": true,
+                "ultimo_sync": 1700000000,
+                "valid_until": now + 100 * 86_400,
+                "obs": ""
+            }
+        });
+        let s = info_lines_from_data(&stats, &serde_json::json!({}), "p", "c").join("\n");
+        assert!(s.contains("banco: "), "{s}");
+        assert!(!s.contains("expira"), "{s}");
+        assert!(!s.contains("sem ligacao"), "{s}");
+        // a near consent (< 14 days): the warning's line
+        let stats2 = serde_json::json!({
+            "banco": {"ligado": true, "ultimo_sync": 1700000000, "valid_until": now + 3 * 86_400}
+        });
+        let s2 = info_lines_from_data(&stats2, &serde_json::json!({}), "p", "c").join("\n");
+        assert!(s2.contains("expira"), "{s2}");
+        // not linked: the state's line
+        let stats3 = serde_json::json!({"banco": {"ligado": false, "ultimo_sync": 0, "valid_until": 0}});
+        let s3 = info_lines_from_data(&stats3, &serde_json::json!({}), "p", "c").join("\n");
+        assert!(s3.contains("sem ligacao"), "{s3}");
+        // absent (an old daemon): no line
+        let s4 = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c").join("\n");
+        assert!(!s4.contains("banco:"), "{s4}");
     }
 
     // 5.17.2: the compact durations (the panel's lines never grow)

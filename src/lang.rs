@@ -541,6 +541,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("pn_w_ativos", "ativo(s)", "running"),
     ("pn_w_quieto", "quieto", "idle"),
     ("pn_w_erro", "erro", "error"),
+    // 5.17.3: the bank (the Enable Banking's auto-import state)
+    ("pn_banco", "banco: {}", "bank: {}"),
+    ("pn_banco_exp", "  consent. expira em {}d", "  consent: {}d left"),
+    ("pn_banco_sem", "banco: sem ligacao", "bank: not linked"),
+    ("eb_alerta_expirado", "banco: o consentimento expirou. Liga o banco de novo e cola o codigo que o banco enviar.", "bank: the consent expired. Link the bank again and paste the code the bank sends."),
     ("plano_limpo", "plano limpo", "plan cleared"),
     ("plano_progresso", "plano ({}/{})", "plan ({}/{})"),
     ("matar_erro", "matar: {}", "kill: {}"),

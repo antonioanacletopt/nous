@@ -973,6 +973,9 @@ pub struct Daemon {
     /// future client, would stay invisible). +1 at the entry of
     /// handle_ask_core, -1 by the guard's Drop (every return path)
     asks_active: Arc<AtomicI64>,
+    /// 5.17.3: one bank sync at a time (the scheduler's periodic
+    /// sync and the fin_sync tool share the guard)
+    eb_guard: Arc<Mutex<()>>,
     /// 5.17: the generic tabular layer (nous.db in the data dir;
     /// the versioned migrations). None = it did not open (corrupt):
     /// the daemon continues without the tabular features
@@ -1196,6 +1199,7 @@ impl Daemon {
             task_running: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicI64::new(0)),
             asks_active: Arc::new(AtomicI64::new(0)),
+            eb_guard: Arc::new(Mutex::new(())),
             // 5.17: the generic tabular layer (nous.db in the data
             // dir; the migrations are versioned). Fail-soft: if it
             // cannot open (a corrupt file), the daemon continues
@@ -2627,6 +2631,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
             let last_sleep = self.last_sleep.lock().unwrap().clone();
             // 5.17.2: the background's processes (running first, then
             // newest — deterministic, for the panel)
+            // 5.17.3: the bank (the Enable Banking's sync state — a
+            // small file read; the panel shows it)
+            let banco_st = crate::eb::EbState::load(&self.data_dir);
             let procs_map = self.procs.map.lock().unwrap();
             let mut ps: Vec<&Arc<Proc>> = procs_map.values().collect();
             ps.sort_by(|a, b| {
@@ -2710,6 +2717,13 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 // 5.17.2: the last task that ran + the heartbeat
                 "ultima_tarefa": ultima_tarefa,
                 "ultima_actividade": self.last_activity.load(Ordering::Relaxed),
+                // 5.17.3: the bank (the auto-import's state)
+                "banco": {
+                    "ligado": banco_st.linked(),
+                    "ultimo_sync": banco_st.last_sync,
+                    "valid_until": banco_st.valid_until,
+                    "obs": banco_st.last_sync_obs
+                },
                 "pending_raw": pending,
                 "claims_total": self.graph.total_claims().unwrap_or(0),
                 "by_status": {
@@ -3623,6 +3637,9 @@ degraded={degraded})"
                         tasks: Some(&self.tasks),
                         alerts: Some(&self.alerts),
                         db: self.db.as_ref(),
+                        // 5.17.3: the bank's door
+                        data_dir: Some(&self.data_dir),
+                        eb_guard: Some(&self.eb_guard),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -3760,7 +3777,59 @@ degraded={degraded})"
         for id in due {
             self.run_task(&id);
         }
+        // 5.17.3: the bank's periodic sync (before the alerts'
+        // delivery: a consent's warning can be delivered in the
+        // same tick)
+        self.tick_eb_sync();
         self.deliver_alerts();
+    }
+
+    /// 5.17.3: the bank's periodic sync — DETERMINISTIC (the code
+    /// runs it, no model in the loop: the sync is a fetch + an
+    /// idempotent insert, not a judgment). Fail-soft: no DB, no
+    /// link, due not reached, already running = it does nothing.
+    /// The consent's death (401/403) warns the user ONCE A DAY
+    /// (the re-link is the same flow: approve + paste the code)
+    fn tick_eb_sync(&self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let st = crate::eb::EbState::load(&self.data_dir);
+        if !st.linked() {
+            return;
+        }
+        let now = now_ts();
+        let min = self.cfg.financas.sync_minutes.max(5).saturating_mul(60);
+        if st.last_sync > 0 && now.saturating_sub(st.last_sync) < min as i64 {
+            return;
+        }
+        let Ok(_guard) = self.eb_guard.try_lock() else {
+            return; // the fin_sync tool is syncing
+        };
+        match crate::eb::sync(db, &self.data_dir, &|m| self.log(m)) {
+            Ok(rep) => {
+                self.log(&format!(
+                    "eb sync (scheduler): {} new, {} duplicates, {} without category",
+                    rep["novas_total"].as_u64().unwrap_or(0),
+                    rep["duplicadas_total"].as_u64().unwrap_or(0),
+                    rep["sem_categoria_total"].as_u64().unwrap_or(0)
+                ));
+            }
+            Err(e) => {
+                self.log(&format!("eb sync (scheduler) failed: {e}"));
+                if crate::eb::is_consent_error(&e)
+                    && now.saturating_sub(st.last_alert) > 86_400
+                {
+                    let mut st2 = st.clone();
+                    st2.last_alert = now;
+                    st2.save(&self.data_dir).ok();
+                    self.alerts.lock().unwrap().push(crate::tasks::Alert {
+                        ts: now,
+                        texto: crate::lang::t(self.lang(), "eb_alerta_expirado").to_string(),
+                    });
+                }
+            }
+        }
     }
 
     /// run one task: the normal ask (buffered, no stream — there is
@@ -7459,6 +7528,9 @@ request.".to_string()
             alerts: Some(&self.alerts),
             // 5.17: the finances (the tabular layer)
             db: self.db.as_ref(),
+            // 5.17.3: the bank's door
+            data_dir: Some(&self.data_dir),
+            eb_guard: Some(&self.eb_guard),
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -12328,6 +12400,11 @@ struct ToolEnv<'a> {
     /// 5.17: the generic tabular layer (the fin_* tools; None = the
     /// DB did not open, or outside the daemon's ask paths)
     db: Option<&'a crate::db::Db>,
+    /// 5.17.3: the data dir (the fin_sync tool: eb.json + the PEM)
+    data_dir: Option<&'a Path>,
+    /// 5.17.3: the bank's one-sync-at-a-time guard (the fin_sync
+    /// tool shares it with the scheduler)
+    eb_guard: Option<&'a Arc<Mutex<()>>>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
@@ -13152,6 +13229,9 @@ fn exec_tool_1(
         // computes; the daemon renders the HTML and opens the browser)
         "fin_budget_set" => tool_fin_budget_set(env, args, log),
         "fin_report" => tool_fin_report(env, args, log),
+        // 5.17.3: the bank's automatic door (Enable Banking) —
+        // link (two steps with the user) + the sync
+        "fin_sync" => tool_fin_sync(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
@@ -13866,6 +13946,66 @@ Respond in 1-2 sentences summarizing the month; the full table is in the page �
                 j["orcamento"]["resta_eur"].as_str().unwrap_or("?"),
                 j["saldo_creditos_eur"].as_str().unwrap_or("?"),
             ))
+        }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.17.3: the fin_sync tool — the bank's automatic door (Enable
+/// Banking, PSD2). Three states: no code + no link = the link's
+/// step 1 (the approval's URL, the browser opens); the code = the
+/// link's step 2 (the session) + the first sync; no code + link =
+/// the sync now. The sync is the SAME code the scheduler runs
+/// (deterministic; the model only decides WHEN to call it)
+fn tool_fin_sync(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Error(
+            "error: the bank's sync needs the daemon's environment (it runs only in the daemon)".to_string(),
+        );
+    };
+    let Some(db) = env.db else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let Some(data_dir) = env.data_dir else {
+        return ToolResult::Error(
+            "error: the bank's data dir is not available (it runs only in the daemon)".to_string(),
+        );
+    };
+    let Some(guard) = env.eb_guard else {
+        return ToolResult::Error(
+            "error: the bank's guard is not available (it runs only in the daemon)".to_string(),
+        );
+    };
+    // one sync at a time (the scheduler shares the guard)
+    let Ok(_held) = guard.try_lock() else {
+        return ToolResult::Error(
+            "error: another sync is in progress (the scheduler; wait a minute and call fin_sync again)".to_string(),
+        );
+    };
+    let codigo = args
+        .get("codigo")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    match crate::eb::link_or_sync(db, data_dir, codigo, log, &|url| {
+        // fail-soft: a browser failure does not kill the link — the
+        // URL is in the reply (the user opens it where they are)
+        if let Err(e) = open_in_browser(url) {
+            log(&format!("eb: could not open the browser: {e} (the URL is in the tool's reply)"));
+        }
+    }) {
+        Ok(v) => {
+            if v["estado"].as_str() == Some("sincronizado") {
+                log(&format!(
+                    "fin: bank sync {} new, {} duplicates, {} without category",
+                    v["novas_total"].as_u64().unwrap_or(0),
+                    v["duplicadas_total"].as_u64().unwrap_or(0),
+                    v["sem_categoria_total"].as_u64().unwrap_or(0)
+                ));
+            }
+            ToolResult::Material(v.to_string())
         }
         Err(e) => ToolResult::Error(format!("error: {e}")),
     }
@@ -16425,6 +16565,8 @@ considera que e mais confiavel.";
             tasks: None,
             alerts: None,
             db: None,
+            data_dir: None,
+            eb_guard: None,
         }
     }
 
@@ -16562,6 +16704,8 @@ considera que e mais confiavel.";
             tasks: None,
             alerts: None,
             db: None,
+            data_dir: None,
+            eb_guard: None,
         };
         let args = json!({"cmd": "echo x", "background": true});
         let r = tool_run(Some(&env), &args, &|_| {});
@@ -16883,6 +17027,8 @@ considera que e mais confiavel.";
             tasks: None,
             alerts: None,
             db: None,
+            data_dir: None,
+            eb_guard: None,
         };
         // creates the plan
         let r = tool_todo(
@@ -16953,6 +17099,8 @@ considera que e mais confiavel.";
             tasks: None,
             alerts: None,
             db: None,
+            data_dir: None,
+            eb_guard: None,
         };
         let _ = tool_todo(
             Some(&mut env_b),

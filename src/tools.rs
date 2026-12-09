@@ -732,6 +732,23 @@ per call; call again for each distinct fact."
                 }
             }),
         },
+        // 5.17.3: the bank's automatic door (Enable Banking, PSD2) —
+        // the accounts' transactions and balances fetched from the
+        // bank and stored (idempotent). The sync also runs by itself
+        // (the scheduler); this tool is the user's door (link +
+        // on-demand sync)
+        ToolDef {
+            name: "fin_sync".to_string(),
+            read_only_hint: None,
+            description: "The BANK'S door (Enable Banking, PSD2): fetches the linked accounts' transactions and balances from the bank and stores them in the financial database (the learned rules classify them; re-syncing never duplicates). WITHOUT the 'codigo' argument: if the bank is not linked yet it opens the bank's approval page in the browser and returns the instructions (the user logs in at the bank and approves; the browser then lands on a page with a one-time code that the user gives you); if it is already linked it runs a sync NOW. WITH the 'codigo' argument (the one-time code the user gives you after approving): it finishes the link and runs the first sync. Use when the user asks to sync the bank, to link the bank, or when they give you the bank's code. The bank syncs by itself periodically; use this tool for the link and for an on-demand sync."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "codigo": { "type": "string", "description": "the one-time code the user gives you after approving at the bank (ONLY for the link's 2nd step; absent for a normal sync)" }
+                }
+            }),
+        },
     ]
 }
 
@@ -925,7 +942,8 @@ mod tests {
         // 5.17: +7 (read_pdf + the six fin_ tools)
         // 5.17d: +2 (fin_credit_set + fin_credit_list)
         // 5.17e: +2 (fin_budget_set + fin_report)
-        assert_eq!(defs.len(), 28);
+        // 5.17.3: +1 (fin_sync — the bank's door, Enable Banking)
+        assert_eq!(defs.len(), 29);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -959,6 +977,7 @@ mod tests {
             "fin_credit_list",
             "fin_budget_set",
             "fin_report",
+            "fin_sync",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

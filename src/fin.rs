@@ -203,6 +203,61 @@ pub fn ingest(
     }))
 }
 
+/// 5.17.3: the bulk insert of the Enable Banking sync — the SAME
+/// contract as ingest: the account (created if new), the LEARNED
+/// rules (a rule taught by a statement classifies the bank's lines)
+/// and the idempotent insert (a re-sync never duplicates). `rows` =
+/// (data YYYY-MM-DD, descricao, montante_cents, saldo_cents?)
+pub fn sync_rows(
+    db: &Db,
+    conta: &str,
+    tipo: &str,
+    rows: &[(String, String, i64, Option<i64>)],
+) -> Result<J> {
+    if tipo != "conta" && tipo != "cartao" {
+        return Err(anyhow!("tipo invalido: {tipo} (usa 'conta' ou 'cartao')"));
+    }
+    let mut novo = 0usize;
+    let mut dup = 0usize;
+    let mut sem_cat: Vec<J> = Vec::new();
+    db.with_conn(|conn| -> Result<()> {
+        let acc = find_or_create_account(conn, conta, tipo, None)?;
+        for (data, descricao, montante, saldo) in rows {
+            let cat = match_rule(conn, &acc, descricao)?;
+            let r = conn.execute(
+                "INSERT OR IGNORE INTO fin_transaction
+                 (conta, data, descricao, montante, saldo, categoria, origem)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'eb')",
+                params![acc, data, descricao, montante, saldo, cat],
+            )?;
+            if r > 0 {
+                novo += 1;
+                if cat.is_none() {
+                    let id: i64 = conn
+                        .query_row("SELECT last_insert_rowid()", [], |r| r.get(0))?;
+                    sem_cat.push(json!({
+                        "id": id,
+                        "data": data,
+                        "descricao": descricao,
+                        "montante_eur": euros(*montante)
+                    }));
+                }
+            } else {
+                dup += 1;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(json!({
+        "conta": conta,
+        "linhas": rows.len(),
+        "novas": novo,
+        "duplicadas": dup,
+        "sem_categoria_total": sem_cat.len(),
+        "sem_categoria": sem_cat.into_iter().take(15).collect::<Vec<_>>()
+    }))
+}
+
 /// a single line by hand (the model's fallback: a line the code
 /// did not see, read from the pdf's text)
 pub fn add_row(

@@ -40,6 +40,11 @@ pub struct Config {
     /// asks the user (y/n/always). Conservative default: git/cargo
     #[serde(default)]
     pub shell: ShellConfig,
+    /// 5.17.3: the finances — the Enable Banking's sync (the minutes
+    /// between the automatic syncs; the scheduler runs it, without
+    /// the model in the loop)
+    #[serde(default)]
+    pub financas: FinancasConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     /// build 5.15 (phase 4): the UI's language — what the USER sees
@@ -68,6 +73,28 @@ impl Default for LinguagemConfig {
 
 fn default_lingua() -> String {
     "en".to_string()
+}
+
+/// 5.17.3: [financas] — the Enable Banking's automatic sync.
+/// `sync_minutes` = the minutes between syncs (default 720 = 12h;
+/// clamped to >= 5 in the daemon). Without the link (data/eb.json)
+/// the scheduler does nothing, whatever this says
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct FinancasConfig {
+    pub sync_minutes: u64,
+}
+
+impl Default for FinancasConfig {
+    fn default() -> Self {
+        Self {
+            sync_minutes: default_sync_minutes(),
+        }
+    }
+}
+
+fn default_sync_minutes() -> u64 {
+    720
 }
 
 /// build 5.8: chat orchestration (the local kernel decides the route).
