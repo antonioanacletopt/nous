@@ -434,6 +434,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("proc_a_correr", "a correr", "running"),
     ("proc_morto", "morto", "killed"),
     ("proc_term_exit", "terminado exit {}", "finished exit {}"),
+    // 5.17.5: the process that was running when the daemon restarted
+    // (the handle died with the daemon: it can no longer be killed or
+    // reaped, but the user sees it with the pid)
+    ("proc_perdido", "perdido", "lost"),
+    // 5.17.5: the deterministic alert of a background process's end
+    // (the "I will tell you when it finishes" promise, kept in code)
+    ("proc_fim_aviso", "{}: {} terminado (codigo {})", "{}: {} finished (code {})"),
     ("proc_terminado", "terminado", "finished"),
     ("proc_arrancado", "arrancado", "started"),
     ("sub_concluido", "concluido", "finished"),
@@ -536,6 +543,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("pn_f_proc", "  {}: {}", "  {}: {}"),
     ("pn_f_proc_fim", "  {}: fim c={}", "  {}: exit {}"),
     ("pn_f_proc_morto", "  {}: morto", "  {}: killed"),
+    // 5.17.5: the lost process (a daemon's restart happened while it
+    // ran: the pid is shown so the user can check it)
+    ("pn_f_proc_perdido", "  {}: perdido ({})", "  {}: lost ({})"),
     ("pn_f_ultima", "  ultima: {} {}", "  last run: {} {}"),
     ("pn_ultimo", "ultimo: {}", "last activity: {}"),
     ("pn_w_ativos", "ativo(s)", "running"),

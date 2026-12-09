@@ -2114,6 +2114,14 @@ fn info_lines_from_data(
                     "pn_f_proc_morto",
                     p["id"].as_str().unwrap_or("?"),
                 ));
+            } else if p["estado"].as_str() == Some("perdido") {
+                // 5.17.5: the daemon restarted while it ran (the pid
+                // is the check: the task manager)
+                l.push(crate::lang::cf2(
+                    "pn_f_proc_perdido",
+                    p["id"].as_str().unwrap_or("?"),
+                    p["pid"].as_u64().unwrap_or(0).to_string(),
+                ));
             } else {
                 l.push(crate::lang::cf2(
                     "pn_f_proc_fim",
@@ -3526,6 +3534,7 @@ mod tests {
                 "warmup": false,
                 "procs": [
                     {"id": "proc-2", "estado": "a_correr", "codigo": -1, "segs": 180},
+                    {"id": "proc-3", "estado": "perdido", "codigo": -1, "pid": 46184, "segs": 900},
                     {"id": "proc-1", "estado": "terminado", "codigo": 0, "segs": 600},
                     {"id": "proc-0", "estado": "morto", "codigo": -1, "segs": 700}
                 ]
@@ -3542,9 +3551,13 @@ mod tests {
         assert!(s.contains("  tarefa t1: 45s"), "{s}");
         assert!(s.contains("  eval a correr"), "{s}");
         assert!(s.contains("  proc-2: 3m"), "{s}");
+        // 5.17.5: the lost process (a restart while it ran: the pid
+        // is the check)
+        assert!(s.contains("  proc-3: perdido (46184)"), "{s}");
         // the last results (at most the 2 most recent)
         assert!(s.contains("  proc-1: fim c=0"), "{s}");
-        assert!(s.contains("  proc-0: morto"), "{s}");
+        // the 3rd non-running one does not enter (the cap of 2)
+        assert!(!s.contains("proc-0"), "the cap of 2 broke: {s}");
         // the heartbeat (the HH:MM is timezone-local: the prefix
         // only)
         assert!(s.contains("ultimo: "), "{s}");

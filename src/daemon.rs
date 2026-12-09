@@ -1165,7 +1165,9 @@ impl Daemon {
             shell_session: Arc::new(Mutex::new(Vec::new())),
             auth_pending: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
-            procs: Arc::new(ProcReg::new()),
+            // 5.17.5: the table persists (a restart is no longer
+            // amnesia about what was running in the background)
+            procs: Arc::new(ProcReg::with_path(data_dir.join("procs.json"))),
             todos: Mutex::new(HashMap::new()),
             mpath,
             log_path: data_dir.join("daemon.log"),
@@ -1719,6 +1721,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
             }
         }
         let idle = &self.cfg.idle;
+        // 5.17.5: the background table comes back with the daemon
+        // (the finished ones with their result; the running ones as
+        // "lost", with the pid)
+        self.procs.restore(&|m| self.log(m));
         self.log(&format!(
             "daemon started: api localhost:{}, model {}, sleep: cpu<{}% and free ram>{}% \
              for {}min (check every {}s)",
@@ -2653,7 +2659,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     json!({
                         "id": p.id,
                         "cmd": p.cmd,
-                        "estado": if st == 0 { "a_correr" } else if st == 2 { "morto" } else { "terminado" },
+                        // 5.17.5: the pid (the "lost" ones are checked
+                        // by it in the task manager)
+                        "pid": p.pid,
+                        "estado": if st == 0 { "a_correr" } else if st == 2 { "morto" } else if st == 3 { "perdido" } else { "terminado" },
                         "codigo": p.code.load(Ordering::Relaxed),
                         "segs": p.created.elapsed().as_secs()
                     })
@@ -3781,6 +3790,9 @@ degraded={degraded})"
         // delivery: a consent's warning can be delivered in the
         // same tick)
         self.tick_eb_sync();
+        // 5.17.5: the background processes' endings (the "I will
+        // tell you when it finishes" promise, kept in code)
+        self.tick_proc_endings();
         self.deliver_alerts();
     }
 
@@ -3830,6 +3842,42 @@ degraded={degraded})"
                 }
             }
         }
+    }
+
+    /// 5.17.5: the background processes' endings — a deterministic
+    /// alert (code, no model in the loop): the "I will tell you when
+    /// it finishes" promise. Only the ones that ended on their own
+    /// (estado 1): the killed ones were the user's request (no
+    /// noise). The flag is persisted, so a restart does not re-alert
+    fn tick_proc_endings(&self) {
+        let due = self.procs.due_endings();
+        if due.is_empty() {
+            return;
+        }
+        for e in &due {
+            let id = e["id"].as_str().unwrap_or("?").to_string();
+            let cmd = e["cmd"].as_str().unwrap_or("").chars().take(80).collect::<String>();
+            let code = e["codigo"].as_i64().unwrap_or(-1);
+            self.alerts
+                .lock()
+                .unwrap()
+                .push(crate::tasks::Alert {
+                    ts: now_ts(),
+                    texto: crate::lang::tf3(
+                        self.lang(),
+                        "proc_fim_aviso",
+                        &id,
+                        &cmd,
+                        &code.to_string(),
+                    ),
+                });
+            self.procs.mark_notified(&id);
+        }
+        self.procs.save(&|m| self.log(m));
+        self.log(&format!(
+            "procs: {} ending alert(s) enqueued",
+            due.len()
+        ));
     }
 
     /// run one task: the normal ask (buffered, no stream — there is
@@ -4119,6 +4167,7 @@ degraded={degraded})"
                 let est = match state {
                     0 => crate::lang::t(self.lang(), "proc_a_correr"),
                     2 => crate::lang::t(self.lang(), "proc_morto"),
+                    3 => crate::lang::t(self.lang(), "proc_perdido"),
                     _ => crate::lang::t(self.lang(), "proc_terminado"),
                 };
                 (
@@ -7517,7 +7566,7 @@ request.".to_string()
             cancel: sub
                 .and_then(|s| s.cancel.cloned())
                 .or(stream.map(|sc| sc.cancel.clone())),
-            procs: has_sink.then(|| self.procs.as_ref()),
+            procs: has_sink.then(|| &self.procs),
             // 5.12 (P1.4): the sub-agent has its own plan (isolated —
             // it never touches the parent's)
             todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
@@ -9656,12 +9705,17 @@ struct Proc {
     cmd: String,
     pid: u32,
     created: Instant,
-    /// 0 = running, 1 = finished, 2 = killed (killed by the user)
+    /// 0 = running, 1 = finished, 2 = killed (killed by the user),
+    /// 3 = lost (5.17.5: it was running when the daemon restarted —
+    /// the handle is gone, the daemon can no longer kill or reap it)
     state: Arc<AtomicU8>,
     code: Arc<AtomicI32>,
     out: Arc<Mutex<String>>,
     /// the child, until the reap thread takes it (None = already taken)
     child: Arc<Mutex<Option<std::process::Child>>>,
+    /// 5.17.5: the ending's alert was already sent (persisted — a
+    /// restart does not re-alert)
+    notified: Arc<AtomicBool>,
 }
 
 /// 5.12 (P1.1): the table of background processes (a field of the
@@ -9669,6 +9723,13 @@ struct Proc {
 struct ProcReg {
     map: Mutex<HashMap<String, Arc<Proc>>>,
     seq: AtomicU32,
+    /// 5.17.5: the persistence file (data/procs.json) — the table
+    /// survives the daemon's restart (None = no persistence, the
+    /// unit tests)
+    persist: Option<PathBuf>,
+    /// 5.17.5: one writer at a time (the reap threads and the
+    /// scheduler's tick can save at the same moment)
+    save_guard: Mutex<()>,
 }
 
 /// the retained output of a background process (cap, pure and
@@ -9713,15 +9774,29 @@ impl ProcReg {
         Self {
             map: Mutex::new(HashMap::new()),
             seq: AtomicU32::new(0),
+            persist: None,
+            save_guard: Mutex::new(()),
         }
+    }
+
+    /// 5.17.5: the daemon's table, with the persistence file — a
+    /// restart no longer means amnesia (the finished ones come back
+    /// with their result; the running ones come back "lost" with the
+    /// pid)
+    pub fn with_path(path: PathBuf) -> Self {
+        let mut s = Self::new();
+        s.persist = Some(path);
+        s
     }
 
     /// launch the command in the background: spawn + drain threads
     /// (stdout+stderr to the retained output) and reap (waits for the
     /// child, fixes state/code, deletes the .bat, warns the sink of the ask
-    /// that launched it, if it is still alive). Returns (id, pid)
+    /// that launched it, if it is still alive). Returns (id, pid).
+    /// 5.17.5: the receiver is an Arc — the reap thread keeps a clone
+    /// (it outlives the ask) to persist the table when the child ends
     fn launch(
-        &self,
+        self: &Arc<ProcReg>,
         cmd: &str,
         cwd: &str,
         sink: Option<&Arc<dyn StreamSink>>,
@@ -9740,6 +9815,7 @@ impl ProcReg {
             code: Arc::new(AtomicI32::new(-1)),
             out: Arc::new(Mutex::new(String::new())),
             child: Arc::new(Mutex::new(Some(child))),
+            notified: Arc::new(AtomicBool::new(false)),
         });
         // drain: each pipe goes to the retained output (with a cap). The
         // stdout and stderr go to the SAME output (the user/agents
@@ -9765,6 +9841,10 @@ impl ProcReg {
                 bat.clone(),
             );
             let sink2 = sink.cloned();
+            // 5.17.5: the table is persisted when the child ends (the
+            // thread outlives the ask; a restart does not lose the
+            // result)
+            let reg2 = std::sync::Arc::clone(self);
             std::thread::spawn(move || {
                 let mut child = child_slot.lock().unwrap().take();
                 let code = match child.as_mut() {
@@ -9777,6 +9857,9 @@ impl ProcReg {
                 if let Some(b) = bat {
                     let _ = std::fs::remove_file(b);
                 }
+                // the result is on disk before the next "restart"
+                // (a failed write is retried by the scheduler's tick)
+                let _ = reg2.save_quiet();
                 // the end is already visible to the user (the event in the sink)
                 // and to the agent (process_check); the log of the
                 // startup stayed in the ask's thread
@@ -9793,6 +9876,10 @@ impl ProcReg {
         }
         self.map.lock().unwrap().insert(id.clone(), p);
         self.adjust_cap(log);
+        // 5.17.5: the entry is on disk while it runs (a crash or a
+        // restart in the middle still shows it — as "lost", with the
+        // pid)
+        self.save(log);
         log(&format!("process {id} in background: {cmd} (pid {pid})"));
         if let Some(s) = sink {
             let _ = s.event(json!({
@@ -9820,6 +9907,151 @@ impl ProcReg {
                 log(&format!("process {} out of the table (cap)", p.id));
             }
         }
+        // 5.17.5: the removal is on disk too (the cap does not undo
+        // on a restart)
+        self.save(log);
+    }
+
+    // 5.17.5: the output tail kept in the persistence file (the end
+    // is where the result lives — the same rule as PROC_OUT_CAP,
+    // smaller: the file holds the table, not the full log)
+    const PROC_OBS_CAP: usize = 4096;
+
+    /// 5.17.5: one process as the persistence file's entry (pure)
+    fn entry_json(p: &Proc) -> J {
+        let full = p.out.lock().unwrap().clone();
+        let start = full.len().saturating_sub(Self::PROC_OBS_CAP);
+        let mut b = start;
+        while b < full.len() && !full.is_char_boundary(b) {
+            b += 1;
+        }
+        let tail = if b == 0 { full } else { full[b..].to_string() };
+        json!({
+            "id": p.id,
+            "cmd": p.cmd,
+            "pid": p.pid,
+            "estado": p.state.load(Ordering::SeqCst),
+            "codigo": p.code.load(Ordering::SeqCst),
+            "not": p.notified.load(Ordering::SeqCst),
+            "obs": tail,
+        })
+    }
+
+    /// 5.17.5: the table to the persistence file (one writer at a
+    /// time; fail-soft — a failed write drops only this snapshot,
+    /// the next one retries)
+    fn save_quiet(&self) -> std::io::Result<()> {
+        let Some(path) = &self.persist else { return Ok(()) };
+        let _g = self.save_guard.lock().unwrap();
+        let m = self.map.lock().unwrap();
+        let v: Vec<J> = m.values().map(|p| Self::entry_json(p)).collect();
+        drop(m);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            path,
+            serde_json::to_string(&v)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        )
+    }
+
+    /// 5.17.5: the same, with the failure in the daemon log
+    fn save(&self, log: &dyn Fn(&str)) {
+        if let Err(e) = self.save_quiet() {
+            log(&format!(
+                "procs: persist failure ({:?}): {e}",
+                self.persist.as_ref().map(|p| p.display().to_string())
+            ));
+        }
+    }
+
+    /// 5.17.5: read the table back after a restart. The finished
+    /// ones come with their result (code + output tail); the ones
+    /// that were running come "lost" (estado 3): the child's handle
+    /// died with the daemon, so it can no longer be killed or reaped
+    /// — but the user sees them (with the pid) and they leave the
+    /// running list
+    fn restore(&self, log: &dyn Fn(&str)) {
+        let Some(path) = &self.persist else { return };
+        let Ok(raw) = std::fs::read_to_string(path) else { return };
+        let Ok(v) = serde_json::from_str::<Vec<J>>(&raw) else {
+            log(&format!(
+                "procs: persist file unreadable, starting empty ({})",
+                path.display()
+            ));
+            return;
+        };
+        let mut max_n: u32 = 0;
+        let mut lost = 0usize;
+        for e in &v {
+            let Some(id) = e["id"].as_str() else { continue };
+            if id.is_empty() {
+                continue;
+            }
+            let n: u32 = id
+                .strip_prefix("proc-")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            max_n = max_n.max(n);
+            let est = e["estado"].as_u64().unwrap_or(1);
+            // 0 (running) cannot be restored with a child: the
+            // handle is gone -> 3 (lost)
+            let state = if est == 0 { 3u8 } else { est as u8 };
+            if est == 0 {
+                lost += 1;
+            }
+            let p = Arc::new(Proc {
+                id: id.to_string(),
+                cmd: e["cmd"].as_str().unwrap_or("").to_string(),
+                pid: e["pid"].as_u64().unwrap_or(0) as u32,
+                created: Instant::now(),
+                state: Arc::new(AtomicU8::new(state)),
+                code: Arc::new(AtomicI32::new(e["codigo"].as_i64().unwrap_or(-1) as i32)),
+                out: Arc::new(Mutex::new(e["obs"].as_str().unwrap_or("").to_string())),
+                child: Arc::new(Mutex::new(None)),
+                notified: Arc::new(AtomicBool::new(e["not"].as_bool().unwrap_or(false))),
+            });
+            self.map.lock().unwrap().insert(id.to_string(), p);
+        }
+        // the ids never repeat (the next launch is proc-(max+1))
+        if max_n > self.seq.load(Ordering::SeqCst) {
+            self.seq.store(max_n, Ordering::SeqCst);
+        }
+        if !v.is_empty() {
+            log(&format!(
+                "procs: restored {} from persist ({} lost the handle)",
+                v.len(),
+                lost
+            ));
+        }
+    }
+
+    /// 5.17.5: the finished (estado 1) processes whose ending's
+    /// alert was not sent yet (the scheduler enqueues it)
+    fn due_endings(&self) -> Vec<J> {
+        let m = self.map.lock().unwrap();
+        m.values()
+            .filter(|p| {
+                p.state.load(Ordering::SeqCst) == 1
+                    && !p.notified.load(Ordering::SeqCst)
+            })
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "cmd": p.cmd,
+                    "codigo": p.code.load(Ordering::SeqCst),
+                })
+            })
+            .collect()
+    }
+
+    /// 5.17.5: mark the ending's alert as sent (the caller persists
+    /// with save)
+    fn mark_notified(&self, id: &str) {
+        if let Some(p) = self.map.lock().unwrap().get(id) {
+            p.notified.store(true, Ordering::SeqCst);
+        }
     }
 
     /// the short line of a process (the user's table)
@@ -9828,6 +10060,7 @@ impl ProcReg {
         let est = match p.state.load(Ordering::SeqCst) {
             0 => crate::lang::ct("proc_a_correr").to_string(),
             2 => crate::lang::ct("proc_morto").to_string(),
+            3 => crate::lang::ct("proc_perdido").to_string(),
             _ => crate::lang::cf1("proc_term_exit", p.code.load(Ordering::SeqCst).to_string()),
         };
         format!(
@@ -12425,7 +12658,7 @@ struct ToolEnv<'a> {
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// 5.12 (P1.1): the table of background processes. Some only
     /// when there is a stream (without a screen there is no one to consult/kill)
-    procs: Option<&'a ProcReg>,
+    procs: Option<&'a Arc<ProcReg>>,
     /// 5.12 (P1.2): the table of plans (the `todo` tool) + the key of
     /// the ask (the body's cwd). Chat only (CODING_AGENT is the chat's)
     todos: Option<&'a Mutex<HashMap<String, Vec<Task>>>>,
@@ -12986,10 +13219,11 @@ fn tool_process_check(env: Option<&ToolEnv>, args: &J) -> ToolResult {
             let est = match state {
                 0 => "a correr",
                 2 => "morto",
+                3 => crate::lang::ct("proc_perdido"),
                 _ => "terminado",
             };
             let mut s = format!("{id} {est}");
-            if state != 0 {
+            if state == 1 {
                 s.push_str(&format!(" (exit {code})"));
             }
             s.push('\n');
@@ -16587,7 +16821,7 @@ considera que e mais confiavel.";
     }
 
     fn test_toolenv<'a>(
-        reg: &'a ProcReg,
+        reg: &'a Arc<ProcReg>,
         todos: &'a Mutex<HashMap<String, Vec<Task>>>,
     ) -> ToolEnv<'a> {
         ToolEnv {
@@ -16631,7 +16865,7 @@ considera que e mais confiavel.";
 
     #[test]
     fn proc_launch_finishes_saves_state_and_output() {
-        let reg = ProcReg::new();
+        let reg = Arc::new(ProcReg::new());
         let (id, _pid) = reg
             .launch("echo saida-bg-teste", "", None, &|_| {})
             .unwrap();
@@ -16650,7 +16884,7 @@ considera que e mais confiavel.";
 
     #[test]
     fn proc_kill_a_running_process() {
-        let reg = ProcReg::new();
+        let reg = Arc::new(ProcReg::new());
         // a command that takes a while (60s): killed mid-way
         let cmd = if cfg!(windows) {
             "ping -n 60 127.0.0.1"
@@ -16670,6 +16904,124 @@ considera que e mais confiavel.";
         assert!(reg.kill("proc-99").is_err());
     }
 
+    // 5.17.5: the persistence (a restart is no longer amnesia)
+    #[test]
+    fn proc_persist_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-proc-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("procs.json");
+        let _ = std::fs::remove_file(&path);
+        let reg = Arc::new(ProcReg::with_path(path.clone()));
+        let (id, _) = reg
+            .launch("echo persist-teste", "", None, &|_| {})
+            .unwrap();
+        assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
+        // the entry is on disk (estado 1 = finished, code 0)
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(&id), "file without the entry: {raw}");
+        assert!(raw.contains("\"estado\":1"), "estado not persisted: {raw}");
+        // the "restart": a new table, the same file
+        let reg2 = Arc::new(ProcReg::with_path(path.clone()));
+        reg2.restore(&|_| {});
+        let (est, cod, out) = reg2.query(&id).unwrap();
+        assert_eq!((est, cod), (1, 0));
+        assert!(out.contains("persist-teste"), "{out}");
+        // the ids never repeat after the restore
+        let (id2, _) = reg2
+            .launch("echo mais-um", "", None, &|_| {})
+            .unwrap();
+        assert_ne!(id2, id, "id reuse after restore: {id2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_running_at_restart_comes_back_lost() {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-proc-lost-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("procs.json");
+        let _ = std::fs::remove_file(&path);
+        let reg = Arc::new(ProcReg::with_path(path.clone()));
+        let cmd = if cfg!(windows) {
+            "ping -n 60 127.0.0.1"
+        } else {
+            "sleep 60"
+        };
+        let (id, _) = reg.launch(cmd, "", None, &|_| {}).unwrap();
+        // running + on disk as estado 0
+        assert!(reg.query(&id).is_some_and(|(e, _, _)| e == 0), "not running");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"estado\":0"), "not persisted as running: {raw}");
+        // the "restart": the table comes back and the process is lost
+        // (the child's handle died with the old daemon)
+        let reg2 = Arc::new(ProcReg::with_path(path.clone()));
+        reg2.restore(&|_| {});
+        assert!(reg2.query(&id).is_some_and(|(e, _, _)| e == 3), "not lost");
+        // the lost one cannot be killed from here (no handle)
+        assert!(reg2.kill(&id).is_err(), "killed a lost process");
+        // the real daemon (the handle) still kills the real one
+        reg.kill(&id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_persist_corrupt_file_starts_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-proc-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("procs.json");
+        std::fs::write(&path, "{invalid").unwrap();
+        let reg = Arc::new(ProcReg::with_path(path.clone()));
+        reg.restore(&|_| {});
+        assert!(reg.table().is_empty(), "corrupt file resurrected procs");
+        // and the next save overwrites the corruption with valid json
+        let (id, _) = reg
+            .launch("echo depois-corrupcao", "", None, &|_| {})
+            .unwrap();
+        assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let v: Vec<serde_json::Value> = serde_json::from_str(&raw)
+            .expect("the file is not valid json");
+        assert!(!v.is_empty(), "{raw}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_ending_alert_is_deterministic_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-proc-notif-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("procs.json");
+        let _ = std::fs::remove_file(&path);
+        let reg = Arc::new(ProcReg::with_path(path.clone()));
+        let (id, _) = reg
+            .launch("echo aviso-teste", "", None, &|_| {})
+            .unwrap();
+        assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
+        // due = the finished one without the alert sent
+        let due = reg.due_endings();
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0]["id"], id);
+        assert_eq!(due[0]["codigo"], 0);
+        reg.mark_notified(&id);
+        reg.save(&|_| {});
+        assert!(reg.due_endings().is_empty(), "still due after the mark");
+        // the "restart": the flag is persisted (no re-alert)
+        let reg2 = Arc::new(ProcReg::with_path(path.clone()));
+        reg2.restore(&|_| {});
+        assert!(reg2.due_endings().is_empty(), "re-alert after restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// the sink that keeps the events (the tests of P1.1/P1.2)
     struct SinkCap(Arc<Mutex<Vec<J>>>);
     impl StreamSink for SinkCap {
@@ -16686,7 +17038,7 @@ considera que e mais confiavel.";
     fn proc_events_on_the_sink_of_the_ask_that_launched() {
         let evs = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
-        let reg = ProcReg::new();
+        let reg = Arc::new(ProcReg::new());
         let (id, _) = reg.launch("echo bg-eventos", "", Some(&sink), &|_| {}).unwrap();
         assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
         // the "terminado" event is emitted on the watcher thread AFTER
@@ -16772,7 +17124,7 @@ considera que e mais confiavel.";
 
     #[test]
     fn run_background_registers_and_consults_process() {
-        let reg = ProcReg::new();
+        let reg = Arc::new(ProcReg::new());
         let todos = Mutex::new(HashMap::new());
         let env = test_toolenv(&reg, &todos);
         let args = json!({"cmd": "echo bg-da-tool", "background": true});
@@ -17046,7 +17398,7 @@ considera que e mais confiavel.";
 
     #[test]
     fn tool_todo_saves_replaces_clears_and_emits_event() {
-        let reg = ProcReg::new();
+        let reg = Arc::new(ProcReg::new());
         let todos = Mutex::new(HashMap::new());
         let evs = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
