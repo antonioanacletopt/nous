@@ -1088,10 +1088,208 @@ impl Drop for AskGuard {
 }
 
 impl Daemon {
+    /// 5.18d: the /v1/stats payload, extracted to a method so the
+    /// web's /v1/painel reuses the SAME construction (one payload,
+    /// two doors - zero duplication). The poll's "the UI is open"
+    /// signal (ui_seen) stays at the /v1/stats route: only the
+    /// TUI's door signals it (the web has its own alerts' door). Every
+    /// section is fail-soft (an absent field drops out)
+    fn stats_payload(&self) -> J {
+        let m = self.metrics.lock().unwrap().clone();
+        let pending = self
+            .raw
+            .total()
+            .unwrap_or(0)
+            .saturating_sub(self.graph.meta_value("raw_cursor").unwrap_or(0) as u64);
+        let last_sleep = self.last_sleep.lock().unwrap().clone();
+        // 5.17.2: the background's processes (running first, then
+        // newest — deterministic, for the panel)
+        // 5.17.3: the bank (the Enable Banking's sync state — a
+        // small file read; the panel shows it)
+        let banco_st = crate::eb::EbState::load(&self.data_dir);
+        let procs_map = self.procs.map.lock().unwrap();
+        let mut ps: Vec<&Arc<Proc>> = procs_map.values().collect();
+        ps.sort_by(|a, b| {
+            let ra = a.state.load(Ordering::Relaxed) == 0;
+            let rb = b.state.load(Ordering::Relaxed) == 0;
+            rb.cmp(&ra)
+                .then_with(|| {
+                    b.created
+                        .partial_cmp(&a.created)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let procs_json: Vec<J> = ps
+            .iter()
+            .map(|p| {
+                let st = p.state.load(Ordering::Relaxed);
+                json!({
+                    "id": p.id,
+                    "cmd": p.cmd,
+                    // 5.17.5: the pid (the "lost" ones are checked
+                    // by it in the task manager)
+                    "pid": p.pid,
+                    "estado": if st == 0 { "a_correr" } else if st == 2 { "morto" } else if st == 3 { "perdido" } else { "terminado" },
+                    "codigo": p.code.load(Ordering::Relaxed),
+                    "segs": p.created.elapsed().as_secs()
+                })
+            })
+            .collect();
+        drop(procs_map); // the snapshot is taken; release it
+        // 5.17.2: the last task that RAN (the panel: when it last
+        // ran and whether it succeeded)
+        let ultima_tarefa = self
+            .tasks
+            .lock()
+            .unwrap()
+            .list()
+            .iter()
+            .filter(|t| t.ultima > 0)
+            .max_by_key(|t| t.ultima)
+            .map(|t| {
+                json!({"id": t.id, "ts": t.ultima, "ok": !t.obs.starts_with("erro:")})
+            });
+        let payload = json!({
+            "raw_entries": m.raw_entries,
+            "sleep_runs": m.sleep_runs,
+            "claims_new": m.claims_new,
+            "duplicates": m.duplicates,
+            "supports": m.supports,
+            "contradictions": m.contradictions,
+            "marked_false": m.marked_false,
+            "asks": m.asks,
+            "dont_know": m.dont_know,
+            "secrets": m.secrets,
+            "related": m.related,
+            "superseded": m.superseded,
+            // 4.1 (RAG plan): the living learning loop
+            "feedback_total": m.feedback_total,
+            "feedback_accept": m.feedback_accept,
+            "feedback_reject": m.feedback_reject,
+            "feedback_edit": m.feedback_edit,
+            "a_dormir": self.sleep_guard.try_lock().is_err(),
+            "ultimo_sono": last_sleep,
+            // 5.17.2: what is running in the background (the
+            // panel: the user does not have to ask "is it still
+            // working or did it crash?") — the asks in progress,
+            // the task running (the scheduler), the eval, the
+            // embed warm-up, the background processes
+            "fundo": {
+                // every door (the stream, the buffered, the
+                // tasks): the in-flight counter, not the cancels
+                "asks": self.asks_active.load(Ordering::Relaxed),
+                "tarefa": self
+                    .task_running
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(id, t0)| {
+                        json!({"id": id, "segs": t0.elapsed().as_secs()})
+                    }),
+                "eval": *self.eval_running.lock().unwrap(),
+                "warmup": self.embed_warm_running.load(Ordering::Relaxed),
+                "procs": procs_json
+            },
+            // 5.17.2: the last task that ran + the heartbeat
+            "ultima_tarefa": ultima_tarefa,
+            "ultima_actividade": self.last_activity.load(Ordering::Relaxed),
+            // 5.17.3: the bank (the auto-import's state)
+            "banco": {
+                "ligado": banco_st.linked(),
+                "ultimo_sync": banco_st.last_sync,
+                "valid_until": banco_st.valid_until,
+                "obs": banco_st.last_sync_obs
+            },
+            // 5.18: the tunnel (the phone's door) — the state
+            // file the tunnel's thread writes (Null = not
+            // configured: no token file)
+            "tunel": crate::tunnel::state(&self.data_dir),
+            "pending_raw": pending,
+            "claims_total": self.graph.total_claims().unwrap_or(0),
+            "by_status": {
+                "doxa": self.graph.count_by_status("doxa").unwrap_or(0),
+                "verified": self.graph.count_by_status("verified").unwrap_or(0),
+                "disputed": self.graph.count_by_status("disputed").unwrap_or(0),
+                "false": self.graph.count_by_status("false").unwrap_or(0),
+                "superseded": self.graph.count_by_status("superseded").unwrap_or(0),
+                // 3.6 (RAG plan): deadlines expired by the decay
+                "deprecated": self.graph.count_by_status("deprecated").unwrap_or(0)
+            },
+            // phase 1.4: kernel health per operation (600s window)
+            "kernel": self.kernel_json(),
+            // 5.1: Ollama's silent deadlock as an event
+            "breaker": {
+                "abertos": self.llm.breaker().open_stages(),
+                "aberturas_totais": self.llm.breaker().opens_total(),
+                "estados": self.llm.breaker().all_states().iter()
+                    .map(|(k, s)| format!("{k}: {}", s.as_str()))
+                    .collect::<Vec<_>>()
+            },
+            // 6.4: the answer cache (entries of the current generation)
+            "cache": {
+                "entries": self.cache.load().map(|c| c.entries.len()).unwrap_or(0),
+                "geracao": self.cache.load().map(|c| c.gen).unwrap_or_default()
+            },
+            // build 5.8: who answered in the chat (transparency:
+            // the routing measurement stays here, like everything else)
+            "roteios": {
+                "local": self.routing_local.load(Ordering::SeqCst),
+                "upstream": self.routing_upstream.load(Ordering::SeqCst),
+                "upstream_fallback": self
+                    .routing_upstream_fallback
+                    .load(Ordering::SeqCst),
+                "visao": self.routing_vision.load(Ordering::SeqCst)
+            },
+            // 5.16t: the scheduled tasks (the panel shows the
+            // counts only when non-zero; the details are in
+            // /v1/tarefas)
+            "tarefas": self.tasks.lock().unwrap().len(),
+            "alertas": self.alerts.lock().unwrap().len(),
+            // 5.17: the generic tabular layer (state only; Null
+            // = it did not open, the daemon runs without it)
+            "db": self
+                .db
+                .as_ref()
+                .map(|d| {
+                    json!({
+                        "arquivo": d.path().display().to_string(),
+                        "versao": d.version()
+                    })
+                })
+                .unwrap_or(serde_json::Value::Null),
+            // 6.6: the semantic path (local embeds via Ollama)
+            "embed": {
+                "disponivel": self.embed.is_some(),
+                "modelo": self.embed.as_deref().map(|e| e.model.clone()).unwrap_or_default(),
+                "attempted": self.embed.as_deref().map(|e| e.attempted()).unwrap_or(false),
+                "breaker_aberto": self.embed.as_deref().map(|e| e.breaker().is_open("embed")).unwrap_or(false),
+                "cache_entries": self.embed_cache.load().map(|c| c.entries.len()).unwrap_or(0),
+                "warmup_em_curso": self.embed_warm_running.load(Ordering::Relaxed)
+            },
+            // build 3: the proxy's model router (catalog of
+            // GET /models, declared capabilities, metrics per
+            // model, breaker per model). No upstream = absent.
+            "modelos": self
+                .models
+                .as_ref()
+                .map(|r| {
+                    r.maybe_refresh();
+                    r.json()
+                })
+                .unwrap_or(serde_json::Value::Null),
+            // 6.7: the vault (state; the values NEVER)
+            "vault": {
+                "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { crate::lang::t(self.lang(), "modo_aleatorio_v") },
+                "bloqueado": self.secrets.is_locked(),
+                "sessao_expira_em": self.secrets.session_expires_in()
+            }
+        });
+        payload
+    }
     /// build 5.15 (phase 4): the UI's language of this installation
-    /// (config [linguagem]; default pt = the owner's language). Read
-    /// per call: the config is static per run and the parse is one
-    /// comparison
+    /// (config [linguagem]; the base is "en" - a machine opts into
+    /// pt explicitly, 5.18d). Read per call: the config is static
+    /// per run and the parse is one comparison
     fn lang(&self) -> crate::lang::Idioma {
         crate::lang::Idioma::parse(&self.cfg.linguagem.lingua)
     }
@@ -2647,201 +2845,25 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 ),
             }
         } else if url == "/v1/stats" {
-            // 5.16t: the TUI's panel polls this every 10s — the
+            // 5.16t: the TUI's panel polls this every 10s - the
             // poll is the "the UI is open" signal (the alerts'
             // delivery delivers by canvas page only when no poll
-            // came in the last 30s)
+            // came in the last 30s). 5.18d: the payload is built by
+            // stats_payload() - /v1/painel reuses the same
+            // construction (one payload, two doors)
             self.ui_seen.store(now_ts(), Ordering::SeqCst);
-            let m = self.metrics.lock().unwrap().clone();
-            let pending = self
-                .raw
-                .total()
-                .unwrap_or(0)
-                .saturating_sub(self.graph.meta_value("raw_cursor").unwrap_or(0) as u64);
-            let last_sleep = self.last_sleep.lock().unwrap().clone();
-            // 5.17.2: the background's processes (running first, then
-            // newest — deterministic, for the panel)
-            // 5.17.3: the bank (the Enable Banking's sync state — a
-            // small file read; the panel shows it)
-            let banco_st = crate::eb::EbState::load(&self.data_dir);
-            let procs_map = self.procs.map.lock().unwrap();
-            let mut ps: Vec<&Arc<Proc>> = procs_map.values().collect();
-            ps.sort_by(|a, b| {
-                let ra = a.state.load(Ordering::Relaxed) == 0;
-                let rb = b.state.load(Ordering::Relaxed) == 0;
-                rb.cmp(&ra)
-                    .then_with(|| {
-                        b.created
-                            .partial_cmp(&a.created)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-            });
-            let procs_json: Vec<J> = ps
-                .iter()
-                .map(|p| {
-                    let st = p.state.load(Ordering::Relaxed);
-                    json!({
-                        "id": p.id,
-                        "cmd": p.cmd,
-                        // 5.17.5: the pid (the "lost" ones are checked
-                        // by it in the task manager)
-                        "pid": p.pid,
-                        "estado": if st == 0 { "a_correr" } else if st == 2 { "morto" } else if st == 3 { "perdido" } else { "terminado" },
-                        "codigo": p.code.load(Ordering::Relaxed),
-                        "segs": p.created.elapsed().as_secs()
-                    })
-                })
-                .collect();
-            drop(procs_map); // the snapshot is taken; release it
-            // 5.17.2: the last task that RAN (the panel: when it last
-            // ran and whether it succeeded)
-            let ultima_tarefa = self
-                .tasks
-                .lock()
-                .unwrap()
-                .list()
-                .iter()
-                .filter(|t| t.ultima > 0)
-                .max_by_key(|t| t.ultima)
-                .map(|t| {
-                    json!({"id": t.id, "ts": t.ultima, "ok": !t.obs.starts_with("erro:")})
-                });
-            let payload = json!({
-                "raw_entries": m.raw_entries,
-                "sleep_runs": m.sleep_runs,
-                "claims_new": m.claims_new,
-                "duplicates": m.duplicates,
-                "supports": m.supports,
-                "contradictions": m.contradictions,
-                "marked_false": m.marked_false,
-                "asks": m.asks,
-                "dont_know": m.dont_know,
-                "secrets": m.secrets,
-                "related": m.related,
-                "superseded": m.superseded,
-                // 4.1 (RAG plan): the living learning loop
-                "feedback_total": m.feedback_total,
-                "feedback_accept": m.feedback_accept,
-                "feedback_reject": m.feedback_reject,
-                "feedback_edit": m.feedback_edit,
-                "a_dormir": self.sleep_guard.try_lock().is_err(),
-                "ultimo_sono": last_sleep,
-                // 5.17.2: what is running in the background (the
-                // panel: the user does not have to ask "is it still
-                // working or did it crash?") — the asks in progress,
-                // the task running (the scheduler), the eval, the
-                // embed warm-up, the background processes
-                "fundo": {
-                    // every door (the stream, the buffered, the
-                    // tasks): the in-flight counter, not the cancels
-                    "asks": self.asks_active.load(Ordering::Relaxed),
-                    "tarefa": self
-                        .task_running
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|(id, t0)| {
-                            json!({"id": id, "segs": t0.elapsed().as_secs()})
-                        }),
-                    "eval": *self.eval_running.lock().unwrap(),
-                    "warmup": self.embed_warm_running.load(Ordering::Relaxed),
-                    "procs": procs_json
-                },
-                // 5.17.2: the last task that ran + the heartbeat
-                "ultima_tarefa": ultima_tarefa,
-                "ultima_actividade": self.last_activity.load(Ordering::Relaxed),
-                // 5.17.3: the bank (the auto-import's state)
-                "banco": {
-                    "ligado": banco_st.linked(),
-                    "ultimo_sync": banco_st.last_sync,
-                    "valid_until": banco_st.valid_until,
-                    "obs": banco_st.last_sync_obs
-                },
-                // 5.18: the tunnel (the phone's door) — the state
-                // file the tunnel's thread writes (Null = not
-                // configured: no token file)
-                "tunel": crate::tunnel::state(&self.data_dir),
-                "pending_raw": pending,
-                "claims_total": self.graph.total_claims().unwrap_or(0),
-                "by_status": {
-                    "doxa": self.graph.count_by_status("doxa").unwrap_or(0),
-                    "verified": self.graph.count_by_status("verified").unwrap_or(0),
-                    "disputed": self.graph.count_by_status("disputed").unwrap_or(0),
-                    "false": self.graph.count_by_status("false").unwrap_or(0),
-                    "superseded": self.graph.count_by_status("superseded").unwrap_or(0),
-                    // 3.6 (RAG plan): deadlines expired by the decay
-                    "deprecated": self.graph.count_by_status("deprecated").unwrap_or(0)
-                },
-                // phase 1.4: kernel health per operation (600s window)
-                "kernel": self.kernel_json(),
-                // 5.1: Ollama's silent deadlock as an event
-                "breaker": {
-                    "abertos": self.llm.breaker().open_stages(),
-                    "aberturas_totais": self.llm.breaker().opens_total(),
-                    "estados": self.llm.breaker().all_states().iter()
-                        .map(|(k, s)| format!("{k}: {}", s.as_str()))
-                        .collect::<Vec<_>>()
-                },
-                // 6.4: the answer cache (entries of the current generation)
-                "cache": {
-                    "entries": self.cache.load().map(|c| c.entries.len()).unwrap_or(0),
-                    "geracao": self.cache.load().map(|c| c.gen).unwrap_or_default()
-                },
-                // build 5.8: who answered in the chat (transparency:
-                // the routing measurement stays here, like everything else)
-                "roteios": {
-                    "local": self.routing_local.load(Ordering::SeqCst),
-                    "upstream": self.routing_upstream.load(Ordering::SeqCst),
-                    "upstream_fallback": self
-                        .routing_upstream_fallback
-                        .load(Ordering::SeqCst),
-                    "visao": self.routing_vision.load(Ordering::SeqCst)
-                },
-                // 5.16t: the scheduled tasks (the panel shows the
-                // counts only when non-zero; the details are in
-                // /v1/tarefas)
-                "tarefas": self.tasks.lock().unwrap().len(),
-                "alertas": self.alerts.lock().unwrap().len(),
-                // 5.17: the generic tabular layer (state only; Null
-                // = it did not open, the daemon runs without it)
-                "db": self
-                    .db
-                    .as_ref()
-                    .map(|d| {
-                        json!({
-                            "arquivo": d.path().display().to_string(),
-                            "versao": d.version()
-                        })
-                    })
-                    .unwrap_or(serde_json::Value::Null),
-                // 6.6: the semantic path (local embeds via Ollama)
-                "embed": {
-                    "disponivel": self.embed.is_some(),
-                    "modelo": self.embed.as_deref().map(|e| e.model.clone()).unwrap_or_default(),
-                    "attempted": self.embed.as_deref().map(|e| e.attempted()).unwrap_or(false),
-                    "breaker_aberto": self.embed.as_deref().map(|e| e.breaker().is_open("embed")).unwrap_or(false),
-                    "cache_entries": self.embed_cache.load().map(|c| c.entries.len()).unwrap_or(0),
-                    "warmup_em_curso": self.embed_warm_running.load(Ordering::Relaxed)
-                },
-                // build 3: the proxy's model router (catalog of
-                // GET /models, declared capabilities, metrics per
-                // model, breaker per model). No upstream = absent.
-                "modelos": self
-                    .models
-                    .as_ref()
-                    .map(|r| {
-                        r.maybe_refresh();
-                        r.json()
-                    })
-                    .unwrap_or(serde_json::Value::Null),
-                // 6.7: the vault (state; the values NEVER)
-                "vault": {
-                    "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { crate::lang::t(self.lang(), "modo_aleatorio_v") },
-                    "bloqueado": self.secrets.is_locked(),
-                    "sessao_expira_em": self.secrets.session_expires_in()
-                }
-            });
+            let payload = self.stats_payload();
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
+        } else if url == "/v1/painel" {
+            // 5.18d: the web's sidebar - the SAME panel lines as
+            // the TUI: one render (tui::info_lines_from_data) fed
+            // with the same payloads the TUI polls (/v1/stats +
+            // /v1/tools). The web has no project/cwd (the global
+            // session)
+            let stats = self.stats_payload();
+            let tools = json!({ "mcp": self.mcp.server_status() });
+            let linhas = crate::tui::info_lines_from_data(&stats, &tools, "", "");
+            Self::respond_json(request, json!({"linhas": linhas}), 200);
         } else if url == "/v1/secrets" {
             // step 8: list secrets (metadata only - the value NEVER
             // leaves here; the invariant is the same as the LLM context's)
