@@ -13,13 +13,15 @@ pub enum Idioma {
 }
 
 impl Idioma {
-    /// "en" => En; everything else ("pt", missing, unknown) => Pt —
-    /// the default keeps the owner in Portuguese
+    /// 5.18d: the BASE is English. "pt" (case-insensitive) => Pt;
+    /// everything else ("en", missing, unknown) => En. A machine that
+    /// wants Portuguese says so explicitly in the config ([linguagem]
+    /// lingua = "pt"); a fresh install speaks English
     pub fn parse(s: &str) -> Self {
-        if s.trim().eq_ignore_ascii_case("en") {
-            Idioma::En
-        } else {
+        if s.trim().eq_ignore_ascii_case("pt") {
             Idioma::Pt
+        } else {
+            Idioma::En
         }
     }
 }
@@ -701,13 +703,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_en_and_default_pt() {
-        assert_eq!(Idioma::parse("en"), Idioma::En);
-        assert_eq!(Idioma::parse("EN"), Idioma::En);
-        assert_eq!(Idioma::parse(" en "), Idioma::En);
+    fn parse_pt_and_default_en() {
+        // 5.18d: the base is English - only an explicit "pt" opts in
         assert_eq!(Idioma::parse("pt"), Idioma::Pt);
-        assert_eq!(Idioma::parse(""), Idioma::Pt);
-        assert_eq!(Idioma::parse("fr"), Idioma::Pt); // unknown = pt (the default)
+        assert_eq!(Idioma::parse("PT"), Idioma::Pt);
+        assert_eq!(Idioma::parse(" pt "), Idioma::Pt);
+        assert_eq!(Idioma::parse("en"), Idioma::En);
+        assert_eq!(Idioma::parse(""), Idioma::En); // missing = the base
+        assert_eq!(Idioma::parse("fr"), Idioma::En); // unknown = the base
     }
 
     #[test]
