@@ -2028,8 +2028,10 @@ fn dur_disp(segs: u64) -> String {
 /// MCP + project/cwd. Each section is fail-soft (absent field =
 /// the line drops out, the panel never panics). MEASURED by the
 /// user: the long lines broke badly at the width of 30 — now each
-/// line has <= 28 chars (the details on sub-lines with 2 spaces)
-fn info_lines_from_data(
+/// line has <= 28 chars (the details on sub-lines with 2 spaces).
+/// pub since 5.18d: the web's sidebar (/v1/painel) renders the SAME
+/// lines (one render, zero duplication)
+pub fn info_lines_from_data(
     stats: &serde_json::Value,
     tools: &serde_json::Value,
     project: &str,
