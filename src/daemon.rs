@@ -1698,6 +1698,25 @@ impl Daemon {
                 }
             });
         }
+        // 5.18: the Cloudflare tunnel (the phone's door) — the
+        // daemon OWNS cloudflared: it spawns it, watches it and
+        // respawns it (before 5.18 the tunnel had no owner: it died
+        // with the process and the 1033 came back). Cross-platform
+        // (the same thread on Windows and on Linux). Fail-soft: no
+        // token file = no tunnel, the daemon continues
+        {
+            let binary = self.cfg.tunnel.binary.clone();
+            let token_file = self.cfg.tunnel.token_file.clone();
+            let data_dir = self.data_dir.clone();
+            let log_path = self.log_path.clone();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            std::thread::Builder::new()
+                .name("tunnel".into())
+                .spawn(move || {
+                    crate::tunnel::manage(&binary, &token_file, &data_dir, &log_path, &stop);
+                })
+                .ok();
+        }
         self.log(&format!(
             "kernel ok: {} answering at {}",
             self.cfg.llm.model, self.cfg.llm.base_url
@@ -2738,6 +2757,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     "valid_until": banco_st.valid_until,
                     "obs": banco_st.last_sync_obs
                 },
+                // 5.18: the tunnel (the phone's door) — the state
+                // file the tunnel's thread writes (Null = not
+                // configured: no token file)
+                "tunel": crate::tunnel::state(&self.data_dir),
                 "pending_raw": pending,
                 "claims_total": self.graph.total_claims().unwrap_or(0),
                 "by_status": {
@@ -15023,7 +15046,7 @@ impl SleepWatcher {
     }
 }
 
-fn append_log(path: &Path, msg: &str) {
+pub(crate) fn append_log(path: &Path, msg: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }

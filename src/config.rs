@@ -45,6 +45,12 @@ pub struct Config {
     /// the model in the loop)
     #[serde(default)]
     pub financas: FinancasConfig,
+    /// 5.18: the Cloudflare tunnel (the phone's door) — the daemon
+    /// manages cloudflared as a child process (cross-platform).
+    /// Absent / no token file = no tunnel (the daemon continues
+    /// without it, fail-soft)
+    #[serde(default)]
+    pub tunnel: TunnelConfig,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     /// build 5.15 (phase 4): the UI's language — what the USER sees
@@ -95,6 +101,30 @@ impl Default for FinancasConfig {
 
 fn default_sync_minutes() -> u64 {
     720
+}
+
+/// 5.18: [tunnel] — the Cloudflare tunnel (the phone's door). The
+/// daemon spawns cloudflared as a child process and keeps it alive
+/// (cross-platform: the same code on Windows and on Linux).
+/// `binary` = the cloudflared executable (a path, or a name looked
+/// up in PATH — on a Linux install `cloudflared` is the usual
+/// name). `token_file` = the tunnel's token (a file, read at start;
+/// relative = against the data dir). The secret never goes into the
+/// config. No token file = no tunnel (fail-soft)
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct TunnelConfig {
+    pub binary: String,
+    pub token_file: String,
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        Self {
+            binary: "cloudflared".to_string(),
+            token_file: "cloudflared-nexus-token.txt".to_string(),
+        }
+    }
 }
 
 /// build 5.8: chat orchestration (the local kernel decides the route).

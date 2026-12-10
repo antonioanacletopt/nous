@@ -155,9 +155,24 @@ top_k = 8
 
 [linguagem]
 # the UI's language - what the USER sees (TUI, REPL, the
-# daemon's messages). "pt" (default) or "en". The code, the
-# logs and the data never change with it.
-lingua = "pt"
+# daemon's messages). The base is "en" (a fresh install speaks
+# English); set lingua = "pt" to translate the UI to Portuguese.
+# The code, the logs and the data never change with it.
+lingua = "en"
+
+[tunnel]
+# the Cloudflare tunnel (the phone's door): the daemon spawns
+# cloudflared as a child process and keeps it alive (the same
+# code on Windows and on Linux). Without this section the daemon
+# runs without a tunnel (the house is reachable only locally).
+#
+# binary = "cloudflared"              ; PATH lookup (Linux default)
+# binary = "C:\path\to\cloudflared.exe"  ; Windows: the full path
+#
+# token_file = "cloudflared-nexus-token.txt"
+#   the tunnel's token, as a FILE in the data dir (relative =
+#   against data_dir; absolute = as written). The secret never
+#   goes into this config. No file = no tunnel (fail-soft).
 
 # where the data lives (graph .rl, RAW, metrics)
 data_dir = "data"

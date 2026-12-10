@@ -2179,6 +2179,19 @@ fn info_lines_from_data(
             l.push(crate::lang::ct("pn_banco_sem").to_string());
         }
     }
+    // 5.18: the tunnel (the phone's door) — the state file the
+    // tunnel's thread writes. Null/absent = not configured: the
+    // line drops out (the same fail-soft as the other sections)
+    if let Some(t) = stats["tunel"].as_object() {
+        if t["estado"].as_str() == Some("ativo") {
+            l.push(crate::lang::cf1(
+                "pn_tunel",
+                t["pid"].as_u64().unwrap_or(0).to_string(),
+            ));
+        } else {
+            l.push(crate::lang::ct("pn_tunel_fora").to_string());
+        }
+    }
     // 5.16t: the scheduled tasks (only when non-zero: the panel
     // is for the state that matters; the details are in `tarefas`).
     // Absent field = the line drops out (the same fail-soft as the

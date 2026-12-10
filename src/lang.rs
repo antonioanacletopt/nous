@@ -555,6 +555,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("pn_banco", "banco: {}", "bank: {}"),
     ("pn_banco_exp", "  consent. expira em {}d", "  consent: {}d left"),
     ("pn_banco_sem", "banco: sem ligacao", "bank: not linked"),
+    // 5.18: the tunnel (the phone's door)
+    ("pn_tunel", "tunel: ativo (pid {})", "tunnel: up (pid {})"),
+    ("pn_tunel_fora", "tunel: fora (a reiniciar)", "tunnel: down (respawning)"),
     ("eb_alerta_expirado", "banco: o consentimento expirou. Liga o banco de novo e cola o codigo que o banco enviar.", "bank: the consent expired. Link the bank again and paste the code the bank sends."),
     ("plano_limpo", "plano limpo", "plan cleared"),
     ("plano_progresso", "plano ({}/{})", "plan ({}/{})"),

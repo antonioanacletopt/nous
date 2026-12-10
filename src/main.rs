@@ -51,6 +51,7 @@ mod sysmon;
 mod telemetry;
 mod tasks;
 mod taskrules;
+mod tunnel;
 mod text;
 mod tools;
 mod tui;
