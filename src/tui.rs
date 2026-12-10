@@ -738,7 +738,28 @@ exit 1\r\n";
             // build 5.3.3: TAB toggles the focus (user design):
             // prompt <-> answer. In the prompt the arrows are the
             // history; in the answer, the line-by-line scroll
-            KeyCode::Tab => self.focused = !self.focused,
+            // 5.17.6 (fix, MEASURED by the user: the pasted payment
+            // plan arrived torn — alternating cells missing): the
+            // Windows console delivers the TABS of a pasted table
+            // as Tab keys, and every one of them TOGGLED THE FOCUS:
+            // the cells went alternately to the prompt and to the
+            // answer (which drops them), and the line breaks that
+            // landed with the focus on the answer were lost too. A
+            // Tab inside a burst is the table's column separator:
+            // it becomes a space (the cells stay separated for the
+            // brain) and the mode never changes. A human Tab
+            // (isolated, no burst) keeps the toggle
+            KeyCode::Tab => {
+                if burst {
+                    let mut l = self.input[self.cur_line].clone();
+                    l.insert(self.cur_col, ' ');
+                    self.input[self.cur_line] = l;
+                    self.cur_col += 1;
+                    self.hist = None;
+                } else {
+                    self.focused = !self.focused;
+                }
+            }
             _ if self.focused => self.response_key(&k),
             KeyCode::Enter => {
                 if k.modifiers.contains(KeyModifiers::SHIFT) || burst {
@@ -3172,10 +3193,62 @@ mod tests {
     fn tab_toggles_the_focus() {
         let mut t = Tui::new();
         assert!(!t.focused);
+        t.last_key = Instant::now() - Duration::from_millis(500);
         t.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(t.focused);
+        t.last_key = Instant::now() - Duration::from_millis(500);
         t.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(!t.focused);
+    }
+
+    // 5.17.6: the tabs of a pasted table must not hijack the focus
+    #[test]
+    fn a_pasted_table_keeps_every_cell_and_the_focus() {
+        // the MEASURED scenario (the user's payment plan): a burst
+        // of rows "cell<TAB>cell<TAB>cell<ENTER>". Before the fix
+        // each Tab toggled the focus and the answer pane swallowed
+        // the alternating cells
+        let mut t = Tui::new();
+        t.input = vec![String::new()];
+        t.last_key = Instant::now() - Duration::from_millis(500);
+        let row = |t: &mut Tui, cells: &[&str], first: bool| {
+            for (i, c) in cells.iter().enumerate() {
+                if !first && i == 0 {
+                    // the line break of the paste (a burst Enter)
+                    t.last_key = Instant::now();
+                    t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+                t.last_key = Instant::now();
+                for ch in c.chars() {
+                    t.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+                }
+                if i + 1 < cells.len() {
+                    t.last_key = Instant::now();
+                    t.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+                }
+            }
+        };
+        row(&mut t, &["1", "Normal", "2026-09-30", "Paga", "62,37"], true);
+        row(&mut t, &["2", "Normal", "2026-10-31", "Paga", "62,75"], false);
+        // every cell arrived, in order, separated (the space is the
+        // tab's replacement) — nothing went to the answer pane
+        assert_eq!(
+            t.input,
+            vec![
+                "1 Normal 2026-09-30 Paga 62,37".to_string(),
+                "2 Normal 2026-10-31 Paga 62,75".to_string(),
+            ],
+            "a tabela chegou rasgada: {:?}",
+            t.input
+        );
+        assert!(!t.focused, "o paste roubou o foco");
+        assert!(t.msgs.is_empty(), "nada foi enviado");
+        // and the serialized text (what the brain receives) keeps
+        // the lines
+        assert_eq!(
+            t.input_text(),
+            "1 Normal 2026-09-30 Paga 62,37\n2 Normal 2026-10-31 Paga 62,75"
+        );
     }
 
     #[test]
