@@ -648,7 +648,7 @@ enum Transport {
     Http(HttpTransport),
 }
 
-struct McpServer {
+pub struct McpServer {
     cfg: McpServerCfg,
     transport: Transport,
     dead: Arc<AtomicBool>,
@@ -837,7 +837,8 @@ impl McpServer {
 
     /// a JSON-RPC request (unique id; waits for the response with
     /// the matching id, with timeout). Only one in flight per
-    /// server: try_lock (busy = clean error for the model).
+    /// server: a BLOCKING lock (the wait is the fix, 5.17.7) — the
+    /// lock is per server, so different servers stay parallel.
     /// 5.16: stdio waits on the reading thread's channel; HTTP
     /// does the POST (the reqwest timeout plays the deadline).
     /// The outcome is kept in last_err (the /mcps state).
@@ -856,22 +857,31 @@ impl McpServer {
         if self.dead.load(Ordering::Relaxed) {
             return Err(format!("mcp {}: servidor inativo", self.cfg.name));
         }
+        // 5.17.7 (fix, MEASURED in the daemon's log: two parallel
+        // get_thread/search_threads to gmail failed in 0ms with
+        // "servidor ocupado" on every parallel round): the 5.16r(3)
+        // parallel batch sends the model's consecutive read-only
+        // calls at the SAME server, and the old try_lock killed the
+        // second one instantly. Worse, in stdio the line was ALREADY
+        // WRITTEN to stdin before the try_lock: the first call's read
+        // loop could then consume the second's response (the id did
+        // not match: discarded) and the second request was lost for
+        // good. Now the lock is acquired FIRST (covering the write
+        // and the wait) and it BLOCKS: the second call simply waits
+        // for the first to finish. The wait is one request per
+        // server; servers never queue behind each other
+        let _lock = self
+            .call_lock
+            .lock()
+            .map_err(|_| format!("mcp {}: lock bloqueada", self.cfg.name))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         match &self.transport {
             Transport::Http(http) => {
-                let _lock = match self.call_lock.try_lock() {
-                    Ok(l) => l,
-                    Err(_) => return Err(format!("mcp {}: servidor ocupado", self.cfg.name)),
-                };
                 http.request(&self.cfg.name, method, params, Some(id))
             }
             Transport::Stdio { stdin, rx, .. } => {
                 let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
                 Self::write_line_std(stdin, &self.cfg.name, &msg.to_string())?;
-                let _lock = match self.call_lock.try_lock() {
-                    Ok(l) => l,
-                    Err(_) => return Err(format!("mcp {}: servidor ocupado", self.cfg.name)),
-                };
                 let deadline = Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
                 loop {
                     let rest = deadline.saturating_duration_since(Instant::now());
@@ -966,6 +976,21 @@ impl McpServer {
 
     pub fn dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    /// 5.17.7: the server's LIVE bearer (the house's own tools talk
+    /// to the provider's REST API with the SAME OAuth the server
+    /// uses — the mail_download tool, the gmail API). Http = the
+    /// transport's bearer (the auto-refresh included: the file is
+    /// re-read, the token is minted near expiry, rotated). Stdio =
+    /// no bearer (the process carries its own auth)
+    pub fn bearer_token(&self) -> Result<Option<String>, String> {
+        match &self.transport {
+            Transport::Http(http) => http.bearer(&self.cfg.name),
+            Transport::Stdio { .. } => {
+                Err(format!("mcp {}: o stdio nao tem bearer", self.cfg.name))
+            }
+        }
     }
 
     /// 5.16: the state of this server (the registry maps it for
@@ -1190,6 +1215,28 @@ impl McpRegistry {
             .find(|(s, _)| s.cfg.name == server)
             .map(|(_, ts)| ts.clone())
             .unwrap_or_default()
+    }
+
+    /// 5.17.7: the live server by the WORD THE USER USES (its name
+    /// or one of its aliases, casefolded, accents folded) — the
+    /// same mapping as the trigger (the config's vocabulary, zero
+    /// words in the code: rename the server or the aliases and the
+    /// lookup follows). Used by the house's own tools that need a
+    /// server's OAuth (mail_download)
+    pub fn find_server(&self, word: &str) -> Option<&McpServer> {
+        let w = crate::text::norm_pt(word);
+        for (s, _) in &self.servers {
+            let hit = crate::text::norm_pt(&s.cfg.name) == w
+                || s
+                    .cfg
+                    .aliases
+                    .iter()
+                    .any(|a| crate::text::norm_pt(a) == w);
+            if hit {
+                return Some(s);
+            }
+        }
+        None
     }
 
     /// 5.16q: the exposed servers of a conversation — the union of
@@ -1589,6 +1636,78 @@ mod tests {
             "headers: {rec:?}"
         );
         let _ = std::fs::remove_file(&tok_path);
+    }
+
+    // 5.17.7: the MEASURED failure — the 5.16r(3) parallel batch
+    // sends consecutive read-only calls at the SAME server (two
+    // get_thread in the same round). With the old try_lock the
+    // second died in 0ms with "servidor ocupado" (the daemon's log
+    // and the model's own words: "o servidor Gmail recusou por
+    // 'servidor ocupado'"). Now the lock blocks: both finish
+    #[test]
+    fn two_parallel_calls_to_the_same_server_both_succeed() {
+        let tok_path = std::env::temp_dir()
+            .join(format!("nous-mcp-test-{}-par-tok", std::process::id()));
+        std::fs::write(&tok_path, "tok-123").unwrap();
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 5, seen.clone(), Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            ),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(&id, json!({"tools": []})),
+            // the delay FORCES the overlap: both requests are in
+            // flight at the same time (without it the race could
+            // not happen and the test would pass by luck)
+            "tools/call" => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                json_resp(&id, json!({"content": [{"type": "text", "text": "ok"}]}))
+            }
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let s = start_test(http_cfg("mock", port, &tok_path.to_string_lossy()));
+        s.handshake().unwrap();
+        // the parallel batch's shape: two threads, the same server
+        let s_arc = Arc::new(s);
+        let s1 = Arc::clone(&s_arc);
+        let s2 = Arc::clone(&s_arc);
+        let h1 = std::thread::spawn(move || s1.call("get_a", &json!({})));
+        let h2 = std::thread::spawn(move || s2.call("get_b", &json!({})));
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        match (r1, r2) {
+            (Ok(McpCallResult::Text(a)), Ok(McpCallResult::Text(b))) => {
+                assert_eq!(a, "ok");
+                assert_eq!(b, "ok");
+            }
+            other => panic!("a chamada paralela morreu: {other:?}"),
+        }
+        let rec = seen.lock().unwrap().clone();
+        assert_eq!(rec.len(), 5, "requests: {rec:?}");
+        let _ = std::fs::remove_file(&tok_path);
+    }
+
+    // 5.17.7: the server by the word the USER uses (the name or
+    // an alias from the config, casefolded) — the house's own
+    // tools need a server's OAuth without any word hardcoded
+    #[test]
+    fn find_server_by_the_word_of_the_user() {
+        let mut cfg = http_cfg("gmail", 1, "");
+        cfg.aliases = vec!["emails".to_string(), "correio".to_string()];
+        let s = start_test(cfg);
+        let reg = McpRegistry {
+            servers: vec![(s, vec![])],
+            failed: vec![],
+        };
+        assert!(reg.find_server("gmail").is_some(), "the name");
+        assert!(reg.find_server("GMAIL").is_some(), "casefold");
+        assert!(reg.find_server("correio").is_some(), "the alias");
+        assert!(reg.find_server("emails").is_some(), "the other alias");
+        assert!(reg.find_server("banco").is_none(), "another word");
     }
 
     // 5.16f: the static config headers go on EVERY request (the

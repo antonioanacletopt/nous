@@ -705,6 +705,14 @@ user for authorization because it executes; reading does not execute.\n\
 - Verify with the tools (re-read the file, git status, git diff, \
 build/tests) - never guess. If the tool did not run, say you did not do \
 it; never the opposite.\n\
+- Before answering 'I can't do this' / 'I don't have this capability', \
+VERIFY it: check the tools you actually have and TRY the closest one. \
+Explore before you refuse - a flat 'no' without looking at the toolset \
+is a failure, not an answer (the user trusts you as their right hand; a \
+premature refusal breaks that trust more than an honest 'let me check'). \
+If, after checking, the capability is genuinely absent, say WHAT you \
+checked and the nearest thing you CAN do now; when it is a capability \
+the user needs, name it plainly so it can be built.\n\
 - Prefer editing existing files: do not create new files unless the user \
 asks (and NEVER documents/README on your own initiative).\n\
 - The repo may have the user's changes: NEVER undo them (git reset \
@@ -1945,25 +1953,14 @@ raw-archive.jsonl (buffer keeps only the pending)"
     }
 
     /// 5.17 remote: the browser door (GET /). Already in (a valid
-    /// cookie): a small status page + logout. Not in: the token form
-    /// (POST /login). Served with or without the tunnel markers — it is
-    /// not a /v1/* route, so it is never gated.
+    /// cookie): the WEB CHAT (5.17.4) — the tablet's face of the
+    /// house (chat + the status dot + the alerts + the doors to the
+    /// report and the exit). Not in: the token form (POST /login).
+    /// Served with or without the tunnel markers — it is not a
+    /// /v1/* route, so it is never gated.
     fn handle_root(&self, request: tiny_http::Request) {
         let html = if self.api_auth_ok(&request) {
-            r#"<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nous</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;line-height:1.5">
-<h1 style="font-size:1.4rem">Nous</h1>
-<p>Casinha ligada. A cookie de sessao esta activa neste browser.</p>
-<p>A API fala em <code>/v1/*</code>. Rotas uteis:</p>
-<ul>
-<li><a href="/health">/health</a> — estado dos componentes</li>
-<li><code>POST /v1/ask</code> — perguntar (o corpo tem <code>pergunta</code>)</li>
-</ul>
-<p><a href="/logout">sair</a></p>
-</body></html>"#
-                .to_string()
+            web_html().to_string()
         } else {
             r#"<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9894,21 +9891,29 @@ impl ProcReg {
 
     /// the oldest finished/killed leave when the table passes
     /// the cap (the running ones never leave)
+    /// 5.17.7 (fix, the 5.17.5 suite HUNG here — measured): the map
+    /// lock must be DROPPED before the save. The old code held the
+    /// guard across `self.save(log)`, and save -> save_quiet locks
+    /// the SAME map again on the same thread: a Mutex is not
+    /// reentrant, so every launch deadlocked. The cap logic runs
+    /// under the lock; the persistence runs after, lock-free
     fn adjust_cap(&self, log: &dyn Fn(&str)) {
-        let mut m = self.map.lock().unwrap();
-        while m.len() > PROC_CAP {
-            let victim = m
-                .iter()
-                .filter(|(_, p)| p.state.load(Ordering::SeqCst) != 0)
-                .min_by_key(|(_, p)| p.created)
-                .map(|(k, _)| k.clone());
-            let Some(k) = victim else { break };
-            if let Some(p) = m.remove(&k) {
-                log(&format!("process {} out of the table (cap)", p.id));
+        {
+            let mut m = self.map.lock().unwrap();
+            while m.len() > PROC_CAP {
+                let victim = m
+                    .iter()
+                    .filter(|(_, p)| p.state.load(Ordering::SeqCst) != 0)
+                    .min_by_key(|(_, p)| p.created)
+                    .map(|(k, _)| k.clone());
+                let Some(k) = victim else { break };
+                if let Some(p) = m.remove(&k) {
+                    log(&format!("process {} out of the table (cap)", p.id));
+                }
             }
         }
         // 5.17.5: the removal is on disk too (the cap does not undo
-        // on a restart)
+        // on a restart) — OUTSIDE the map lock (see above)
         self.save(log);
     }
 
@@ -10921,6 +10926,142 @@ h1{{font-weight:500;}} p{{max-width:42ch;text-align:center;}}\
 /// canvas is the greeting
 pub fn canvas_html(name: &str, msg: &str) -> String {
     canvas_page(name, msg, SMILEY_SVG)
+}
+
+/// 5.17.4: the WEB CHAT — the house's door for the tablet (the user
+/// wants to talk to Nous from the phone/tablet like the CLI: "the
+/// root is completely useless"). The same rules as the canvas:
+/// ONE FILE, no external resource, inline everything (the tunnel
+/// serves it byte for byte; the page must work with nothing else).
+/// Dark, mobile-first (the device is a phone).
+/// What the page does (all code, no model in the loop):
+/// - the chat: POST /v1/ask {pergunta, ctx:"web", snap:true} —
+///   the cookie (nous_token) rides with the fetch automatically
+///   (same origin); the reply is {resposta} or {error}
+/// - "a pensar..." while the house thinks; the send is disabled
+///   meanwhile (one question at a time on the door)
+/// - the history: localStorage, cap 60 messages (the oldest leave
+///   first; the storage is per browser, per device)
+/// - the status dot: GET /health every 10s (green = ok, red =
+///   degraded or no reply)
+/// - the alerts: GET /v1/tarefas every 10s — the pending alerts
+///   (the ending-proc warnings, the tasks) are the tablet's door
+///   to the house's announcements; "ok" marks them read (POST
+///   {"lido": true})
+/// - the doors: /v1/financas/relatorio (the report) and /logout
+/// The data never goes through innerHTML (textContent only — the
+/// answers are the model's and the page is the user's screen)
+pub fn web_html() -> &'static str {
+    r#"<!doctype html>
+<html lang="pt"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:#101418;color:#e8eef4;font-family:system-ui,sans-serif;
+display:flex;flex-direction:column;height:100dvh}
+header{display:flex;align-items:center;gap:.6rem;padding:.7rem 1rem;
+border-bottom:1px solid #232b33;background:#141a20;flex:none}
+.dot{width:.7rem;height:.7rem;border-radius:50%;background:#8b949e;flex:none}
+.dot.ok{background:#3fb950}
+.dot.bad{background:#f85149}
+header h1{font-size:1rem;font-weight:600;margin:0;flex:1}
+header a{color:#79b8ff;text-decoration:none;font-size:.85rem}
+#alertas{flex:none}
+.alert{display:flex;align-items:center;gap:.6rem;padding:.5rem 1rem;
+background:#3a2d14;border-bottom:1px solid #57431f;font-size:.85rem}
+.alert span{flex:1}
+.alert button{background:#57431f;color:#e8eef4;border:0;border-radius:8px;
+padding:.3rem .8rem;font-size:.8rem;cursor:pointer}
+#msgs{flex:1;overflow-y:auto;padding:1rem;display:flex;
+flex-direction:column;gap:.7rem;-webkit-overflow-scrolling:touch}
+.msg{max-width:88%;padding:.55rem .8rem;border-radius:12px;white-space:pre-wrap;
+word-wrap:break-word;font-size:.95rem;line-height:1.45}
+.user{align-self:flex-end;background:rgba(31,111,235,.2);border:1px solid rgba(31,111,235,.4)}
+.nous{align-self:flex-start;background:#1c232b;border:1px solid #232b33}
+.err{align-self:flex-start;color:#f85149;font-size:.85rem}
+footer{display:flex;gap:.5rem;padding:.7rem;border-top:1px solid #232b33;
+background:#141a20;flex:none}
+textarea{flex:1;resize:none;background:#0d1117;color:#e8eef4;border:1px solid #232b33;
+border-radius:10px;padding:.6rem;font:inherit;line-height:1.35;max-height:128px}
+button#env{background:#238636;color:#fff;border:0;border-radius:10px;
+padding:0 1.1rem;font-size:1rem;cursor:pointer}
+button#env:disabled{opacity:.5}
+</style></head><body>
+<header>
+<span class="dot" id="dot" title="estado"></span>
+<h1>Nous</h1>
+<a href="/v1/financas/relatorio">relatorio</a>
+<a href="/logout">sair</a>
+</header>
+<div id="alertas"></div>
+<div id="msgs"></div>
+<footer>
+<textarea id="q" rows="1" placeholder="pergunta..." enterkeyhint="send"></textarea>
+<button id="env" type="button">enviar</button>
+</footer>
+<script>
+var K="nous-web-chat";
+function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
+return Array.isArray(a)?a:[]}catch(e){return[]}}
+function save(a){while(a.length>60){a.shift()}
+try{localStorage.setItem(K,JSON.stringify(a))}catch(e){}}
+var msgs=document.getElementById("msgs");
+function add(r,t){var d=document.createElement("div");
+d.className="msg "+r;d.textContent=t;msgs.appendChild(d);
+msgs.scrollTop=msgs.scrollHeight;return d}
+function render(){var a=load();msgs.innerHTML="";
+a.forEach(function(m){add(m.r,m.t)})}
+var q=document.getElementById("q"),env=document.getElementById("env");
+function ask(){var t=q.value.trim();
+if(!t||env.disabled){return}
+q.value="";q.style.height="auto";env.disabled=true;
+var a=load();a.push({r:"u",t:t});save(a);add("user",t);
+var p=add("nous","a pensar...");
+fetch("/v1/ask",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({pergunta:t,ctx:"web",snap:true})})
+.then(function(r){return r.json().then(function(d){
+return{ok:r.ok,d:d}}).catch(function(){return{ok:false,d:{}}})})
+.then(function(o){p.remove();var d=load();
+if(o.d&&o.d.resposta){d.push({r:"n",t:o.d.resposta});save(d);
+add("nous",o.d.resposta)}
+else{var e=(o.d&&o.d.error)||"sem resposta";
+d.push({r:"err",t:e});save(d);add("err",e)}})
+.catch(function(e){p.remove();var m="erro de ligacao";
+var d=load();d.push({r:"err",t:m});save(d);add("err",m)})
+.finally(function(){env.disabled=false;q.focus()});}
+env.addEventListener("click",ask);
+q.addEventListener("keydown",function(e){
+if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();ask()}});
+q.addEventListener("input",function(){q.style.height="auto";
+q.style.height=Math.min(q.scrollHeight,128)+"px"});
+var dot=document.getElementById("dot");
+function tick(){
+fetch("/health").then(function(r){return r.json()}).then(function(d){
+dot.className="dot "+((d.status==="ok")?"ok":"bad");
+dot.title=String(d.status)+": "+String(d.model||"")}).
+catch(function(){dot.className="dot bad";dot.title="sem ligacao"});
+var a=document.getElementById("alertas");
+fetch("/v1/tarefas").then(function(r){return r.json()}).then(function(d){
+a.innerHTML="";
+(d.alertas||[]).forEach(function(x){
+var row=document.createElement("div");row.className="alert";
+var tx=document.createElement("span");tx.textContent=x.texto;
+var b=document.createElement("button");b.textContent="ok";
+b.onclick=function(){fetch("/v1/tarefas",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({lido:true})}).then(function(){tick()})};
+row.appendChild(tx);row.appendChild(b);a.appendChild(row)})}).
+catch(function(){a.innerHTML=""});}
+tick();
+setInterval(tick,10000);
+render();
+q.focus();
+</script>
+</body></html>"#
 }
 
 /// 5.17e: the month's financial REPORT as a page. The data is the
@@ -12147,6 +12288,7 @@ enum ToolRun {
     },
 }
 
+#[derive(Debug)]
 enum ToolResult {
     Material(String),
     Empty(String),
@@ -13504,6 +13646,11 @@ fn exec_tool_1(
         // 5.17.3: the bank's automatic door (Enable Banking) —
         // link (two steps with the user) + the sync
         "fin_sync" => tool_fin_sync(env, args, log),
+        // 5.17.7: the email's attachments — the mail server's tools
+        // give only the metadata (name + MIME); the code downloads
+        // the file (the server's own OAuth) and the model reads it
+        // with read_pdf
+        "mail_download" => tool_mail_download(mcp, env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
@@ -14286,6 +14433,309 @@ fn tool_fin_sync(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolRes
         }
         Err(e) => ToolResult::Error(format!("error: {e}")),
     }
+}
+
+/// 5.17.7: the byte cap of ONE downloaded attachment (a statement
+/// is a few hundred KB; the cap stops a pathological file from
+/// filling the disk — the 25MB order of a scanned document)
+const MAIL_ATTACH_MAX_BYTES: usize = 25 * 1024 * 1024;
+/// 5.17.7: the cap of attachments per message (a normal email has
+/// one; the cap keeps the tool's round bounded)
+const MAIL_ATTACH_MAX_FILES: usize = 10;
+
+/// 5.17.7: the attachments of a payload's part (RECURSIVE — Gmail
+/// nests the parts: multipart/mixed -> multipart/alternative ->
+/// the leaf that carries the attachmentId). Returns (file name,
+/// attachmentId) in the message's order. Pure (testable): the
+/// payload is the API's own JSON
+fn walk_attachments(payload: &J) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(aid) = payload["body"]["attachmentId"].as_str() {
+        if !aid.trim().is_empty() {
+            // the filename comes in the PART (the API puts it
+            // there, not only in the Content-Disposition header)
+            let nome = payload["filename"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("anexo-{}", out.len() + 1));
+            out.push((nome, aid.to_string()));
+        }
+    }
+    if let Some(parts) = payload["parts"].as_array() {
+        for p in parts {
+            out.extend(walk_attachments(p));
+        }
+    }
+    out
+}
+
+/// 5.17.7: the file name that hits the DISK (pure): only the BASE
+/// name (the payload's filename may arrive with a path — the
+/// Content-Disposition does; a path is never an attachment),
+/// without the characters the filesystem rejects, capped (the
+/// extension, when present, survives the cap). The index is the
+/// fallback when there is no name at all
+fn safe_attach_name(nome: &str, i: usize) -> String {
+    let base = nome.rsplit(['\\', '/']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches('_').to_string();
+    if clean.is_empty() {
+        return format!("anexo-{i}.bin");
+    }
+    if clean.chars().count() > 80 {
+        // the extension (a dot + up to 5 chars) survives the cap
+        let (stem, ext) = match clean.rfind('.') {
+            Some(p) if p > 0 && clean[p..].chars().count() <= 6 => {
+                let e = clean[p..].to_string();
+                (clean[..p].to_string(), e)
+            }
+            _ => (clean.clone(), String::new()),
+        };
+        let keep = 80 - ext.chars().count();
+        let stem: String = stem.chars().take(keep.max(1)).collect();
+        return format!("{stem}{ext}");
+    }
+    clean
+}
+
+/// 5.17.7: the GET of the provider's REST API (the bearer in the
+/// header). A non-2xx is an error WITH the status + a slice of the
+/// body (the model reacts to the text; the house never falls).
+/// Returns Result<J, String>: the caller shapes the ToolResult (one
+/// place to decide the error's face, the log keeps the raw text)
+fn get_json(
+    client: &reqwest::blocking::Client,
+    bearer: &str,
+    url: &str,
+) -> Result<J, String> {
+    let resp = client
+        .get(url)
+        .bearer_auth(bearer)
+        .send()
+        .map_err(|e| format!("http: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.text().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        let short: String = body.chars().take(200).collect();
+        return Err(format!("http {status} em {url}: {short}"));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("json: {e}"))
+}
+
+/// 5.17.7: when the provider says the GMAIL API is not enabled in
+/// the user's project, say it in words (with the one-click URL) —
+/// not a raw 403. The house's OAuth client lives in the user's
+/// Google Cloud project; the MCP server works because it is a
+/// different, already-enabled google service. Enabling the raw
+/// Gmail API is a ONE CLICK the user does (their Google login);
+/// the message tells the model exactly what to relay. Everything
+/// else (reading the emails' text through the MCP) already works
+fn mail_api_error(e: &str) -> ToolResult {
+    if e.contains("has not been used in project") || e.contains("accessNotConfigured") {
+        return ToolResult::Error(
+            "the GMAIL API is not enabled in the user's Google Cloud project \
+(the email's text works - that goes through the MCP server - but \
+downloading an ATTACHMENT needs the raw Gmail API). Tell the user to \
+enable it once (one click, needs their Google login): \
+https://console.developers.google.com/apis/api/gmail.googleapis.com/overview \
+then wait a few minutes; after that I can download the email's \
+attachments and read them."
+                .to_string(),
+        );
+    }
+    ToolResult::Error(format!("error: {e}"))
+}
+
+/// 5.17.7 (the user's request — MEASURED the gap: the mail server's
+/// tools return only the attachment's METADATA, name + MIME, no
+/// byte stream; the model measured it and said "I cannot download").
+/// The house closes it with DETERMINISTIC code: the Gmail REST API
+/// with the SAME OAuth the mail server uses (the config's refresh
+/// token, client id, client secret — re-read on every call through
+/// the server's own bearer: nothing duplicated, nothing hardcoded).
+/// The message is fetched with format=full; every part with an
+/// attachmentId is decoded (base64) and written to the data dir's
+/// attachments/. The result is the file's PATH: the model reads it
+/// with read_pdf (its eyes on the document)
+fn tool_mail_download(
+    mcp: Option<&mcp::McpRegistry>,
+    env: Option<&ToolEnv>,
+    args: &J,
+    log: &dyn Fn(&str),
+) -> ToolResult {
+    let Some(data_dir) = env.and_then(|e| e.data_dir) else {
+        return ToolResult::Error(
+            "error: the data dir is not available (the tool runs only in the daemon's ask)".to_string(),
+        );
+    };
+    let Some(reg) = mcp else {
+        return ToolResult::Error(
+            "error: the mcp registry is not available (the tool runs only in the daemon's ask)"
+                .to_string(),
+        );
+    };
+    // the server: the word the user gave it in the config (the
+    // name or an alias; the default is the word this house uses
+    // for the mail — the tool's own vocabulary, like the bank's
+    // door knows its bank)
+    let word = args
+        .get("servidor")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gmail");
+    let Some(srv) = reg.find_server(word) else {
+        return ToolResult::Error(format!(
+            "error: o servidor de email '{word}' nao esta ativo (verifica o estado dos mcp no log)"
+        ));
+    };
+    let bearer = match srv.bearer_token() {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return ToolResult::Error(format!(
+                "error: o servidor '{word}' nao tem bearer (oauth nao configurado)"
+            ))
+        }
+        Err(e) => return ToolResult::Error(format!("error: {e}")),
+    };
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+    else {
+        return ToolResult::Error("error: http client".to_string());
+    };
+    let api = "https://gmail.googleapis.com/gmail/v1/users/me";
+    // the message: the direct id, or the THREAD's first message
+    // (the one that opened it)
+    let mid: String = match args
+        .get("messageId")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(m) => m.to_string(),
+        None => match args
+            .get("threadId")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(t) => {
+                let v = match get_json(&client, &bearer, &format!("{api}/threads/{t}")) {
+                    Ok(v) => v,
+                    Err(e) => return mail_api_error(&e),
+                };
+                match v["messages"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|m| m["id"].as_str())
+                    .map(|s| s.to_string())
+                {
+                    Some(m2) => m2,
+                    None => {
+                        return ToolResult::Error(
+                            format!("error: a thread '{t}' nao tem mensagens")
+                        )
+                    }
+                }
+            }
+            None => {
+                return ToolResult::Error(
+                    "error: missing 'messageId' or 'threadId' argument".to_string(),
+                )
+            }
+        },
+    };
+    // the message in FULL (the payload's tree has the attachmentIds;
+    // the default format does not)
+    let msg = match get_json(
+        &client,
+        &bearer,
+        &format!("{api}/messages/{mid}?format=full"),
+    ) {
+        Ok(v) => v,
+        Err(e) => return mail_api_error(&e),
+    };
+    let atts = walk_attachments(&msg["payload"]);
+    if atts.is_empty() {
+        return ToolResult::Empty(format!(
+            "a mensagem {mid} nao tem anexos (a api nao devolveu nenhum attachmentId)"
+        ));
+    }
+    let dir = data_dir.join("attachments");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return ToolResult::Error(format!("error: criar a pasta attachments: {e}"));
+    }
+    use base64::Engine as _;
+    let mut out: Vec<J> = Vec::new();
+    for (i, (nome, aid)) in atts.iter().take(MAIL_ATTACH_MAX_FILES).enumerate() {
+        let v = match get_json(
+            &client,
+            &bearer,
+            &format!("{api}/messages/{mid}/attachments/{aid}"),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                // the API-not-enabled case is a project-level fact:
+                // retrying the next attachment would just repeat it
+                if e.contains("has not been used in project")
+                    || e.contains("accessNotConfigured")
+                {
+                    return mail_api_error(&e);
+                }
+                log(&format!("mail_download: anexo '{nome}': {e}"));
+                out.push(json!({"nome": nome, "erro": "falha no download (ver o log)"}));
+                continue;
+            }
+        };
+        let b64 = v["data"].as_str().unwrap_or("");
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
+            Ok(b) => b,
+            Err(e) => {
+                log(&format!("mail_download: base64 de '{nome}': {e}"));
+                out.push(json!({"nome": nome, "erro": "conteudo corrompido (base64)"}));
+                continue;
+            }
+        };
+        if bytes.len() > MAIL_ATTACH_MAX_BYTES {
+            out.push(json!({
+                "nome": nome,
+                "erro": format!("acima do limite ({MAIL_ATTACH_MAX_BYTES} bytes)")
+            }));
+            continue;
+        }
+        let file = safe_attach_name(nome, i);
+        let path = dir.join(&file);
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => out.push(json!({
+                "nome": nome,
+                "caminho": path.to_string_lossy().to_string(),
+                "bytes": bytes.len(),
+            })),
+            Err(e) => {
+                log(&format!("mail_download: escrever '{file}': {e}"));
+                out.push(json!({"nome": nome, "erro": e.to_string()}));
+            }
+        }
+    }
+    let ok = out.iter().filter(|f| f.get("caminho").is_some()).count();
+    if ok == 0 {
+        return ToolResult::Error(format!(
+            "error: nenhum anexo da mensagem {mid} foi descarregado (o detalhe esta no log)"
+        ));
+    }
+    log(&format!("mail_download: {ok} file(s) of {mid} in {}", dir.display()));
+    ToolResult::Material(json!({"messageId": mid, "ficheiros": out}).to_string())
 }
 
 /// sleep watchdog: measures CPU/RAM, sleeps when there is sustained inactivity
@@ -17823,6 +18273,105 @@ considera que e mais confiavel.";
         assert!(!h2.contains("<script>"), "name not escaped: {h2}");
         assert!(h2.contains("&lt;script&gt;"), "name not escaped: {h2}");
         assert!(h2.contains("x &lt; y"), "message not escaped: {h2}");
+    }
+
+    // 5.17.4: the web chat (the tablet's face of the house) — the
+    // page is static (no interpolation), so the test pins the DOORS
+    // the page must open (the routes and the mechanics)
+    #[test]
+    fn web_html_has_the_chat_the_health_and_the_doors() {
+        let h = web_html();
+        assert!(h.contains("<!doctype html>"), "the page");
+        assert!(h.contains("viewport"), "mobile-first");
+        assert!(h.contains("#101418"), "the dark background");
+        // the chat: the ask with the web's context
+        assert!(h.contains("/v1/ask"), "the ask route");
+        assert!(h.contains("ctx:\"web\""), "the web context");
+        assert!(h.contains("snap:true"), "the snapshot (the house's memory)");
+        assert!(h.contains("a pensar..."), "the waiting");
+        // the history in the device (localStorage, the cap is in the JS)
+        assert!(h.contains("localStorage"), "the history");
+        assert!(h.contains("60"), "the cap of 60 messages");
+        // the status dot + the alerts (the tablet's door to the
+        // house's announcements, e.g. the ending procs)
+        assert!(h.contains("/health"), "the status dot");
+        assert!(h.contains("/v1/tarefas"), "the alerts");
+        // the doors: the report and the exit
+        assert!(h.contains("/v1/financas/relatorio"), "the report link");
+        assert!(h.contains("/logout"), "the exit link");
+    }
+
+    // 5.17.7: the email's attachments — the payload's walk (the
+    // parts are NESTED: multipart/mixed -> multipart/alternative ->
+    // the leaf) and the file name (never a path — a directory
+    // traversal is not an attachment)
+    #[test]
+    fn walk_attachments_finds_the_nested_and_the_name_stays_a_name() {
+        let payload = json!({
+            "mimeType": "multipart/mixed",
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": "ZQ=="}},
+                {
+                    "mimeType": "multipart/alternative",
+                    "parts": [
+                        {"mimeType": "text/html", "body": {"data": "ZQ=="}},
+                        {
+                            "mimeType": "application/pdf",
+                            "filename": "extrato_2026-11.pdf",
+                            "body": {"attachmentId": "AAA=", "mimeType": "application/pdf"}
+                        }
+                    ]
+                }
+            ]
+        });
+        let a = walk_attachments(&payload);
+        assert_eq!(a.len(), 1, "only the leaf has an attachmentId: {a:?}");
+        assert_eq!(a[0].0, "extrato_2026-11.pdf");
+        assert_eq!(a[0].1, "AAA=");
+        // no name at all: the fallback with the index
+        let b = walk_attachments(&json!({
+            "mimeType": "application/pdf",
+            "body": {"attachmentId": "BBB="}
+        }));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, "anexo-1");
+
+        // the file name on the DISK: only the base (the payload
+        // may carry a path), no characters the fs rejects
+        assert_eq!(safe_attach_name("../../etc/passwd", 0), "passwd");
+        assert_eq!(
+            safe_attach_name("C:\\docs\\relatorio (f).pdf", 0),
+            "relatorio__f_.pdf"
+        );
+        assert_eq!(safe_attach_name("", 3), "anexo-3.bin");
+        // the cap: the extension survives
+        let long = format!("x{}.pdf", "a".repeat(200));
+        let n = safe_attach_name(&long, 0);
+        assert!(n.chars().count() <= 80, "the cap: {n}");
+        assert!(n.ends_with(".pdf"), "the extension: {n}");
+    }
+
+    // 5.17.7: the 403 of the not-enabled Gmail API is a project-level
+    // fact (one click of the user) — the tool says WHAT is missing
+    // and WHERE, not a raw 403 (the quality rule: a flat "no" is a
+    // failure). Any other error stays generic (no false promises)
+    #[test]
+    fn mail_api_error_maps_the_not_enabled_403_to_an_actionable_message() {
+        let e = "http 403 em https://gmail.googleapis.com/x: \
+{\"error\":{\"message\":\"Gmail API has not been used in project \
+562401748273 before or it is disabled.\",\"reason\":\"accessNotConfigured\"}}";
+        match mail_api_error(e) {
+            ToolResult::Error(t) => {
+                assert!(t.contains("console.developers.google.com"), "{t}");
+                assert!(t.contains("one click"), "{t}");
+                assert!(t.contains("gmail.googleapis.com/overview"), "{t}");
+            }
+            other => panic!("expected the error: {other:?}"),
+        }
+        match mail_api_error("http 500 em x: boom") {
+            ToolResult::Error(t) => assert!(t.starts_with("error:"), "{t}"),
+            other => panic!("expected the error: {other:?}"),
+        }
     }
 
     #[test]

@@ -750,6 +750,24 @@ per call; call again for each distinct fact."
                 }
             }),
         },
+        // 5.17.7: the EMAIL's attachments — the mail server's tools
+        // return only the metadata (name + MIME; MEASURED: no byte
+        // stream). The house closes the gap: the code downloads
+        // the file and the model reads it with read_pdf
+        ToolDef {
+            name: "mail_download".to_string(),
+            read_only_hint: None,
+            description: "Downloads the ATTACHMENTS of an email message (a .pdf statement, an invoice, any file) into the house's data folder and returns each file's path. Use when an email you found has an attachment you need to READ: the email's tools alone cannot do this (they return only the attachment's name and type, no content). Call it with the message's id or the thread's id, then read the downloaded file with read_pdf and act on what it says."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "messageId": { "type": "string", "description": "the message's id (the one the email's tools returned, e.g. in get_message)" },
+                    "threadId": { "type": "string", "description": "the thread's id, when only the thread is at hand (the thread's first message is used)" },
+                    "servidor": { "type": "string", "description": "the mail server's name in the config (default: 'gmail')" }
+                }
+            }),
+        },
     ]
 }
 
@@ -944,7 +962,8 @@ mod tests {
         // 5.17d: +2 (fin_credit_set + fin_credit_list)
         // 5.17e: +2 (fin_budget_set + fin_report)
         // 5.17.3: +1 (fin_sync — the bank's door, Enable Banking)
-        assert_eq!(defs.len(), 29);
+        // 5.17.7: +1 (mail_download — the email's attachments)
+        assert_eq!(defs.len(), 30);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -979,6 +998,7 @@ mod tests {
             "fin_budget_set",
             "fin_report",
             "fin_sync",
+            "mail_download",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }
