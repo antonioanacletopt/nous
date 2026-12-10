@@ -3493,6 +3493,13 @@ raw-archive.jsonl (buffer keeps only the pending)"
         } else {
             format!("{q} (com imagens: {})", images.join(", "))
         };
+        // 5.18d: the ask's CANVAS (the response's artifact) — the
+        // tools stash here what the response should render (the
+        // report's pointer). The Arc is shared between the tool's
+        // loops (the local's and the proxy's) and the response's
+        // construction. Declared BEFORE the routing's if: the
+        // response (below it) reads it
+        let canvas = Arc::new(Mutex::new(None::<J>));
         // (answer, raw version for the RAW, ok, ids, status, error,
         // brain that answered — the TUI shows it)
         let (ans, raw, ok, ids, status, error, brain):
@@ -3563,7 +3570,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         b["rid"] = json!(rid);
                     }
                     let (payload, okp, _ct) =
-                        self.agent_proxy(None, &b, true, stream);
+                        self.agent_proxy(None, &b, true, stream, canvas.clone());
                     if okp {
                         let v: J =
                             serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
@@ -3688,6 +3695,8 @@ degraded={degraded})"
                         // 5.17.3: the bank's door
                         data_dir: Some(&self.data_dir),
                         eb_guard: Some(&self.eb_guard),
+                        // 5.18d: the ask's canvas
+                        artifact: canvas.clone(),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -3789,11 +3798,14 @@ degraded={degraded})"
             (
                 // build 5.8: the TUI shows which brain answered
                 // (transparency, like in the agents' proxy)
+                // 5.18d: the canvas (the tool's artifact: the report's
+                // pointer) — Null when the ask rendered nothing
                 json!({
                     "resposta": ans,
                     "status": status,
                     "claim_ids": ids,
-                    "cerebro": brain
+                    "cerebro": brain,
+                    "canvas": canvas.lock().unwrap().clone().unwrap_or(J::Null)
                 }),
                 200,
             )
@@ -5992,7 +6004,15 @@ bounded probe of the catalog (max {})",
         let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("nous");
         if model == "nous" {
             if self.upstream.is_some() {
-                return self.agent_proxy(hdr_context, body, false, None);
+                // 5.18d: the external proxy has no response's canvas
+                // (the artifact goes to the ask's response, not here)
+                return self.agent_proxy(
+                    hdr_context,
+                    body,
+                    false,
+                    None,
+                    Arc::new(Mutex::new(None)),
+                );
             }
             self.log("proxy (phase 8): upstream not configured — using the local oracle");
         }
@@ -6427,6 +6447,10 @@ bounded probe of the catalog (max {})",
         body: &J,
         from_chat: bool,
         stream: Option<&StreamCtx>,
+        // 5.18d: the ask's canvas (the response's artifact) — the
+        // chat's tool loop stashes the report's pointer here (the
+        // non-chat route passes a fresh one it never reads)
+        canvas: Arc<Mutex<Option<J>>>,
     ) -> (String, bool, &str) {
         let up = self
             .upstream
@@ -7129,7 +7153,18 @@ has no tools; the route passes to {m} (coding agent)"
         // 5.16r (1): the loop returns the tools that RAN in the ask
         // (the route's record of what the question needed)
         let tools_called: Vec<String> = if from_chat && !chat_cached {
-            self.chat_tool_loop(&up, &mut b2, &mut resp, &rid, stream, None, &mandatory)
+            self.chat_tool_loop(
+                &up,
+                &mut b2,
+                &mut resp,
+                &rid,
+                stream,
+                None,
+                &mandatory,
+                // 5.18d: the ask's canvas (the tools stash the
+                // report's pointer; the response reads it)
+                canvas,
+            )
         } else {
             Vec::new()
         };
@@ -7543,6 +7578,10 @@ request.".to_string()
         stream: Option<&StreamCtx>,
         sub: Option<&SubCtx>,
         mandatory: &[(String, Vec<String>)],
+        // 5.18d: the ask's canvas (the report's pointer lands here
+        // when a tool renders one; the sub-agent's loops pass a
+        // fresh one - their output never enters the ask's response)
+        canvas: Arc<Mutex<Option<J>>>,
     ) -> Vec<String> {
         // 5.12 (P1.3): how many times each exact call has been asked for
         // (key = tool + args); the round cap is configurable
@@ -7645,6 +7684,8 @@ request.".to_string()
             // 5.17.3: the bank's door
             data_dir: Some(&self.data_dir),
             eb_guard: Some(&self.eb_guard),
+            // 5.18d: the ask's canvas
+            artifact: canvas,
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -8533,6 +8574,9 @@ proceder."
             // 5.16j: the mandatory rule is the USER's question —
             // the sub-agent gets its own bounded work (no rule)
             &[],
+            // 5.18d: a fresh canvas (the sub-agent's output never
+            // enters the ask's response)
+            Arc::new(Mutex::new(None)),
         );
         let txt = resp
             .get("choices")
@@ -13044,6 +13088,13 @@ struct ToolEnv<'a> {
     /// 5.17.3: the bank's one-sync-at-a-time guard (the fin_sync
     /// tool shares it with the scheduler)
     eb_guard: Option<&'a Arc<Mutex<()>>>,
+    /// 5.18d: the ask's CANVAS (the response's artifact): the tools
+    /// stash here what the response should render (the report: a
+    /// small pointer - the type + the month - never the HTML; the
+    /// client fetches the page). One per ask: the Arc is shared
+    /// between the tool's loops (local and the proxy's) and the
+    /// response's construction
+    artifact: Arc<Mutex<Option<J>>>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
@@ -14570,18 +14621,43 @@ fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolR
         Ok(j) => {
             let html = fin_report_html(&j);
             let path = std::env::temp_dir().join("nous-financas.html");
-            if let Err(e) = std::fs::write(&path, html) {
+            if let Err(e) = std::fs::write(&path, &html) {
                 return ToolResult::Error(format!(
                     "error: could not write the report: {e}"
                 ));
             }
-            if let Err(e) = open_in_browser(&path.to_string_lossy()) {
-                return ToolResult::Error(format!("error: {e}"));
+            // 5.18d: the browser is the MACHINE's door - best effort
+            // (a headless server has no xdg-open; the report still
+            // lives in the data dir and in the web's canvas)
+            match open_in_browser(&path.to_string_lossy()) {
+                Ok(()) => log(&format!(
+                    "fin: report {mes} opened in the browser ({})",
+                    path.display()
+                )),
+                Err(e) => log(&format!(
+                    "fin: report {mes} not opened in the browser ({e}) - \
+it is in the data dir and the web's canvas"
+                )),
             }
-            log(&format!(
-                "fin: report {mes} opened in the browser ({})",
-                path.display()
-            ));
+            // 5.18d: the ARTIFACT (reuse without regeneration) - the
+            // month's report in the data dir (data/relatorios/<mes>.html)
+            if let Some(data_dir) = env.and_then(|e| e.data_dir) {
+                let dir = data_dir.join("relatorios");
+                let rel = dir.join(format!("{mes}.html"));
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    if let Err(e) = std::fs::write(&rel, &html) {
+                        log(&format!("fin: report {mes} not persisted ({e})"));
+                    }
+                }
+            }
+            // 5.18d: the CANVAS - a small pointer (the type + the
+            // month), never the HTML: the client (the web) fetches
+            // the page from /v1/financas/relatorio?mes=<mes>. The
+            // response's canvas field carries it to the browser
+            if let Some(env) = env {
+                *env.artifact.lock().unwrap() =
+                    Some(json!({"tipo": "relatorio", "mes": mes}));
+            }
             ToolResult::Material(format!(
                 "The report of {mes} is open in the user's browser (plan vs real per category, incomes, expenses, credits). \
 The numbers came from the database: incomes {}, expenses {}, budget remaining {}, credits balance {}.\n\
@@ -16326,6 +16402,65 @@ mod tests {
         assert!(hv.contains("(sem creditos registados)"));
     }
 
+    // 5.18d: the fin_report tool's CANVAS — the tool stashes a small
+    // pointer ({tipo, mes}) in the ask's artifact and persists the
+    // month's report to the data dir (data/relatorios/<mes>.html).
+    // The pointer is never the HTML (the web fetches the page)
+    #[test]
+    fn fin_report_stashes_the_canvas_pointer_and_persists_the_artifact() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let id = std::process::id();
+        let db_dir = std::env::temp_dir().join(format!("nous-fin-canvas-db-{id}-{n}"));
+        let data_dir = std::env::temp_dir().join(format!("nous-fin-canvas-data-{id}-{n}"));
+        let db = crate::db::Db::open(&db_dir).expect("open");
+        let artifact = Arc::new(Mutex::new(None::<J>));
+        let reg = Arc::new(ProcReg::new());
+        let todos = Mutex::new(HashMap::new());
+        let env = ToolEnv {
+            cwd: PathBuf::from("."),
+            allow: vec!["echo".to_string()],
+            always: vec![],
+            always_path: None,
+            always_proj: vec![],
+            always_proj_path: None,
+            session: Arc::new(Mutex::new(Vec::new())),
+            auth: None,
+            sink: None,
+            snap_rid: None,
+            cancel: None,
+            procs: Some(&reg),
+            todos: Some(&todos),
+            todo_key: None,
+            tasks: None,
+            alerts: None,
+            db: Some(&db),
+            data_dir: Some(&data_dir),
+            eb_guard: None,
+            artifact,
+        };
+        let args = json!({"mes": "2026-03"});
+        let r = tool_fin_report(Some(&env), &args, &|_: &str| {});
+        // the tool ran (the numbers came from the database, even if empty)
+        match &r {
+            ToolResult::Material(m) => assert!(m.contains("2026-03"), "the mes: {m}"),
+            other => panic!("expected Material, got {other:?}"),
+        }
+        // the CANVAS: the small pointer (type + month), never the HTML
+        let art = env.artifact.lock().unwrap().clone().expect("the canvas was stashed");
+        assert_eq!(art["tipo"], "relatorio");
+        assert_eq!(art["mes"], "2026-03");
+        assert!(art.get("html").is_none(), "never the html in the pointer");
+        // the ARTIFACT: the month's report persisted to the data dir
+        let rel = data_dir.join("relatorios").join("2026-03.html");
+        assert!(rel.exists(), "the artifact was persisted: {}", rel.display());
+        let saved = std::fs::read_to_string(&rel).expect("read the artifact");
+        assert!(saved.contains("Financas — 2026-03"), "the artifact is the report");
+        let _ = std::fs::remove_dir_all(&db_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     // 5.17 remote: the token is generated once (32 bytes, 64 hex chars),
     // persisted, and STABLE across reloads (the secret must not change on
     // every restart or the phone/CLI would lose the door)
@@ -17520,6 +17655,7 @@ considera que e mais confiavel.";
             db: None,
             data_dir: None,
             eb_guard: None,
+            artifact: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -17777,6 +17913,7 @@ considera que e mais confiavel.";
             db: None,
             data_dir: None,
             eb_guard: None,
+            artifact: Arc::new(Mutex::new(None)),
         };
         let args = json!({"cmd": "echo x", "background": true});
         let r = tool_run(Some(&env), &args, &|_| {});
@@ -18100,6 +18237,7 @@ considera que e mais confiavel.";
             db: None,
             data_dir: None,
             eb_guard: None,
+            artifact: Arc::new(Mutex::new(None)),
         };
         // creates the plan
         let r = tool_todo(
@@ -18172,6 +18310,7 @@ considera que e mais confiavel.";
             db: None,
             data_dir: None,
             eb_guard: None,
+            artifact: Arc::new(Mutex::new(None)),
         };
         let _ = tool_todo(
             Some(&mut env_b),
