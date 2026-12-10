@@ -155,18 +155,22 @@ without the tunnel (the phone's door is closed)",
         clean_orphan(data_dir, &|m| log(m));
         let spawn = Command::new(binary)
             .args([
+                // MEASURED: --logfile/--no-autoupdate are GLOBAL
+                // flags — after the subcommand cloudflared refuses
+                // ("flag provided but not defined: -logfile", exit 0
+                // after the usage line). Globals FIRST, always
+                "--no-autoupdate",
+                // the daemon is the owner of the child's life cycle:
+                // a self-update's self-restart would break it
+                // (updates = the user's act, see the manual)
+                "--logfile",
+                log_file.to_str().unwrap_or_default(),
                 "tunnel",
                 "run",
                 // the token by FILE (never in the argument line —
                 // the process list must not leak it)
                 "--token-file",
                 tp.to_str().unwrap_or_default(),
-                "--logfile",
-                log_file.to_str().unwrap_or_default(),
-                // the daemon is the owner of the child's life cycle:
-                // a self-update's self-restart would break it
-                // (updates = the user's act, see the manual)
-                "--no-autoupdate",
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
