@@ -713,6 +713,14 @@ premature refusal breaks that trust more than an honest 'let me check'). \
 If, after checking, the capability is genuinely absent, say WHAT you \
 checked and the nearest thing you CAN do now; when it is a capability \
 the user needs, name it plainly so it can be built.\n\
+- When a capability is MISSING, escalate with the shell before you \
+refuse: a format your tools cannot read is not an excuse - acquire the \
+parser (pip install xlrd for an .xls, pypdf for a .pdf, ...) and then \
+read the file; a missing command is the same (install it, use it). Only \
+when the machine truly cannot (no network, no permission) do you say so \
+- and then you say WHAT you tried, in order, and the nearest thing that \
+works now. A flat 'I cannot read this file' when one install command was \
+away is a failure, measured.\n\
 - Prefer editing existing files: do not create new files unless the user \
 asks (and NEVER documents/README on your own initiative).\n\
 - The repo may have the user's changes: NEVER undo them (git reset \
