@@ -2184,23 +2184,12 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// Served with or without the tunnel markers — it is not a
     /// /v1/* route, so it is never gated.
     fn handle_root(&self, request: tiny_http::Request) {
+        // 5.18d: both pages speak the config's language (the base
+        // is English)
         let html = if self.api_auth_ok(&request) {
-            web_html().to_string()
+            web_html(self.lang())
         } else {
-            r#"<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nous — entrar</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:420px;margin:4rem auto;padding:0 1rem;line-height:1.5">
-<h1 style="font-size:1.4rem">Nous</h1>
-<p>Para entrar, cola o token da casa (o ficheiro <code>api-token</code> na pasta de dados).</p>
-<form method="post" action="/login">
-<input name="token" type="password" placeholder="token" autofocus
- style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">
-<br><br>
-<button type="submit" style="padding:.6rem 1.4rem;font-size:1rem">entrar</button>
-</form>
-</body></html>"#
-                .to_string()
+            web_login_html(self.lang())
         };
         let header = tiny_http::Header::from_bytes(
             &b"Content-Type"[..],
@@ -6081,7 +6070,13 @@ bounded probe of the catalog (max {})",
     /// (the oracle, the eval and the external agents).
     fn session_for(&self, cwd: Option<&str>) -> Vec<crate::raw::RawEntry> {
         let cursor = self.graph.meta_value("raw_cursor").unwrap_or(0) as u64;
-        let start = cwd.as_deref().map(|c| self.session_start(c)).unwrap_or(0);
+        // 5.18d: no cwd (the web, the oracle, the eval) = the GLOBAL
+        // session — its /novo lives in its own marker (the web sends
+        // the "__global__" sentinel)
+        let start = match cwd.as_deref() {
+            Some(c) if !c.trim().is_empty() => self.session_start(c),
+            _ => self.session_start_global(),
+        };
         self.raw
             .pending(cursor)
             .unwrap_or_default()
@@ -6099,6 +6094,13 @@ bounded probe of the catalog (max {})",
             .unwrap_or(0)
     }
 
+    /// 5.18d: the GLOBAL session's start marker (the web's /novo,
+    /// the "__global__" sentinel). 0 = no /novo yet (the whole
+    /// history is the session, as before)
+    fn session_start_global(&self) -> i64 {
+        self.graph.meta_value("sessao_inicio_global").unwrap_or(0)
+    }
+
     /// 5.13 (new session): /novo — stores the start marker of the
     /// project's session (per CWD: only that conversation restarts; the
     /// other folders stay). No CWD = error (/novo only makes sense
@@ -6114,10 +6116,18 @@ bounded probe of the catalog (max {})",
         if cwd.is_empty() {
             return (json!({"error": crate::lang::t(self.lang(), "uso_sessao")}), 400);
         }
+        // 5.18d: the web's /novo — the web has no project (the global
+        // session), so it sends the "__global__" sentinel; the marker
+        // gets its own key (the project's markers are untouched)
+        let key = if cwd == SESSION_GLOBAL {
+            "sessao_inicio_global".to_string()
+        } else {
+            format!("sessao_inicio_{}", cwd_norm(&cwd))
+        };
         let start = crate::raw::now_ts();
-        match self.graph.set_meta(&format!("sessao_inicio_{}", cwd_norm(&cwd)), start) {
+        match self.graph.set_meta(&key, start) {
             Ok(()) => {
-                self.log(&format!("new session (/novo): {cwd} from now on"));
+                self.log(&format!("new session (/novo): {key} from now on"));
                 (json!({"ok": true, "inicio": start}), 200)
             }
             Err(e) => (json!({"error": crate::lang::tf1(self.lang(), "grafo_erro", e.to_string())}), 500),
@@ -6131,7 +6141,12 @@ bounded probe of the catalog (max {})",
     /// complete turns (with an answer) — the pending questions
     /// of failed asks are not a conversation
     fn session_history(&self, cwd: Option<&str>, n: usize) -> Vec<(String, String)> {
-        let start = cwd.as_deref().map(|c| self.session_start(c)).unwrap_or(0);
+        // 5.18d: the same start as session_for (the global marker
+        // for the cwd-less restore — the TUI without a project)
+        let start = match cwd {
+            Some(c) if !c.trim().is_empty() => self.session_start(c),
+            _ => self.session_start_global(),
+        };
         self.raw
             .history()
             .unwrap_or_default()
@@ -9200,6 +9215,13 @@ fn cwd_norm(c: &str) -> String {
         .to_lowercase()
 }
 
+/// 5.18d: the WEB's /novo — the web has no project (the global
+/// session: the ask carries no cwd). The web sends this sentinel as
+/// the cwd; the daemon stores the marker under its own key
+/// (sessao_inicio_global) and the session's reads (cwd None) honor
+/// it
+const SESSION_GLOBAL: &str = "__global__";
+
 /// 5.12 (P2.1): the CWD in the RAW's context — the session per project
 /// filters by it. The client's context already with the "CWD: " marker
 /// (TUI/REPL) stays as-is; the ask has a CWD but the context doesn't have
@@ -10987,11 +11009,29 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 /// ONE FILE, no external resource, inline everything (the tunnel
 /// serves it byte for byte; the page must work with nothing else).
 /// Dark, mobile-first (the device is a phone).
+/// 5.18d: the ONLINE TUI — the page speaks the config's language
+/// (the base is English; the strings come from the lang's TABLE,
+/// the same one of the TUI), and it gains:
+/// - the logo: the spiral (the thought unrolling; the same mark is
+///   the favicon, as a data URI)
+/// - the SIDEBAR: the TUI's panel, as lines — the SAME render
+///   (tui::info_lines_from_data) arriving from /v1/painel every 10s.
+///   Hidden by default on narrow screens; the header's button
+///   toggles it
+/// - /novo: restarts the GLOBAL session in the daemon (POST
+///   /v1/sessao/nova {cwd:"__global__"}) and clears the browser's
+///   history (the localStorage)
+/// - the CANVAS: when the ask's reply carries an artifact (the
+///   report's pointer {tipo:"relatorio", mes}), the report is
+///   rendered in a <section> through an <iframe> to the daemon's
+///   own route (/v1/financas/relatorio?mes=). It is the ONLY
+///   content that is not textContent: a code-generated artifact,
+///   never the model's text (the mes is sanitized before the src)
 /// What the page does (all code, no model in the loop):
 /// - the chat: POST /v1/ask {pergunta, ctx:"web", snap:true} —
 ///   the cookie (nous_token) rides with the fetch automatically
 ///   (same origin); the reply is {resposta} or {error}
-/// - "a pensar..." while the house thinks; the send is disabled
+/// - "thinking..." while the house thinks; the send is disabled
 ///   meanwhile (one question at a time on the door)
 /// - the history: localStorage, cap 60 messages (the oldest leave
 ///   first; the storage is per browser, per device)
@@ -11001,14 +11041,41 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 ///   (the ending-proc warnings, the tasks) are the tablet's door
 ///   to the house's announcements; "ok" marks them read (POST
 ///   {"lido": true})
-/// - the doors: /v1/financas/relatorio (the report) and /logout
+/// - the door: /logout (the report's door is the canvas)
 /// The data never goes through innerHTML (textContent only — the
-/// answers are the model's and the page is the user's screen)
-pub fn web_html() -> &'static str {
-    r#"<!doctype html>
-<html lang="pt"><head><meta charset="utf-8">
+/// answers are the model's and the page is the user's screen);
+/// the clears (innerHTML="") are the exception, like before
+pub fn web_html(idioma: crate::lang::Idioma) -> String {
+    let l = |k: &str| crate::lang::t(idioma, k).to_string();
+    WEB_TEMPLATE
+        .replace("__LANG__", match idioma {
+            crate::lang::Idioma::Pt => "pt",
+            _ => "en",
+        })
+        .replace("__SAIR__", &l("wb_sair"))
+        .replace("__NOVO__", &l("wb_novo"))
+        .replace("__PAINEL__", &l("wb_painel"))
+        .replace("__PH__", &l("wb_ph"))
+        .replace("__ENV__", &l("wb_env"))
+        .replace("__OK__", &l("wb_ok"))
+        .replace("__PENSAR__", &l("wb_pensar"))
+        .replace("__SEM_RESP__", &l("wb_sem_resp"))
+        .replace("__ERRO_LIG__", &l("wb_erro_lig"))
+        .replace("__SEM_LIG__", &l("wb_sem_lig"))
+        .replace("__ESTADO__", &l("wb_estado"))
+        .replace("__RELATORIO__", &l("wb_relatorio"))
+        .replace("__NOVO_OK__", &l("wb_novo_ok"))
+}
+
+/// 5.18d: the WEB's page, template (EN/PT via the __KEY__ holes —
+/// web_html fills them with the config's language). The __*__
+/// tokens are the only double underscores in the template.
+/// r##" because the template carries "# (the logo's stroke)
+const WEB_TEMPLATE: &str = r##"<!doctype html>
+<html lang="__LANG__"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Nous</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28' fill='none' stroke='%2379b8ff' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23e8eef4'/%3E%3C/svg%3E">
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -11020,8 +11087,18 @@ border-bottom:1px solid #232b33;background:#141a20;flex:none}
 .dot{width:.7rem;height:.7rem;border-radius:50%;background:#8b949e;flex:none}
 .dot.ok{background:#3fb950}
 .dot.bad{background:#f85149}
-header h1{font-size:1rem;font-weight:600;margin:0;flex:1}
-header a{color:#79b8ff;text-decoration:none;font-size:.85rem}
+header svg{flex:none}
+header h1{font-size:1rem;font-weight:600;margin:0}
+nav{flex:1;display:flex;justify-content:flex-end;align-items:center;gap:.5rem}
+nav button{background:#21262d;color:#e8eef4;border:1px solid #232b33;
+border-radius:8px;padding:.35rem .8rem;font-size:.8rem;cursor:pointer}
+nav a{color:#79b8ff;text-decoration:none;font-size:.85rem}
+#row{flex:1;display:flex;min-height:0}
+#side{flex:none;width:290px;border-right:1px solid #232b33;background:#0d1117;
+overflow-y:auto;padding:.8rem}
+#side[hidden]{display:none}
+#side pre{margin:0;font-size:.78rem;line-height:1.5;color:#9fb4c8;white-space:pre-wrap}
+#col{flex:1;display:flex;flex-direction:column;min-width:0}
 #alertas{flex:none}
 .alert{display:flex;align-items:center;gap:.6rem;padding:.5rem 1rem;
 background:#3a2d14;border-bottom:1px solid #57431f;font-size:.85rem}
@@ -11035,6 +11112,10 @@ word-wrap:break-word;font-size:.95rem;line-height:1.45}
 .user{align-self:flex-end;background:rgba(31,111,235,.2);border:1px solid rgba(31,111,235,.4)}
 .nous{align-self:flex-start;background:#1c232b;border:1px solid #232b33}
 .err{align-self:flex-start;color:#f85149;font-size:.85rem}
+.sys{align-self:center;color:#8fa3b5;font-size:.8rem}
+#canvas{flex:none;border-top:1px solid #232b33;background:#101418}
+#canvas[hidden]{display:none}
+#canvas iframe{display:block;width:100%;height:440px;border:0}
 footer{display:flex;gap:.5rem;padding:.7rem;border-top:1px solid #232b33;
 background:#141a20;flex:none}
 textarea{flex:1;resize:none;background:#0d1117;color:#e8eef4;border:1px solid #232b33;
@@ -11042,20 +11123,37 @@ border-radius:10px;padding:.6rem;font:inherit;line-height:1.35;max-height:128px}
 button#env{background:#238636;color:#fff;border:0;border-radius:10px;
 padding:0 1.1rem;font-size:1rem;cursor:pointer}
 button#env:disabled{opacity:.5}
+@media (max-width:860px){#side{width:240px}}
 </style></head><body>
 <header>
-<span class="dot" id="dot" title="estado"></span>
+<span class="dot" id="dot" title="__ESTADO__"></span>
+<svg width="22" height="22" viewBox="0 0 64 64" aria-hidden="true">
+<path d="M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28"
+fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
+<circle cx="32" cy="32" r="5" fill="#e8eef4"/>
+</svg>
 <h1>Nous</h1>
-<a href="/v1/financas/relatorio">relatorio</a>
-<a href="/logout">sair</a>
+<nav>
+<button id="novo" type="button">__NOVO__</button>
+<button id="sideb" type="button">__PAINEL__</button>
+<a href="/logout">__SAIR__</a>
+</nav>
 </header>
+<div id="row">
+<aside id="side" hidden><pre id="panel"></pre></aside>
+<div id="col">
 <div id="alertas"></div>
 <div id="msgs"></div>
+<section id="canvas" hidden></section>
 <footer>
-<textarea id="q" rows="1" placeholder="pergunta..." enterkeyhint="send"></textarea>
-<button id="env" type="button">enviar</button>
+<textarea id="q" rows="1" placeholder="__PH__" enterkeyhint="send"></textarea>
+<button id="env" type="button">__ENV__</button>
 </footer>
+</div>
+</div>
 <script>
+var L={pensar:"__PENSAR__",sem_resp:"__SEM_RESP__",erro_lig:"__ERRO_LIG__",
+sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__"};
 var K="nous-web-chat";
 function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
 return Array.isArray(a)?a:[]}catch(e){return[]}}
@@ -11068,11 +11166,25 @@ msgs.scrollTop=msgs.scrollHeight;return d}
 function render(){var a=load();msgs.innerHTML="";
 a.forEach(function(m){add(m.r,m.t)})}
 var q=document.getElementById("q"),env=document.getElementById("env");
+// the CANVAS: the ask's artifact (the report). The ONLY content
+// that is not textContent: a code-generated artifact, never the
+// model's text (the iframe points at the daemon's own route and
+// the mes is sanitized before the src)
+function showReport(mes){
+ if(!/^[0-9]{4}-[0-9]{2}$/.test(mes)){return}
+ var c=document.getElementById("canvas");
+ c.innerHTML="";
+ var f=document.createElement("iframe");
+ f.src="/v1/financas/relatorio?mes="+encodeURIComponent(mes);
+ f.title=L.relatorio+" "+mes;
+ c.appendChild(f);
+ c.hidden=false;
+ c.scrollIntoView({behavior:"smooth"});}
 function ask(){var t=q.value.trim();
 if(!t||env.disabled){return}
 q.value="";q.style.height="auto";env.disabled=true;
 var a=load();a.push({r:"u",t:t});save(a);add("user",t);
-var p=add("nous","a pensar...");
+var p=add("nous",L.pensar);
 fetch("/v1/ask",{method:"POST",
 headers:{"Content-Type":"application/json"},
 body:JSON.stringify({pergunta:t,ctx:"web",snap:true})})
@@ -11080,10 +11192,14 @@ body:JSON.stringify({pergunta:t,ctx:"web",snap:true})})
 return{ok:r.ok,d:d}}).catch(function(){return{ok:false,d:{}}})})
 .then(function(o){p.remove();var d=load();
 if(o.d&&o.d.resposta){d.push({r:"n",t:o.d.resposta});save(d);
-add("nous",o.d.resposta)}
-else{var e=(o.d&&o.d.error)||"sem resposta";
+add("nous",o.d.resposta);
+var cv=o.d.canvas||{};
+if(cv.tipo==="relatorio"&&cv.mes){
+add("nous",L.relatorio+" "+cv.mes);
+showReport(cv.mes)}}
+else{var e=(o.d&&o.d.error)||L.sem_resp;
 d.push({r:"err",t:e});save(d);add("err",e)}})
-.catch(function(e){p.remove();var m="erro de ligacao";
+.catch(function(){p.remove();var m=L.erro_lig;
 var d=load();d.push({r:"err",t:m});save(d);add("err",m)})
 .finally(function(){env.disabled=false;q.focus()});}
 env.addEventListener("click",ask);
@@ -11091,31 +11207,88 @@ q.addEventListener("keydown",function(e){
 if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();ask()}});
 q.addEventListener("input",function(){q.style.height="auto";
 q.style.height=Math.min(q.scrollHeight,128)+"px"});
+// /novo: restart the GLOBAL session in the daemon and clear the
+// browser's history (the client's door)
+document.getElementById("novo").addEventListener("click",function(){
+fetch("/v1/sessao/nova",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({cwd:"__global__"})})
+.then(function(r){return r.json()})
+.then(function(d){try{localStorage.removeItem(K)}catch(e){}
+msgs.innerHTML="";
+add("sys",(d&&d.ok)?L.novo_ok:((d&&d.error)||L.sem_resp))})
+.catch(function(){add("err",L.erro_lig)});
+q.focus();});
+// the SIDEBAR: the TUI's panel, as lines (the SAME render, via
+// /v1/painel). Hidden by default on narrow screens; the button
+// toggles it
+var side=document.getElementById("side"),panel=document.getElementById("panel");
+side.hidden=window.matchMedia("(max-width:860px)").matches;
+document.getElementById("sideb").addEventListener("click",function(){
+side.hidden=!side.hidden;});
+function pollPanel(){
+fetch("/v1/painel").then(function(r){return r.json()}).then(function(d){
+panel.textContent=(d.linhas||[]).join("\n")}).catch(function(){});}
 var dot=document.getElementById("dot");
 function tick(){
 fetch("/health").then(function(r){return r.json()}).then(function(d){
 dot.className="dot "+((d.status==="ok")?"ok":"bad");
 dot.title=String(d.status)+": "+String(d.model||"")}).
-catch(function(){dot.className="dot bad";dot.title="sem ligacao"});
+catch(function(){dot.className="dot bad";dot.title=L.sem_lig});
 var a=document.getElementById("alertas");
 fetch("/v1/tarefas").then(function(r){return r.json()}).then(function(d){
 a.innerHTML="";
 (d.alertas||[]).forEach(function(x){
 var row=document.createElement("div");row.className="alert";
 var tx=document.createElement("span");tx.textContent=x.texto;
-var b=document.createElement("button");b.textContent="ok";
+var b=document.createElement("button");b.textContent=L.ok;
 b.onclick=function(){fetch("/v1/tarefas",{method:"POST",
 headers:{"Content-Type":"application/json"},
 body:JSON.stringify({lido:true})}).then(function(){tick()})};
 row.appendChild(tx);row.appendChild(b);a.appendChild(row)})}).
-catch(function(){a.innerHTML=""});}
+catch(function(){a.innerHTML=""});
+pollPanel();}
 tick();
 setInterval(tick,10000);
 render();
 q.focus();
 </script>
-</body></html>"#
+</body></html>"##;
+
+/// 5.18d: the login's page (the same language as the chat's page)
+pub fn web_login_html(idioma: crate::lang::Idioma) -> String {
+    let l = |k: &str| crate::lang::t(idioma, k).to_string();
+    WEB_LOGIN_TEMPLATE
+        .replace("__LANG__", match idioma {
+            crate::lang::Idioma::Pt => "pt",
+            _ => "en",
+        })
+        .replace("__TITULO__", &l("wb_login_titulo"))
+        .replace("__P__", &l("wb_login_p"))
+        .replace("__TOKEN__", &l("wb_login_token"))
+        .replace("__ENTRAR__", &l("wb_entrar"))
 }
+
+const WEB_LOGIN_TEMPLATE: &str = r##"<!doctype html><html lang="__LANG__"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITULO__</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28' fill='none' stroke='%2379b8ff' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23e8eef4'/%3E%3C/svg%3E">
+</head>
+<body style="font-family:system-ui,sans-serif;max-width:420px;margin:4rem auto;padding:0 1rem;line-height:1.5">
+<h1 style="font-size:1.4rem;display:flex;align-items:center;gap:.5rem">
+<svg width="22" height="22" viewBox="0 0 64 64" aria-hidden="true">
+<path d="M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28"
+fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
+<circle cx="32" cy="32" r="5" fill="#e8eef4"/>
+</svg>Nous</h1>
+<p>__P__</p>
+<form method="post" action="/login">
+<input name="token" type="password" placeholder="__TOKEN__" autofocus
+ style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">
+<br><br>
+<button type="submit" style="padding:.6rem 1.4rem;font-size:1rem">__ENTRAR__</button>
+</form>
+</body></html>"##;
 
 /// 5.17e: the month's financial REPORT as a page. The data is the
 /// CODE's (fin::report: plan vs real per category, incomes,
@@ -18333,7 +18506,8 @@ considera que e mais confiavel.";
     // the page must open (the routes and the mechanics)
     #[test]
     fn web_html_has_the_chat_the_health_and_the_doors() {
-        let h = web_html();
+        // 5.18d: the page speaks the config's language (PT here)
+        let h = web_html(crate::lang::Idioma::Pt);
         assert!(h.contains("<!doctype html>"), "the page");
         assert!(h.contains("viewport"), "mobile-first");
         assert!(h.contains("#101418"), "the dark background");
@@ -18341,7 +18515,7 @@ considera que e mais confiavel.";
         assert!(h.contains("/v1/ask"), "the ask route");
         assert!(h.contains("ctx:\"web\""), "the web context");
         assert!(h.contains("snap:true"), "the snapshot (the house's memory)");
-        assert!(h.contains("a pensar..."), "the waiting");
+        assert!(h.contains("a pensar..."), "the waiting (the config's language)");
         // the history in the device (localStorage, the cap is in the JS)
         assert!(h.contains("localStorage"), "the history");
         assert!(h.contains("60"), "the cap of 60 messages");
@@ -18349,9 +18523,38 @@ considera que e mais confiavel.";
         // house's announcements, e.g. the ending procs)
         assert!(h.contains("/health"), "the status dot");
         assert!(h.contains("/v1/tarefas"), "the alerts");
-        // the doors: the report and the exit
-        assert!(h.contains("/v1/financas/relatorio"), "the report link");
+        // the doors: the report (the canvas's iframe route) and the exit
+        assert!(h.contains("/v1/financas/relatorio?mes="), "the canvas's report");
         assert!(h.contains("/logout"), "the exit link");
+    }
+
+    // 5.18d: the online TUI's pieces (the sidebar, the /novo, the
+    // logo/favicon, the language — the strings come from the lang's
+    // TABLE, never hardcoded)
+    #[test]
+    fn web_html_has_the_sidebar_the_novo_and_the_language() {
+        let h = web_html(crate::lang::Idioma::Pt);
+        assert!(h.contains("/v1/painel"), "the sidebar's poll");
+        assert!(h.contains("/v1/sessao/nova"), "the /novo's route");
+        assert!(h.contains("__global__"), "the web's /novo (the global session)");
+        assert!(h.contains("rel=\"icon\""), "the favicon (the spiral)");
+        assert!(h.contains("M32 32 m0 -3"), "the spiral's mark (the logo)");
+        assert!(h.contains("sessao nova"), "the pt string from the TABLE");
+        // the EN build has the en strings and no pt left hardcoded
+        let e = web_html(crate::lang::Idioma::En);
+        assert!(e.contains("new session"), "the en string from the TABLE");
+        assert!(!e.contains("a pensar..."), "no hardcoded pt in the EN build");
+        assert!(!e.contains("sessao nova"), "no hardcoded pt in the EN build");
+    }
+
+    // 5.18d: the login's page speaks the language too
+    #[test]
+    fn web_login_html_speaks_the_language() {
+        let p = web_login_html(crate::lang::Idioma::Pt);
+        assert!(p.contains("cola o token"), "the pt instruction");
+        let e = web_login_html(crate::lang::Idioma::En);
+        assert!(e.contains("paste the house token"), "the en instruction");
+        assert!(e.contains("rel=\"icon\""), "the favicon (the spiral)");
     }
 
     // 5.17.7: the email's attachments — the payload's walk (the

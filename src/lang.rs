@@ -574,6 +574,24 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("fin_creditos_sem", "  creditos:     (nenhum registado)", "  credits:      (none registered)"),
     ("fin_linhas", "  mes:          {} linha(s) em {} conta(s)", "  month:        {} line(s) in {} account(s)"),
     ("fin_erro", "financas: {}", "finances: {}"),
+    // 5.18d: the web (the online TUI: the sidebar, the canvas, /novo)
+    ("wb_sair", "sair", "sign out"),
+    ("wb_novo", "novo", "new"),
+    ("wb_painel", "painel", "panel"),
+    ("wb_ph", "pergunta...", "question..."),
+    ("wb_env", "enviar", "send"),
+    ("wb_ok", "ok", "ok"),
+    ("wb_pensar", "a pensar...", "thinking..."),
+    ("wb_sem_resp", "sem resposta", "no answer"),
+    ("wb_erro_lig", "erro de ligacao", "connection error"),
+    ("wb_sem_lig", "sem ligacao", "no connection"),
+    ("wb_estado", "estado", "status"),
+    ("wb_relatorio", "relatorio", "report"),
+    ("wb_novo_ok", "sessao nova (a conversa comecou de novo)", "new session (the conversation restarted)"),
+    ("wb_login_titulo", "Nous — entrar", "Nous — sign in"),
+    ("wb_login_p", "Para entrar, cola o token da casa (o ficheiro api-token na pasta de dados).", "To sign in, paste the house token (the api-token file in the data folder)."),
+    ("wb_login_token", "token", "token"),
+    ("wb_entrar", "entrar", "sign in"),
 ];
 
 /// the pt or en template of the key. Unknown key = the key itself
