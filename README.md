@@ -58,13 +58,14 @@ here).
 
 ## Language (i18n)
 
-Everything the USER sees (TUI, REPL, the daemon's messages)
-follows the config:
+Everything the USER sees (TUI, REPL, the daemon's messages, the
+web page) follows the config:
 
 ```toml
 [linguagem]
-lingua = "pt"   # or "en" (default "pt": the owner stays in
-                # Portuguese)
+lingua = "pt"   # or "en" (the base is "en": a fresh install
+                # speaks English; a machine that wants Portuguese
+                # opts in explicitly with lingua = "pt")
 ```
 
 - One global choice per install: the daemon and the client read
@@ -279,10 +280,11 @@ curl http://localhost:8642/v1/chat/completions ^
 ### The API token (remote access)
 
 The house can be reached from the phone over a Cloudflare Tunnel
-(forwarding a public hostname to 127.0.0.1:8642). Because of that,
-every `/v1/*` route demands a SHARED TOKEN (no exceptions, local or
-remote - the tunnel also arrives on loopback, so there is no "local
-bypass"):
+(forwarding a public hostname to 127.0.0.1:8642) - the daemon
+owns and supervises that tunnel itself; see
+[`docs/tunnel.md`](docs/tunnel.md). Because of that, every `/v1/*`
+route demands a SHARED TOKEN (no exceptions, local or remote - the
+tunnel also arrives on loopback, so there is no "local bypass"):
 
 - The daemon generates a random token (32 bytes, 64 hex) on first
   start and stores it in `data/api-token` (never in git; it is
@@ -299,6 +301,15 @@ Any tool with OpenAI provider support points to
 the key. Other routes: `/v1/models`, `/health` - and the operation,
 measurement and administration routes listed in "The house is
 the only writer" below.
+
+### The web (the online TUI)
+
+The root (`/`) is a page, not a document: the house's chat, the
+status dot, the alerts, the TUI's panel (the sidebar, via
+`/v1/painel`), the new-session door (`/novo`) and the canvas
+(the report's door). One file, no external resource, mobile-first;
+it speaks the config's language. It is the phone's face of the
+house - see [`docs/web.md`](docs/web.md).
 
 ## The config
 
@@ -821,7 +832,12 @@ src/migrate.rs     the Neo4j migration (phase 7):
                    deterministic, zero LLM
 src/sysmon.rs      CPU/RAM (Windows and Linux) for the
                    autonomous sleep
+src/tunnel.rs      the Cloudflare tunnel's supervisor (5.18):
+                    the daemon spawns + watches + respawns
+                    cloudflared (see docs/tunnel.md)
 src/config.rs      config.toml
+docs/              the manuals: tunnel.md (the phone's door),
+                    web.md (the online TUI)
 ```
 
 ## How to run the bench test (P5, piece 5)
