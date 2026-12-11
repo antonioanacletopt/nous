@@ -4691,15 +4691,38 @@ degraded={degraded})"
         );
         let mut client_gone = w.write_all(cab.as_bytes()).is_err()
             || w.flush().is_err();
+        // 5.25: the FIRST body byte must come out immediately. The old
+        // code kept the body SILENT until the first event or the first
+        // 10s ping — MEASURED on the public URL: the first byte arrived
+        // at 10.3s, and the user's browser network dropped the idle
+        // connection inside that window (the "erro de ligacao" that hit
+        // exactly the long asks: the daemon answered in 9s, the browser
+        // saw a connection error). The immediate ping closes the window
+        // at t=0
+        if !client_gone {
+            let data = b"{\"t\":\"ping\"}\n";
+            let ok = if http11 {
+                w.write_all(&Self::chunk_http(data)).is_ok()
+            } else {
+                w.write_all(data).is_ok()
+            };
+            if !ok || w.flush().is_err() {
+                cancel.store(true, Ordering::SeqCst);
+                client_gone = true;
+            }
+        }
         while !client_gone {
-            let line = match rx.recv_timeout(Duration::from_secs(10)) {
+            let line = match rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(l) => l,
                 // the ask ended (dropped the tx): leave the loop
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                // 10s without events (the model thinking, tool/sub-agent
-                // running): a ping keeps the body alive for the client —
-                // the TUI's reqwest dies after ~30s of stream without data
-                // (MEASURED: "error decoding response body" at 30.0s)
+                // 5.25: 2s without events (the model thinking, tool/sub-agent
+                // running): a ping keeps the body alive for the client. The
+                // old 10s interval was MEASURED to lose the user's browser
+                // (its network cut idle streams in well under 10s); 2s
+                // survives any realistic idle timeout — the TUI's reqwest
+                // dies after ~30s of stream without data (MEASURED: "error
+                // decoding response body" at 30.0s), so 2s is ample
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let data = b"{\"t\":\"ping\"}\n";
                     let ok = if http11 {
