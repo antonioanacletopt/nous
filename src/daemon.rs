@@ -11072,11 +11072,17 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 ///   content that is not textContent: a code-generated artifact,
 ///   never the model's text (the mes is sanitized before the src)
 /// What the page does (all code, no model in the loop):
-/// - the chat: POST /v1/ask {pergunta, ctx:"web", snap:true} —
-///   the cookie (nous_token) rides with the fetch automatically
-///   (same origin); the reply is {resposta} or {error}
-/// - "thinking..." while the house thinks; the send is disabled
-///   meanwhile (one question at a time on the door)
+/// - the chat: POST /v1/ask-stream {pergunta, ctx:"web", snap:true,
+///   rid} — the TUI's door (the JSON lines). The events (the tools,
+///   the shell's authorization, the diff's review, the tool's
+///   approval) are shown as they arrive; the "f" event carries the
+///   final answer. The cookie (nous_token) rides with the fetch
+///   automatically (same origin)
+/// - the STOP (5.19b): the send button becomes "stop" while the ask
+///   runs (the Esc too): POST /v1/cancel {rid} + the client leaves
+///   (the daemon sees the dead connection and aborts as well)
+/// - one question at a time on the door (the button is the stop,
+///   not a second ask)
 /// - the history: localStorage, cap 60 messages (the oldest leave
 ///   first; the storage is per browser, per device)
 /// - the status dot: GET /health every 10s (green = ok, red =
@@ -11109,6 +11115,18 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__ESTADO__", &l("wb_estado"))
         .replace("__RELATORIO__", &l("wb_relatorio"))
         .replace("__NOVO_OK__", &l("wb_novo_ok"))
+        .replace("__PARAR__", &l("wb_parar"))
+        .replace("__FERR__", &l("wb_ferramenta"))
+        .replace("__SUBAG__", &l("wb_subagente"))
+        .replace("__APROVAR__", &l("wb_aprovar"))
+        .replace("__RECUSAR__", &l("wb_recusar"))
+        .replace("__SIM__", &l("wb_sim"))
+        .replace("__NAO__", &l("wb_nao"))
+        .replace("__SEMPRE__", &l("wb_sempre"))
+        .replace("__SHELL__", &l("wb_shell"))
+        .replace("__REVISAO__", &l("wb_revisao"))
+        .replace("__APROVACAO__", &l("wb_aprovacao"))
+        .replace("__PARADO__", &l("wb_parado"))
 }
 
 /// 5.18d: the WEB's page, template (EN/PT via the __KEY__ holes —
@@ -11157,6 +11175,15 @@ word-wrap:break-word;font-size:.95rem;line-height:1.45}
 .nous{align-self:flex-start;background:#1c232b;border:1px solid #232b33}
 .err{align-self:flex-start;color:#f85149;font-size:.85rem}
 .sys{align-self:center;color:#8fa3b5;font-size:.8rem}
+.card{align-self:stretch;background:#161b22;border:1px solid #30363d;
+border-radius:12px;padding:.7rem}
+.card h4{margin:0 0 .4rem;font-size:.85rem;color:#8fa3b5}
+.card .txt{font-size:.85rem;white-space:pre-wrap;margin:0 0 .5rem}
+.card pre{white-space:pre-wrap;font-size:.75rem;background:#0d1117;
+padding:.5rem;border-radius:8px;max-height:240px;overflow-y:auto;margin:0 0 .5rem}
+.card .btns{display:flex;gap:.5rem;flex-wrap:wrap}
+.card button{background:#21262d;color:#e8eef4;border:1px solid #30363d;
+border-radius:8px;padding:.3rem .8rem;font-size:.8rem;cursor:pointer}
 #canvas{flex:none;border-top:1px solid #232b33;background:#101418}
 #canvas[hidden]{display:none}
 #canvas iframe{display:block;width:100%;height:440px;border:0}
@@ -11197,7 +11224,11 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </div>
 <script>
 var L={pensar:"__PENSAR__",sem_resp:"__SEM_RESP__",erro_lig:"__ERRO_LIG__",
-sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__"};
+sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__",
+parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",aprovar:"__APROVAR__",
+recusar:"__RECUSAR__",sim:"__SIM__",nao:"__NAO__",sempre:"__SEMPRE__",
+shell:"__SHELL__",revisao:"__REVISAO__",aprovacao:"__APROVACAO__",
+parado:"__PARADO__",env:"__ENV__"};
 var K="nous-web-chat";
 function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
 return Array.isArray(a)?a:[]}catch(e){return[]}}
@@ -11209,6 +11240,18 @@ d.className="msg "+r;d.textContent=t;msgs.appendChild(d);
 msgs.scrollTop=msgs.scrollHeight;return d}
 function render(){var a=load();msgs.innerHTML="";
 a.forEach(function(m){add(m.r,m.t)})}
+// 5.19b: the approval's card (the authorization, the review, the
+// choice — the daemon's stream events, answered in the same page)
+function card(titulo){var c=document.createElement("div");
+c.className="card";var h=document.createElement("h4");
+h.textContent=titulo;c.appendChild(h);msgs.appendChild(c);
+msgs.scrollTop=msgs.scrollHeight;return c}
+function btns(parent,items){var b=document.createElement("div");
+b.className="btns";items.forEach(function(it){
+var x=document.createElement("button");x.type="button";
+x.textContent=it[0];
+x.onclick=function(){x.disabled=true;it[1]()};b.appendChild(x)});
+parent.appendChild(b)}
 var q=document.getElementById("q"),env=document.getElementById("env");
 // the CANVAS: the ask's artifact (the report). The ONLY content
 // that is not textContent: a code-generated artifact, never the
@@ -11224,31 +11267,121 @@ function showReport(mes){
  c.appendChild(f);
  c.hidden=false;
  c.scrollIntoView({behavior:"smooth"});}
-function ask(){var t=q.value.trim();
-if(!t||env.disabled){return}
-q.value="";q.style.height="auto";env.disabled=true;
-var a=load();a.push({r:"u",t:t});save(a);add("user",t);
-var p=add("nous",L.pensar);
-fetch("/v1/ask",{method:"POST",
+// 5.19b: the streaming ask (the TUI's door: /v1/ask-stream). The
+// events (the tools, the authorizations, the approvals) are shown
+// as they arrive; the "f" event carries the final answer. The
+// STOP (the button or the Esc) = /v1/cancel + the client leaves
+// (the daemon sees the dead connection and aborts too)
+var curRid=null,curCtrl=null,curSt=null;
+function stop(){
+if(!curRid){return}
+var r=curRid;curRid=null;
+fetch("/v1/cancel",{method:"POST",
 headers:{"Content-Type":"application/json"},
-body:JSON.stringify({pergunta:t,ctx:"web",snap:true})})
-.then(function(r){return r.json().then(function(d){
-return{ok:r.ok,d:d}}).catch(function(){return{ok:false,d:{}}})})
-.then(function(o){p.remove();var d=load();
-if(o.d&&o.d.resposta){d.push({r:"n",t:o.d.resposta});save(d);
-add("nous",o.d.resposta);
-var cv=o.d.canvas||{};
+body:JSON.stringify({rid:r})}).catch(function(){});
+if(curCtrl){try{curCtrl.abort()}catch(e){}}}
+function ask(){
+var t=q.value.trim();
+if(!t){return}
+if(curRid){stop();return}
+q.value="";q.style.height="auto";
+var a=load();a.push({r:"u",t:t});save(a);add("user",t);
+curSt=add("nous",L.pensar);
+curRid="web"+Date.now()+""+Math.floor(Math.random()*1e4);
+var rid=curRid;
+curCtrl=new AbortController();
+env.textContent=L.parar;
+var closed=false;
+function settle(){
+if(closed){return}
+closed=true;
+if(curSt){curSt.remove();curSt=null}
+curRid=null;curCtrl=null;
+env.textContent=L.env;env.disabled=false;q.focus();}
+function finish(d){
+if(closed){return}
+settle();
+var dl=load();
+if(d&&d.resposta){dl.push({r:"n",t:d.resposta});save(dl);
+add("nous",d.resposta);
+var cv=d.canvas||{};
 if(cv.tipo==="relatorio"&&cv.mes){
 add("nous",L.relatorio+" "+cv.mes);
 showReport(cv.mes)}}
-else{var e=(o.d&&o.d.error)||L.sem_resp;
-d.push({r:"err",t:e});save(d);add("err",e)}})
-.catch(function(){p.remove();var m=L.erro_lig;
-var d=load();d.push({r:"err",t:m});save(d);add("err",m)})
-.finally(function(){env.disabled=false;q.focus()});}
+else{var e=(d&&d.error)||L.sem_resp;
+dl.push({r:"err",t:e});save(dl);add("err",e)}}
+function answer(url,body,rm){return function(){
+fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify(body)}).then(function(){rm()}).catch(function(){rm()})}}
+function handle(line){
+var j;try{j=JSON.parse(line)}catch(e){return}
+if(j.t==="ping"){return}
+if(j.t==="tool"){
+if(curSt){curSt.textContent=L.ferr.replace("{}",j.name||"")}}
+else if(j.t==="subagente"){
+if(curSt){curSt.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
+else if(j.t==="auth"){authCard(j)}
+else if(j.t==="revisao"){revCard(j)}
+else if(j.t==="aprovacao"){aprCard(j)}
+else if(j.t==="f"){finish(j.payload||{})}}
+fetch("/v1/ask-stream",{method:"POST",signal:curCtrl.signal,
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({pergunta:t,ctx:"web",snap:true,rid:rid})})
+.then(function(r){
+if(!r.ok||!r.body){
+return r.json().then(function(d){
+finish((d&&d.error)?{error:d.error}:{});
+return})}
+var dec=new TextDecoder("utf-8"),buf="";
+function pump(){
+return r.body.getReader().then(function(res){
+if(res.done){if(buf){handle(buf);buf=""}return}
+buf+=dec.decode(res.value,{stream:true});
+var i;
+while((i=buf.indexOf("\n"))>=0){
+var line=buf.slice(0,i);buf=buf.slice(i+1);
+if(line){handle(line)}}}).then(pump)}
+return pump().then(function(){finish({})})})
+.catch(function(e){
+if(e&&e.name==="AbortError"){
+settle();
+var dl=load();dl.push({r:"sys",t:L.parado});save(dl);
+add("sys",L.parado)}
+else{
+settle();
+var m=L.erro_lig;var dl=load();
+dl.push({r:"err",t:m});save(dl);add("err",m)}});}
+function authCard(j){
+var c=card(L.shell);
+var p=document.createElement("pre");p.textContent=j.cmd||"";
+c.appendChild(p);
+var rm=function(){c.remove()};
+btns(c,[[L.sim,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
+[L.sempre,answer("/v1/auth",{id:j.id,resposta:"sempre"},rm)],
+[L.nao,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]])}
+function revCard(j){
+var c=card(L.revisao+" - "+(j.ficheiro||""));
+var p=document.createElement("pre");p.textContent=j.diff||"";
+c.appendChild(p);
+var rm=function(){c.remove()};
+btns(c,[[L.aprovar,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
+[L.recusar,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]])}
+function aprCard(j){
+var c=card(j.titulo||L.aprovacao);
+if(j.mensagem){var m=document.createElement("div");m.className="txt";
+m.textContent=j.mensagem;c.appendChild(m)}
+var rm=function(){c.remove()};
+var items=[];
+(j.escolhas||[]).forEach(function(e,i){
+items.push([e.n||(""+(i+1)),answer("/v1/approval",{id:j.id,escolha:""+i},rm)])});
+items.push([L.recusar,answer("/v1/approval",{id:j.id,escolha:"-1"},rm)]);
+btns(c,items)}
 env.addEventListener("click",ask);
 q.addEventListener("keydown",function(e){
 if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();ask()}});
+// the Esc (the TUI's cancel): the stop, from anywhere on the page
+window.addEventListener("keydown",function(e){
+if(e.key==="Escape"){stop()}});
 q.addEventListener("input",function(){q.style.height="auto";
 q.style.height=Math.min(q.scrollHeight,128)+"px"});
 // /novo: restart the GLOBAL session in the daemon and clear the
@@ -18684,6 +18817,25 @@ considera que e mais confiavel.";
         assert!(e.contains("new session"), "the en string from the TABLE");
         assert!(!e.contains("a pensar..."), "no hardcoded pt in the EN build");
         assert!(!e.contains("sessao nova"), "no hardcoded pt in the EN build");
+    }
+
+    // 5.19b: the streaming ask (the TUI's door) + the stop (the
+    // button or the Esc) + the approval's cards (the events the
+    // daemon emits while the ask runs)
+    #[test]
+    fn web_html_has_the_stream_the_stop_and_the_cards() {
+        let h = web_html(crate::lang::Idioma::Pt);
+        assert!(h.contains("/v1/ask-stream"), "the streaming ask");
+        assert!(h.contains("/v1/cancel"), "the stop's door");
+        assert!(h.contains("Escape"), "the Esc stops the ask");
+        assert!(h.contains("/v1/auth"), "the shell's authorization + the review");
+        assert!(h.contains("/v1/approval"), "the tool's approval");
+        assert!(h.contains("\"f\""), "the final event's reader");
+        assert!(h.contains("parar"), "the stop's button (the pt string)");
+        assert!(h.contains("aprovar"), "the review's approve (pt)");
+        let e = web_html(crate::lang::Idioma::En);
+        assert!(e.contains("stop"), "the stop's button (the en string)");
+        assert!(e.contains("approve"), "the review's approve (en)");
     }
 
     // 5.18d: the login's page speaks the language too
