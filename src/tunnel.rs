@@ -31,9 +31,18 @@
 //! subcommand and rejected after it, MEASURED):
 //! `cloudflared_tunnel_ha_connections N` = N active connections to
 //! the edge. Alive but N == 0 for STUCK_SECS = kill the child, the
-//! SAME respawn path takes over. The threshold sits above the worst
-//! MEASURED cold start (~5 min: the QUIC failures before the http2
-//! fallback), so a normal start never trips it.
+//! SAME respawn path takes over.
+//!
+//! 5.24 (the protocol): this machine's UDP egress to the edge is
+//! dropped (MEASURED: 1000+ "failed to dial to edge with quic:
+//! timeout" before every http2 fallback) — with the default
+//! protocol (auto: QUIC first) every cold start pays a ~5 MIN
+//! QUIC retry window, during which the public door returns 502
+//! (the browser's "erro de ligacao", MEASURED on a probe right
+//! after a restart). The spawn now forces `--protocol http2`
+//! (TCP only): MEASURED cold start = 1s, no 502 window, no UDP
+//! dependency. (Older cloudflareds spelled the same as --no-quic;
+//! this version has --protocol {auto,quic,http2}.)
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,10 +62,12 @@ pub const METRICS_PORT_DEFAULT: u16 = 8643;
 /// 5.20: how often the health watch polls (child death + metrics)
 pub const HEALTH_POLL_SECS: u64 = 30;
 /// 5.20: alive-but-not-connected for this long = kill and respawn.
-/// Above the worst measured cold start (~5 min, the QUIC failures
-/// before the http2 fallback); below the hours a stuck child lived
-/// in both 1033 incidents
-pub const STUCK_SECS: u64 = 420;
+/// 5.24: with --protocol http2 the worst measured cold start is
+/// SECONDS (1s, TCP direct) — the ~5 min QUIC window that set the
+/// old 420 is gone; 120s covers any transient network blip and
+/// keeps the self-healing fast (a stuck child still never lives
+/// for hours, the 1033's mode)
+pub const STUCK_SECS: u64 = 120;
 
 /// the token file's path: an absolute path as configured; a
 /// relative one = against the data dir. Pure, testable.
@@ -285,6 +296,13 @@ without the tunnel (the phone's door is closed)",
                 log_file.to_str().unwrap_or_default(),
                 "tunnel",
                 "run",
+                // 5.24: TCP only (no QUIC). This machine's UDP egress
+                // to the edge is dropped: with the default (auto =
+                // QUIC first) every cold start burned a ~5 MIN retry
+                // window of 502s at the public door. MEASURED with
+                // http2: connected in 1s, zero QUIC attempts
+                "--protocol",
+                "http2",
                 // the token by FILE (never in the argument line —
                 // the process list must not leak it)
                 "--token-file",
