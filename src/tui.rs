@@ -2230,12 +2230,16 @@ pub fn info_lines_from_data(
                 let name = s["nome"].as_str().unwrap_or("?");
                 let active = s["ativo"].as_bool().unwrap_or(false);
                 let n = s["ferramentas"].as_u64().unwrap_or(0);
-                l.push(crate::lang::cf3(
-                    "pn_mcp_srv",
-                    name,
-                    if active { crate::lang::ct("pn_ok") } else { crate::lang::ct("pn_fora") },
-                    n.to_string(),
-                ));
+                // 5.19d: the pause is a state of its own (the
+                // server is alive; the switch is off)
+                let st = if s["pausado"].as_bool().unwrap_or(false) {
+                    crate::lang::ct("pn_pausado")
+                } else if active {
+                    crate::lang::ct("pn_ok")
+                } else {
+                    crate::lang::ct("pn_fora")
+                };
+                l.push(crate::lang::cf3("pn_mcp_srv", name, st, n.to_string()));
             }
         }
     }
@@ -3596,6 +3600,21 @@ mod tests {
         let s = l.join("\n");
         assert!(s.contains("mcp: (sem dados)"), "{s}");
         assert!(s.contains("projeto: p"), "{s}");
+    }
+
+    // 5.19d: the pause is a state of its own in the panel (the
+    // server is alive; the switch is off)
+    #[test]
+    fn info_lines_from_data_shows_the_paused_server_as_paused() {
+        let tools = serde_json::json!({
+            "mcp": [
+                {"nome": "acme", "ferramentas": 5, "ativo": false, "pausado": true},
+                {"nome": "outro", "ferramentas": 2, "ativo": true}
+            ]
+        });
+        let s = info_lines_from_data(&serde_json::json!({}), &tools, "p", "c").join("\n");
+        assert!(s.contains("acme: pausado (5 tools)"), "{s}");
+        assert!(s.contains("outro: ok (2 tools)"), "{s}");
     }
 
     // 5.16t: the tasks/alerts lines — shown only when non-zero,

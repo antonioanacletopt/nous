@@ -23,11 +23,26 @@ Portuguese).
 
 ## What the page does (all code, no model in the loop)
 
-- **the chat** - POST `/v1/ask` with the web's context. The same
-  baby, the same RAW, the same sessions as the CLI/TUI: a
-  conversation started on the phone is visible in the TUI and
-  vice versa. "thinking..." / "a pensar..." while the house
-  thinks; one question at a time on the door.
+- **the chat** - POST `/v1/ask-stream` with the web's context
+  (the TUI's own door, build 5.19b). The same baby, the same RAW,
+  the same sessions as the CLI/TUI: a conversation started on the
+  phone is visible in the TUI and vice versa. The events arrive
+  live (the tools run, the subagents) and the final event carries
+  the answer (with the canvas's pointer, when there is one).
+  "thinking..." / "a pensar..." while the house thinks; one
+  question at a time on the door.
+- **the stop** - while the ask runs, the send button becomes
+  "stop" (the Esc key works from anywhere on the page). It posts
+  `/v1/cancel` with the ask's id and leaves; the daemon aborts the
+  ask (the pending approvals roll back, nothing is stored as a
+  normal turn).
+- **the approval's cards** - the events the daemon asks the human
+  about are shown in the page: the shell's authorization
+  (yes/always/no), the diff's review (approve/reject, the file's
+  diff in the card), the tool's approval (the server's own
+  choices + reject). Before 5.19b the buffered page could not
+  see them (the file reviews were auto-approved, the approval's
+  tools were refused); now the human decides, on the phone.
 - **the history** - in the browser's `localStorage`, cap 60
   messages (the oldest leave first). Per browser, per device: the
   house keeps the RAW, the device keeps what it showed.
@@ -47,7 +62,8 @@ Portuguese).
   talks to the GLOBAL session (the asks carry no cwd). The
   header's button (`novo` / `new`) restarts that conversation in
   the daemon (the model stops seeing the previous turns) and
-  clears the browser's history. The TUI's `/novo` is per-project
+  clears the browser's history and the canvas (the old report is
+  the old conversation, 5.19d). The TUI's `/novo` is per-project
   (it needs a cwd); the web's is the global one.
 - **the canvas (the report's door)** - when the ask's reply
   carries an artifact, the page renders it in a section below
@@ -55,6 +71,30 @@ Portuguese).
   the reply carries a small pointer (`{"tipo":"relatorio",
   "mes":"2026-12"}`), and the page loads the report in an iframe
   from the daemon's own route (`/v1/financas/relatorio?mes=`).
+
+## The commands (the TUI's door, in the browser)
+
+A line that starts with `/` is a command, not a question (build
+5.19d). The words are typed, not translated: the EN and PT
+aliases both work (`/new` = `/novo`); the help's lines are in the
+page's language. `/ajuda` (or `/help`, or a bare `/` + Enter)
+shows the menu:
+
+| command | what it does |
+| --- | --- |
+| `/ajuda` | the menu (this list) |
+| `/novo` | new session: the daemon's global marker moves to now, the chat and the canvas clear |
+| `/cancelar` | stop the ask that is running (the same as the stop button / the Esc) |
+| `/mcp` | the servers' states (name, ok/paused/down, the tools' count) |
+| `/mcp on <nome>` / `/mcp off <nome>` | the runtime switch of a server: its tools leave (and come back to) the model's hands. Ephemeral by design - the config is the source of truth at the next start. The web's `/mcp off` is the way to turn a server off without touching the config |
+| `/sessoes` | the conversations' list: the segments between the saved markers, newest first, with the count and the first question |
+| `/sessao <n>` | reopen conversation `n`: the daemon's marker moves back to that segment's start (the asks continue from there) and the browser restores the segment's turns on the screen |
+
+The doors: `/v1/mcp` (GET = states, POST = the switch),
+`/v1/sessoes` (GET = the list), `/v1/sessao` (POST = the
+restore). The markers the `/novo` and the restore save live in
+`data/sessoes.json` (the 20 most recent; the RAW keeps the whole
+history).
 
 ## The data never becomes HTML
 
@@ -77,11 +117,17 @@ has one voice per install).
 
 ## The limits (honest)
 
-- No push: the page polls every 10 s (the house has no websocket
-  surface; the phone is a reader, not a co-pilot).
-- The chat is the ASK's door (one answer per question, no
-  streaming): the answer arrives whole. The TUI has the
-  streaming door; the web has the simplicity door.
+- No push for the panel and the alerts: the page polls every 10 s
+  (the house has no websocket surface; the phone is a reader, not
+  a co-pilot). The chat IS streamed (5.19b) - the events travel
+  as they happen.
+- The MCP's switch is ephemeral: a `/mcp off` lives until the
+  daemon's next start (the config wins - the switch is a
+  convenience, not an edit).
+- Reopening a conversation moves the marker back: the asks after
+  the reopen continue that conversation (the model sees the old
+  segment and what came after it as context). The RAW is
+  append-only: nothing is ever cut.
 - The history is the device's (localStorage): clearing the
   browser's data clears what the device showed (the RAW in the
   house is untouched - the conversation is not lost, only the

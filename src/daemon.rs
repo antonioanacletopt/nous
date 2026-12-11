@@ -11267,7 +11267,15 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 ///   toggles it
 /// - /novo: restarts the GLOBAL session in the daemon (POST
 ///   /v1/sessao/nova {cwd:"__global__"}) and clears the browser's
-///   history (the localStorage)
+///   history (the localStorage) and the canvas (5.19d: the old
+///   report is the old conversation)
+/// - the COMMANDS (5.19d, the TUI's door in the browser): a line
+///   starting with "/" is a command, not a question — /ajuda (the
+///   menu), /novo, /cancelar, /mcp (the states), /mcp on|off
+///   <name> (the runtime switch), /sessoes (the list), /sessao
+///   <n> (reopen a conversation, the browser restores it). The
+///   words are typed (EN and PT aliases); the help is the page's
+///   language
 /// - the CANVAS: when the ask's reply carries an artifact (the
 ///   report's pointer {tipo:"relatorio", mes}), the report is
 ///   rendered in a <section> through an <iframe> to the daemon's
@@ -11330,6 +11338,17 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__REVISAO__", &l("wb_revisao"))
         .replace("__APROVACAO__", &l("wb_aprovacao"))
         .replace("__PARADO__", &l("wb_parado"))
+        .replace("__AJUDA__", &l("wb_ajuda"))
+        .replace("__CMD_NOVO__", &l("wb_cmd_novo"))
+        .replace("__CMD_CANCELAR__", &l("wb_cmd_cancelar"))
+        .replace("__CMD_MCP__", &l("wb_cmd_mcp"))
+        .replace("__CMD_SESSOES__", &l("wb_cmd_sessoes"))
+        .replace("__SESSOES_LISTA__", &l("wb_sessoes_lista"))
+        .replace("__SESSAO_ATUAL__", &l("wb_sessao_atual"))
+        .replace("__SESSAO_REABERTA__", &l("wb_sessao_reaberta"))
+        .replace("__CMD_ERRO__", &l("wb_cmd_erro"))
+        .replace("__MCP_PAUSADO__", &l("wb_mcp_pausado"))
+        .replace("__MCP_FORA__", &l("wb_mcp_fora"))
 }
 
 /// 5.18d: the WEB's page, template (EN/PT via the __KEY__ holes —
@@ -11431,7 +11450,12 @@ sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__
 parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",aprovar:"__APROVAR__",
 recusar:"__RECUSAR__",sim:"__SIM__",nao:"__NAO__",sempre:"__SEMPRE__",
 shell:"__SHELL__",revisao:"__REVISAO__",aprovacao:"__APROVACAO__",
-parado:"__PARADO__",env:"__ENV__"};
+parado:"__PARADO__",env:"__ENV__",
+ajuda:"__AJUDA__",cmd_novo:"__CMD_NOVO__",cmd_cancelar:"__CMD_CANCELAR__",
+cmd_mcp:"__CMD_MCP__",cmd_sessoes:"__CMD_SESSOES__",
+sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
+sessao_reaberta:"__SESSAO_REABERTA__",cmd_erro:"__CMD_ERRO__",
+mcp_pausado:"__MCP_PAUSADO__",mcp_fora:"__MCP_FORA__"};
 var K="nous-web-chat";
 function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
 return Array.isArray(a)?a:[]}catch(e){return[]}}
@@ -11483,9 +11507,76 @@ fetch("/v1/cancel",{method:"POST",
 headers:{"Content-Type":"application/json"},
 body:JSON.stringify({rid:r})}).catch(function(){});
 if(curCtrl){try{curCtrl.abort()}catch(e){}}}
+// 5.19d: the commands (the TUI's door, in the browser). The
+// words are TYPED, not translated (the EN and PT aliases both
+// work); the help's lines come from the TABLE (the page's
+// language)
+function ajuda(){
+add("sys",L.ajuda);
+add("sys",L.cmd_novo);
+add("sys",L.cmd_cancelar);
+add("sys",L.cmd_mcp);
+add("sys",L.cmd_sessoes)}
+function mcpLine(s){
+var st=s.pausado?L.mcp_pausado:(s.ativo?L.ok:L.mcp_fora);
+return s.nome+": "+st+" ("+s.ferramentas+" tools)"}
+function mcpList(){
+fetch("/v1/mcp").then(function(r){return r.json()}).then(function(d){
+(d.mcp||[]).forEach(function(s){add("sys",mcpLine(s))})
+if(!(d.mcp||[]).length){add("sys","mcp: -")}})
+.catch(function(){add("err",L.erro_lig)})}
+function mcpToggle(nome,ativo){
+fetch("/v1/mcp",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({nome:nome,ativo:ativo})})
+.then(function(r){return r.json()}).then(function(d){
+if(d&&d.ok){(d.mcp||[]).forEach(function(s){add("sys",mcpLine(s))})}
+else{add("err",((d&&d.error)||L.sem_resp))}})
+.catch(function(){add("err",L.erro_lig)})}
+function sessoesList(){
+fetch("/v1/sessoes").then(function(r){return r.json()}).then(function(d){
+add("sys",L.sessoes_lista);
+(d.sessoes||[]).forEach(function(s){
+add("sys","#"+s.idx+" "+(s.atual?L.sessao_atual:"   ")+
+s.n+" - "+s.primeira)})})
+.catch(function(){add("err",L.erro_lig)})}
+function sessaoRestore(n){
+fetch("/v1/sessao",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({idx:n})})
+.then(function(r){return r.json()}).then(function(d){
+if(d&&d.ok){
+try{localStorage.removeItem(K)}catch(e){}
+var a=[];
+(d.trocas||[]).forEach(function(tr){
+a.push({r:"u",t:tr.pergunta});a.push({r:"n",t:tr.resposta})});
+save(a);render();
+var msg=L.sessao_reaberta.replace("{}",String(n));
+a.push({r:"sys",t:msg});save(a);add("sys",msg)}
+else{add("err",((d&&d.error)||L.sem_resp))}})
+.catch(function(){add("err",L.erro_lig)})}
+function cmd(t){
+var p=t.split(/\s+/);
+var c=p[0].toLowerCase();
+if(c==="/ajuda"||c==="/help"){ajuda();return}
+if(c==="/novo"||c==="/new"){novo();return}
+if(c==="/cancelar"||c==="/cancel"){
+if(curRid){stop();add("sys",L.parado)}
+else{add("sys",L.sem_resp)}
+return}
+if(c==="/mcp"){
+if(p.length>=3&&(p[1]==="on"||p[1]==="off")){
+mcpToggle(p.slice(2).join(" "),p[1]==="on");return}
+if(p.length>1){add("sys",L.cmd_mcp);return}
+mcpList();return}
+if(c==="/sessoes"||c==="/sessions"){sessoesList();return}
+if(c==="/sessao"||c==="/session"){
+var n=parseInt(p[1],10);
+if(!n||n<1){add("sys",L.cmd_sessoes);return}
+sessaoRestore(n);return}
+add("sys",L.cmd_erro)}
 function ask(){
 var t=q.value.trim();
 if(!t){return}
+if(t.charAt(0)==="/"){cmd(t);return}
 if(curRid){stop();return}
 q.value="";q.style.height="auto";
 var a=load();a.push({r:"u",t:t});save(a);add("user",t);
@@ -11587,18 +11678,23 @@ window.addEventListener("keydown",function(e){
 if(e.key==="Escape"){stop()}});
 q.addEventListener("input",function(){q.style.height="auto";
 q.style.height=Math.min(q.scrollHeight,128)+"px"});
-// /novo: restart the GLOBAL session in the daemon and clear the
-// browser's history (the client's door)
-document.getElementById("novo").addEventListener("click",function(){
+// /novo (the button and the command, one door): restart the
+// GLOBAL session in the daemon and clear the browser's history
+// (the client's door). 5.19d: the canvas comes with the
+// conversation (the old report is the old conversation)
+function novo(){
 fetch("/v1/sessao/nova",{method:"POST",
 headers:{"Content-Type":"application/json"},
 body:JSON.stringify({cwd:"__global__"})})
 .then(function(r){return r.json()})
 .then(function(d){try{localStorage.removeItem(K)}catch(e){}
 msgs.innerHTML="";
+var cv=document.getElementById("canvas");
+cv.innerHTML="";cv.hidden=true;
 add("sys",(d&&d.ok)?L.novo_ok:((d&&d.error)||L.sem_resp))})
 .catch(function(){add("err",L.erro_lig)});
-q.focus();});
+q.focus();}
+document.getElementById("novo").addEventListener("click",novo);
 // the SIDEBAR: the TUI's panel, as lines (the SAME render, via
 // /v1/painel). Hidden by default on narrow screens; the button
 // toggles it
@@ -19039,6 +19135,23 @@ considera que e mais confiavel.";
         let e = web_html(crate::lang::Idioma::En);
         assert!(e.contains("stop"), "the stop's button (the en string)");
         assert!(e.contains("approve"), "the review's approve (en)");
+    }
+
+    // 5.19d: the web's commands (the TUI's door in the browser) —
+    // the doors they speak + the /novo that also clears the canvas
+    #[test]
+    fn web_html_has_the_commands_and_the_clearing_novo() {
+        let h = web_html(crate::lang::Idioma::Pt);
+        assert!(h.contains("/v1/mcp"), "the mcp's door (state + switch)");
+        assert!(h.contains("/v1/sessoes"), "the conversations' list");
+        assert!(h.contains("charAt(0)===\"/\""), "the slash's dispatch");
+        assert!(h.contains("comando desconhecido"), "the pt's unknown (from the TABLE)");
+        // the /novo clears the canvas (the old report is the old
+        // conversation)
+        assert!(h.contains("cv.hidden=true"), "the canvas leaves with /novo");
+        let e = web_html(crate::lang::Idioma::En);
+        assert!(e.contains("unknown command"), "the en's unknown (from the TABLE)");
+        assert!(!e.contains("comando desconhecido"), "no pt in the en build");
     }
 
     // 5.18d: the login's page speaks the language too

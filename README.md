@@ -304,12 +304,15 @@ the only writer" below.
 
 ### The web (the online TUI)
 
-The root (`/`) is a page, not a document: the house's chat, the
-status dot, the alerts, the TUI's panel (the sidebar, via
-`/v1/painel`), the new-session door (`/novo`) and the canvas
-(the report's door). One file, no external resource, mobile-first;
-it speaks the config's language. It is the phone's face of the
-house - see [`docs/web.md`](docs/web.md).
+The root (`/`) is a page, not a document: the house's chat
+(streamed, with a stop - the button or the Esc), the status dot,
+the alerts, the TUI's panel (the sidebar, via `/v1/painel`), the
+new-session door (`/novo`) and the canvas (the report's door).
+The TUI's commands work in the browser (`/ajuda` for the menu:
+`/novo`, `/cancelar`, `/mcp` + the runtime switch, `/sessoes`,
+`/sessao <n>`). One file, no external resource, mobile-first; it
+speaks the config's language. It is the phone's face of the house
+- see [`docs/web.md`](docs/web.md).
 
 ## The config
 
