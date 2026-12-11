@@ -2186,10 +2186,9 @@ pub fn info_lines_from_data(
     // line drops out (the same fail-soft as the other sections)
     if let Some(t) = stats["tunel"].as_object() {
         if t["estado"].as_str() == Some("ativo") {
-            l.push(crate::lang::cf1(
-                "pn_tunel",
-                t["pid"].as_u64().unwrap_or(0).to_string(),
-            ));
+            // 5.19a: the pid is the daemon's detail (the log, the
+            // tunnel's state file) — the panel shows the state
+            l.push(crate::lang::ct("pn_tunel").to_string());
         } else {
             l.push(crate::lang::ct("pn_tunel_fora").to_string());
         }
@@ -2241,13 +2240,18 @@ pub fn info_lines_from_data(
         }
     }
     l.push(String::new());
-    let project = if project.trim().is_empty() {
-        crate::lang::ct("pn_sem_marcador").to_string()
-    } else {
-        project.to_string()
-    };
-    l.push(crate::lang::cf1("pn_projeto", &project));
-    l.push(crate::lang::cf1("pn_cwd", path_tail(cwd)));
+    // 5.19a: no CWD (the web — it has no project) = the whole
+    // project block is noise: it drops out. The TUI always sends
+    // its CWD, so it keeps the block
+    if !cwd.trim().is_empty() {
+        let project = if project.trim().is_empty() {
+            crate::lang::ct("pn_sem_marcador").to_string()
+        } else {
+            project.to_string()
+        };
+        l.push(crate::lang::cf1("pn_projeto", &project));
+        l.push(crate::lang::cf1("pn_cwd", path_tail(cwd)));
+    }
     l
 }
 
@@ -3560,7 +3564,7 @@ mod tests {
         // the user's MEASUREMENT: the metrics line broke at the
         // width of 30 — now it is a sub-line (<= 28 chars)
         assert!(s.contains("  157 chamadas, 11 falhas"), "{s}");
-        assert!(s.contains("  media 11953ms"), "{s}");
+        assert!(s.contains("  media: 11953 ms"), "{s}");
         assert!(s.contains("breaker: fechado"), "{s}");
         assert!(s.contains("sono: activo"), "{s}");
         assert!(s.contains("  139 pendentes"), "{s}");
@@ -3580,6 +3584,12 @@ mod tests {
         let l2 = info_lines_from_data(&stats, &tools, "", "C:\\x");
         let s2 = l2.join("\n");
         assert!(s2.contains("projeto: (sem marcador)"), "{s2}");
+        // 5.19a: no CWD (the web) = the project block drops out
+        // (it is noise there: the web has no project)
+        let l2b = info_lines_from_data(&stats, &tools, "", "");
+        let s2b = l2b.join("\n");
+        assert!(!s2b.contains("projeto:"), "{s2b}");
+        assert!(!s2b.contains("cwd:"), "{s2b}");
         // fail-soft: the empty JSON does not panic (daemon out of
         // spec)
         let l = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c");
@@ -3634,21 +3644,21 @@ mod tests {
         let l = info_lines_from_data(&stats, &serde_json::json!({}), "p", "c");
         let s = l.join("\n");
         // 2 asks + 1 task + eval + 1 running proc = 5
-        assert!(s.contains("fundo: 5 ativo(s)"), "{s}");
-        assert!(s.contains("  asks em curso: 2"), "{s}");
+        assert!(s.contains("fundo: 5 ativos"), "{s}");
+        assert!(s.contains("  pedidos em curso: 2"), "{s}");
         assert!(s.contains("  tarefa t1: 45s"), "{s}");
         assert!(s.contains("  eval a correr"), "{s}");
         assert!(s.contains("  proc-2: 3m"), "{s}");
         // 5.17.5: the lost process (a restart while it ran: the pid
         // is the check)
-        assert!(s.contains("  proc-3: perdido (46184)"), "{s}");
+        assert!(s.contains("  proc-3: perdido, pid 46184"), "{s}");
         // the last results (at most the 2 most recent)
-        assert!(s.contains("  proc-1: fim c=0"), "{s}");
+        assert!(s.contains("  proc-1: fim (c=0)"), "{s}");
         // the 3rd non-running one does not enter (the cap of 2)
         assert!(!s.contains("proc-0"), "the cap of 2 broke: {s}");
         // the heartbeat (the HH:MM is timezone-local: the prefix
         // only)
-        assert!(s.contains("ultimo: "), "{s}");
+        assert!(s.contains("ultima atividade: "), "{s}");
         // the last task run, under the count
         assert!(s.contains("tarefas: 1"), "{s}");
         assert!(s.contains("  ultima: "), "{s}");
