@@ -169,11 +169,14 @@ impl CoreStore {
         let mut best: Vec<&crate::graph::Claim> = claims
             .iter()
             // 5.16r (1): the learned routes never seed the core
-            // block (routing data, not the user's memory)
+            // block (routing data, not the user's memory); 5.22:
+            // the page's requirements follow (the model reads them
+            // on purpose, via page_requirements)
             .filter(|c| {
                 c.status == "verified"
                     && c.kind != "gate"
                     && c.kind != crate::graph::ROUTE_KIND
+                    && c.kind != crate::graph::REQUISITO_KIND
                     && !c.text.is_empty()
             })
             .collect();

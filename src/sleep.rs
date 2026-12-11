@@ -630,10 +630,14 @@ the rest stays pending",
             );
             if let Ok(mut ents) = ents_table.load() {
                 // 5.16r (1): the routes' domain is not the user's
-                // vocabulary — it does not seed an entity
+                // vocabulary — it does not seed an entity; 5.22:
+                // the requirements' domain follows
                 let domains: Vec<String> = all
                     .iter()
-                    .filter(|c| c.kind != crate::graph::ROUTE_KIND)
+                    .filter(|c| {
+                        c.kind != crate::graph::ROUTE_KIND
+                            && c.kind != crate::graph::REQUISITO_KIND
+                    })
                     .map(|c| c.domain.clone())
                     .collect();
                 let n = crate::entities::seed(&mut ents, &domains, now_ts());

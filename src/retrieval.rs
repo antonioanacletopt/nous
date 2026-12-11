@@ -806,8 +806,11 @@ pub fn alive(claims: &[Claim]) -> Vec<Claim> {
         .filter(|c| {
             c.kind != "gate"
                 // 5.16r (1): the learned routes are data for the
-                // router, never memory for the model
+                // router, never memory for the model; 5.22: the
+                // page's requirements follow (read on purpose, via
+                // page_requirements)
                 && c.kind != crate::graph::ROUTE_KIND
+                && c.kind != crate::graph::REQUISITO_KIND
                 && c.status != "false"
                 && c.status != "superseded"
                 && c.status != "deprecated"

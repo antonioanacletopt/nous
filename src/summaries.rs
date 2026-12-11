@@ -90,13 +90,15 @@ impl SummaryStore {
 }
 
 /// 6.1: the living claims (same rules as retrieval: no gates,
-/// no learned routes — 5.16r (1), no false/superseded/deprecated).
+/// no learned routes — 5.16r (1), no page requirements — 5.22,
+/// no false/superseded/deprecated).
 pub fn alive_claims(claims: &[Claim]) -> Vec<Claim> {
     claims
         .iter()
         .filter(|c| {
             c.kind != "gate"
                 && c.kind != crate::graph::ROUTE_KIND
+                && c.kind != crate::graph::REQUISITO_KIND
                 && c.status != "false"
                 && c.status != "superseded"
                 && c.status != "deprecated"

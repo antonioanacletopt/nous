@@ -1937,6 +1937,33 @@ impl Daemon {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        // 5.22: the page's REQUIREMENTS (the house's knowledge of the
+        // spec, in the graph) — seeded eagerly (idempotent): the
+        // requirement is the house's knowledge, present from the start
+        // (a fresh graph still knows the financial report's spec). An
+        // existing requirement (the user's edit) always wins: it is
+        // never overwritten
+        for tipo in ["relatorio_financeiro"] {
+            if let Some(seed) = page_requirement_seed(tipo) {
+                match self.graph.requisito_for(tipo) {
+                    Ok(None) => {
+                        if let Err(e) = self.graph.requisito_set(tipo, seed) {
+                            self.log(&format!(
+                                "page requirement {tipo} not seeded: {e}"
+                            ));
+                        } else {
+                            self.log(&format!(
+                                "page requirement {tipo} seeded into the graph"
+                            ));
+                        }
+                    }
+                    Ok(Some(_)) => {} // already stored: the user's edit wins
+                    Err(e) => self.log(&format!(
+                        "page requirement {tipo} read failed: {e}"
+                    )),
+                }
+            }
+        }
         if self.graph.meta_value("last_sleep_ts")? == 0 {
             // "birth": never slept
             self.graph.set_meta("last_sleep_ts", now_ts())?;
