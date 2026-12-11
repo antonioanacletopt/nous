@@ -54,10 +54,13 @@ Portuguese).
 - **the sidebar (the online TUI's panel)** - the SAME panel lines
   as the TUI (the brain, the breaker, the graph, the sleep, the
   procs, the bank, the tunnel), arriving from `/v1/painel` every
-  10 s. Hidden by default on narrow screens; the header's button
-  (`painel` / `panel`) toggles it. One render, zero duplication:
-  the daemon feeds the web with the same payloads the TUI polls
-  and the same line builder.
+  10 s, drawn with the TUI's colors (5.19e): the label dim, the
+  value in the state's color (green = ok/idle, red = down, yellow
+  = attention). Hidden by default on narrow screens; the header's
+  button (`painel` / `panel`) toggles it. One render, zero
+  duplication: the daemon feeds the web with the same payloads
+  the TUI polls, the same line builder and the same tone decision
+  (`tui::panel_row`, shared by both skins).
 - **`/novo` (the new session)** - the web has no project: it
   talks to the GLOBAL session (the asks carry no cwd). The
   header's button (`novo` / `new`) restarts that conversation in

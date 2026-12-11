@@ -2852,7 +2852,23 @@ raw-archive.jsonl (buffer keeps only the pending)"
             let stats = self.stats_payload();
             let tools = json!({ "mcp": self.mcp.server_status() });
             let linhas = crate::tui::info_lines_from_data(&stats, &tools, "", "");
-            Self::respond_json(request, json!({"linhas": linhas}), 200);
+            // 5.19e: the styled rows (the web's sidebar draws the
+            // label dim + the value in the state's color — the SAME
+            // decision the TUI draws, panel_row). "linhas" stays
+            // for the old clients (plain text)
+            let linhas_stil: Vec<J> = linhas
+                .iter()
+                .filter(|l| !l.is_empty())
+                .map(|l| {
+                    let (lb, v, t) = crate::tui::panel_row(l);
+                    json!({ "l": lb, "v": v, "t": t })
+                })
+                .collect();
+            Self::respond_json(
+                request,
+                json!({ "linhas": linhas, "linhas_stil": linhas_stil }),
+                200,
+            );
         } else if url == "/v1/secrets" {
             // step 8: list secrets (metadata only - the value NEVER
             // leaves here; the invariant is the same as the LLM context's)
@@ -11262,9 +11278,11 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 /// - the logo: the spiral (the thought unrolling; the same mark is
 ///   the favicon, as a data URI)
 /// - the SIDEBAR: the TUI's panel, as lines — the SAME render
-///   (tui::info_lines_from_data) arriving from /v1/painel every 10s.
-///   Hidden by default on narrow screens; the header's button
-///   toggles it
+///   (tui::info_lines_from_data) arriving from /v1/painel every 10s,
+///   DRAWN WITH THE TUI'S COLORS (5.19e): the label dim, the value
+///   in the state's color (the payload's linhas_stil, the shared
+///   decision tui::panel_row). Hidden by default on narrow screens;
+///   the header's button toggles it
 /// - /novo: restarts the GLOBAL session in the daemon (POST
 ///   /v1/sessao/nova {cwd:"__global__"}) and clears the browser's
 ///   history (the localStorage) and the canvas (5.19d: the old
@@ -11381,7 +11399,14 @@ nav a{color:#79b8ff;text-decoration:none;font-size:.85rem}
 #side{flex:none;width:290px;border-right:1px solid #232b33;background:#0d1117;
 overflow-y:auto;padding:.8rem}
 #side[hidden]{display:none}
-#side pre{margin:0;font-size:.78rem;line-height:1.5;color:#9fb4c8;white-space:pre-wrap}
+#side{font-size:.78rem;line-height:1.55}
+#side .prow{white-space:pre-wrap}
+#side .plb{color:#5c7285}
+#side .pvl{color:#e8eef4}
+#side .t-dim .pvl{color:#5c7285;padding-left:1rem}
+#side .t-ok .pvl{color:#3fb950}
+#side .t-bad .pvl{color:#f85149}
+#side .t-warn .pvl{color:#d29922}
 #col{flex:1;display:flex;flex-direction:column;min-width:0}
 #alertas{flex:none}
 .alert{display:flex;align-items:center;gap:.6rem;padding:.5rem 1rem;
@@ -11433,7 +11458,7 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </nav>
 </header>
 <div id="row">
-<aside id="side" hidden><pre id="panel"></pre></aside>
+<aside id="side" hidden><div id="panel"></div></aside>
 <div id="col">
 <div id="alertas"></div>
 <div id="msgs"></div>
@@ -11702,9 +11727,24 @@ var side=document.getElementById("side"),panel=document.getElementById("panel");
 side.hidden=window.matchMedia("(max-width:860px)").matches;
 document.getElementById("sideb").addEventListener("click",function(){
 side.hidden=!side.hidden;});
+// 5.19e: the sidebar's rows with the TUI's colors (the label is
+// dim, the value in the state's color — the same decision the
+// daemon draws in the TUI, panel_row; "t" is the tone: dim, ok,
+// bad, warn, plain). No styled payload (an old daemon) = the
+// plain text, as before
 function pollPanel(){
 fetch("/v1/painel").then(function(r){return r.json()}).then(function(d){
-panel.textContent=(d.linhas||[]).join("\n")}).catch(function(){});}
+var rows=d.linhas_stil;
+if(!rows){panel.textContent=(d.linhas||[]).join("\n");return}
+panel.innerHTML="";
+rows.forEach(function(x){
+var row=document.createElement("div");
+row.className="prow t-"+x.t;
+if(x.l){var lb=document.createElement("span");
+lb.className="plb";lb.textContent=x.l+": ";row.appendChild(lb)}
+var vl=document.createElement("span");
+vl.className="pvl";vl.textContent=x.v;row.appendChild(vl);
+panel.appendChild(row)})}).catch(function(){});}
 var dot=document.getElementById("dot");
 function tick(){
 fetch("/health").then(function(r){return r.json()}).then(function(d){
@@ -19149,6 +19189,10 @@ considera que e mais confiavel.";
         // the /novo clears the canvas (the old report is the old
         // conversation)
         assert!(h.contains("cv.hidden=true"), "the canvas leaves with /novo");
+        // 5.19e: the sidebar's rows with the TUI's colors
+        assert!(h.contains("linhas_stil"), "the styled rows' payload");
+        assert!(h.contains("t-ok"), "the state's color (the ok tone)");
+        assert!(h.contains("t-bad"), "the state's color (the bad tone)");
         let e = web_html(crate::lang::Idioma::En);
         assert!(e.contains("unknown command"), "the en's unknown (from the TABLE)");
         assert!(!e.contains("comando desconhecido"), "no pt in the en build");

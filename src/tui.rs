@@ -2259,13 +2259,45 @@ pub fn info_lines_from_data(
     l
 }
 
+/// 5.19e: the panel's row split + tone (pure, testable) — SHARED
+/// by the TUI (the ratatui colors) and the web's sidebar (the
+/// css classes): one decision, two skins. The tone's words come
+/// from the table (ct), so they follow the active language:
+/// green = good (closed/ok/idle), red = bad (down), yellow =
+/// attention (OPEN/sleeping/active), plain = neutral, dim =
+/// the sub-lines (2 spaces) and the lines without ":"
+pub fn panel_row(s: &str) -> (String, String, &'static str) {
+    if s.starts_with(' ') {
+        return (String::new(), s.trim_start().to_string(), "dim");
+    }
+    match s.split_once(": ") {
+        None => (String::new(), s.to_string(), "dim"),
+        Some((label, value)) => {
+            let tone = if value.contains(crate::lang::ct("pn_fora")) {
+                "bad"
+            } else if value.contains(crate::lang::ct("pn_w_open"))
+                || value == crate::lang::ct("pn_w_dormir")
+                || value.contains(crate::lang::ct("pn_w_ativos"))
+            {
+                "warn"
+            } else if value == crate::lang::ct("pn_w_fechado")
+                || value == crate::lang::ct("pn_ok")
+                || value.ends_with(" ok")
+                || value == crate::lang::ct("pn_w_quieto")
+            {
+                "ok"
+            } else {
+                "plain"
+            };
+            (label.to_string(), value.to_string(), tone)
+        }
+    }
+}
+
 /// 5.13 (T4 fix): the panel's style on the opencode model (the
 /// user's MEASUREMENT: "prettier and more professional") —
-/// dimmed label, value in the state's color: green = good
-/// (closed/ok), red = bad (down), yellow = attention
-/// (OPEN/sleeping) — the state words come from the table (ct),
-/// so the color follows the active language. Sub-lines (2
-/// spaces) and lines without ":" stay dimmed
+/// dimmed label, value in the state's color (the decision is
+/// panel_row; 5.19e moved it to the shared door)
 fn panel_lines(lines: &[String]) -> Vec<Line<'static>> {
     lines
         .iter()
@@ -2273,49 +2305,30 @@ fn panel_lines(lines: &[String]) -> Vec<Line<'static>> {
             if s.is_empty() {
                 return Line::default();
             }
-            if s.starts_with(' ') {
+            let (label, value, tone) = panel_row(s);
+            if label.is_empty() {
                 return Line::from(Span::styled(
                     s.clone(),
                     Style::default().add_modifier(Modifier::DIM),
                 ));
             }
-            match s.split_once(": ") {
-                None => Line::from(Span::styled(
-                    s.clone(),
-                    Style::default().add_modifier(Modifier::DIM),
-                )),
-                Some((label, value)) => {
-                    // the state words come from the table (ct), so
-                    // the color follows the active language
-                    let color = if value.contains(crate::lang::ct("pn_fora")) {
-                        Some(Color::Red)
-                    } else if value.contains(crate::lang::ct("pn_w_open"))
-                        || value == crate::lang::ct("pn_w_dormir")
-                        || value.contains(crate::lang::ct("pn_w_ativos"))
-                    {
-                        Some(Color::Yellow)
-                    } else if value == crate::lang::ct("pn_w_fechado")
-                        || value == crate::lang::ct("pn_ok")
-                        || value.ends_with(" ok")
-                        || value == crate::lang::ct("pn_w_quieto")
-                    {
-                        Some(Color::Green)
-                    } else {
-                        None
-                    };
-                    let mut st = Style::default();
-                    if let Some(c) = color {
-                        st = st.fg(c);
-                    }
-                    Line::from(vec![
-                        Span::styled(
-                            format!("{label}: "),
-                            Style::default().add_modifier(Modifier::DIM),
-                        ),
-                        Span::styled(value.to_string(), st),
-                    ])
-                }
+            let color = match tone {
+                "bad" => Some(Color::Red),
+                "warn" => Some(Color::Yellow),
+                "ok" => Some(Color::Green),
+                _ => None,
+            };
+            let mut st = Style::default();
+            if let Some(c) = color {
+                st = st.fg(c);
             }
+            Line::from(vec![
+                Span::styled(
+                    format!("{label}: "),
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
+                Span::styled(value, st),
+            ])
         })
         .collect()
 }
@@ -3600,6 +3613,33 @@ mod tests {
         let s = l.join("\n");
         assert!(s.contains("mcp: (sem dados)"), "{s}");
         assert!(s.contains("projeto: p"), "{s}");
+    }
+
+    // 5.19e: the row's split + tone (the shared decision of the
+    // TUI's colors and the web's css classes)
+    #[test]
+    fn panel_row_splits_label_value_and_gives_the_tone() {
+        let (l, v, t) = panel_row("breaker: fechado");
+        assert_eq!((l.as_str(), v.as_str(), t), ("breaker", "fechado", "ok"));
+        let (_, v, t) = panel_row("tunel: fora (a reiniciar)");
+        assert_eq!((v.as_str(), t), ("fora (a reiniciar)", "bad"));
+        let (_, v, t) = panel_row("breaker: 2 ABERTO(S)");
+        assert_eq!((v.as_str(), t), ("2 ABERTO(S)", "warn"));
+        let (_, v, t) = panel_row("sono: a dormir");
+        assert_eq!((v.as_str(), t), ("a dormir", "warn"));
+        let (_, v, t) = panel_row("fundo: 3 ativos");
+        assert_eq!((v.as_str(), t), ("3 ativos", "warn"));
+        let (_, v, t) = panel_row("embed: bge-m3-cpu ok");
+        assert_eq!((v.as_str(), t), ("bge-m3-cpu ok", "ok"));
+        let (l, v, t) = panel_row("fundo: quieto");
+        assert_eq!((l.as_str(), v.as_str(), t), ("fundo", "quieto", "ok"));
+        let (l, v, t) = panel_row("  139 pendentes");
+        assert_eq!((l.as_str(), v.as_str(), t), ("", "139 pendentes", "dim"));
+        // a line without ": " stays dim (the whole line is the value)
+        let (l, v, t) = panel_row("sem dois pontos e espaco");
+        assert_eq!((l.as_str(), v.as_str(), t), ("", "sem dois pontos e espaco", "dim"));
+        let (l, v, t) = panel_row("cerebro: qwen-3.8-27b");
+        assert_eq!((l.as_str(), v.as_str(), t), ("cerebro", "qwen-3.8-27b", "plain"));
     }
 
     // 5.19d: the pause is a state of its own in the panel (the
