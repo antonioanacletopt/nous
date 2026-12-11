@@ -2817,7 +2817,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
             match &self.db {
                 Some(db) => match crate::fin::report(db, &mes) {
                     Ok(v) => {
-                        let html = fin_report_html(&v);
+                        // 5.21: the multi-month page (the dropbox
+                        // switches sheets; `mes` is the default)
+                        let months = fin_report_months(db, &v);
+                        let html = fin_report_html(&months, &mes);
                         let header = tiny_http::Header::from_bytes(
                             &b"Content-Type"[..],
                             &b"text/html; charset=utf-8"[..],
@@ -11814,68 +11817,76 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </form>
 </body></html>"##;
 
-/// 5.17e: the month's financial REPORT as a page. The data is the
-/// CODE's (fin::report: plan vs real per category, incomes,
-/// expenses, the credits); this only DRAWS it — the same rules as
-/// the canvas (one file, no external resource, inline styles).
-/// Served at GET /v1/financas/relatorio (the phone, through the
-/// tunnel) and opened locally by the fin_report tool
-pub fn fin_report_html(data: &J) -> String {
-    let mes = data["mes"].as_str().unwrap_or("?");
-    let mes_e = html_escape(mes);
-    let s = |k: &str| data[k].as_str().unwrap_or("-").to_string();
-    let orc = &data["orcamento"];
-    let cats = data["categorias"].as_array().cloned().unwrap_or_default();
-    let creditos = data["creditos"].as_array().cloned().unwrap_or_default();
-    let resta_orc: i64 = orc["resta_eur"].as_str().and_then(|x| x.parse::<f64>().ok()).map(|e| (e * 100.0).round() as i64).unwrap_or(0);
-    let mut cat_rows = String::new();
-    for c in &cats {
-        let resta: i64 = c["resta_eur"].as_str().and_then(|x| x.parse::<f64>().ok()).map(|e| (e * 100.0).round() as i64).unwrap_or(0);
-        let cls = if resta < 0 { " class=\"neg\"" } else { "" };
-        cat_rows.push_str(&format!(
-            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num{}\">{}</td></tr>",
-            html_escape(c["categoria"].as_str().unwrap_or("?")),
-            html_escape(c["plano_eur"].as_str().unwrap_or("0.00")),
-            html_escape(c["real_eur"].as_str().unwrap_or("0.00")),
-            cls,
-            html_escape(c["resta_eur"].as_str().unwrap_or("0.00")),
+/// the month's REPORT as a static page (served by the daemon on the
+/// tunnel and opened locally by the fin_report tool).
+///
+/// 5.21 (the user's spec): the page is MULTI-MONTH — each sheet is a
+/// month, the dropbox switches (one page, no network: it works from
+/// the file and through the tunnel) — plus the CREDITS' tab, the
+/// EXPANDABLE movements (the user reads them one by one — the
+/// uncategorized first — and says what each is; the id is the
+/// pointer back to fin_set_category) and the TRANSITO's section (the
+/// pass-through's remittances: the principal cancels out, the fee
+/// remains). `months` = the per-month report JSONs (fin::report,
+/// newest first); `default_mes` = the sheet shown on the open
+pub fn fin_report_html(months: &[J], default_mes: &str) -> String {
+    let mut options = String::new();
+    let mut sections = String::new();
+    for m in months {
+        let mm = m["mes"].as_str().unwrap_or_default();
+        options.push_str(&format!(
+            "<option value=\"{mm}\"{}>{mm}</option>",
+            if mm == default_mes { " selected" } else { "" }
         ));
+        sections.push_str(&fin_month_section(m));
     }
-    if cat_rows.is_empty() {
-        cat_rows.push_str("<tr><td colspan=\"4\">(sem orcamento nem despesas no mes)</td></tr>");
-    }
-    let mut cr_rows = String::new();
-    for c in &creditos {
-        let nome = c["instituicao"].as_str().unwrap_or("?");
-        let prod = c["produto"].as_str().unwrap_or("");
-        let rotulo = if prod.is_empty() {
-            nome.to_string()
-        } else {
-            format!("{nome} — {prod}")
-        };
-        cr_rows.push_str(&format!(
-            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            html_escape(&rotulo),
-            html_escape(c["saldo_eur"].as_str().unwrap_or("0.00")),
-            html_escape(c["prestacao_eur"].as_str().unwrap_or("0.00")),
-            html_escape(c["vencimento"].as_str().unwrap_or("-")),
-            html_escape(c["fim_contrato"].as_str().unwrap_or("-")),
-            html_escape(c["taxa"].as_str().unwrap_or("-")),
-        ));
-    }
-    if cr_rows.is_empty() {
-        cr_rows.push_str("<tr><td colspan=\"6\">(sem creditos registados)</td></tr>");
-    }
+    // the credits (the contracts' CURRENT state — the same in every
+    // month's data; the month's due row lives in each sheet)
+    let first = months.first();
+    let creditos = first
+        .and_then(|m| m["creditos"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let cr_rows = if creditos.is_empty() {
+        "<tr><td colspan=\"6\">(sem creditos registados)</td></tr>".to_string()
+    } else {
+        creditos
+            .iter()
+            .map(|c| {
+                let nome = c["instituicao"].as_str().unwrap_or("?");
+                let prod = c["produto"].as_str().unwrap_or("");
+                let rotulo = if prod.is_empty() {
+                    nome.to_string()
+                } else {
+                    format!("{nome} — {prod}")
+                };
+                format!(
+                    "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    html_escape(&rotulo),
+                    html_escape(c["saldo_eur"].as_str().unwrap_or("0.00")),
+                    html_escape(c["prestacao_eur"].as_str().unwrap_or("0.00")),
+                    html_escape(c["vencimento"].as_str().unwrap_or("-")),
+                    html_escape(c["fim_contrato"].as_str().unwrap_or("-")),
+                    html_escape(c["taxa"].as_str().unwrap_or("-")),
+                )
+            })
+            .collect()
+    };
+    let saldo_cred = first
+        .and_then(|m| m["saldo_creditos_eur"].as_str())
+        .unwrap_or("0.00");
     format!(
         "<!doctype html><html lang=\"pt\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>Nous — financas ({mes_e})</title><style>\
+<title>Nous — financas</title><style>\
 body{{font-family:system-ui,sans-serif;background:#101418;color:#e8eef4;\
 margin:0;padding:1.5rem;max-width:900px;margin-inline:auto;}}\
 h1{{font-weight:500;font-size:1.4rem;margin:0 0 .3rem}}\
 h2{{font-weight:500;font-size:.95rem;margin:1.6rem 0 .5rem;color:#9fb4c8;\
 text-transform:uppercase;letter-spacing:.04em}}\
-.sub{{color:#8fa3b5;margin:0 0 1.2rem}}\
+h3{{font-weight:500;font-size:.85rem;margin:1.2rem 0 .4rem;color:#8fa3b5;\
+text-transform:uppercase;letter-spacing:.04em}}\
+.sub{{color:#8fa3b5;margin:0 0 1rem}}\
 table{{width:100%;border-collapse:collapse}}\
 th,td{{padding:.45rem .5rem;text-align:left;border-bottom:1px solid #24313d;font-size:.95rem}}\
 th{{color:#8fa3b5;font-weight:500;font-size:.82rem}}\
@@ -11887,37 +11898,247 @@ td.num,th.num{{text-align:right;font-variant-numeric:tabular-nums}}\
 padding:.8rem 1rem;min-width:150px;flex:1;}}\
 .card .l{{color:#8fa3b5;font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}}\
 .card .v{{font-size:1.25rem;font-weight:600;margin-top:.25rem;font-variant-numeric:tabular-nums}}\
+.bar{{display:flex;gap:.5rem;align-items:center;margin:1rem 0;flex-wrap:wrap}}\
+.bar select{{background:#161d24;color:#e8eef4;border:1px solid #24313d;\
+border-radius:6px;padding:.45rem .6rem;font-size:.95rem}}\
+.bar button{{background:#161d24;color:#e8eef4;border:1px solid #24313d;\
+border-radius:6px;padding:.45rem .9rem;font-size:.9rem;cursor:pointer}}\
+.bar button.on{{background:#24405a;border-color:#3a6a94}}\
+details.catrow{{border:1px solid #24313d;border-radius:8px;margin-bottom:.5rem;\
+background:#141b21}}\
+details.catrow summary{{cursor:pointer;padding:.6rem .8rem;display:flex;\
+gap:.8rem;align-items:baseline;list-style:none}}\
+details.catrow summary::-webkit-details-marker{{display:none}}\
+details.catrow summary .catname{{flex:1;font-weight:600}}\
+details.catrow summary .n{{font-variant-numeric:tabular-nums;color:#c7d5e2;\
+min-width:5.2rem;text-align:right}}\
+details.catrow table{{margin:0 .4rem .4rem 0}}\
+table.movs td,table.movs th{{padding:.3rem .5rem;font-size:.88rem}}\
+.mv-id{{color:#5f7386;font-size:.78rem;font-variant-numeric:tabular-nums}}\
+.sem{{border-color:#7a5a2a}}\
 </style></head><body>\
-<h1>Financas — {mes_e}</h1>\
-<p class=\"sub\">plano vs real, receitas, despesas e creditos — os numeros saem da base de dados</p>\
+<h1>Financas</h1>\
+<p class=\"sub\">cada folha e um mes — os numeros saem da base de dados</p>\
+<div class=\"bar\">\
+<select id=\"mespick\">{options}</select>\
+<button id=\"btn-meses\" class=\"on\" onclick=\"tabPg('meses')\">mes</button>\
+<button id=\"btn-creditos\" onclick=\"tabPg('creditos')\">creditos</button>\
+</div>\
+<div id=\"tab-meses\">\
+{sections}\
+</div>\
+<div id=\"tab-creditos\" style=\"display:none\">\
+<h2>creditos</h2>\
+<div class=\"cards\">\
+<div class=\"card\"><div class=\"l\">saldo total</div><div class=\"v neg\">{saldo_cred}</div></div>\
+</div>\
+<table><tr><th>credito</th><th class=\"num\">saldo</th><th class=\"num\">prestacao</th><th>vencimento</th><th>fim contrato</th><th>taxa</th></tr>\
+{cr_rows}\
+</table>\
+</div>\
+<script>\
+function pickMes(m){{\
+  document.querySelectorAll('section.mes').forEach(function(s){{\
+    s.style.display=(s.dataset.mes===m)?'':'none';\
+  }});\
+}}\
+function tabPg(t){{\
+  document.getElementById('tab-meses').style.display=(t==='meses')?'':'none';\
+  document.getElementById('tab-creditos').style.display=(t==='creditos')?'':'none';\
+  document.getElementById('btn-meses').className=(t==='meses')?'on':'';\
+  document.getElementById('btn-creditos').className=(t==='creditos')?'on':'';\
+}}\
+document.getElementById('mespick').onchange=function(){{pickMes(this.value);}};\
+pickMes('{default_e}');\
+</script>\
+</body></html>",
+        options = options,
+        sections = sections,
+        cr_rows = cr_rows,
+        saldo_cred = html_escape(saldo_cred),
+        default_e = html_escape(default_mes),
+    )
+}
+
+/// 5.21: one month's sheet (the cards, the budget with the
+/// expandable movements, the uncategorized's list, the transito's
+/// section, the month's due credits row)
+fn fin_month_section(m: &J) -> String {
+    let mes = m["mes"].as_str().unwrap_or("?");
+    let mes_e = html_escape(mes);
+    let s = |k: &str| m[k].as_str().unwrap_or("-").to_string();
+    let orc = &m["orcamento"];
+    let cats = m["categorias"].as_array().cloned().unwrap_or_default();
+    let transito = m["transito"].as_array().cloned().unwrap_or_default();
+    let resta_orc: i64 = orc["resta_eur"]
+        .as_str()
+        .and_then(|x| x.parse::<f64>().ok())
+        .map(|e| (e * 100.0).round() as i64)
+        .unwrap_or(0);
+    // the budget's rows — each expands to the month's movements
+    let mut cat_rows = String::new();
+    let mut sem_movs: Vec<J> = Vec::new();
+    for c in &cats {
+        let nome = c["categoria"].as_str().unwrap_or("?");
+        let is_sem = c["tipo"].as_str() == Some("sem");
+        let movs = c["movimentos"].as_array().cloned().unwrap_or_default();
+        if is_sem {
+            sem_movs = movs;
+            continue; // the uncategorized has its own section below
+        }
+        let resta: i64 = c["resta_eur"]
+            .as_str()
+            .and_then(|x| x.parse::<f64>().ok())
+            .map(|e| (e * 100.0).round() as i64)
+            .unwrap_or(0);
+        let cls = if resta < 0 { "neg" } else { "" };
+        cat_rows.push_str(&format!(
+            "<details class=\"catrow\"><summary>\
+<span class=\"catname\">{}</span>\
+<span class=\"n\">{}</span><span class=\"n\">{}</span>\
+<span class=\"n {cls}\">{}</span></summary>\
+<table class=\"movs\"><tr><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">valor</th></tr>\
+{}</table></details>",
+            html_escape(nome),
+            html_escape(c["plano_eur"].as_str().unwrap_or("0.00")),
+            html_escape(c["real_eur"].as_str().unwrap_or("0.00")),
+            html_escape(c["resta_eur"].as_str().unwrap_or("0.00")),
+            fin_movs_rows(&movs),
+        ));
+    }
+    if cat_rows.is_empty() && sem_movs.is_empty() {
+        cat_rows.push_str(
+            "<p class=\"sub\">(sem orcamento nem despesas no mes)</p>",
+        );
+    }
+    // the uncategorized — always open, with the id (the user points
+    // at a value and says what it is)
+    let sem_html = if sem_movs.is_empty() {
+        String::new()
+    } else {
+        let total: f64 = sem_movs
+            .iter()
+            .filter_map(|mv| {
+                mv["montante_eur"]
+                    .as_str()
+                    .and_then(|x| x.parse::<f64>().ok())
+            })
+            .sum::<f64>();
+        format!(
+            "<h3>sem categoria ({n} movimento(s), {t:.2} EUR) — diz o que e cada um</h3>\
+<details class=\"catrow sem\" open><summary><span class=\"catname\">movimentos do mes</span></summary>\
+<table class=\"movs\"><tr><th>#</th><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">valor</th></tr>\
+{rows}</table></details>",
+            n = sem_movs.len(),
+            t = total,
+            rows = fin_movs_rows_ids(&sem_movs),
+        )
+    };
+    // the transito's section (the pass-through: in, out, the net)
+    let mut tr_html = String::new();
+    for t in &transito {
+        let net: i64 = t["net_eur"]
+            .as_str()
+            .and_then(|x| x.parse::<f64>().ok())
+            .map(|e| (e * 100.0).round() as i64)
+            .unwrap_or(0);
+        let cls = if net < 0 { "neg" } else { "pos" };
+        let movs = t["movimentos"].as_array().cloned().unwrap_or_default();
+        tr_html.push_str(&format!(
+            "<details class=\"catrow\"><summary>\
+<span class=\"catname\">{}</span>\
+<span class=\"n\">{}</span><span class=\"n\">{}</span>\
+<span class=\"n {cls}\">{}</span></summary>\
+<table class=\"movs\"><tr><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">valor</th></tr>\
+{}</table></details>",
+            html_escape(t["categoria"].as_str().unwrap_or("?")),
+            html_escape(t["entradas_eur"].as_str().unwrap_or("0.00")),
+            html_escape(t["saidas_eur"].as_str().unwrap_or("0.00")),
+            html_escape(t["net_eur"].as_str().unwrap_or("0.00")),
+            fin_movs_rows(&movs),
+        ));
+    }
+    let tr_html = if tr_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<h3>transito (o principal se anula; fica a taxa)</h3>\
+<p class=\"sub\">entradas | saidas | net do mes — os detalhes expandem</p>{tr_html}"
+        )
+    };
+    // the month's due credits (one row, per sheet)
+    let prest_mes = s("prestacoes_mes_eur");
+    format!(
+        "<section class=\"mes\" data-mes=\"{mes_e}\">\
+<h2>{mes_e}</h2>\
 <div class=\"cards\">\
 <div class=\"card\"><div class=\"l\">receitas</div><div class=\"v pos\">{}</div></div>\
 <div class=\"card\"><div class=\"l\">despesas</div><div class=\"v neg\">{}</div></div>\
 <div class=\"card\"><div class=\"l\">orcamento: resta</div><div class=\"v{}\">{}</div></div>\
-<div class=\"card\"><div class=\"l\">creditos: saldo</div><div class=\"v\">{}</div></div>\
+<div class=\"card\"><div class=\"l\">prestacoes do mes</div><div class=\"v\">{}</div></div>\
 </div>\
-<h2>orcamento por categoria</h2>\
-<table><tr><th>categoria</th><th class=\"num\">plano</th><th class=\"num\">real</th><th class=\"num\">resta</th></tr>\
+<h2>orcamento do mes</h2>\
+<p class=\"sub\">categoria | plano | real | resta — expande para os movimentos</p>\
 {cat_rows}\
-<tr class=\"tot\"><td>total</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>\
-</table>\
-<h2>creditos</h2>\
-<table><tr><th>credito</th><th class=\"num\">saldo</th><th class=\"num\">prestacao</th><th>vencimento</th><th>fim contrato</th><th>taxa</th></tr>\
-{cr_rows}\
-<tr class=\"tot\"><td>saldo total</td><td class=\"num\">{}</td><td class=\"num\">prestacoes do mes: {}</td><td colspan=\"3\"></td></tr>\
-</table>\
-</body></html>",
+<table><tr class=\"tot\"><td>total</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num{}\">{}</td></tr></table>\
+{sem_html}\
+{tr_html}\
+</section>",
         s("receitas_eur"),
         s("despesas_eur"),
         if resta_orc < 0 { "neg" } else { "" },
-        s("resta_eur"),
-        s("saldo_creditos_eur"),
+        orc["resta_eur"].as_str().unwrap_or("0.00"),
+        prest_mes,
         orc["plano_eur"].as_str().unwrap_or("0.00"),
         orc["real_eur"].as_str().unwrap_or("0.00"),
+        if resta_orc < 0 { "neg" } else { "" },
         orc["resta_eur"].as_str().unwrap_or("0.00"),
-        s("saldo_creditos_eur"),
-        s("prestacoes_mes_eur"),
     )
+}
+
+/// 5.21: the movements' mini-table rows (date, description, account,
+/// value)
+fn fin_movs_rows(movs: &[J]) -> String {
+    if movs.is_empty() {
+        return "<tr><td colspan=\"4\" class=\"sub\">(sem movimentos)</td></tr>".to_string();
+    }
+    movs.iter()
+        .map(|mv| {
+            let neg = mv["montante_eur"]
+                .as_str()
+                .and_then(|x| x.parse::<f64>().ok())
+                .map(|v| v < 0.0)
+                .unwrap_or(false);
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num{}\">{}</td></tr>",
+                html_escape(mv["data"].as_str().unwrap_or("?")),
+                html_escape(mv["descricao"].as_str().unwrap_or("?")),
+                html_escape(mv["conta"].as_str().unwrap_or("?")),
+                if neg { "neg" } else { "pos" },
+                html_escape(mv["montante_eur"].as_str().unwrap_or("0.00")),
+            )
+        })
+        .collect()
+}
+
+/// 5.21: the movements' rows WITH the id (the uncategorized's list:
+/// the user points at the number and says what the value is)
+fn fin_movs_rows_ids(movs: &[J]) -> String {
+    if movs.is_empty() {
+        return "<tr><td colspan=\"5\" class=\"sub\">(sem movimentos)</td></tr>".to_string();
+    }
+    movs.iter()
+        .map(|mv| {
+            format!(
+                "<tr><td class=\"mv-id\">{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"num neg\">{}</td></tr>",
+                mv["id"].as_i64().unwrap_or(0),
+                html_escape(mv["data"].as_str().unwrap_or("?")),
+                html_escape(mv["descricao"].as_str().unwrap_or("?")),
+                html_escape(mv["conta"].as_str().unwrap_or("?")),
+                html_escape(mv["montante_eur"].as_str().unwrap_or("0.00")),
+            )
+        })
+        .collect()
 }
 
 /// trail B: open a file or URL with the system's handler (the
@@ -14399,6 +14620,9 @@ fn exec_tool_1(
         // 5.17e: the budget (the monthly plan) + the report (the code
         // computes; the daemon renders the HTML and opens the browser)
         "fin_budget_set" => tool_fin_budget_set(env, args, log),
+        // 5.21: the contracted values (the rent, the ATL, the
+        // utilities — they enter the plan automatically)
+        "fin_recorrente_set" => tool_fin_recorrente_set(env, args, log),
         "fin_report" => tool_fin_report(env, args, log),
         // 5.17.3: the bank's automatic door (Enable Banking) —
         // link (two steps with the user) + the sync
@@ -15080,6 +15304,82 @@ fn tool_fin_budget_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> T
     }
 }
 
+/// 5.21: all the SHEETS of the report's page (the user's spec: each
+/// sheet is a month, the dropbox switches). `first` = the
+/// requested month's report (its `meses` field lists the others);
+/// the requested month is the default (the one shown on the open).
+/// One page, no network: it works from the file and through the
+/// tunnel
+fn fin_report_months(db: &crate::db::Db, first: &J) -> Vec<J> {
+    let meses: Vec<String> = first["meses"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| m.as_str().map(String::from))
+        .collect();
+    let mut all = Vec::new();
+    for mm in meses {
+        if let Ok(r) = crate::fin::report(db, &mm) {
+            all.push(r);
+        }
+    }
+    if all.is_empty() {
+        all.push(first.clone());
+    }
+    all
+}
+
+/// 5.21: the fin_recorrente_set tool — the CONTRACTED values that
+/// enter the plan automatically (the rent, the ATL, the utilities).
+/// A value WITHOUT 'valor' follows the real (the varying bill)
+fn tool_fin_recorrente_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(db) = fin_db(env) else {
+        return ToolResult::Error(
+            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+        );
+    };
+    let nome = args.get("nome").and_then(|m| m.as_str()).map(str::trim).unwrap_or("");
+    let categoria = args.get("categoria").and_then(|c| c.as_str()).map(str::trim).unwrap_or("");
+    let desde = args.get("desde").and_then(|m| m.as_str()).map(str::trim).unwrap_or("");
+    let ate = args
+        .get("ate")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let valor = args.get("valor").and_then(|v| v.as_i64());
+    let nota = args
+        .get("nota")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if nome.is_empty() || categoria.is_empty() || desde.is_empty() {
+        return ToolResult::Error(
+            "error: missing 'nome', 'categoria' or 'desde' (YYYY-MM)".to_string(),
+        );
+    }
+    match crate::fin::recorrente_set(
+        db,
+        nome,
+        categoria,
+        valor,
+        desde,
+        ate,
+        nota,
+    ) {
+        Ok(v) => {
+            log(&format!(
+                "fin: recorrente {} -> {} ({})",
+                v["id"].as_str().unwrap_or("?"),
+                categoria,
+                v["resumo"].as_str().unwrap_or("?")
+            ));
+            ToolResult::Material(v.to_string())
+        }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
 /// 5.17e: the fin_report tool — the CODE computes the month (plan
 /// vs real per category, incomes, expenses, the credits); the
 /// daemon renders the HTML and opens it in the browser (the
@@ -15099,7 +15399,10 @@ fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolR
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
     match crate::fin::report(db, &mes) {
         Ok(j) => {
-            let html = fin_report_html(&j);
+            // 5.21: the multi-month page (each sheet is a month; the
+            // dropbox switches — the requested month is the default)
+            let months = fin_report_months(db, &j);
+            let html = fin_report_html(&months, &mes);
             let path = std::env::temp_dir().join("nous-financas.html");
             if let Err(e) = std::fs::write(&path, &html) {
                 return ToolResult::Error(format!(
@@ -15139,9 +15442,9 @@ it is in the data dir and the web's canvas"
                     Some(json!({"tipo": "relatorio", "mes": mes}));
             }
             ToolResult::Material(format!(
-                "The report of {mes} is open in the user's browser (plan vs real per category, incomes, expenses, credits). \
+                "The report of {mes} is open in the user's browser: a month dropbox (each sheet is a month), a credits tab, the plan vs real per category (each expands to its movements; the uncategorized's are listed), and the transito's section (the pass-through remittances: only the fee counts as expense). \
 The numbers came from the database: incomes {}, expenses {}, budget remaining {}, credits balance {}.\n\
-Respond in 1-2 sentences summarizing the month; the full table is in the page — do not repeat every number.",
+Respond in 1-2 sentences summarizing the month; the full tables are in the page — do not repeat every number.",
                 j["receitas_eur"].as_str().unwrap_or("?"),
                 j["despesas_eur"].as_str().unwrap_or("?"),
                 j["orcamento"]["resta_eur"].as_str().unwrap_or("?"),
@@ -16835,19 +17138,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 5.17e: the report's page (the code's numbers drawn; the month
-    // and the values appear, the empty sections say so, the
-    // escaping applies to the model's data)
+    // 5.17e + 5.21: the report's page (the code's numbers drawn; the
+    // month and the values appear, the month dropbox has one option
+    // per sheet, each category expands to its movements, the
+    // uncategorized's are listed with their id, the transito's
+    // section draws, the empty sections say so, the escaping applies
+    // to the model's data)
     #[test]
     fn the_fin_report_html_draws_the_data() {
         let data = json!({
             "mes": "2026-03",
+            "meses": ["2026-03", "2026-02"],
             "receitas_eur": "2500.00",
             "despesas_eur": "48.70",
             "orcamento": {"plano_eur": "600.00", "real_eur": "48.70", "resta_eur": "551.30"},
             "categorias": [
-                {"categoria": "Mercados <x>", "plano_eur": "500.00", "real_eur": "45.20", "resta_eur": "454.80"},
-                {"categoria": "Energia", "plano_eur": "100.00", "real_eur": "0.00", "resta_eur": "100.00"}
+                {"categoria": "Mercados <x>", "tipo": "despesa", "plano_eur": "500.00", "real_eur": "45.20", "resta_eur": "454.80",
+                 "movimentos": [
+                     {"id": 11, "data": "2026-03-02", "descricao": "COMPRA <x> CONTINENTE", "montante_eur": "-45.20", "conta": "Santander"}
+                 ]},
+                {"categoria": "Energia", "tipo": "despesa", "plano_eur": "100.00", "real_eur": "0.00", "resta_eur": "100.00", "movimentos": []},
+                {"categoria": "(sem categoria)", "tipo": "sem", "plano_eur": "0.00", "real_eur": "3.50", "resta_eur": "-3.50",
+                 "movimentos": [
+                     {"id": 42, "data": "2026-03-05", "descricao": "COMPRA TPA 5107 DESCONHECIDO", "montante_eur": "-3.50", "conta": "Santander"}
+                 ]}
+            ],
+            "transito": [
+                {"categoria": "Remessas", "entradas_eur": "380.00", "saidas_eur": "313.99", "net_eur": "66.01",
+                 "movimentos": [
+                     {"id": 7, "data": "2026-03-01", "descricao": "MONEYGRAM PORTUGAL", "montante_eur": "-313.99", "conta": "Santander"}
+                 ]}
             ],
             "creditos": [
                 {"instituicao": "Credibom", "produto": "auto", "saldo_eur": "9921.16",
@@ -16857,27 +17177,61 @@ mod tests {
             "saldo_creditos_eur": "9921.16",
             "prestacoes_mes_eur": "153.81"
         });
-        let html = fin_report_html(&data);
-        assert!(html.contains("Financas — 2026-03"), "o mes: {html}");
+        let other = json!({
+            "mes": "2026-02",
+            "meses": ["2026-03", "2026-02"],
+            "receitas_eur": "2400.00",
+            "despesas_eur": "40.00",
+            "orcamento": {"plano_eur": "500.00", "real_eur": "40.00", "resta_eur": "460.00"},
+            "categorias": [],
+            "transito": [],
+            "creditos": [],
+            "saldo_creditos_eur": "10074.97",
+            "prestacoes_mes_eur": "153.81"
+        });
+        let html = fin_report_html(&[data.clone(), other], "2026-03");
+        assert!(html.contains("2026-03"), "o mes: {html}");
+        // the month dropbox: one option per sheet, the default
+        // selected
+        assert!(html.contains("<select id=\"mespick\">"));
+        assert!(html.contains("<option value=\"2026-03\" selected>2026-03</option>"));
+        assert!(html.contains("<option value=\"2026-02\">2026-02</option>"));
+        // the tabs
+        assert!(html.contains("id=\"tab-meses\""));
+        assert!(html.contains("id=\"tab-creditos\""));
+        assert!(html.contains("id=\"tab-creditos\" style=\"display:none\""));
         assert!(html.contains("2500.00") && html.contains("48.70") && html.contains("551.30"));
         assert!(html.contains("9921.16") && html.contains("153.81"));
         // the model's data is escaped (never raw html)
         assert!(html.contains("Mercados &lt;x&gt;"));
         assert!(!html.contains("<x>"));
+        // the category expands to its movements (the code's, escaped)
+        assert!(html.contains("details class=\"catrow\""));
+        assert!(html.contains("COMPRA &lt;x&gt; CONTINENTE"));
+        // the uncategorized's list: the id + the value, always open
+        assert!(html.contains("class=\"catrow sem\" open"));
+        assert!(html.contains(">42<"));
+        assert!(html.contains("-3.50"));
+        // the transito's section (in, out, net + the movement)
+        assert!(html.contains("transito (o principal se anula; fica a taxa)"));
+        assert!(html.contains("380.00"));
+        assert!(html.contains("313.99"));
         // the credit's label joins institution + product
         assert!(html.contains("Credibom — auto"));
         // the empty variants (a month with nothing)
         let vazio = json!({
             "mes": "2030-01",
+            "meses": ["2030-01"],
             "receitas_eur": "0.00",
             "despesas_eur": "0.00",
             "orcamento": {"plano_eur": "0.00", "real_eur": "0.00", "resta_eur": "0.00"},
             "categorias": [],
+            "transito": [],
             "creditos": [],
             "saldo_creditos_eur": "0.00",
             "prestacoes_mes_eur": "0.00"
         });
-        let hv = fin_report_html(&vazio);
+        let hv = fin_report_html(std::slice::from_ref(&vazio), "2030-01");
         assert!(hv.contains("(sem orcamento nem despesas no mes)"));
         assert!(hv.contains("(sem creditos registados)"));
     }
@@ -16936,7 +17290,11 @@ mod tests {
         let rel = data_dir.join("relatorios").join("2026-03.html");
         assert!(rel.exists(), "the artifact was persisted: {}", rel.display());
         let saved = std::fs::read_to_string(&rel).expect("read the artifact");
-        assert!(saved.contains("Financas — 2026-03"), "the artifact is the report");
+        // 5.21: the page is multi-month (the title is plain; the
+        // month is a sheet: the dropbox's option + the <h2>)
+        assert!(saved.contains("Financas"), "the artifact is the report");
+        assert!(saved.contains("2026-03"), "the month's sheet: {saved}");
+        assert!(saved.contains("id=\"mespick\""), "the month's dropbox");
         let _ = std::fs::remove_dir_all(&db_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
     }

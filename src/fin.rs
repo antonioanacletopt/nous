@@ -749,60 +749,252 @@ pub fn budget_set(db: &Db, mes: &str, categoria: &str, valor_cents: i64) -> Resu
     }))
 }
 
+/// 5.21: the CONTRACTED values (the user's spec: the rent, the ATL,
+/// the utilities "enter the budget automatically"). One row = one
+/// standing value of a category, active from `desde` to `ate`
+/// (inclusive; NULL = open). `valor_cents` NULL = the value FOLLOWS
+/// the real (the bill varies month to month — the plan is the
+/// average of the last months with movement, computed by the code).
+///
+/// The IDENTITY of a standing value is (categoria, nome, desde):
+/// `valor` and `ate` are UPDATABLE fields, never part of the id. So
+/// capping the old rent when it rises is an UPDATE of the same row,
+/// not a new one (no double-count in the plan); the category in the
+/// id keeps the same nome apart across categories
+pub fn recorrente_set(
+    db: &Db,
+    nome: &str,
+    categoria: &str,
+    valor_cents: Option<i64>,
+    desde: &str,
+    ate: Option<&str>,
+    nota: Option<&str>,
+) -> Result<J> {
+    let nome = nome.trim();
+    let categoria = categoria.trim();
+    if nome.is_empty() || categoria.is_empty() {
+        return Err(anyhow!("nome e categoria sao obrigatorios"));
+    }
+    if !valid_mes(desde) {
+        return Err(anyhow!("desde invalido: {desde} (usa YYYY-MM)"));
+    }
+    if let Some(a) = ate {
+        if !valid_mes(a) {
+            return Err(anyhow!("ate invalido: {a} (usa YYYY-MM)"));
+        }
+        if a < desde {
+            return Err(anyhow!("ate antes de desde: {a} < {desde}"));
+        }
+    }
+    if let Some(v) = valor_cents {
+        if v < 0 {
+            return Err(anyhow!("valor negativo: {v}"));
+        }
+    }
+    let ate = ate.map(str::trim).filter(|s| !s.is_empty());
+    let resumo = match (valor_cents, &ate) {
+        (Some(v), _) => format!(
+            "{v} cents desde {desde}{}",
+            ate.map(|a| format!(" ate {a}")).unwrap_or_default()
+        ),
+        (None, _) => format!(
+            "segue o real desde {desde}{}",
+            ate.map(|a| format!(" ate {a}")).unwrap_or_default()
+        ),
+    };
+    // the id comes from the CATEGORY's id + nome + desde (the
+    // identity); valor/ate are updatable, never in the id
+    let id = db.with_conn(|conn| -> Result<String> {
+        let cat = find_or_create_category(conn, categoria, "despesa")?;
+        let id = slug(&format!("{cat} {nome} {desde}"));
+        conn.execute(
+            "INSERT INTO fin_recorrente (id, nome, categoria, valor, desde, ate, nota)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               nome = excluded.nome,
+               categoria = excluded.categoria,
+               valor = excluded.valor,
+               ate = excluded.ate,
+               nota = excluded.nota",
+            params![id, nome, cat, valor_cents, desde, ate, nota],
+        )?;
+        Ok(id)
+    })?;
+    Ok(json!({"ok": true, "id": id, "resumo": resumo}))
+}
+
+/// 5.21: the month's PLAN of a category (the code decides; the
+/// order is the spec: 1. the explicit fin_budget row — the user's
+/// direct word wins over everything; 2. the sum of the ACTIVE
+/// contracted values (desde <= mes <= ate/open); 3. a contracted
+/// value that "follows the real" = the average of the up-to-3
+/// months BEFORE `mes` with movement in the category (never the
+/// month itself: a partial month would skew the plan))
+fn plan_for(conn: &Connection, mes: &str, cat_id: &str) -> i64 {
+    let explicit: Option<i64> = conn
+        .query_row(
+            "SELECT valor FROM fin_budget WHERE mes = ?1 AND categoria = ?2",
+            params![mes, cat_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(v) = explicit {
+        return v;
+    }
+    let mut total = 0i64;
+    let mut found = false;
+    if let Ok(mut ps) = conn.prepare(
+        "SELECT valor FROM fin_recorrente
+         WHERE categoria = ?1 AND desde <= ?2 AND (ate IS NULL OR ate >= ?2)",
+    ) {
+        if let Ok(rows) = ps.query_map(params![cat_id, mes], |r| r.get::<_, Option<i64>>(0)) {
+            for r in rows.filter_map(|r| r.ok()) {
+                found = true;
+                match r {
+                    Some(v) => total += v,
+                    None => total += follow_real(conn, mes, cat_id),
+                }
+            }
+        }
+    }
+    if found { total } else { 0 }
+}
+
+/// 5.21: one movement's row (the report's per-category lists): the
+/// id (the pointer back to fin_set_category), date, description,
+/// amount, the account's name
+fn mov_row(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<(i64, String, String, i64, String)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+}
+
+/// 5.21: "follows the real" (the utility bills that vary): the
+/// average of the up-to-3 months BEFORE `mes` with spending in the
+/// category. Deterministic, testable
+fn follow_real(conn: &Connection, mes: &str, cat_id: &str) -> i64 {
+    let rows: Vec<(String, i64)> = {
+        let Ok(mut ps) = conn.prepare(
+            "SELECT substr(data, 1, 7), SUM(-montante)
+             FROM fin_transaction
+             WHERE categoria = ?1 AND montante < 0 AND substr(data, 1, 7) < ?2
+             GROUP BY substr(data, 1, 7)
+             ORDER BY 1 DESC LIMIT 3",
+        ) else {
+            return 0;
+        };
+        ps.query_map(params![cat_id, mes], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    };
+    if rows.is_empty() {
+        return 0;
+    }
+    let sum: i64 = rows.iter().map(|(_, v)| v).sum();
+    (sum / rows.len() as i64).max(0)
+}
+
 /// 5.17e: the month's REPORT (the CODE computes; the model only asks
 /// for it): plan vs real per category, the incomes, the expenses,
-/// the credits (the month's due installments + the balance owed)
+/// the credits (the month's due installments + the balance owed).
+///
+/// 5.21 (the user's spec): the TRANSITO categories (the pass-through
+/// remittances) are excluded from the incomes/expenses — the
+/// principal cancels out, only the fee remains — and appear in the
+/// `transito` section with their own detailed movement list. Every
+/// category carries its month's MOVEMENTS (the user reads them one
+/// by one, the uncategorized first, and says what each is). The
+/// `meses` list feeds the page's month dropbox
 pub fn report(db: &Db, mes: &str) -> Result<J> {
     if !valid_mes(mes) {
         return Err(anyhow!("mes invalido: {mes} (usa YYYY-MM)"));
     }
     let like = format!("{mes}%");
     db.with_conn(|conn| -> Result<J> {
-        let (receitas, despesas): (i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(CASE WHEN montante > 0 THEN montante END), 0),
-                        COALESCE(SUM(CASE WHEN montante < 0 THEN -montante END), 0)
-                 FROM fin_transaction WHERE data LIKE ?1",
-                params![like],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-        // the real spending of the month, per category (the
-        // uncategorized one groups under its own name: it appears,
-        // it is never hidden)
-        let mut real: BTreeMap<String, i64> = BTreeMap::new();
+        // the TRANSITO categories (5.21): the pass-through money —
+        // out of the incomes/expenses, into their own section
+        let transito: BTreeSet<String> = {
+            let mut ps = conn.prepare("SELECT id FROM fin_category WHERE tipo = 'transito'")?;
+            let it = ps.query_map([], |r| r.get(0))?;
+            it.filter_map(|r| r.ok()).collect()
+        };
+        // the name + tipo of every category
+        let mut cat_nome: BTreeMap<String, String> = BTreeMap::new();
+        let mut cat_tipo: BTreeMap<String, String> = BTreeMap::new();
         {
-            let mut ps = conn.prepare(
-                "SELECT COALESCE(c.nome, '(sem categoria)'), COALESCE(SUM(-t.montante), 0)
-                 FROM fin_transaction t
-                 LEFT JOIN fin_category c ON c.id = t.categoria
-                 WHERE t.data LIKE ?1 AND t.montante < 0
-                 GROUP BY t.categoria",
-            )?;
+            let mut ps = conn.prepare("SELECT id, nome, tipo FROM fin_category")?;
             for r in ps
-                .query_map(params![like], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })?
-            .filter_map(|r| r.ok())
-            {
-                real.insert(r.0, r.1);
-            }
-        }
-        // the plan of the month, per category
-        let mut plano: BTreeMap<String, i64> = BTreeMap::new();
-        {
-            let mut ps = conn.prepare(
-                "SELECT c.nome, b.valor
-                 FROM fin_budget b
-                 JOIN fin_category c ON c.id = b.categoria
-                 WHERE b.mes = ?1",
-            )?;
-            for r in ps
-                .query_map(params![mes], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
                 })?
                 .filter_map(|r| r.ok())
             {
-                plano.insert(r.0, r.1);
+                cat_nome.insert(r.0.clone(), r.1);
+                cat_tipo.insert(r.0, r.2);
+            }
+        }
+        let nome_de = |k: &str| -> String {
+            if k == "(sem)" {
+                "(sem categoria)".to_string()
+            } else {
+                cat_nome.get(k).cloned().unwrap_or_else(|| k.to_string())
+            }
+        };
+        // the incomes/expenses of the month (5.21: the transito's
+        // principal is excluded — it cancels out; the fee remains
+        // visible in the transito's section)
+        let (receitas, despesas): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN t.montante > 0 THEN t.montante END), 0),
+                        COALESCE(SUM(CASE WHEN t.montante < 0 THEN -t.montante END), 0)
+                  FROM fin_transaction t
+                  WHERE t.data LIKE ?1
+                    AND (t.categoria IS NULL
+                         OR t.categoria NOT IN
+                             (SELECT id FROM fin_category WHERE tipo = 'transito'))",
+                params![like],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+        // the real spending of the month, per category (key = the
+        // category's id; "(sem)" = the uncategorized — it appears,
+        // it is never hidden). The transito's goes to its own map
+        let mut real: BTreeMap<String, i64> = BTreeMap::new();
+        let mut real_tr: BTreeMap<String, i64> = BTreeMap::new();
+        {
+            let mut ps = conn.prepare(
+                "SELECT t.categoria, COALESCE(SUM(-t.montante), 0)
+                  FROM fin_transaction t
+                  WHERE t.data LIKE ?1 AND t.montante < 0
+                  GROUP BY t.categoria",
+            )?;
+            for r in ps
+                .query_map(params![like], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+            {
+                let (k, v) = (r.0.unwrap_or_else(|| "(sem)".to_string()), r.1);
+                if k != "(sem)" && transito.contains(&k) {
+                    real_tr.insert(k, v);
+                } else {
+                    real.insert(k, v);
+                }
+            }
+        }
+        // the plan of the month (5.21: the explicit budget wins,
+        // then the contracted values — see plan_for)
+        let mut plano: BTreeMap<String, i64> = BTreeMap::new();
+        for id in cat_nome.keys() {
+            if transito.contains(id) {
+                continue; // the pass-through has no plan
+            }
+            let p = plan_for(conn, mes, id);
+            if p > 0 {
+                plano.insert(id.clone(), p);
             }
         }
         // the report's categories = the union (a planned category
@@ -810,20 +1002,100 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
         let mut cats: BTreeSet<String> = BTreeSet::new();
         cats.extend(plano.keys().cloned());
         cats.extend(real.keys().cloned());
+        // the month's movements of one category (the user reads them
+        // one by one — the uncategorized first — and says what each
+        // is; the id is the pointer back to fin_set_category)
+        let movs = |cat: Option<&str>| -> Vec<J> {
+            let (sql, has_cat) = match cat {
+                Some(_) => (
+                    "SELECT t.id, t.data, t.descricao, t.montante, COALESCE(a.nome, t.conta)
+                     FROM fin_transaction t LEFT JOIN fin_account a ON a.id = t.conta
+                     WHERE t.data LIKE ?1 AND t.categoria = ?2 ORDER BY t.data, t.id",
+                    true,
+                ),
+                None => (
+                    "SELECT t.id, t.data, t.descricao, t.montante, COALESCE(a.nome, t.conta)
+                     FROM fin_transaction t LEFT JOIN fin_account a ON a.id = t.conta
+                     WHERE t.data LIKE ?1 AND t.montante < 0 AND t.categoria IS NULL
+                     ORDER BY t.data, t.id",
+                    false,
+                ),
+            };
+            let mut out = Vec::new();
+            if let Ok(mut ps) = conn.prepare(sql) {
+                // ONE named row-mapper (both branches share it: two
+                // closure literals are two types, a fn is one)
+                let rows = if has_cat {
+                    ps.query_map(params![like, cat.unwrap()], mov_row).ok()
+                } else {
+                    ps.query_map(params![like], mov_row).ok()
+                };
+                if let Some(rows) = rows {
+                    for r in rows.filter_map(|r| r.ok()) {
+                        out.push(json!({
+                            "id": r.0,
+                            "data": r.1,
+                            "descricao": r.2,
+                            "montante_eur": euros(r.3),
+                            "conta": r.4,
+                        }));
+                    }
+                }
+            }
+            out
+        };
         let mut categorias: Vec<J> = Vec::new();
         let mut total_plano = 0i64;
         let mut total_real = 0i64;
-        for n in cats {
-            let p = plano.get(&n).copied().unwrap_or(0);
-            let r = real.get(&n).copied().unwrap_or(0);
+        for k in &cats {
+            let p = plano.get(k).copied().unwrap_or(0);
+            let r = real.get(k).copied().unwrap_or(0);
             total_plano += p;
             total_real += r;
             categorias.push(json!({
-                "categoria": n,
+                "categoria": nome_de(k),
+                "tipo": if k == "(sem)" { "sem".to_string() } else { cat_tipo.get(k).cloned().unwrap_or_else(|| "despesa".to_string()) },
                 "plano_eur": euros(p),
                 "real_eur": euros(r),
                 "resta_eur": euros(p - r),
+                "movimentos": movs(if k == "(sem)" { None } else { Some(k) }),
             }));
+        }
+        // the transito's section (5.21): per category — in, out,
+        // the net (the fee + the timing's residue) and the detailed
+        // movements
+        let mut transito_rows: Vec<J> = Vec::new();
+        {
+            let mut ps = conn.prepare(
+                "SELECT t.categoria, COALESCE(SUM(t.montante), 0)
+                  FROM fin_transaction t
+                  WHERE t.data LIKE ?1 AND t.montante > 0
+                    AND t.categoria IN (SELECT id FROM fin_category WHERE tipo = 'transito')
+                  GROUP BY t.categoria",
+            )?;
+            let mut in_tr: BTreeMap<String, i64> = BTreeMap::new();
+            for r in ps
+                .query_map(params![like], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+            {
+                in_tr.insert(r.0, r.1);
+            }
+            let mut keys: BTreeSet<String> = BTreeSet::new();
+            keys.extend(in_tr.keys().cloned());
+            keys.extend(real_tr.keys().cloned());
+            for k in keys {
+                let entr = in_tr.get(&k).copied().unwrap_or(0);
+                let said = real_tr.get(&k).copied().unwrap_or(0);
+                transito_rows.push(json!({
+                    "categoria": nome_de(&k),
+                    "entradas_eur": euros(entr),
+                    "saidas_eur": euros(said),
+                    "net_eur": euros(entr - said),
+                    "movimentos": movs(Some(&k)),
+                }));
+            }
         }
         // the credits: the current state of each contract + the
         // installments due THIS month (the due date in the month)
@@ -870,8 +1142,26 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                 }));
             }
         }
+        // the months the page's dropbox offers (5.21): the months
+        // with movement, newest first; the requested month always
+        // appears (even empty: it carries the plan)
+        let meses_v: Vec<String> = {
+            let mut ps = conn.prepare(
+                "SELECT DISTINCT substr(data, 1, 7) FROM fin_transaction
+                 ORDER BY 1 DESC LIMIT 12",
+            )?;
+            let mut v: Vec<String> = ps
+                .query_map([], |r| r.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !v.iter().any(|m| m == mes) {
+                v.insert(0, mes.to_string());
+            }
+            v
+        };
         Ok(json!({
             "mes": mes,
+            "meses": meses_v,
             "receitas_eur": euros(receitas),
             "despesas_eur": euros(despesas),
             "orcamento": {
@@ -880,6 +1170,7 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                 "resta_eur": euros(total_plano - total_real),
             },
             "categorias": categorias,
+            "transito": transito_rows,
             "creditos": creditos,
             "saldo_creditos_eur": euros(saldo_cred),
             "prestacoes_mes_eur": euros(prest_mes),
@@ -1260,5 +1551,152 @@ mod tests {
         let l = credit_list(&db).expect("list");
         assert_eq!(l["creditos"].as_array().unwrap().len(), 2);
         assert_eq!(l["saldo_total_eur"], "29.00");
+    }
+
+    // 5.21: the CONTRACTED values (recorrente_set) - validation and
+    // the upsert (the same "nome desde ate" re-set = still one row;
+    // the rent "will be 656 from January" = a NEW row, a new desde)
+    #[test]
+    fn the_recorrente_set_validates_and_upserts() {
+        let (_dir, db) = tmp_db("recset");
+        // validation (the errors never touch the DB)
+        assert!(recorrente_set(&db, "", "Cat", None, "2026-01", None, None).is_err(), "nome vazio");
+        assert!(recorrente_set(&db, "X", "", None, "2026-01", None, None).is_err(), "categoria vazia");
+        assert!(recorrente_set(&db, "X", "Cat", None, "2026-1", None, None).is_err(), "desde invalido");
+        assert!(recorrente_set(&db, "X", "Cat", None, "2026-02", Some("2026-01"), None).is_err(), "ate antes de desde");
+        assert!(recorrente_set(&db, "X", "Cat", Some(-5), "2026-01", None, None).is_err(), "valor negativo");
+        // a valid standing value
+        let v = recorrente_set(&db, "Renda", "Renda", Some(64000), "2026-01", None, None).expect("ok");
+        assert_eq!(v["ok"], true);
+        assert!(v["resumo"].as_str().unwrap().contains("64000"), "resumo: {v}");
+        // the SAME standing value re-set (a new value + a cap) = an
+        // UPDATE of the same row (valor/ate are updatable, never in
+        // the id) - still one row, the fields moved
+        recorrente_set(&db, "Renda", "Renda", Some(65600), "2026-01", Some("2026-12"), None).expect("upsert");
+        let (n, valor, ate): (i64, i64, Option<String>) = db
+            .with_conn(|c| -> Result<_> {
+                let n = c.query_row("SELECT COUNT(*) FROM fin_recorrente", [], |r| r.get(0))?;
+                let (valor, ate) = c.query_row(
+                    "SELECT valor, ate FROM fin_recorrente",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+                )?;
+                Ok((n, valor, ate))
+            })
+            .expect("count");
+        assert_eq!(n, 1, "o mesmo recorrente (mesma identidade) nao duplica");
+        assert_eq!(valor, 65600, "o valor foi actualizado");
+        assert_eq!(ate.as_deref(), Some("2026-12"), "o ate foi actualizado");
+    }
+
+    // 5.21: the month's PLAN (plan_for) - the order is the spec:
+    // 1. the explicit fin_budget (the direct word wins); 2. the sum
+    // of the ACTIVE contracted values (desde <= mes <= ate/open);
+    // out of range = 0
+    #[test]
+    fn the_plan_prefers_the_explicit_budget_over_the_contracted() {
+        let (_dir, db) = tmp_db("plan");
+        // "Renda": a contracted 640 EUR from 2026-01 (open)
+        recorrente_set(&db, "Renda", "Renda", Some(64000), "2026-01", None, None).expect("ok");
+        // "Renda2": the same but capped at 2026-12 (a raise from 2027)
+        recorrente_set(&db, "Renda", "Renda2", Some(64000), "2026-01", Some("2026-12"), None).expect("ok");
+        // "Duplo": two active contracted values = the plan is the sum
+        recorrente_set(&db, "A", "Duplo", Some(10000), "2026-01", None, None).expect("ok");
+        recorrente_set(&db, "B", "Duplo", Some(5000), "2026-01", None, None).expect("ok");
+        let plan = |mes: &str, cat: &str| -> i64 {
+            db.with_conn(|c| -> Result<i64> {
+                let id = find_or_create_category(c, cat, "despesa")?;
+                Ok(plan_for(c, mes, &id))
+            })
+            .expect("plan")
+        };
+        // the contracted alone (no budget yet) enters the plan
+        assert_eq!(plan("2026-06", "Renda"), 64000, "o contratado entra no orcamento");
+        assert_eq!(plan("2026-06", "Duplo"), 15000, "os contratados somam");
+        // the cap is respected (2027-01 is past 'ate 2026-12')
+        assert_eq!(plan("2026-06", "Renda2"), 64000, "dentro do intervalo");
+        assert_eq!(plan("2027-01", "Renda2"), 0, "fora do intervalo = 0");
+        // the explicit budget WINS over the contracted (this month only)
+        budget_set(&db, "2026-06", "Renda", 65600).expect("budget");
+        assert_eq!(plan("2026-06", "Renda"), 65600, "a palavra direta ganha");
+        assert_eq!(plan("2026-07", "Renda"), 64000, "no outro mes continua o contratado");
+    }
+
+    // 5.21: "follows the real" (follow_real) - the average of the
+    // up-to-3 months BEFORE the month with spending; none = 0. A
+    // contracted value WITHOUT 'valor' feeds this into the plan
+    #[test]
+    fn the_follow_real_averages_the_three_previous_months() {
+        let (_dir, db) = tmp_db("follow");
+        // four months of bills; the plan of 2026-06 = the average of
+        // the three before (05, 04, 03 - the 02 falls off the window)
+        add_row(&db, "Santander", "conta", "2026-02-05", "DDB ED", -10000, Some("Energia")).expect("ok");
+        add_row(&db, "Santander", "conta", "2026-03-05", "DDB ED", -20000, Some("Energia")).expect("ok");
+        add_row(&db, "Santander", "conta", "2026-04-05", "DDB ED", -30000, Some("Energia")).expect("ok");
+        add_row(&db, "Santander", "conta", "2026-05-05", "DDB ED", -40000, Some("Energia")).expect("ok");
+        let av = db
+            .with_conn(|c| -> Result<i64> {
+                let id = find_or_create_category(c, "Energia", "despesa")?;
+                Ok(follow_real(c, "2026-06", &id))
+            })
+            .expect("avg");
+        assert_eq!(av, 30000, "media dos 3 meses anteriores");
+        // a category with no movement at all = 0
+        let z = db
+            .with_conn(|c| -> Result<i64> {
+                let id = find_or_create_category(c, "Vazio", "despesa")?;
+                Ok(follow_real(c, "2026-06", &id))
+            })
+            .expect("z");
+        assert_eq!(z, 0, "sem movimentos = 0");
+        // a contracted value WITHOUT 'valor' follows the real
+        recorrente_set(&db, "Energia", "Energia", None, "2026-01", None, None).expect("ok");
+        let p = db
+            .with_conn(|c| -> Result<i64> {
+                let id = find_or_create_category(c, "Energia", "despesa")?;
+                Ok(plan_for(c, "2026-06", &id))
+            })
+            .expect("p");
+        assert_eq!(p, 30000, "o contratado sem valor segue o real");
+    }
+
+    // 5.21: the report's TRANSITO - the pass-through money is OUT of
+    // the incomes/expenses (the principal cancels) and in its own
+    // section (in, out, the net + the detailed movements). The
+    // normal categories keep their movements (the pointer)
+    #[test]
+    fn the_report_excludes_transito_and_lists_it_its_own() {
+        let (_dir, db) = tmp_db("transito");
+        // the transito category (the pass-through's remittances)
+        db.with_conn(|c| -> Result<()> {
+            find_or_create_category(c, "Remessas", "transito")?;
+            Ok(())
+        })
+        .expect("cat");
+        // the month's normal money
+        add_row(&db, "Santander", "conta", "2026-06-01", "Salario Acme", 250000, None).expect("ok");
+        add_row(&db, "Santander", "conta", "2026-06-03", "COMPRA CONTINENTE", -4520, Some("Mercados")).expect("ok");
+        // the pass-through: in (the wife's) and out (the MoneyGram)
+        add_row(&db, "Santander", "conta", "2026-06-05", "RECEBIDO KATIA", 31000, Some("Remessas")).expect("ok");
+        add_row(&db, "Santander", "conta", "2026-06-06", "MONEYGRAM PORTUGAL", -31399, Some("Remessas")).expect("ok");
+        let r = report(&db, "2026-06").expect("report");
+        // the transito's principal is OUT of the totals
+        assert_eq!(r["receitas_eur"], "2500.00", "receitas sem transito");
+        assert_eq!(r["despesas_eur"], "45.20", "despesas sem transito");
+        // the transito's section: in, out, the net + the movements
+        let tr = r["transito"].as_array().expect("tr");
+        assert_eq!(tr.len(), 1, "uma categoria de transito");
+        assert_eq!(tr[0]["categoria"], "Remessas");
+        assert_eq!(tr[0]["entradas_eur"], "310.00");
+        assert_eq!(tr[0]["saidas_eur"], "313.99");
+        assert_eq!(tr[0]["net_eur"], "-3.99", "o net: a taxa + o residuo");
+        assert_eq!(tr[0]["movimentos"].as_array().unwrap().len(), 2);
+        // the normal category keeps its movements (the pointer)
+        let cats = r["categorias"].as_array().expect("cats");
+        let merc = cats.iter().find(|c| c["categoria"] == "Mercados").expect("merc");
+        assert_eq!(merc["movimentos"].as_array().unwrap().len(), 1);
+        assert_eq!(merc["movimentos"][0]["descricao"], "COMPRA CONTINENTE");
+        // the dropbox's months include the requested month
+        assert!(r["meses"].as_array().unwrap().iter().any(|m| m == "2026-06"));
     }
 }

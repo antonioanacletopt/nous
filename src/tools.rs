@@ -720,10 +720,33 @@ per call; call again for each distinct fact."
                 "required": ["mes", "categoria", "valor"]
             }),
         },
+        // 5.21: the CONTRACTED values — the standing monthly values
+        // that enter the budget automatically (the rent, the ATL,
+        // the utilities). A value that varies (the bill) is set
+        // WITHOUT 'valor': the plan follows the real (the code's
+        // average of the last months)
+        ToolDef {
+            name: "fin_recorrente_set".to_string(),
+            read_only_hint: None,
+            description: "Registers a CONTRACTED / recurring monthly value that enters the budget AUTOMATICALLY (the rent, the child's ATL, the utilities, the sports): from 'desde' (YYYY-MM) until 'ate' (YYYY-MM, optional = open) the category's plan includes this value. Use when the user tells you a standing value and its change ('a renda vai ser 656 a partir de janeiro' = a NEW row from 2027-01; 'o ATL passa a ser 132' = a new row from that month, and the old one should get an 'ate'). WITH 'valor' (cents): the fixed amount. WITHOUT 'valor': the value FOLLOWS the real (the bill varies — the plan is the code's average of the last months with movement). Setting the same nome+desde+ate again changes it (upsert)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "nome": { "type": "string", "description": "a short name for the standing value (e.g. 'Renda', 'ATL', 'Luz')" },
+                    "categoria": { "type": "string", "description": "the category's name (created if new, e.g. 'Renda', 'Energia')" },
+                    "valor": { "type": "integer", "description": "the fixed amount in CENTS (656.00 EUR = 65600). ABSENT when the value follows the real (the varying bills)" },
+                    "desde": { "type": "string", "description": "the first month the value is active, YYYY-MM" },
+                    "ate": { "type": "string", "description": "the last month the value is active, YYYY-MM (absent = open)" },
+                    "nota": { "type": "string", "description": "an optional note (e.g. 'mudanca de casa')" }
+                },
+                "required": ["nome", "categoria", "desde"]
+            }),
+        },
         ToolDef {
             name: "fin_report".to_string(),
             read_only_hint: Some(true),
-            description: "Generates the month's FINANCIAL REPORT and opens it in the user's browser: the plan vs real per category (the budget), the incomes, the expenses, and the credits (the installments due in the month + the balance owed). The numbers are computed by the code from the database (never invented). Use when the user asks for the monthly report, how the month is going, or a financial review. The month is YYYY-MM (default: the current month)."
+            description: "Generates the month's FINANCIAL REPORT and opens it in the user's browser. The page has a MONTH DROPBOX (each sheet is a month — the user switches there, or ask for another month: it is YYYY-MM, default the current one), a tab for the CREDITS, the plan vs real per category (each category expands to its month's movements — the uncategorized's movements are listed so the user can say what each one is), and the TRANSITO section (the pass-through remittances: the principal cancels out, only the fee remains — detailed). The numbers are computed by the code from the database (never invented). Use when the user asks for the monthly report, how the month is going, or a financial review."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -963,7 +986,8 @@ mod tests {
         // 5.17e: +2 (fin_budget_set + fin_report)
         // 5.17.3: +1 (fin_sync — the bank's door, Enable Banking)
         // 5.17.7: +1 (mail_download — the email's attachments)
-        assert_eq!(defs.len(), 30);
+        // 5.21: +1 (fin_recorrente_set — the contracted values)
+        assert_eq!(defs.len(), 31);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -996,6 +1020,7 @@ mod tests {
             "fin_credit_set",
             "fin_credit_list",
             "fin_budget_set",
+            "fin_recorrente_set",
             "fin_report",
             "fin_sync",
             "mail_download",

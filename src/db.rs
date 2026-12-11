@@ -99,6 +99,37 @@ const MIGRATIONS: &[&str] = &[
         valor INTEGER NOT NULL,
         PRIMARY KEY (mes, categoria)
     );",
+    // v5: 5.21 — the report's v2 (the user's spec):
+    // (a) fin_category gains a THIRD type, 'transito': pass-through
+    //     money (the user's wife's remittances to forward, the
+    //     reimbursements, the family's transfers). The PRINCIPAL
+    //     cancels out (in for out); only the fee remains. The
+    //     report EXCLUDES transito from the incomes/expenses and
+    //     shows it in its own section (the detailed analysis the
+    //     user asked for). A CHECK constraint cannot be altered in
+    //     SQLite: the table is rebuilt (same ids, one transaction)
+    // (b) fin_recorrente: the CONTRACTED values that enter the
+    //     month's plan automatically (the rent, the ATL, the
+    //     utilities). valor NULL = "follows the real": the plan is
+    //     the average of the last months with movement (the bills
+    //     that vary, received by email)
+    "CREATE TABLE fin_category_v2 (
+        id TEXT PRIMARY KEY,
+        nome TEXT NOT NULL UNIQUE,
+        tipo TEXT NOT NULL CHECK (tipo IN ('receita','despesa','transito'))
+    );
+    INSERT INTO fin_category_v2 SELECT id, nome, tipo FROM fin_category;
+    DROP TABLE fin_category;
+    ALTER TABLE fin_category_v2 RENAME TO fin_category;
+    CREATE TABLE IF NOT EXISTS fin_recorrente (
+        id TEXT PRIMARY KEY,
+        nome TEXT NOT NULL,
+        categoria TEXT NOT NULL REFERENCES fin_category(id),
+        valor INTEGER,
+        desde TEXT NOT NULL,
+        ate TEXT,
+        nota TEXT
+    );",
 ];
 
 pub struct Db {
