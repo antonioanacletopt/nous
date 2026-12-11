@@ -151,8 +151,14 @@ impl Db {
         // connection behind the mutex; a slow writer never blocks
         // the whole house for long
         conn.pragma_update(None, "busy_timeout", "5000")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        // 5.21 fix: the migrations run with FK enforcement OFF
+        // (SQLite's default) and it is turned ON only AFTER: the
+        // v5 step rebuilds fin_category (DROP + rename) while
+        // fin_rule / fin_transaction / fin_budget reference it —
+        // with it ON the DROP of the parent is refused and the
+        // whole DB failed to open (production, 2026-12-11)
         Self::migrate(&mut conn)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Db {
             path,
             conn: Mutex::new(conn),
@@ -167,6 +173,14 @@ impl Db {
         if (version as usize) >= MIGRATIONS.len() {
             return Ok(());
         }
+        // The v5 step rebuilds fin_category (DROP + rename) while
+        // fin_rule / fin_transaction / fin_budget reference it. In
+        // this build FK enforcement defaults to ON, so the DROP of
+        // the parent is refused and the whole DB failed to open
+        // (production 2026-12-11). `foreign_keys` is a per-connection
+        // pragma and a NO-OP inside a transaction: turn it OFF here,
+        // before the transaction, and back ON after the commit.
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
         let tx = conn.transaction()?;
         for (i, step) in MIGRATIONS.iter().enumerate() {
             if (i as i64) >= version {
@@ -175,6 +189,7 @@ impl Db {
         }
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
         tx.commit()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(())
     }
 
@@ -244,6 +259,47 @@ mod tests {
         assert_eq!(db.version(), MIGRATIONS.len() as i64);
         assert!(dir.join("nous.db").exists());
         assert!(db.get("nope").expect("get").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// regression (production 2026-12-11): the v5 step rebuilds
+    /// fin_category while fin_rule references it; with FK
+    /// enforcement ON during the migrate the DROP of the parent is
+    /// refused and the DB failed to open. The test mirrors the
+    /// production state (v4 + a rule child) and opens it.
+    #[test]
+    fn migration_v5_survives_fk_children() {
+        let dir = tmp("fk-migrate");
+        {
+            std::fs::create_dir_all(&dir).expect("dir");
+            let conn = Connection::open(dir.join("nous.db")).expect("open raw");
+            for step in &MIGRATIONS[..4] {
+                conn.execute_batch(step).expect("base steps");
+            }
+            conn.execute_batch(
+                "INSERT INTO fin_category (id, nome, tipo)
+                 VALUES ('mercados', 'Mercados', 'despesa');
+                 INSERT INTO fin_rule (padrao, categoria)
+                 VALUES ('continente', 'mercados');",
+            )
+            .expect("seed the children");
+            conn.pragma_update(None, "user_version", 4).expect("pin v4");
+        }
+        let db = Db::open(&dir).expect("open must migrate v4 -> v5");
+        assert_eq!(db.version(), MIGRATIONS.len() as i64);
+        let kids = db
+            .with_conn(|c| {
+                let n = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM fin_rule WHERE categoria = 'mercados'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| anyhow::anyhow!("count fin_rule: {e}"))?;
+                Ok(n)
+            })
+            .expect("count the children");
+        assert_eq!(kids, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
