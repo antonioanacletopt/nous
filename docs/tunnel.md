@@ -20,12 +20,12 @@ it (the same thread model as everything else in the house):
 - self-healing (5.20): a process ALIVE is not a door OPEN. The
   child can live for hours with zero edge connection (QUIC stuck
   retrying on a network that blocks UDP). Every 30 s the supervisor
-  reads the child's own metrics
-  (`cloudflared_tunnel_health` on a local port): connected = all
-  good; alive but NOT connected for 7 minutes = the supervisor
-  kills the child and the normal respawn path takes over. The 7
-  minutes sit above the worst measured cold start (~5 min), so a
-  normal start never trips it
+  reads the child's own metrics (the `cloudflared_tunnel_ha_
+  connections` gauge on a local port, bound by the child's
+  `TUNNEL_METRICS` env var): connected = all good; alive but NOT
+  connected for 7 minutes = the supervisor kills the child and the
+  normal respawn path takes over. The 7 minutes sit above the worst
+  measured cold start (~5 min), so a normal start never trips it
 - missing binary: the supervisor retries every 30 s (the tunnel
   is fail-soft: no tunnel, no error, the daemon keeps running)
 - no token: the tunnel simply does not start (fail-soft)

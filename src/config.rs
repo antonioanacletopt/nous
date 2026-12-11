@@ -113,8 +113,8 @@ fn default_sync_minutes() -> u64 {
 /// config. No token file = no tunnel (fail-soft). `metrics_port`
 /// (5.20) = the LOCAL port where cloudflared exposes its own
 /// metrics (the self-healing's health watch reads
-/// `cloudflared_tunnel_health` from it; the port never leaves the
-/// machine)
+/// `cloudflared_tunnel_ha_connections` from it; the port never
+/// leaves the machine)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TunnelConfig {

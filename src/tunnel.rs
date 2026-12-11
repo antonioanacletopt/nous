@@ -26,12 +26,14 @@
 //! (QUIC stuck retrying behind a network that blocks UDP — the 1033
 //! the operator had to fix twice by hand: kill the child, let the
 //! supervisor respawn it). The watch now reads cloudflared's own
-//! metrics (a local `--metrics` port): `cloudflared_tunnel_health 1`
-//! = connected to the edge. Alive but health != 1 for STUCK_SECS =
-//! kill the child, the SAME respawn path takes over. The threshold
-//! sits above the worst MEASURED cold start (~5 min: the QUIC
-//! failures before the http2 fallback), so a normal start never
-//! trips it.
+//! metrics (a LOCAL port, the `TUNNEL_METRICS` env var — the
+//! `--metrics` flag of this version is silently ignored before the
+//! subcommand and rejected after it, MEASURED):
+//! `cloudflared_tunnel_ha_connections N` = N active connections to
+//! the edge. Alive but N == 0 for STUCK_SECS = kill the child, the
+//! SAME respawn path takes over. The threshold sits above the worst
+//! MEASURED cold start (~5 min: the QUIC failures before the http2
+//! fallback), so a normal start never trips it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,33 +71,36 @@ pub fn token_path(token_file: &str, data_dir: &Path) -> PathBuf {
 
 /// 5.20: the metrics' listen address (local only — the port never
 /// leaves the machine). Pure, testable. An ADDRESS, not a url:
-/// cloudflared's `--metrics` binds it (`net.Listen` semantics,
-/// default `localhost:0`)
+/// cloudflared's `TUNNEL_METRICS` env var binds it
+/// (`net.Listen` semantics, default `localhost:0`)
 pub fn metrics_addr(port: u16) -> String {
     format!("127.0.0.1:{port}")
 }
 
 /// 5.20: the PURE decision (no network, testable): does
 /// cloudflared's metrics body say "connected to the edge"?
-/// `cloudflared_tunnel_health 1` = connected, `0` = not. A missing
-/// metric or an unreadable body = NOT connected: the fail direction
-/// is the safe one (a normal start is covered by the STUCK_SECS
-/// threshold, and the metrics come up in the first seconds)
+/// `cloudflared_tunnel_ha_connections N` = N active connections to
+/// the edge (the gauge this cloudflared version exposes); N >= 1 =
+/// connected. A missing metric or an unreadable body = NOT
+/// connected: the fail direction is the safe one (a normal start is
+/// covered by the STUCK_SECS threshold, and the metrics come up in
+/// the first seconds)
 pub fn tunnel_healthy(metrics_body: &str) -> bool {
     metrics_body.lines().find_map(|line| {
         let mut it = line.split_whitespace();
-        if it.next() == Some("cloudflared_tunnel_health") {
+        if it.next() == Some("cloudflared_tunnel_ha_connections") {
             it.next().and_then(|v| v.parse::<f64>().ok())
         } else {
             None
         }
     })
-    .map(|v| v == 1.0)
+    .map(|v| v >= 1.0)
     .unwrap_or(false)
 }
 
-/// 5.20: the metrics' health, fetched (one local GET, 5s timeout;
-/// any failure = not connected, the caller's threshold decides)
+/// 5.20: the metrics' health, fetched (one local GET to the
+/// `/metrics` route, 5s timeout; any failure = not connected, the
+/// caller's threshold decides)
 fn fetch_healthy(port: u16) -> bool {
     let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -103,7 +108,7 @@ fn fetch_healthy(port: u16) -> bool {
     else {
         return false;
     };
-    let url = format!("http://{}/", metrics_addr(port));
+    let url = format!("http://{}/metrics", metrics_addr(port));
     let Ok(body) = client.get(url).send().and_then(|r| r.text()) else {
         return false;
     };
@@ -278,10 +283,6 @@ without the tunnel (the phone's door is closed)",
                 // (updates = the user's act, see the manual)
                 "--logfile",
                 log_file.to_str().unwrap_or_default(),
-                // 5.20: the health watch reads the child's own
-                // metrics (a local port only — the self-healing)
-                "--metrics",
-                &metrics_addr(metrics_port),
                 "tunnel",
                 "run",
                 // the token by FILE (never in the argument line —
@@ -289,6 +290,12 @@ without the tunnel (the phone's door is closed)",
                 "--token-file",
                 tp.to_str().unwrap_or_default(),
             ])
+            // 5.20: the health watch reads the child's own metrics
+            // (a local port only). BY ENV VAR, not by flag: the
+            // --metrics flag is silently ignored before the
+            // subcommand and refused after it in this version
+            // (MEASURED); the env var binds it for real
+            .env("TUNNEL_METRICS", metrics_addr(metrics_port))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
@@ -371,17 +378,17 @@ mod tests {
 
     #[test]
     fn the_health_reads_the_metrics_body() {
-        let ok = "cloudflared_tunnel_connections_total 4\n\
-                  cloudflared_tunnel_health 1\n\
-                  cloudflared_tunnel_health_reason \"connected\"\n";
+        // a real 2026.12.0 body (the edge sees the child)
+        let ok = "# HELP cloudflared_tunnel_ha_connections Number of active ha connections\n\
+                  # TYPE cloudflared_tunnel_ha_connections gauge\n\
+                  cloudflared_tunnel_ha_connections 4\n\
+                  cloudflared_tunnel_total_requests 12\n";
         assert!(tunnel_healthy(ok));
     }
 
     #[test]
     fn the_health_is_not_when_the_edge_sees_nothing() {
-        let stuck = "cloudflared_tunnel_connections_total 0\n\
-                     cloudflared_tunnel_health 0\n\
-                     cloudflared_tunnel_health_reason \"no_connection\"\n";
+        let stuck = "cloudflared_tunnel_ha_connections 0\n";
         assert!(!tunnel_healthy(stuck));
     }
 
@@ -389,14 +396,16 @@ mod tests {
     fn the_health_is_not_when_the_metric_is_missing_or_garbage() {
         assert!(!tunnel_healthy(""));
         assert!(!tunnel_healthy("some other_metric 1\n"));
-        assert!(!tunnel_healthy("cloudflared_tunnel_health notanumber\n"));
+        assert!(!tunnel_healthy(
+            "cloudflared_tunnel_ha_connections notanumber\n"
+        ));
     }
 
     #[test]
-    fn the_reason_line_does_not_fool_the_health() {
-        // the _reason line shares the name prefix; only the value
-        // line counts
-        let body = "cloudflared_tunnel_health_reason \"connected\"\n";
+    fn the_similarly_named_lines_do_not_fool_the_health() {
+        // the _total_requests line shares the name prefix; only the
+        // ha_connections line counts
+        let body = "cloudflared_tunnel_total_requests 99\n";
         assert!(!tunnel_healthy(body));
     }
 
