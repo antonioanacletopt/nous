@@ -96,6 +96,16 @@ pub const ROUTE_MIN_SIM: f64 = 0.70;
 /// cost is bounded by this number of vectors)
 pub const ROUTE_MAX: usize = 100;
 
+/// 5.22 (the generic page builder): the REQUISITO — the knowledge of
+/// what a page's kind should contain (the user's flag: the
+/// requirements live in the graph, never hardcoded). A claim of kind
+/// "requisito", ONE per "tipo", with a deterministic id
+/// (requisito-<slug(tipo)>): idempotent per tipo. Like the routes, a
+/// requisito claim is the house's procedural knowledge: the model
+/// reads it (page_requirements) to build the page, and the user edits
+/// the claim to change the requirement — zero rebuild.
+pub const REQUISITO_KIND: &str = "requisito";
+
 /// How the claim is shown in the LLM context. Secrets: NEVER the value
 /// (it does not even exist here - it stays in secrets.enc), only the metadata.
 pub fn claim_line(c: &Claim) -> String {
@@ -310,6 +320,53 @@ impl Graph {
             &[("id", str_val(id))],
         )?;
         Ok(rows.first().map(|r| parse_claim(r)).flatten())
+    }
+
+    /// 5.22: the deterministic id of a tipo's requirement claim
+    /// (requisito-<slug(tipo)>): idempotent per tipo
+    fn requisito_id(tipo: &str) -> String {
+        let mut out = String::new();
+        for c in tipo.to_lowercase().chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c);
+            } else if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        format!("requisito-{}", out.trim_matches('-'))
+    }
+
+    /// 5.22: store (idempotent) the requirement of a tipo — what the
+    /// page should contain. The knowledge lives in the graph (the user
+    /// edits the claim to change the requirement, zero rebuild)
+    pub fn requisito_set(&self, tipo: &str, texto: &str) -> Result<()> {
+        let id = Self::requisito_id(tipo);
+        if self.claim(&id)?.is_some() {
+            self.delete_claim(&id)?;
+        }
+        let attrs = serde_json::json!({ "tipo": tipo }).to_string();
+        let draft = ClaimDraft {
+            text: texto.to_string(),
+            status: "verified".to_string(),
+            score: 1.0,
+            source: "nous".to_string(),
+            domain: "geral".to_string(),
+            kind: REQUISITO_KIND.to_string(),
+            sensitivity: "public".to_string(),
+            attrs,
+            event_time: 0,
+        };
+        self.create_claim(&id, &draft)?;
+        Ok(())
+    }
+
+    /// 5.22: read the requirement of a tipo (None when not stored)
+    pub fn requisito_for(&self, tipo: &str) -> Result<Option<String>> {
+        let id = Self::requisito_id(tipo);
+        Ok(self
+            .claim(&id)?
+            .filter(|c| c.kind == REQUISITO_KIND)
+            .map(|c| c.text))
     }
 
     /// Lead B: the user's identity record — the verified claim
@@ -683,5 +740,58 @@ impl Graph {
         runs.sort_by(|a, b| b.1.cmp(&a.1));
         runs.truncate(limit);
         Ok(runs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn temp_graph() -> (std::path::PathBuf, Graph) {
+        let n = TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let d = std::env::temp_dir()
+            .join(format!("nous-gr-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&d).ok();
+        let p = d.join("g.rl");
+        let g = Graph::open(p.to_str().unwrap()).expect("open");
+        (d, g)
+    }
+
+    // 5.22: the page's REQUIREMENT (the house's knowledge of the
+    // spec, in the graph). Round-trips, is idempotent per tipo (a
+    // re-set is an update, never a duplicate), and a typeless tipo
+    // reads None
+    #[test]
+    fn the_requisito_roundtrips_and_is_idempotent_per_tipo() {
+        let (d, g) = temp_graph();
+        assert!(g.requisito_for("relatorio_financeiro").unwrap().is_none());
+        g.requisito_set("relatorio_financeiro", "a spec v1").expect("set");
+        assert_eq!(
+            g.requisito_for("relatorio_financeiro").unwrap().as_deref(),
+            Some("a spec v1")
+        );
+        // a re-set (the requirement changes) is an UPDATE of the same
+        // claim, not a duplicate
+        g.requisito_set("relatorio_financeiro", "a spec v2").expect("set 2");
+        assert_eq!(
+            g.requisito_for("relatorio_financeiro").unwrap().as_deref(),
+            Some("a spec v2")
+        );
+        // another tipo is independent
+        g.requisito_set("lista_compras", "outra spec").expect("set 3");
+        assert_eq!(
+            g.requisito_for("lista_compras").unwrap().as_deref(),
+            Some("outra spec")
+        );
+        assert_eq!(
+            g.requisito_for("relatorio_financeiro").unwrap().as_deref(),
+            Some("a spec v2")
+        );
+        // the claim carries the kind marker (the filter reads it)
+        let c = g.claim(&Graph::requisito_id("relatorio_financeiro")).unwrap().expect("claim");
+        assert_eq!(c.kind, REQUISITO_KIND);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

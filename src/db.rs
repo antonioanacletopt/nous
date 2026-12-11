@@ -130,6 +130,21 @@ const MIGRATIONS: &[&str] = &[
         ate TEXT,
         nota TEXT
     );",
+    // v6: 5.22 — the generic page builder (the user's flag: the house
+    // builds ANY page by "tipo" — the financial report today, the
+    // shopping list tomorrow — from a SAVED template per kind, never
+    // a hardcoded one in the code). The template is a VALUE (the DB),
+    // editable without a rebuild; the code only SEEDS it the first
+    // time and has the generic filler. The placeholders are
+    // [[slot]] tokens the filler replaces with the deterministic
+    // fragments (the money is always code-filled, never the model's)
+    "CREATE TABLE IF NOT EXISTS page_template (
+        tipo TEXT PRIMARY KEY,
+        titulo TEXT,
+        html TEXT NOT NULL,
+        versao INTEGER NOT NULL DEFAULT 1,
+        actualizado TEXT
+    );",
 ];
 
 pub struct Db {
@@ -227,6 +242,40 @@ impl Db {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// 5.22: read a SAVED page template (the generic page builder:
+    /// the page's skeleton per "tipo", a VALUE in the DB — editable
+    /// without a rebuild). None when the tipo has no template yet.
+    pub fn page_template(&self, tipo: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        match conn.query_row(
+            "SELECT html FROM page_template WHERE tipo = ?1",
+            params![tipo],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(s) => Ok(Some(s)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 5.22: upsert a SAVED page template (the seed of a tipo's
+    /// skeleton; a later edit is an UPDATE, never a duplicate).
+    pub fn page_template_set(&self, tipo: &str, titulo: &str, html: &str) -> Result<()> {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO page_template (tipo, titulo, html, versao, actualizado)
+             VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT(tipo) DO UPDATE SET
+                titulo = excluded.titulo,
+                html = excluded.html,
+                versao = versao + 1,
+                actualizado = excluded.actualizado",
+            params![tipo, titulo, html, now],
+        )?;
+        Ok(())
     }
 
     /// the connection, for the modules that use this layer (the

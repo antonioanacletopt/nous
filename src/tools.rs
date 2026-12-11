@@ -755,6 +755,23 @@ per call; call again for each distinct fact."
                 }
             }),
         },
+        // 5.22 (the generic page builder): the model's door to the
+        // page's REQUIREMENTS (the house's knowledge of the spec, in
+        // the graph — never hardcoded). The model reads it before it
+        // builds the page of that kind
+        ToolDef {
+            name: "page_requirements".to_string(),
+            read_only_hint: Some(true),
+            description: "Reads the REQUIREMENTS of a page's kind — what the page should contain, in what order, and what to highlight. The requirement is the house's own knowledge of the spec, stored in the graph (the user edits it to change the requirement; it is never hardcoded in the code). Call it BEFORE you build the page of that kind: with the financial report (tipo 'relatorio_financeiro') read it before you call fin_report, and let it guide your analysis. Returns the requirement's text, or a note that none is stored (then use your own intelligence and what the data shows)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tipo": { "type": "string", "description": "the page's kind (e.g. 'relatorio_financeiro')" }
+                },
+                "required": ["tipo"]
+            }),
+        },
         // 5.17.3: the bank's automatic door (Enable Banking, PSD2) —
         // the accounts' transactions and balances fetched from the
         // bank and stored (idempotent). The sync also runs by itself
@@ -987,7 +1004,9 @@ mod tests {
         // 5.17.3: +1 (fin_sync — the bank's door, Enable Banking)
         // 5.17.7: +1 (mail_download — the email's attachments)
         // 5.21: +1 (fin_recorrente_set — the contracted values)
-        assert_eq!(defs.len(), 31);
+        // 5.22: +1 (page_requirements — the generic page builder's
+        // requirements' door, in the graph)
+        assert_eq!(defs.len(), 32);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1023,6 +1042,7 @@ mod tests {
             "fin_recorrente_set",
             "fin_report",
             "fin_sync",
+            "page_requirements",
             "mail_download",
         ] {
             assert!(names.contains(&n), "missing tool {n}");

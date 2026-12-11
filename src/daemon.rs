@@ -2818,9 +2818,17 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 Some(db) => match crate::fin::report(db, &mes) {
                     Ok(v) => {
                         // 5.21: the multi-month page (the dropbox
-                        // switches sheets; `mes` is the default)
+                        // switches sheets; `mes` is the default).
+                        // 5.22: the SAVED template (the DB is the
+                        // source of truth; the seed is the bootstrap)
                         let months = fin_report_months(db, &v);
-                        let html = fin_report_html(&months, &mes);
+                        let tpl = page_template_ensure(
+                            Some(db),
+                            "relatorio_financeiro",
+                            "Financas",
+                            &fin_report_template(),
+                        );
+                        let html = render_slots(&tpl, &fin_report_slots(&months, &mes));
                         let header = tiny_http::Header::from_bytes(
                             &b"Content-Type"[..],
                             &b"text/html; charset=utf-8"[..],
@@ -2843,6 +2851,85 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     json!({"error": "the financial database is not available (nous.db did not open)"}),
                     503,
                 ),
+            }
+        } else if !is_post && path.starts_with("/v1/paginas/") {
+            // 5.22: the GENERIC page builder's door — renders ANY
+            // saved template by "tipo". The financial report is ONE
+            // instance (relatorio_financeiro). A new kind = a new
+            // saved template (the page_template table) + its
+            // requirements (the graph) + its data provider (the
+            // deterministic fragments) — this door never changes.
+            // The money is always code-built (the provider), never
+            // the model's words
+            let tipo = path
+                .strip_prefix("/v1/paginas/")
+                .map(str::to_string)
+                .filter(|t| !t.is_empty() && !t.contains('/'))
+                .unwrap_or_default();
+            let q = url.split('?').nth(1).unwrap_or_default();
+            if tipo.is_empty() {
+                Self::respond_json(request, json!({"error": "tipo invalido"}), 400);
+            } else {
+                // the data provider per tipo (the only per-tipo code:
+                // the deterministic fragments). None = a template-only
+                // page (no data provider registered for the tipo yet)
+                let (slots, titulo, seed): (
+                    Option<BTreeMap<String, String>>,
+                    String,
+                    String,
+                ) = match tipo.as_str() {
+                    "relatorio_financeiro" => {
+                        let mes = q
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("mes="))
+                            .map(str::to_string)
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or_else(|| {
+                                chrono::Local::now().format("%Y-%m").to_string()
+                            });
+                        let slots = self.db.as_ref().and_then(|db| {
+                            crate::fin::report(db, &mes)
+                                .ok()
+                                .map(|v| fin_report_slots(&fin_report_months(db, &v), &mes))
+                        });
+                        (slots, "Financas".to_string(), fin_report_template())
+                    }
+                    _ => (None, tipo.clone(), String::new()),
+                };
+                let html = if seed.is_empty() {
+                    // no bootstrap seed: the template must already be
+                    // SAVED (a page is never invented from nothing)
+                    match self
+                        .db
+                        .as_ref()
+                        .and_then(|d| d.page_template(&tipo).ok().flatten())
+                    {
+                        Some(tpl) => render_slots(&tpl, &slots.unwrap_or_default()),
+                        None => {
+                            Self::respond_json(
+                                request,
+                                json!({"error": format!("no template saved for tipo: {}", tipo)}),
+                                404,
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    let tpl = page_template_ensure(self.db.as_ref(), &tipo, &titulo, &seed);
+                    render_slots(&tpl, &slots.unwrap_or_default())
+                };
+                let header = tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    &b"text/html; charset=utf-8"[..],
+                )
+                .expect("header estatico valido");
+                request
+                    .respond(
+                        tiny_http::Response::from_string(html)
+                            .with_status_code(200)
+                            .with_header(header),
+                    )
+                    .ok();
             }
         } else if url == "/v1/stats" {
             // 5.16t: the TUI's panel polls this every 10s - the
@@ -3750,6 +3837,8 @@ degraded={degraded})"
                         eb_guard: Some(&self.eb_guard),
                         // 5.18d: the ask's canvas
                         artifact: canvas.clone(),
+                        // 5.22: the knowledge graph (the page's requirements)
+                        graph: Some(self.graph.as_ref()),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
@@ -7879,6 +7968,8 @@ request.".to_string()
             eb_guard: Some(&self.eb_guard),
             // 5.18d: the ask's canvas
             artifact: canvas,
+            // 5.22: the knowledge graph (the page's requirements)
+            graph: Some(self.graph.as_ref()),
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -11817,19 +11908,16 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </form>
 </body></html>"##;
 
-/// the month's REPORT as a static page (served by the daemon on the
-/// tunnel and opened locally by the fin_report tool).
-///
-/// 5.21 (the user's spec): the page is MULTI-MONTH — each sheet is a
-/// month, the dropbox switches (one page, no network: it works from
-/// the file and through the tunnel) — plus the CREDITS' tab, the
-/// EXPANDABLE movements (the user reads them one by one — the
-/// uncategorized first — and says what each is; the id is the
-/// pointer back to fin_set_category) and the TRANSITO's section (the
-/// pass-through's remittances: the principal cancels out, the fee
-/// remains). `months` = the per-month report JSONs (fin::report,
-/// newest first); `default_mes` = the sheet shown on the open
-pub fn fin_report_html(months: &[J], default_mes: &str) -> String {
+/// 5.22: the month's REPORT's DETERMINISTIC FRAGMENTS — the money is
+/// always code-built (fin::report's JSONs), never the model's words.
+/// The multi-month page (5.21's spec): the dropbox's options (one per
+/// sheet, `default_mes` selected), the per-month sections (the cards,
+/// the budget's expandable movements, the uncategorized's list, the
+/// transito's section), the credits' rows and total. `months` = the
+/// per-month report JSONs (newest first). The fragments are the
+/// values of the SAVED template's [[slots]] (see fin_report_template
+/// and render_slots)
+fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String> {
     let mut options = String::new();
     let mut sections = String::new();
     for m in months {
@@ -11875,6 +11963,23 @@ pub fn fin_report_html(months: &[J], default_mes: &str) -> String {
     let saldo_cred = first
         .and_then(|m| m["saldo_creditos_eur"].as_str())
         .unwrap_or("0.00");
+    let mut s = BTreeMap::new();
+    s.insert("mes_options".into(), options);
+    s.insert("mes_sections".into(), sections);
+    s.insert("creditos_rows".into(), cr_rows);
+    s.insert("credito_saldo".into(), html_escape(saldo_cred));
+    s.insert("mes_default".into(), html_escape(default_mes));
+    s
+}
+
+/// 5.22: the financial report's SKELETON — the SAVED template's SEED
+/// (tipo='relatorio_financeiro'). This is the bootstrap: the
+/// operational copy lives in the page_template table, editable without
+/// a rebuild (the user's flag: the template is a value, never a
+/// hardcoded one). The body is the SAME page as before 5.22 — only
+/// the five data spots became [[slot]] tokens (replaced by
+/// render_slots with the deterministic fragments of fin_report_slots)
+pub fn fin_report_template() -> String {
     format!(
         "<!doctype html><html lang=\"pt\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -11952,12 +12057,81 @@ document.getElementById('mespick').onchange=function(){{pickMes(this.value);}};\
 pickMes('{default_e}');\
 </script>\
 </body></html>",
-        options = options,
-        sections = sections,
-        cr_rows = cr_rows,
-        saldo_cred = html_escape(saldo_cred),
-        default_e = html_escape(default_mes),
+        options = "[[mes_options]]",
+        sections = "[[mes_sections]]",
+        cr_rows = "[[creditos_rows]]",
+        saldo_cred = "[[credito_saldo]]",
+        default_e = "[[mes_default]]",
     )
+}
+
+/// 5.22: the GENERIC filler — the mechanism that makes the page
+/// builder generic. ANY template with [[slot]] tokens + a map of
+/// slot -> fragment: the SAME filler renders the financial report AND
+/// any future kind (the shopping list, tomorrow) from its saved
+/// template. The fragments are inserted VERBATIM (the money is
+/// already code-built in the fragment). An unknown token is left as
+/// is: a missing slot is VISIBLE, never a silent hole
+pub fn render_slots(template: &str, slots: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("[[") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("]]") {
+            Some(end) => {
+                let name = &after[..end];
+                match slots.get(name) {
+                    Some(v) => out.push_str(v),
+                    None => {
+                        out.push_str("[[");
+                        out.push_str(name);
+                        out.push_str("]]");
+                    }
+                }
+                rest = &after[end + 2..];
+            }
+            None => {
+                out.push_str("[[");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// the month's REPORT as a static page (served by the daemon on the
+/// tunnel and opened locally by the fin_report tool). 5.21's spec
+/// (multi-month, the credits' tab, the expandable movements, the
+/// transito's section) is now ONE instance of the generic page
+/// builder: fin_report_slots builds the deterministic fragments and
+/// fin_report_template is the saved skeleton (the seed; the serve
+/// route reads the DB's copy)
+pub fn fin_report_html(months: &[J], default_mes: &str) -> String {
+    render_slots(&fin_report_template(), &fin_report_slots(months, default_mes))
+}
+
+/// 5.22: the SAVED template of a tipo (the page_template table) —
+/// the DB is the operational source of truth (editable without a
+/// rebuild). If the tipo has no template yet, SEED it from the given
+/// skeleton (the bootstrap: the page works from a fresh DB) and
+/// return the seed. If the DB is unavailable, return the seed (the
+/// page never breaks)
+fn page_template_ensure(
+    db: Option<&crate::db::Db>,
+    tipo: &str,
+    titulo: &str,
+    seed: &str,
+) -> String {
+    let Some(db) = db else {
+        return seed.to_string();
+    };
+    if let Ok(Some(h)) = db.page_template(tipo) {
+        return h;
+    }
+    let _ = db.page_template_set(tipo, titulo, seed);
+    seed.to_string()
 }
 
 /// 5.21: one month's sheet (the cards, the budget with the
@@ -13796,6 +13970,10 @@ struct ToolEnv<'a> {
     /// between the tool's loops (local and the proxy's) and the
     /// response's construction
     artifact: Arc<Mutex<Option<J>>>,
+    /// 5.22 (the generic page builder): the knowledge graph (the
+    /// page_requirements tool reads the page's requirement from it;
+    /// None outside the daemon's ask paths)
+    graph: Option<&'a crate::graph::Graph>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
@@ -14624,6 +14802,9 @@ fn exec_tool_1(
         // utilities — they enter the plan automatically)
         "fin_recorrente_set" => tool_fin_recorrente_set(env, args, log),
         "fin_report" => tool_fin_report(env, args, log),
+        // 5.22 (the generic page builder): the page's requirements
+        // (the house's knowledge of the spec, in the graph)
+        "page_requirements" => tool_page_requirements(env, args, log),
         // 5.17.3: the bank's automatic door (Enable Banking) —
         // link (two steps with the user) + the sync
         "fin_sync" => tool_fin_sync(env, args, log),
@@ -15451,6 +15632,75 @@ Respond in 1-2 sentences summarizing the month; the full tables are in the page 
                 j["saldo_creditos_eur"].as_str().unwrap_or("?"),
             ))
         }
+        Err(e) => ToolResult::Error(format!("error: {e}")),
+    }
+}
+
+/// 5.22 (the generic page builder): the page's REQUIREMENT's BOOTSTRAP
+/// SEED (the initial value, for the known kinds). Like the template's
+/// seed: the first value lives here, but the OPERATIONAL copy is in
+/// the graph (REQUISITO_KIND) — the user edits the claim to change
+/// the requirement, zero rebuild
+fn page_requirement_seed(tipo: &str) -> Option<&'static str> {
+    Some(match tipo {
+        "relatorio_financeiro" => {
+            "Relatorio financeiro: uma pagina com um dropbox de meses (cada folha e um mes; o mes pedido e o pre-definido). Cada folha mostra: (1) o resumo do mes — receitas, despesas, orcamento (plano, real, resta); (2) o orcamento por categoria — plano, real, resta, e os movimentos do mes expandiveis (os sem categoria aparecem primeiro, cada um com o id, para o usuario dizer o que e); (3) a seccao do transito (as remessas de passagem: o principal se anula, so a taxa conta como despesa) com entradas, saidas e liquido; (4) uma aba de creditos — por credito: saldo actual, prestacao, taxa, vencimento, fim de contrato. Todos os numeros saem da base de dados (a conta e do codigo, nunca inventados pelo modelo). No resumo para o usuario, destaca: se o mes esta em equilibrio ou em desequilibrio, as categorias que ultrapassaram o plano, e os movimentos sem categoria que precisam de classificacao."
+        }
+        _ => return None,
+    })
+}
+
+/// 5.22 (the generic page builder): the page_requirements tool — the
+/// model's door to the page's REQUIREMENT (the house's knowledge of
+/// the spec, in the graph — never hardcoded). The stored requirement
+/// wins; if none is stored yet and the kind is known, the bootstrap
+/// is seeded into the graph and returned; otherwise the model is told
+/// to use its own intelligence
+fn tool_page_requirements(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let tipo = args
+        .get("tipo")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    if tipo.is_empty() {
+        return ToolResult::Error("error: 'tipo' e obrigatorio".to_string());
+    }
+    let g = match env.and_then(|e| e.graph) {
+        Some(g) => g,
+        None => {
+            return ToolResult::Error(
+                "error: the knowledge graph is not available (it runs only in the daemon)".to_string(),
+            );
+        }
+    };
+    match g.requisito_for(&tipo) {
+        Ok(Some(texto)) => {
+            log(&format!(
+                "page_requirements: {tipo} (do grafo, {} chars)",
+                texto.len()
+            ));
+            ToolResult::Material(format!(
+                "The requirement for the page '{tipo}' (the house's knowledge):\n{texto}"
+            ))
+        }
+        Ok(None) => match page_requirement_seed(&tipo) {
+            Some(seed) => {
+                if let Err(e) = g.requisito_set(&tipo, seed) {
+                    return ToolResult::Error(format!(
+                        "error: could not store the requirement: {e}"
+                    ));
+                }
+                log(&format!("page_requirements: {tipo} (bootstrap seeded into the graph)"));
+                ToolResult::Material(format!(
+                    "The requirement for the page '{tipo}' (the initial one, now stored in the house's knowledge):\n{seed}"
+                ))
+            }
+            None => ToolResult::Material(format!(
+                "No requirement is stored for the page kind '{tipo}'. Use your own intelligence and what the data shows; if you settle the spec for this kind, tell the user so it can be stored in the house's knowledge."
+            )),
+        },
         Err(e) => ToolResult::Error(format!("error: {e}")),
     }
 }
@@ -17236,6 +17486,139 @@ mod tests {
         assert!(hv.contains("(sem creditos registados)"));
     }
 
+    // 5.22: the GENERIC filler — the page builder's mechanism. Known
+    // slots are replaced VERBATIM (the money is already code-built in
+    // the fragment); an unknown token is left VISIBLE (a missing slot
+    // is never a silent hole); an unclosed token stays as-is
+    #[test]
+    fn render_slots_fills_known_and_keeps_unknown() {
+        let mut s = BTreeMap::new();
+        s.insert("a".to_string(), "1".to_string());
+        s.insert("b".to_string(), "<b>2</b>".to_string());
+        assert_eq!(
+            render_slots("X[[a]]Y[[b]]Z[[missing]]W", &s),
+            "X1Y<b>2</b>Z[[missing]]W"
+        );
+        assert_eq!(render_slots("A[[b", &s), "A[[b");
+        assert_eq!(render_slots("no tokens", &s), "no tokens");
+    }
+
+    // 5.22: the SAVED template is the source of truth — the first
+    // render seeds it, it round-trips, and the page rendered from the
+    // DB's copy is byte-identical to the in-code one (the financial
+    // report is ONE instance of the generic mechanism, not a special
+    // case)
+    #[test]
+    fn the_saved_template_matches_the_seed_render() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nous-page-tpl-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let db = crate::db::Db::open(&dir).expect("open");
+        let seed = fin_report_template();
+        let tpl = page_template_ensure(Some(&db), "relatorio_financeiro", "Financas", &seed);
+        assert_eq!(tpl, seed, "the first ensure returns the seed");
+        assert_eq!(
+            db.page_template("relatorio_financeiro").expect("read"),
+            Some(seed.clone()),
+            "the seed is stored in the page_template table"
+        );
+        let months: Vec<J> = vec![json!({
+            "mes": "2026-03",
+            "meses": ["2026-03"],
+            "receitas_eur": "1.00",
+            "despesas_eur": "2.00",
+            "orcamento": {"plano_eur": "0.00", "real_eur": "2.00", "resta_eur": "-2.00"},
+            "categorias": [],
+            "transito": [],
+            "creditos": [],
+            "saldo_creditos_eur": "0.00",
+            "prestacoes_mes_eur": "0.00"
+        })];
+        let from_db = render_slots(
+            &db.page_template("relatorio_financeiro")
+                .expect("read")
+                .expect("tpl"),
+            &fin_report_slots(&months, "2026-03"),
+        );
+        let from_seed = fin_report_html(&months, "2026-03");
+        assert_eq!(from_db, from_seed, "the saved template renders identically");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.22: the page_requirements tool — the model's door to the
+    // page's requirement (the house's knowledge in the graph). The
+    // first call seeds the bootstrap into the graph and returns it;
+    // the second returns the STORED one; an unknown tipo gets the
+    // "use your own intelligence" note
+    #[test]
+    fn page_requirements_seeds_the_bootstrap_then_reads_the_stored() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir()
+            .join(format!("nous-req-{id}-{n}", id = std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let g = crate::graph::Graph::open(dir.join("g.rl").to_str().unwrap()).expect("graph");
+        let reg = Arc::new(ProcReg::new());
+        let todos = Mutex::new(HashMap::new());
+        let env = ToolEnv {
+            cwd: PathBuf::from("."),
+            allow: vec![],
+            always: vec![],
+            always_path: None,
+            always_proj: vec![],
+            always_proj_path: None,
+            session: Arc::new(Mutex::new(Vec::new())),
+            auth: None,
+            sink: None,
+            snap_rid: None,
+            cancel: None,
+            procs: Some(&reg),
+            todos: Some(&todos),
+            todo_key: None,
+            tasks: None,
+            alerts: None,
+            db: None,
+            data_dir: None,
+            eb_guard: None,
+            artifact: Arc::new(Mutex::new(None)),
+            graph: Some(&g),
+        };
+        let args = json!({"tipo": "relatorio_financeiro"});
+        let r1 = tool_page_requirements(Some(&env), &args, &|_: &str| {});
+        let m1 = match &r1 {
+            ToolResult::Material(m) => m.clone(),
+            other => panic!("expected Material, got {other:?}"),
+        };
+        assert!(m1.contains("orcamento por categoria"), "the spec: {m1}");
+        // the bootstrap is now STORED in the graph
+        assert!(g.requisito_for("relatorio_financeiro").unwrap().is_some());
+        // a second call returns the STORED one (the same text)
+        let r2 = tool_page_requirements(Some(&env), &args, &|_: &str| {});
+        let m2 = match &r2 {
+            ToolResult::Material(m) => m.clone(),
+            other => panic!("expected Material, got {other:?}"),
+        };
+        assert!(m2.contains("orcamento por categoria"), "the stored: {m2}");
+        // an unknown tipo: the "use your own intelligence" note
+        let ru = tool_page_requirements(
+            Some(&env),
+            &json!({"tipo": "nao_existe"}),
+            &|_: &str| {},
+        );
+        let mu = match &ru {
+            ToolResult::Material(m) => m.clone(),
+            other => panic!("expected Material, got {other:?}"),
+        };
+        assert!(mu.contains("No requirement is stored"), "the note: {mu}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // 5.18d: the fin_report tool's CANVAS — the tool stashes a small
     // pointer ({tipo, mes}) in the ask's artifact and persists the
     // month's report to the data dir (data/relatorios/<mes>.html).
@@ -17273,6 +17656,7 @@ mod tests {
             data_dir: Some(&data_dir),
             eb_guard: None,
             artifact,
+            graph: None,
         };
         let args = json!({"mes": "2026-03"});
         let r = tool_fin_report(Some(&env), &args, &|_: &str| {});
@@ -18494,6 +18878,7 @@ considera que e mais confiavel.";
             data_dir: None,
             eb_guard: None,
             artifact: Arc::new(Mutex::new(None)),
+            graph: None,
         }
     }
 
@@ -18752,6 +19137,7 @@ considera que e mais confiavel.";
             data_dir: None,
             eb_guard: None,
             artifact: Arc::new(Mutex::new(None)),
+            graph: None,
         };
         let args = json!({"cmd": "echo x", "background": true});
         let r = tool_run(Some(&env), &args, &|_| {});
@@ -19076,6 +19462,7 @@ considera que e mais confiavel.";
             data_dir: None,
             eb_guard: None,
             artifact: Arc::new(Mutex::new(None)),
+            graph: None,
         };
         // creates the plan
         let r = tool_todo(
@@ -19149,6 +19536,7 @@ considera que e mais confiavel.";
             data_dir: None,
             eb_guard: None,
             artifact: Arc::new(Mutex::new(None)),
+            graph: None,
         };
         let _ = tool_todo(
             Some(&mut env_b),
