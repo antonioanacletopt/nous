@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nous — the schema (nous.db, v5)</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --line:#30363d;
+    --ink:#e6edf3; --dim:#8b949e; --ok:#3fb950; --warn:#d29922; --acc:#58a6ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:15px/1.55 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    padding:28px 18px 60px}
+  .wrap{max-width:1080px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 4px}
+  .sub{color:var(--dim);font-size:13px;margin:0 0 22px}
+  h2{font-size:15px;margin:30px 0 10px;color:var(--acc);
+    text-transform:uppercase;letter-spacing:.05em}
+  .card{background:var(--panel);border:1px solid var(--line);
+    border-radius:10px;padding:18px 16px;overflow-x:auto}
+  .mermaid{min-width:640px}
+  table{border-collapse:collapse;width:100%;font-size:14px}
+  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+  th{background:#1c2129;color:var(--dim);font-weight:600}
+  td .t{color:var(--dim);font-size:12px}
+  .pk{color:var(--warn);font-weight:600}
+  .fk{color:var(--acc);font-weight:600}
+  .note{background:#101720;border-left:3px solid var(--warn);
+    padding:12px 14px;border-radius:6px;font-size:14px;color:var(--ink)}
+  .note b{color:var(--warn)}
+  code{background:#1c2129;border-radius:4px;padding:1px 6px;font-size:13px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Nous — the schema</h1>
+  <p class="sub">nous.db (SQLite, bundled) — version v5 (build 5.21). Amounts are cents (integer, never float).</p>
+
+  <h2>The diagram</h2>
+  <div class="card">
+    <pre class="mermaid">
+erDiagram
+    meta {
+        TEXT key PK
+        TEXT value
+    }
+    fin_account {
+        TEXT id PK
+        TEXT nome
+        TEXT tipo
+        TEXT iban
+    }
+    fin_category {
+        TEXT id PK
+        TEXT nome UK
+        TEXT tipo
+    }
+    fin_transaction {
+        INTEGER id PK
+        TEXT conta FK
+        TEXT data
+        TEXT descricao
+        INTEGER montante
+        INTEGER saldo
+        TEXT categoria FK
+        TEXT origem
+    }
+    fin_rule {
+        INTEGER id PK
+        TEXT padrao
+        TEXT categoria FK
+        TEXT conta FK
+    }
+    fin_budget {
+        TEXT mes PK
+        TEXT categoria PK
+        INTEGER valor
+    }
+    fin_credit {
+        TEXT id PK
+        TEXT instituicao
+        TEXT contrato
+        TEXT produto
+        INTEGER saldo
+        INTEGER prestacao
+        TEXT taxa
+        TEXT vencimento
+        TEXT fim_contrato
+    }
+    fin_credit_stmt {
+        INTEGER id PK
+        TEXT credit FK
+        TEXT data
+        INTEGER saldo
+        INTEGER pago
+        INTEGER amortizado
+    }
+    fin_recorrente {
+        TEXT id PK
+        TEXT nome
+        TEXT categoria FK
+        INTEGER valor
+        TEXT desde
+        TEXT ate
+        TEXT nota
+    }
+
+    fin_account   ||--o{ fin_transaction  : "holds"
+    fin_category  ||--o{ fin_transaction  : "classifies"
+    fin_account   ||--o{ fin_rule         : "scopes"
+    fin_category  ||--o{ fin_rule         : "classifies"
+    fin_category  ||--o{ fin_budget       : "plans"
+    fin_category  ||--o{ fin_recorrente   : "contracts"
+    fin_credit    ||--o{ fin_credit_stmt  : "amortizes"
+    </pre>
+  </div>
+
+  <h2>The plan's precedence</h2>
+  <div class="note">
+    For a month and a category, the plan is chosen by the code (<code>plan_for</code>), in order:
+    <b>1</b> the explicit <code>fin_budget</code> row (the user's direct word wins) &rarr;
+    <b>2</b> the sum of the ACTIVE <code>fin_recorrente</code> rows (<code>desde &le; mes &le; ate</code>/open) &rarr;
+    <b>3</b> a contracted value without a <code>valor</code> follows the real (the average of the up-to-3 months before, with movement).
+  </div>
+
+  <h2>The tables</h2>
+  <div class="card">
+  <table>
+    <tr><th>table</th><th>purpose</th><th>key columns</th></tr>
+    <tr><td>meta <span class="t">v1</span></td><td>the daemon's own key/value (last_start, ...)</td><td><span class="pk">key</span>, value</td></tr>
+    <tr><td>fin_account <span class="t">v2</span></td><td>the money's containers; <code>tipo</code> = conta/cartao/credito/outro; <code>iban</code> is the canonical identity</td><td><span class="pk">id</span>, nome, tipo, iban</td></tr>
+    <tr><td>fin_category <span class="t">v2, rebuilt v5</span></td><td>the labels; <code>tipo</code> = receita/despesa/<b>transito</b> (pass-through, since 5.21)</td><td><span class="pk">id</span>, nome <span class="t">unique</span>, tipo</td></tr>
+    <tr><td>fin_transaction <span class="t">v2</span></td><td>the movements (cents; a debit is negative); <code>UNIQUE (conta,data,descricao,montante)</code> = idempotent import</td><td><span class="pk">id</span>, <span class="fk">conta</span>, data, descricao, montante, saldo, <span class="fk">categoria</span>, origem</td></tr>
+    <tr><td>fin_rule <span class="t">v2</span></td><td>the auto-classifier: a description substring maps to a category (optionally one account)</td><td><span class="pk">id</span>, padrao, <span class="fk">categoria</span>, <span class="fk">conta</span></td></tr>
+    <tr><td>fin_budget <span class="t">v4</span></td><td>the month's PLAN per category (the user's direct word; plan precedence 1)</td><td><span class="pk">mes</span>+<span class="pk">categoria</span>, valor</td></tr>
+    <tr><td>fin_credit <span class="t">v3</span></td><td>a credit's CURRENT contract state (the last statement wins)</td><td><span class="pk">id</span>, instituicao, saldo, prestacao, taxa, vencimento, fim_contrato</td></tr>
+    <tr><td>fin_credit_stmt <span class="t">v3</span></td><td>the monthly SNAPSHOTS — the real amortization curve (history, never a projection)</td><td><span class="pk">id</span>, <span class="fk">credit</span>, data, saldo, pago, amortizado</td></tr>
+    <tr><td>fin_recorrente <span class="t">v5 (5.21)</span></td><td>the CONTRACTED values that enter the plan automatically; identity = (categoria, nome, desde); <code>valor</code> NULL = follows the real</td><td><span class="pk">id</span>, nome, <span class="fk">categoria</span>, valor, desde, ate, nota</td></tr>
+  </table>
+  </div>
+
+  <h2>The current state (honest) — 2026-12-11</h2>
+  <div class="note">
+    <b>3 accounts</b>, <b>3 categories</b> (mercados, renda, atl — all despesa), <b>1 rule</b> (continente &rarr; mercados),
+    <b>229 transactions</b> (2026-09-10 to 2026-12-10, all still UNCLASSIFIED), <b>4 credits</b>,
+    <b>3 recorrentes</b> (the rent 640.00 until 2026-12 and 656.00 from 2027-01; the ATL 132.00 from 2026-10),
+    <b>0 budget rows</b>.
+  </div>
+</div>
+<script>
+  mermaid.initialize({ startOnLoad:true, theme:"dark", themeVariables:{
+    primaryColor:"#1c2333", primaryTextColor:"#e6edf3", primaryBorderColor:"#58a6ff",
+    lineColor:"#8b949e", secondaryColor:"#161b22", tertiaryColor:"#0d1117"
+  }});
+</script>
+</body>
+</html>
