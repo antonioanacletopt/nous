@@ -110,12 +110,22 @@ fn default_sync_minutes() -> u64 {
 /// up in PATH — on a Linux install `cloudflared` is the usual
 /// name). `token_file` = the tunnel's token (a file, read at start;
 /// relative = against the data dir). The secret never goes into the
-/// config. No token file = no tunnel (fail-soft)
+/// config. No token file = no tunnel (fail-soft). `metrics_port`
+/// (5.20) = the LOCAL port where cloudflared exposes its own
+/// metrics (the self-healing's health watch reads
+/// `cloudflared_tunnel_health` from it; the port never leaves the
+/// machine)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TunnelConfig {
     pub binary: String,
     pub token_file: String,
+    #[serde(default = "default_metrics_port")]
+    pub metrics_port: u16,
+}
+
+fn default_metrics_port() -> u16 {
+    crate::tunnel::METRICS_PORT_DEFAULT
 }
 
 impl Default for TunnelConfig {
@@ -123,6 +133,7 @@ impl Default for TunnelConfig {
         Self {
             binary: "cloudflared".to_string(),
             token_file: "cloudflared-nexus-token.txt".to_string(),
+            metrics_port: crate::tunnel::METRICS_PORT_DEFAULT,
         }
     }
 }

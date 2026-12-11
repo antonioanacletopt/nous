@@ -17,6 +17,15 @@ it (the same thread model as everything else in the house):
 
 - start: the daemon starts `cloudflared` once at boot
 - watch: if the child dies, the supervisor respawns it after 5 s
+- self-healing (5.20): a process ALIVE is not a door OPEN. The
+  child can live for hours with zero edge connection (QUIC stuck
+  retrying on a network that blocks UDP). Every 30 s the supervisor
+  reads the child's own metrics
+  (`cloudflared_tunnel_health` on a local port): connected = all
+  good; alive but NOT connected for 7 minutes = the supervisor
+  kills the child and the normal respawn path takes over. The 7
+  minutes sit above the worst measured cold start (~5 min), so a
+  normal start never trips it
 - missing binary: the supervisor retries every 30 s (the tunnel
   is fail-soft: no tunnel, no error, the daemon keeps running)
 - no token: the tunnel simply does not start (fail-soft)
@@ -41,6 +50,10 @@ binary = "C:\Users\you\Programs\nous\cloudflared.exe"
 # Absolute or relative to the data dir. No token = no tunnel
 # (the daemon runs fine without it).
 token_file = "cloudflared-nexus-token.txt"
+
+# the LOCAL port where cloudflared exposes its own metrics (the
+# self-healing's health watch reads it). Local only, default 8643.
+# metrics_port = 8643
 ```
 
 Get the binary and the token (once, on any machine that has
@@ -75,7 +88,10 @@ The token is a secret: it opens the tunnel, never commit it.
 The daemon's log (`data/daemon.log`) carries the supervisor's
 line per event: `tunnel: cloudflared started (pid N)`,
 `tunnel: cloudflared exited (code N) - respawn in 5s`,
-`tunnel: the orphan cloudflared was killed (pid N)`.
+`tunnel: the orphan cloudflared was killed (pid N)`, and (5.20)
+`tunnel: alive but no connection to the edge for Ns (pid N) -
+killing to respawn (self-healing)` when the health watch kills a
+frozen child.
 
 The panel (the TUI's panel and the web's sidebar) shows one line:
 `tunel: ativo (pid N)` / `tunnel: up (pid N)` when the child is
@@ -96,6 +112,13 @@ when it died and the 5 s respawn has not landed yet.
   lands on a clean window and the tunnel converges. Stability is
   "the edge has >= 1 connection AND /health answers 200", not
   "zero exit-1 lines in the log".
+- **A "1033" (no route to edge) used to need a hand: kill the
+  child.** The child was alive but stuck retrying QUIC only, and
+  the old supervisor only saw process DEATH. Since 5.20 the
+  health watch sees it: the child is killed after 7 minutes
+  without an edge connection and the tunnel converges on its own
+  (worst case ~7 min + the cold start). If it happens, you can
+  still kill the child yourself to skip the wait.
 - **The tunnel code is the phone's door, not a fast lane.** It
   exists so the phone/tablet can reach the web page and the API
   over the public hostname; the local flows (CLI, TUI, curl)

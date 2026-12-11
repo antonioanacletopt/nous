@@ -837,7 +837,9 @@ src/sysmon.rs      CPU/RAM (Windows and Linux) for the
                    autonomous sleep
 src/tunnel.rs      the Cloudflare tunnel's supervisor (5.18):
                     the daemon spawns + watches + respawns
-                    cloudflared (see docs/tunnel.md)
+                    cloudflared; the self-healing health watch
+                    (5.20) kills a child that lives without an
+                    edge connection (see docs/tunnel.md)
 src/config.rs      config.toml
 docs/              the manuals: tunnel.md (the phone's door),
                     web.md (the online TUI)

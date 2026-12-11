@@ -20,6 +20,18 @@
 //! next start the pid file (data/tunnel.pid) points to the previous
 //! daemon's cloudflared; it is killed before the new one spawns
 //! (one child, one owner, always).
+//!
+//! 5.20 (the self-healing): a process ALIVE is not a tunnel OPEN.
+//! The child can live for hours with zero connection to the edge
+//! (QUIC stuck retrying behind a network that blocks UDP — the 1033
+//! the operator had to fix twice by hand: kill the child, let the
+//! supervisor respawn it). The watch now reads cloudflared's own
+//! metrics (a local `--metrics` port): `cloudflared_tunnel_health 1`
+//! = connected to the edge. Alive but health != 1 for STUCK_SECS =
+//! kill the child, the SAME respawn path takes over. The threshold
+//! sits above the worst MEASURED cold start (~5 min: the QUIC
+//! failures before the http2 fallback), so a normal start never
+//! trips it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +46,15 @@ pub const PID_FILE: &str = "tunnel.pid";
 /// cloudflared's own log (managed by --logfile; the daemon log keeps
 /// only the lifecycle lines)
 pub const TUNNEL_LOG: &str = "tunnel.log";
+/// 5.20: the default local metrics port (config [tunnel] can move it)
+pub const METRICS_PORT_DEFAULT: u16 = 8643;
+/// 5.20: how often the health watch polls (child death + metrics)
+pub const HEALTH_POLL_SECS: u64 = 30;
+/// 5.20: alive-but-not-connected for this long = kill and respawn.
+/// Above the worst measured cold start (~5 min, the QUIC failures
+/// before the http2 fallback); below the hours a stuck child lived
+/// in both 1033 incidents
+pub const STUCK_SECS: u64 = 420;
 
 /// the token file's path: an absolute path as configured; a
 /// relative one = against the data dir. Pure, testable.
@@ -44,6 +65,49 @@ pub fn token_path(token_file: &str, data_dir: &Path) -> PathBuf {
     } else {
         data_dir.join(p)
     }
+}
+
+/// 5.20: the metrics' listen address (local only — the port never
+/// leaves the machine). Pure, testable. An ADDRESS, not a url:
+/// cloudflared's `--metrics` binds it (`net.Listen` semantics,
+/// default `localhost:0`)
+pub fn metrics_addr(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
+
+/// 5.20: the PURE decision (no network, testable): does
+/// cloudflared's metrics body say "connected to the edge"?
+/// `cloudflared_tunnel_health 1` = connected, `0` = not. A missing
+/// metric or an unreadable body = NOT connected: the fail direction
+/// is the safe one (a normal start is covered by the STUCK_SECS
+/// threshold, and the metrics come up in the first seconds)
+pub fn tunnel_healthy(metrics_body: &str) -> bool {
+    metrics_body.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("cloudflared_tunnel_health") {
+            it.next().and_then(|v| v.parse::<f64>().ok())
+        } else {
+            None
+        }
+    })
+    .map(|v| v == 1.0)
+    .unwrap_or(false)
+}
+
+/// 5.20: the metrics' health, fetched (one local GET, 5s timeout;
+/// any failure = not connected, the caller's threshold decides)
+fn fetch_healthy(port: u16) -> bool {
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+    let url = format!("http://{}/", metrics_addr(port));
+    let Ok(body) = client.get(url).send().and_then(|r| r.text()) else {
+        return false;
+    };
+    tunnel_healthy(&body)
 }
 
 /// the state object (the panel reads it; the reader is fail-soft)
@@ -126,15 +190,64 @@ fn clean_orphan(data_dir: &Path, log: &dyn Fn(&str)) {
     let _ = std::fs::remove_file(&p);
 }
 
+/// 5.20: the health watch — the gap the old supervisor could not
+/// see. Polls every HEALTH_POLL_SECS while the child lives:
+/// process death = the same exit path as before; alive but
+/// not connected to the edge for STUCK_SECS = kill the child (the
+/// loop's respawn takes over — the action the operator was doing
+/// by hand in both 1033 incidents). `stop` = clean exit: kill the
+/// child and return without respawning
+fn wait_healthy(
+    child: &mut std::process::Child,
+    pid: u32,
+    metrics_port: u16,
+    stop: &AtomicBool,
+    log: &dyn Fn(&str),
+) -> i32 {
+    let code = |c: &mut std::process::Child| {
+        c.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)
+    };
+    let mut last_ok = crate::raw::now_ts();
+    loop {
+        for _ in 0..HEALTH_POLL_SECS {
+            if stop.load(Ordering::Relaxed) {
+                pid_kill(pid);
+                return code(child);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if let Some(s) = child.try_wait().ok().flatten() {
+            return s.code().unwrap_or(-1);
+        }
+        let now = crate::raw::now_ts();
+        if fetch_healthy(metrics_port) {
+            last_ok = now;
+            continue;
+        }
+        if now - last_ok >= STUCK_SECS as i64 {
+            log(&format!(
+                "tunnel: alive but no connection to the edge for {}s (pid {pid}) - killing to respawn (self-healing)",
+                now - last_ok
+            ));
+            pid_kill(pid);
+            return code(child);
+        }
+    }
+}
+
 /// the supervisor loop: spawn, watch, respawn. Runs in its own
 /// thread (the daemon's run() starts it, like the keep-warm).
 /// `stop` = the clean-exit flag (kill the child and leave; the pid
 /// file's cleanup covers the hard-kill case at the next start)
+///
+/// 5.20: the watch is the HEALTH watch (`wait_healthy`), not just
+/// process death — see the module doc
 pub fn manage(
     binary: &str,
     token_file: &str,
     data_dir: &Path,
     log_path: &Path,
+    metrics_port: u16,
     stop: &AtomicBool,
 ) {
     let log = |m: &str| crate::daemon::append_log(log_path, m);
@@ -165,6 +278,10 @@ without the tunnel (the phone's door is closed)",
                 // (updates = the user's act, see the manual)
                 "--logfile",
                 log_file.to_str().unwrap_or_default(),
+                // 5.20: the health watch reads the child's own
+                // metrics (a local port only — the self-healing)
+                "--metrics",
+                &metrics_addr(metrics_port),
                 "tunnel",
                 "run",
                 // the token by FILE (never in the argument line —
@@ -197,7 +314,14 @@ retry in 30s (the manual says where it must be)",
         let _ = std::fs::write(data_dir.join(PID_FILE), pid.to_string());
         write_state(data_dir, &state_json("ativo", pid, since));
         log(&format!("tunnel: cloudflared started (pid {pid})"));
-        let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        // 5.20: the watch = process death OR alive-but-disconnected
+        // (the self-healing); the exit handling below is the same
+        // path for both
+        let code = wait_healthy(&mut child, pid, metrics_port, stop, &|m| log(m));
+        if stop.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(data_dir.join(PID_FILE));
+            return;
+        }
         log(&format!(
             "tunnel: cloudflared exited (code {code}) - respawn in 5s"
         ));
@@ -238,6 +362,42 @@ mod tests {
         assert_eq!(v["estado"], "ativo");
         assert_eq!(v["pid"], 42);
         assert_eq!(v["desde"], 1700);
+    }
+
+    #[test]
+    fn the_metrics_addr_is_a_local_address() {
+        assert_eq!(metrics_addr(8643), "127.0.0.1:8643");
+    }
+
+    #[test]
+    fn the_health_reads_the_metrics_body() {
+        let ok = "cloudflared_tunnel_connections_total 4\n\
+                  cloudflared_tunnel_health 1\n\
+                  cloudflared_tunnel_health_reason \"connected\"\n";
+        assert!(tunnel_healthy(ok));
+    }
+
+    #[test]
+    fn the_health_is_not_when_the_edge_sees_nothing() {
+        let stuck = "cloudflared_tunnel_connections_total 0\n\
+                     cloudflared_tunnel_health 0\n\
+                     cloudflared_tunnel_health_reason \"no_connection\"\n";
+        assert!(!tunnel_healthy(stuck));
+    }
+
+    #[test]
+    fn the_health_is_not_when_the_metric_is_missing_or_garbage() {
+        assert!(!tunnel_healthy(""));
+        assert!(!tunnel_healthy("some other_metric 1\n"));
+        assert!(!tunnel_healthy("cloudflared_tunnel_health notanumber\n"));
+    }
+
+    #[test]
+    fn the_reason_line_does_not_fool_the_health() {
+        // the _reason line shares the name prefix; only the value
+        // line counts
+        let body = "cloudflared_tunnel_health_reason \"connected\"\n";
+        assert!(!tunnel_healthy(body));
     }
 
     #[test]

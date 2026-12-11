@@ -1905,13 +1905,21 @@ impl Daemon {
         {
             let binary = self.cfg.tunnel.binary.clone();
             let token_file = self.cfg.tunnel.token_file.clone();
+            let metrics_port = self.cfg.tunnel.metrics_port;
             let data_dir = self.data_dir.clone();
             let log_path = self.log_path.clone();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             std::thread::Builder::new()
                 .name("tunnel".into())
                 .spawn(move || {
-                    crate::tunnel::manage(&binary, &token_file, &data_dir, &log_path, &stop);
+                    crate::tunnel::manage(
+                        &binary,
+                        &token_file,
+                        &data_dir,
+                        &log_path,
+                        metrics_port,
+                        &stop,
+                    );
                 })
                 .ok();
         }
