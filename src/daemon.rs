@@ -3169,6 +3169,21 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 None => (json!({"error": crate::lang::t(self.lang(), "corpo_ilegivel")}), 400),
             };
             Self::respond_json(request, payload, status);
+        } else if !is_post && url == "/v1/sessoes" {
+            // 5.19c: the GLOBAL session's list (the web's /sessoes) —
+            // the segments between the saved markers (the /novo's
+            // history). BEFORE the /v1/sessao's branch (it would
+            // swallow this url as a history's query)
+            Self::respond_json(request, self.handle_sessoes(), 200);
+        } else if is_post && url == "/v1/sessao" {
+            // 5.19c: the web's "back to a previous conversation" —
+            // the marker moves to the segment's start (the session
+            // that ends is saved for the next time)
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_sessao_restore(&b),
+                None => (json!({"error": crate::lang::t(self.lang(), "corpo_ilegivel")}), 400),
+            };
+            Self::respond_json(request, payload, status);
         } else if !is_post && url.starts_with("/v1/sessao") {
             // 5.12 (P2.2): the project's last turns — the TUI
             // RESTORES the conversation at startup (the user doesn't lose the
@@ -3317,6 +3332,17 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 "mcp": self.mcp.server_status()
             });
             Self::respond_json(request, payload, 200);
+        } else if !is_post && url == "/v1/mcp" {
+            // 5.19c: the MCP's servers' state (the web's /mcp) —
+            // the same data as /v1/tools (the user's door, shorter)
+            Self::respond_json(request, json!({"mcp": self.mcp.server_status()}), 200);
+        } else if is_post && url == "/v1/mcp" {
+            // 5.19c: the runtime switch (the web's /mcp on|off)
+            let (payload, status) = match Self::read_body(&mut request) {
+                Some(b) => self.handle_mcp_op(&b),
+                None => (json!({"error": crate::lang::t(self.lang(), "corpo_ilegivel")}), 400),
+            };
+            Self::respond_json(request, payload, status);
         } else if url == "/health" || url.starts_with("/health?") {
             // 5.5: health is COMPOSITION, not a boolean — each component
             // has its state (ok|degraded); the top one is the worst of them.
@@ -6145,12 +6171,152 @@ bounded probe of the catalog (max {})",
             format!("sessao_inicio_{}", cwd_norm(&cwd))
         };
         let start = crate::raw::now_ts();
+        // 5.19c: the global /novo SAVES the marker it ends (the
+        // web's /sessoes lists the conversations; the project's
+        // markers are untouched — the TUI keeps its one-marker life)
+        if cwd == SESSION_GLOBAL {
+            self.sessao_guardar_marcador_que_termina();
+        }
         match self.graph.set_meta(&key, start) {
             Ok(()) => {
                 self.log(&format!("new session (/novo): {key} from now on"));
                 (json!({"ok": true, "inicio": start}), 200)
             }
             Err(e) => (json!({"error": crate::lang::tf1(self.lang(), "grafo_erro", e.to_string())}), 500),
+        }
+    }
+
+    /// 5.19c: the web's /mcp on|off — the RUNTIME pause (ephemeral:
+    /// the config is the source of truth at the next start). Body:
+    /// {"nome", "ativo": bool}
+    fn handle_mcp_op(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": crate::lang::tf1(self.lang(), "json_invalido", e.to_string())}), 400),
+        };
+        let name = v
+            .get("nome")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let ativo = v.get("ativo").and_then(|x| x.as_bool()).unwrap_or(true);
+        if name.is_empty() {
+            return (json!({"error": crate::lang::t(self.lang(), "uso_mcp_toggle")}), 400);
+        }
+        if !self.mcp.set_paused(&name, !ativo) {
+            return (
+                json!({"error": crate::lang::tf1(self.lang(), "mcp_desconhecido", &name)}),
+                404,
+            );
+        }
+        self.log(&format!(
+            "mcp: '{name}' {} (the web's switch, until the next start)",
+            if ativo { "on" } else { "off" }
+        ));
+        (json!({"ok": true, "mcp": self.mcp.server_status()}), 200)
+    }
+
+    /// 5.19c: the web's /sessoes — the GLOBAL session's list (the
+    /// segments between the saved markers, newest first). Read-only
+    fn handle_sessoes(&self) -> J {
+        let entries = self.raw.history().unwrap_or_default();
+        let lista = sessoes_listar(&entries, &self.sessao_markers_global());
+        json!({
+            "atual": self.session_start_global(),
+            "sessoes": lista,
+        })
+    }
+
+    /// 5.19c: the web's /sessao <n> — reopen a conversation: the
+    /// current marker moves to the segment's start (the asks
+    /// continue from there; the session that ends is saved). The
+    /// reply carries the segment's turns (the browser's restore)
+    fn handle_sessao_restore(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": crate::lang::tf1(self.lang(), "json_invalido", e.to_string())}), 400),
+        };
+        let idx = v.get("idx").and_then(|x| x.as_i64()).unwrap_or(0);
+        if idx <= 0 {
+            return (json!({"error": crate::lang::t(self.lang(), "uso_sessao")}), 400);
+        }
+        let entries = self.raw.history().unwrap_or_default();
+        let lista = sessoes_listar(&entries, &self.sessao_markers_global());
+        let Some(alvo) = lista.iter().find(|s| s["idx"].as_i64() == Some(idx)) else {
+            return (json!({"error": crate::lang::t(self.lang(), "sessao_nao_encontrada")}), 404);
+        };
+        let inicio = alvo["inicio"].as_i64().unwrap_or(0);
+        let atual = self.session_start_global();
+        if inicio == atual {
+            // it is already the current one (nothing moves)
+            return (json!({"ok": true, "inicio": inicio, "trocas": json!([])}), 200);
+        }
+        self.sessao_guardar_marcador_que_termina();
+        match self.graph.set_meta("sessao_inicio_global", inicio) {
+            Ok(()) => {
+                self.log(&format!(
+                    "session restore (/sessao {idx}): back to {inicio} (the current was {atual})"
+                ));
+                // the segment's turns (its start until the next
+                // marker — what the browser restores on the screen)
+                let proximo = lista
+                    .iter()
+                    .filter_map(|s| s["inicio"].as_i64())
+                    .filter(|&m| m > inicio)
+                    .min()
+                    .unwrap_or(i64::MAX);
+                let trocas: Vec<J> = entries
+                    .iter()
+                    .filter(|e| e.answer.is_some() && e.ts >= inicio && e.ts < proximo)
+                    .take(30)
+                    .map(|e| {
+                        json!({"pergunta": e.text, "resposta": e.answer.clone().unwrap_or_default()})
+                    })
+                    .collect();
+                (
+                    json!({"ok": true, "inicio": inicio, "sessoes": sessoes_listar(&entries, &self.sessao_markers_global()), "trocas": trocas}),
+                    200,
+                )
+            }
+            Err(e) => (json!({"error": crate::lang::tf1(self.lang(), "grafo_erro", e.to_string())}), 500),
+        }
+    }
+
+    /// 5.19c: the SAVED markers of the global session (the /novo's
+    /// history) — the data's own file (the graph's meta is i64; the
+    /// list is JSON). Fail-soft: unreadable/absent = no markers
+    /// (the whole history is the session, as before)
+    fn sessao_markers_global(&self) -> Vec<i64> {
+        std::fs::read_to_string(self.data_dir.join("sessoes.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 5.19c: save the marker of the GLOBAL session that ENDS
+    /// (a /novo or a restore). The list keeps the 20 most recent
+    /// (the old ones are noise; the raw's history is all there)
+    fn sessao_guardar_marcador_que_termina(&self) {
+        let atual = self.session_start_global();
+        if atual <= 0 {
+            return; // the first conversation has no marker to save
+        }
+        let mut m = self.sessao_markers_global();
+        if !m.iter().any(|&x| x == atual) {
+            m.push(atual);
+        }
+        m.sort_unstable();
+        while m.len() > 20 {
+            m.remove(0); // the oldest leaves (the current stays)
+        }
+        let ok = std::fs::write(
+            self.data_dir.join("sessoes.json"),
+            serde_json::to_string(&m).unwrap_or_default(),
+        )
+        .is_ok();
+        if !ok {
+            self.log("sessions: could not write the markers' file (the /sessoes list stays short)");
         }
     }
 
@@ -9306,6 +9472,43 @@ fn session_matches(cwd: Option<&str>, e: &crate::raw::RawEntry) -> bool {
 /// restarts the conversation
 fn session_active(cwd: Option<&str>, e: &crate::raw::RawEntry, start: i64) -> bool {
     session_matches(cwd, e) && (start <= 0 || e.ts >= start)
+}
+
+/// 5.19c: the GLOBAL session's list (the web's /sessoes) — pure
+/// (testable): the segments between the saved markers (0 = the
+/// first conversation; the last segment is the current one, open).
+/// Newest first (the list the browser shows). Only the answered
+/// turns (the same criterion as the restore: a conversation)
+fn sessoes_listar(entries: &[crate::raw::RawEntry], markers: &[i64]) -> Vec<J> {
+    let mut bounds: Vec<i64> = vec![0];
+    for &m in markers.iter().filter(|&&m| m > 0) {
+        bounds.push(m);
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    let n = bounds.len();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let lo = bounds[i];
+        let hi = if i + 1 < n { bounds[i + 1] } else { i64::MAX };
+        let seg: Vec<&crate::raw::RawEntry> = entries
+            .iter()
+            .filter(|e| e.answer.is_some() && e.ts >= lo && e.ts < hi)
+            .collect();
+        out.push(json!({
+            "idx": i + 1,
+            "inicio": lo,
+            "atual": i + 1 == n,
+            "n": seg.len(),
+            "primeira": seg
+                .first()
+                .map(|e| e.text.chars().take(48).collect::<String>())
+                .unwrap_or_default(),
+            "ultima": seg.last().map(|e| e.ts).unwrap_or(lo),
+        }));
+    }
+    out.reverse();
+    out
 }
 
 /// build 5.7 (structural continuity, an opencode concept): the
@@ -19986,6 +20189,57 @@ content-length: {}\r\nconnection: close\r\n\r\n",
         // timestamp decides
         assert!(!session_active(None, &before, 150));
         assert!(session_active(None, &after, 150));
+    }
+
+    // 5.19c: the session's list (the web's /sessoes) — the segments
+    // between the markers, newest first, only the answered turns
+    #[test]
+    fn sessoes_listar_cuts_the_segments_between_the_markers() {
+        let mk = |ts: i64, q: &str, a: Option<&str>| crate::raw::RawEntry {
+            ts,
+            source: "web".into(),
+            text: q.into(),
+            context: None,
+            answer: a.map(|s| s.into()),
+            status: None,
+        };
+        let entries = vec![
+            mk(100, "primeira pergunta", Some("a1")),
+            mk(110, "segunda", Some("a2")),
+            // a capture without an answer (not a conversation)
+            mk(120, "ingestao", None),
+            mk(200, "terceira", Some("a3")),
+            mk(300, "quarta (atual)", Some("a4")),
+        ];
+        // no markers: one segment (the whole history is the session)
+        let l = sessoes_listar(&entries, &[]);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["idx"], 1);
+        assert_eq!(l[0]["inicio"], 0);
+        assert_eq!(l[0]["n"], 4, "only the answered turns: {l:?}");
+        assert_eq!(l[0]["atual"], true);
+        assert_eq!(l[0]["primeira"], "primeira pergunta");
+        // two markers: three segments, newest first
+        let l2 = sessoes_listar(&entries, &[200, 300]);
+        assert_eq!(l2.len(), 3, "{l2:?}");
+        assert_eq!(l2[0]["idx"], 3, "the newest comes first");
+        assert_eq!(l2[0]["inicio"], 300);
+        assert_eq!(l2[0]["n"], 1);
+        assert_eq!(l2[0]["atual"], true, "the open segment is the current one");
+        assert_eq!(l2[1]["inicio"], 200);
+        assert_eq!(l2[1]["n"], 1);
+        assert_eq!(l2[1]["atual"], false);
+        assert_eq!(l2[2]["inicio"], 0);
+        assert_eq!(l2[2]["n"], 2);
+        // the order of the markers doesn't matter (they are sorted)
+        let l3 = sessoes_listar(&entries, &[300, 200]);
+        assert_eq!(l3, l2, "the markers are order-independent");
+        // a marker with no turn of its own = an empty segment (the
+        // /novo the user just did, no question yet)
+        let l4 = sessoes_listar(&entries, &[350]);
+        assert_eq!(l4[0]["n"], 0, "{l4:?}");
+        assert_eq!(l4[0]["inicio"], 350);
+        assert_eq!(l4[0]["atual"], true);
     }
 
     // build 5.14: the local file as a source of the memory — the hash is

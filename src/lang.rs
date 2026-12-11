@@ -601,6 +601,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_revisao", "revisao", "review"),
     ("wb_aprovacao", "aprovacao", "approval"),
     ("wb_parado", "parado (pediste para parar)", "stopped (you asked to stop)"),
+    // 5.19c: the web's commands' doors (the MCP's switch, the
+    // conversations' list)
+    ("uso_mcp_toggle", "mcp: falta o nome do servidor", "mcp: the server's name is missing"),
+    ("mcp_desconhecido", "mcp: servidor desconhecido: {}", "mcp: unknown server: {}"),
+    ("sessao_nao_encontrada", "conversa nao encontrada (usa /sessoes para ver a lista)", "conversation not found (use /sessions to see the list)"),
     ("wb_login_titulo", "Nous — entrar", "Nous — sign in"),
     ("wb_login_p", "Para entrar, cola o token da casa (o ficheiro api-token na pasta de dados).", "To sign in, paste the house token (the api-token file in the data folder)."),
     ("wb_login_token", "token", "token"),

@@ -1071,6 +1071,10 @@ pub struct McpRegistry {
     /// shows them with the reason — the user sees the missing
     /// token, the 401; the house never falls and never hides)
     failed: Vec<J>,
+    /// 5.19c: the servers paused at RUNTIME (the web's
+    /// /mcp off <name>). Ephemeral: the config is the source of
+    /// truth at the next start (a pause is a switch, not an edit)
+    paused: Mutex<std::collections::HashSet<String>>,
 }
 
 impl McpRegistry {
@@ -1109,15 +1113,44 @@ impl McpRegistry {
                 }
             }
         }
-        Self { servers, failed }
+        Self {
+            servers,
+            failed,
+            paused: Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// 5.19c: the runtime pause (the web's /mcp off|on). Ephemeral
+    /// (the config wins at the next start). false = unknown server
+    /// (the failed ones are off for good: no process to pause)
+    pub fn set_paused(&self, name: &str, on: bool) -> bool {
+        let live = self
+            .servers
+            .iter()
+            .any(|(s, _)| s.cfg.name == name);
+        if !live {
+            return false;
+        }
+        let mut p = self.paused.lock().unwrap();
+        if on {
+            p.insert(name.to_string());
+        } else {
+            p.remove(name);
+        }
+        true
+    }
+
+    pub fn is_paused(&self, name: &str) -> bool {
+        self.paused.lock().unwrap().contains(name)
     }
 
     /// the tools of the live servers (unique names: the first
-    /// server with the name wins)
+    /// server with the name wins; the paused are out — 5.19c)
     pub fn tools(&self) -> Vec<&ToolDef> {
         let mut seen = std::collections::HashSet::new();
         self.servers
             .iter()
+            .filter(|(s, _)| !self.is_paused(&s.cfg.name))
             .flat_map(|(_, ts)| ts.iter())
             .filter(|t| seen.insert(t.name.clone()))
             .collect()
@@ -1133,6 +1166,11 @@ impl McpRegistry {
         args: &J,
     ) -> Option<(String, Result<McpCallResult, String>)> {
         for (s, ts) in &self.servers {
+            // 5.19c: the paused server is off (its tools are not
+            // exposed, and its calls are not run either)
+            if self.is_paused(&s.cfg.name) {
+                continue;
+            }
             if ts.iter().any(|t| t.name == name) {
                 return Some((s.cfg.name.clone(), s.call(name, args)));
             }
@@ -1162,7 +1200,9 @@ impl McpRegistry {
     /// one that can pause a call for a human approval)? The agent's
     /// prompt gets the approval instructions only then
     pub fn has_elicitation(&self) -> bool {
-        self.servers.iter().any(|(s, _)| s.stateless())
+        self.servers
+            .iter()
+            .any(|(s, _)| !self.is_paused(&s.cfg.name) && s.stateless())
     }
 
     /// the state per server (/v1/tools and the user logs).
@@ -1172,7 +1212,16 @@ impl McpRegistry {
         let mut out: Vec<J> = self
             .servers
             .iter()
-            .map(|(s, ts)| s.status(ts.len()))
+            .map(|(s, ts)| {
+                let mut j = s.status(ts.len());
+                // 5.19c: the pause is a state of its own (the
+                // server is alive; the switch is off)
+                if self.is_paused(&s.cfg.name) {
+                    j["ativo"] = json!(false);
+                    j["pausado"] = json!(true);
+                }
+                j
+            })
             .collect();
         // the failed ones come after (the user sees them WITH the
         // reason; before 5.16 they were only in the daemon log)
@@ -1187,6 +1236,9 @@ impl McpRegistry {
     pub fn mentioned_servers(&self, question: &str) -> Vec<(String, Vec<String>)> {
         let mut out = Vec::new();
         for (s, ts) in &self.servers {
+            if self.is_paused(&s.cfg.name) {
+                continue;
+            }
             // the trigger words are the user's own: the server's
             // name + the aliases the user configured for it
             let mut words = vec![s.cfg.name.to_lowercase()];
@@ -1210,6 +1262,9 @@ impl McpRegistry {
     /// sent on every ask costed prefill in each LLM round —
     /// measured 20-60s per question)
     pub fn tools_for(&self, server: &str) -> Vec<ToolDef> {
+        if self.is_paused(server) {
+            return Vec::new();
+        }
         self.servers
             .iter()
             .find(|(s, _)| s.cfg.name == server)
@@ -1226,6 +1281,9 @@ impl McpRegistry {
     pub fn find_server(&self, word: &str) -> Option<&McpServer> {
         let w = crate::text::norm_pt(word);
         for (s, _) in &self.servers {
+            if self.is_paused(&s.cfg.name) {
+                continue;
+            }
             let hit = crate::text::norm_pt(&s.cfg.name) == w
                 || s
                     .cfg
@@ -1702,12 +1760,29 @@ mod tests {
         let reg = McpRegistry {
             servers: vec![(s, vec![])],
             failed: vec![],
+            paused: Mutex::new(std::collections::HashSet::new()),
         };
         assert!(reg.find_server("gmail").is_some(), "the name");
         assert!(reg.find_server("GMAIL").is_some(), "casefold");
         assert!(reg.find_server("correio").is_some(), "the alias");
         assert!(reg.find_server("emails").is_some(), "the other alias");
         assert!(reg.find_server("banco").is_none(), "another word");
+        // 5.19c: the pause = the server is off (the word finds
+        // nothing; the state says "paused", not just "down")
+        assert!(reg.set_paused("gmail", true), "the pause");
+        assert!(reg.is_paused("gmail"));
+        assert!(reg.find_server("gmail").is_none(), "the paused is out of the word's map");
+        let st = reg.server_status();
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0]["ativo"], false, "the state is off");
+        assert_eq!(st[0]["pausado"], true, "the pause is a state of its own");
+        assert!(reg.set_paused("gmail", false), "the un-pause");
+        assert!(reg.find_server("gmail").is_some(), "back");
+        let st2 = reg.server_status();
+        assert!(st2[0].get("pausado").is_none(), "the flag leaves with the pause");
+        // unknown server (a failed one): the switch does nothing
+        assert!(!reg.set_paused("nao-existe", true), "unknown = false");
+        assert!(!reg.set_paused("nao-existe", false), "unknown = false (off)");
     }
 
     // 5.16f: the static config headers go on EVERY request (the
