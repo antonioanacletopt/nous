@@ -3654,11 +3654,24 @@ raw-archive.jsonl (buffer keeps only the pending)"
         let snap = v.get("snap").and_then(|x| x.as_bool()).unwrap_or(false);
         // the RAW stores the image paths next to the question
         // (the session memory knows there was an image; the model
-        // receives only the clean text)
+        // receives only the clean text). 5.23: the web's data-URLs
+        // never enter the RAW (an 8 MB base64 is not memory) — only
+        // a marker of what was attached
         let raw_q = if images.is_empty() {
             q.clone()
         } else {
-            format!("{q} (com imagens: {})", images.join(", "))
+            let nomes: Vec<String> = images
+                .iter()
+                .map(|i| {
+                    if let Some(rest) = i.strip_prefix("data:image/") {
+                        let ext = rest.split(';').next().unwrap_or("");
+                        format!("[imagem {ext}, inline]")
+                    } else {
+                        i.clone()
+                    }
+                })
+                .collect();
+            format!("{q} (com imagens: {})", nomes.join(", "))
         };
         // 5.18d: the ask's CANVAS (the response's artifact) — the
         // tools stash here what the response should render (the
@@ -11470,6 +11483,9 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__SEM_RESP__", &l("wb_sem_resp"))
         .replace("__ERRO_LIG__", &l("wb_erro_lig"))
         .replace("__SEM_LIG__", &l("wb_sem_lig"))
+        .replace("__IMG__", &l("wb_img"))
+        .replace("__IMG_ERR__", &l("wb_img_err"))
+        .replace("__FICHEIRO__", &l("wb_ficheiro"))
         .replace("__ESTADO__", &l("wb_estado"))
         .replace("__RELATORIO__", &l("wb_relatorio"))
         .replace("__NOVO_OK__", &l("wb_novo_ok"))
@@ -11570,6 +11586,18 @@ border-radius:10px;padding:.6rem;font:inherit;line-height:1.35;max-height:128px}
 button#env{background:#238636;color:#fff;border:0;border-radius:10px;
 padding:0 1.1rem;font-size:1rem;cursor:pointer}
 button#env:disabled{opacity:.5}
+button#plus{flex:none;background:#21262d;color:#e8eef4;border:1px solid #30363d;
+border-radius:10px;padding:0 .9rem;font-size:1.25rem;line-height:1;cursor:pointer}
+button#plus:disabled{opacity:.5}
+#prev{display:flex;gap:.6rem;padding:0 .7rem .5rem;background:#141a20;flex:none}
+#prev[hidden]{display:none}
+#prev .item{position:relative;flex:none}
+#prev img{width:56px;height:56px;object-fit:cover;border-radius:8px;border:1px solid #30363d}
+#prev .x{position:absolute;top:-7px;right:-7px;width:18px;height:18px;border-radius:50%;
+background:#da3633;color:#fff;border:0;font-size:.7rem;line-height:18px;
+text-align:center;cursor:pointer;padding:0}
+.msg.user img.uimg{max-width:180px;max-height:180px;border-radius:8px;display:block;
+margin-bottom:.3rem}
 @media (max-width:860px){#side{width:240px}}
 </style></head><body>
 <header>
@@ -11592,9 +11620,12 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 <div id="alertas"></div>
 <div id="msgs"></div>
 <section id="canvas" hidden></section>
+<div id="prev" hidden></div>
 <footer>
+<button id="plus" type="button" title="__FICHEIRO__">+</button>
 <textarea id="q" rows="1" placeholder="__PH__" enterkeyhint="send"></textarea>
 <button id="env" type="button">__ENV__</button>
+<input id="ficheiro" type="file" accept="image/*" hidden>
 </footer>
 </div>
 </div>
@@ -11605,6 +11636,7 @@ parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",aprovar:"__APROVAR__",
 recusar:"__RECUSAR__",sim:"__SIM__",nao:"__NAO__",sempre:"__SEMPRE__",
 shell:"__SHELL__",revisao:"__REVISAO__",aprovacao:"__APROVACAO__",
 parado:"__PARADO__",env:"__ENV__",
+img:"__IMG__",img_err:"__IMG_ERR__",ficheiro:"__FICHEIRO__",
 ajuda:"__AJUDA__",cmd_novo:"__CMD_NOVO__",cmd_cancelar:"__CMD_CANCELAR__",
 cmd_mcp:"__CMD_MCP__",cmd_sessoes:"__CMD_SESSOES__",
 sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
@@ -11634,6 +11666,49 @@ x.textContent=it[0];
 x.onclick=function(){x.disabled=true;it[1]()};b.appendChild(x)});
 parent.appendChild(b)}
 var q=document.getElementById("q"),env=document.getElementById("env");
+// 5.23: the image (the paste and the + door). One image at a time,
+// read as a data URL (base64) and sent with the ask. The preview is
+// a thumbnail with a remove button; the data never leaves the page
+// except through the ask's own POST
+var pend=null,IMG_MAX=8*1024*1024;
+var prev=document.getElementById("prev"),
+fi=document.getElementById("ficheiro"),
+plus=document.getElementById("plus");
+function renderPrev(){
+if(!pend){prev.hidden=true;prev.innerHTML="";return}
+prev.hidden=false;prev.innerHTML="";
+var it=document.createElement("div");it.className="item";
+var im=document.createElement("img");im.src=pend;it.appendChild(im);
+var x=document.createElement("button");x.className="x";x.type="button";
+x.textContent="x";x.onclick=function(){pend=null;renderPrev()};
+it.appendChild(x);prev.appendChild(it)}
+function setImg(url){
+if(!url||url.indexOf("data:image")!==0){add("err",L.img_err);return}
+pend=url;renderPrev()}
+function readFile(f){
+if(!f||f.size>IMG_MAX){add("err",L.img_err);return}
+var rd=new FileReader();
+rd.onload=function(){setImg(rd.result)};
+rd.onerror=function(){add("err",L.img_err)};
+rd.readAsDataURL(f)}
+plus.onclick=function(){fi.click()};
+fi.onchange=function(){var f=fi.files&&fi.files[0];
+if(f){readFile(f)}fi.value=""};
+q.addEventListener("paste",function(e){
+var items=(e.clipboardData&&e.clipboardData.items)||[];
+for(var i=0;i<items.length;i++){
+if(items[i].type&&items[i].type.indexOf("image")===0){
+var f=items[i].getAsFile();
+if(f){e.preventDefault();readFile(f)}
+break}}});
+// the user's message with its image (the thumbnail, then the text)
+function addUser(t,img){
+var d=document.createElement("div");d.className="msg user";
+if(img){var im=document.createElement("img");
+im.className="uimg";im.src=img;d.appendChild(im)}
+var sp=document.createElement("span");sp.textContent=t;
+d.appendChild(sp);msgs.appendChild(d);
+msgs.scrollTop=msgs.scrollHeight;return d}
 // the CANVAS: the ask's artifact (the report). The ONLY content
 // that is not textContent: a code-generated artifact, never the
 // model's text (the iframe points at the daemon's own route and
@@ -11729,11 +11804,13 @@ sessaoRestore(n);return}
 add("sys",L.cmd_erro)}
 function ask(){
 var t=q.value.trim();
-if(!t){return}
+if(!t&&!pend){return}
 if(t.charAt(0)==="/"){cmd(t);return}
 if(curRid){stop();return}
 q.value="";q.style.height="auto";
-var a=load();a.push({r:"u",t:t});save(a);add("user",t);
+var img=pend;pend=null;renderPrev();
+var a=load();a.push({r:"u",t:(img?L.img+" ":"")+t});save(a);
+addUser(t,img);
 curSt=add("nous",L.pensar);
 curRid="web"+Date.now()+""+Math.floor(Math.random()*1e4);
 var rid=curRid;
@@ -11774,7 +11851,7 @@ else if(j.t==="aprovacao"){aprCard(j)}
 else if(j.t==="f"){finish(j.payload||{})}}
 fetch("/v1/ask-stream",{method:"POST",signal:curCtrl.signal,
 headers:{"Content-Type":"application/json"},
-body:JSON.stringify({pergunta:t,ctx:"web",snap:true,rid:rid})})
+body:JSON.stringify({pergunta:t,imagens:img?[img]:[],ctx:"web",snap:true,rid:rid})})
 .then(function(r){
 if(!r.ok||!r.body){
 return r.json().then(function(d){
@@ -17055,9 +17132,34 @@ fn mime_image(p: &str) -> Option<&'static str> {
 }
 
 /// read + validate + encode a local image (the daemon is the one
-/// that touches the file; the client only passes the path)
+/// that touches the file; the client only passes the path).
+/// 5.23: the web passes the image INSIDE the ask (a data-URL: the
+/// paste or the + door) — the daemon validates the mime and the
+/// size the same way it does for the file
 fn load_image(p: &str) -> Result<(String, String)> {
     use base64::Engine;
+    // 5.23: the web's image (the data-URL, the paste / the + door)
+    if let Some(rest) = p.strip_prefix("data:image/") {
+        let (sub, b64) = rest
+            .split_once(',')
+            .ok_or_else(|| anyhow::anyhow!("data-URL ilegitima (falta a virgula)"))?;
+        let ext = sub.split(';').next().unwrap_or("");
+        if !matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") {
+            anyhow::bail!(
+                "formato nao suportado ('{ext}'); uso png, jpg, jpeg, gif, webp, bmp"
+            );
+        }
+        // the size: the base64 is ~4/3 of the bytes (the same limit
+        // as the local's)
+        if (b64.len() as u64) * 3 / 4 > MAX_IMAGE_BYTES {
+            anyhow::bail!("imagem acima do limite (10 MB)");
+        }
+        // the real base64 (the junk fails here, before the model)
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| anyhow::anyhow!("nao li a imagem (base64): {e}"))?;
+        return Ok((format!("image/{ext}"), b64.to_string()));
+    }
     let md = std::fs::metadata(p)
         .map_err(|e| anyhow::anyhow!("nao encontrei a imagem '{p}': {e}"))?;
     if !md.is_file() {
@@ -19979,6 +20081,31 @@ considera que e mais confiavel.";
         assert!(!e.contains("comando desconhecido"), "no pt in the en build");
     }
 
+    // 5.23: the web's image (the paste and the + door: the camera,
+    // the gallery, the file) — the preview, the language, the send
+    // with the image
+    #[test]
+    fn web_html_has_the_image_doors() {
+        let h = web_html(crate::lang::Idioma::Pt);
+        assert!(h.contains("id=\"plus\""), "the + door");
+        assert!(h.contains("id=\"ficheiro\""), "the file's input");
+        assert!(
+            h.contains("accept=\"image/*\""),
+            "images only (the camera, the gallery, the file)"
+        );
+        assert!(h.contains("id=\"prev\""), "the preview");
+        assert!(h.contains("addEventListener(\"paste\""), "the Ctrl+V's door");
+        assert!(
+            h.contains("imagens:img?[img]:[]"),
+            "the ask carries the image"
+        );
+        assert!(h.contains("juntar uma imagem"), "the pt's hint (from the TABLE)");
+        assert!(h.contains("[imagem]"), "the pt's marker (from the TABLE)");
+        let e = web_html(crate::lang::Idioma::En);
+        assert!(e.contains("attach an image"), "the en's hint (from the TABLE)");
+        assert!(!e.contains("juntar uma imagem"), "no pt in the en build");
+    }
+
     // 5.18d: the login's page speaks the language too
     #[test]
     fn web_login_html_speaks_the_language() {
@@ -20260,6 +20387,18 @@ considera que e mais confiavel.";
         assert!(load_image(bad.to_str().unwrap()).is_err());
         // nonexistent: clear error
         assert!(load_image(d.join("nao-ha.png").to_str().unwrap()).is_err());
+        // 5.23: the web's data-URL (the paste / the + door): the mime
+        // is read from the URL, the base64 comes already encoded
+        let (mime2, b642) =
+            load_image("data:image/png;base64,iVBORw0KGgo=").unwrap();
+        assert_eq!(mime2, "image/png");
+        assert_eq!(b642, "iVBORw0KGgo=");
+        // a data-URL with an unsupported format: clear error
+        assert!(load_image("data:image/tiff;base64,AAAA").is_err());
+        // a data-URL with junk base64: error before the model
+        assert!(load_image("data:image/png;base64,@@@nao-base64@@@").is_err());
+        // a data-URL without the comma: error
+        assert!(load_image("data:image/png").is_err());
         std::fs::remove_dir_all(&d).ok();
     }
 

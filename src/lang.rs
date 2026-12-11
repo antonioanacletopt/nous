@@ -601,6 +601,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_revisao", "revisao", "review"),
     ("wb_aprovacao", "aprovacao", "approval"),
     ("wb_parado", "parado (pediste para parar)", "stopped (you asked to stop)"),
+    // 5.23: the web's image (the paste and the + door: the camera,
+    // the gallery, the file)
+    ("wb_ficheiro", "juntar uma imagem (camera, galeria ou ficheiro)", "attach an image (camera, gallery or file)"),
+    ("wb_img", "[imagem]", "[image]"),
+    ("wb_img_err", "nao foi possivel juntar a imagem (so imagens, ate 8 MB)", "could not attach the image (images only, up to 8 MB)"),
     // 5.19c: the web's commands' doors (the MCP's switch, the
     // conversations' list)
     ("uso_mcp_toggle", "mcp: falta o nome do servidor", "mcp: the server's name is missing"),
