@@ -2212,6 +2212,46 @@ raw-archive.jsonl (buffer keeps only the pending)"
         headers_present_token(&headers, &self.api_token)
     }
 
+    /// 5.26b: the dynamic HTML (the chat page, the login form, the
+    /// report, the saved pages) must NEVER be cached. Before this the
+    /// document went out with only Content-Type — no cache headers —
+    /// so the browser (and any edge in between) is free to keep the
+    /// page it loaded once and show it again: that is the "nada
+    /// mudou" — the new door (the 5.23 image button) IS in the
+    /// daemon's HTML, but the browser shows the page it cached earlier.
+    /// no-store on the document (the JS and CSS are inline, so there
+    /// are no other assets that can go stale). A server-side fix, not
+    /// a client trick.
+    fn html_response(
+        html: String,
+        status: u16,
+    ) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+        let mut r = tiny_http::Response::from_string(html).with_status_code(status);
+        r = r.with_header(
+            tiny_http::Header::from_bytes(
+                &b"Content-Type"[..],
+                &b"text/html; charset=utf-8"[..],
+            )
+            .expect("header estatico valido"),
+        );
+        r = r.with_header(
+            tiny_http::Header::from_bytes(
+                &b"Cache-Control"[..],
+                &b"no-store, no-cache, must-revalidate"[..],
+            )
+            .expect("header estatico valido"),
+        );
+        r = r.with_header(
+            tiny_http::Header::from_bytes(&b"Pragma"[..], &b"no-cache"[..])
+                .expect("header estatico valido"),
+        );
+        r = r.with_header(
+            tiny_http::Header::from_bytes(&b"Expires"[..], &b"0"[..])
+                .expect("header estatico valido"),
+        );
+        r
+    }
+
     /// 5.17 remote: the browser door (GET /). Already in (a valid
     /// cookie): the WEB CHAT (5.17.4) — the tablet's face of the
     /// house (chat + the status dot + the alerts + the doors to the
@@ -2226,14 +2266,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
         } else {
             web_login_html(self.lang())
         };
-        let header = tiny_http::Header::from_bytes(
-            &b"Content-Type"[..],
-            &b"text/html; charset=utf-8"[..],
-        )
-        .expect("header estatico valido");
-        request
-            .respond(tiny_http::Response::from_string(html).with_header(header))
-            .ok();
+        request.respond(Self::html_response(html, 200)).ok();
     }
 
     /// 5.17 remote: the login (POST /login, form body `token=...`). A
@@ -2290,18 +2323,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
 </form>
 </body></html>"#
                 .to_string();
-            let header = tiny_http::Header::from_bytes(
-                &b"Content-Type"[..],
-                &b"text/html; charset=utf-8"[..],
-            )
-            .expect("header estatico valido");
-            request
-                .respond(
-                    tiny_http::Response::from_string(html)
-                        .with_status_code(401)
-                        .with_header(header),
-                )
-                .ok();
+            request.respond(Self::html_response(html, 401)).ok();
         }
     }
 
@@ -2856,18 +2878,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             &fin_report_template(),
                         );
                         let html = render_slots(&tpl, &fin_report_slots(&months, &mes));
-                        let header = tiny_http::Header::from_bytes(
-                            &b"Content-Type"[..],
-                            &b"text/html; charset=utf-8"[..],
-                        )
-                        .expect("header estatico valido");
-                        request
-                            .respond(
-                                tiny_http::Response::from_string(html)
-                                    .with_status_code(200)
-                                    .with_header(header),
-                            )
-                            .ok();
+                        request.respond(Self::html_response(html, 200)).ok();
                     }
                     Err(e) => {
                         Self::respond_json(request, json!({"error": e.to_string()}), 400);
@@ -2945,18 +2956,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     let tpl = page_template_ensure(self.db.as_ref(), &tipo, &titulo, &seed);
                     render_slots(&tpl, &slots.unwrap_or_default())
                 };
-                let header = tiny_http::Header::from_bytes(
-                    &b"Content-Type"[..],
-                    &b"text/html; charset=utf-8"[..],
-                )
-                .expect("header estatico valido");
-                request
-                    .respond(
-                        tiny_http::Response::from_string(html)
-                            .with_status_code(200)
-                            .with_header(header),
-                    )
-                    .ok();
+                request.respond(Self::html_response(html, 200)).ok();
             }
         } else if url == "/v1/stats" {
             // 5.16t: the TUI's panel polls this every 10s - the
@@ -4677,6 +4677,23 @@ degraded={degraded})"
         // event reaches the screen at the moment the daemon emits it)
         use std::io::Write;
         let http11 = *request.http_version() >= (1, 1);
+        // 5.26 (the delivery log): the browser's "erro de ligacao" could
+        // not be reproduced from the server (the probes through the same
+        // public URL come back COMPLETE, first byte at 0.2s, pings every
+        // 2s) while the user's asks arrive and finish here (daemon.log:
+        // finish=stop). The missing fact: did the stream reach the
+        // client WHOLE, or did the client leave at second X? The writer
+        // knows — it sees the write fail the moment the socket dies.
+        // Per ask: when (elapsed), how many real events got out, and
+        // WHICH client (the User-Agent: phone, laptop, which browser)
+        let ua = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("User-Agent"))
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        let t0_stream = Instant::now();
+        let mut sent: u64 = 0;
         let mut w = request.into_writer();
         let versao = if http11 { "HTTP/1.1" } else { "HTTP/1.0" };
         // HTTP/1.0 has no chunked: the body ends with the connection
@@ -4753,12 +4770,30 @@ degraded={degraded})"
                 // does not store in the RAW)
                 cancel.store(true, Ordering::SeqCst);
                 client_gone = true;
+            } else {
+                sent += 1;
             }
         }
         if http11 && !client_gone {
             // the end of the stream (final chunk)
             let _ = w.write_all(b"0\r\n\r\n");
             let _ = w.flush();
+        }
+        // 5.26: the delivery verdict (see the 5.26 comment above). With
+        // this line the next time the user sees "erro de ligacao", the
+        // daemon.log says whether the stream reached the client whole
+        // ("completo") or the client's socket died at second X with N
+        // events delivered — and from which device (ua)
+        if client_gone {
+            self.log(&format!(
+                "{rid}: stream: cliente saiu a {:.0}s ({sent} eventos; ua: {ua})",
+                t0_stream.elapsed().as_secs_f64()
+            ));
+        } else {
+            self.log(&format!(
+                "{rid}: stream: completo a {:.0}s ({sent} eventos; ua: {ua})",
+                t0_stream.elapsed().as_secs_f64()
+            ));
         }
         // dead channel: if the client left, the rx dies here and the
         // next event of the ask (if still running) fails already
@@ -11897,8 +11932,12 @@ var dl=load();dl.push({r:"sys",t:L.parado});save(dl);
 add("sys",L.parado)}
 else{
 settle();
-var m=L.erro_lig;var dl=load();
-dl.push({r:"err",t:m});save(dl);add("err",m)}});}
+// 5.26: the ACTUAL error (the generic message was hiding where the
+// path breaks — reset, refused, timeout, which client). Copy this
+// line to the report and the daemon.log's "stream:" line pins the
+// break to one side of the connection
+var m=L.erro_lig+" ("+((e&&e.name)||"erro")+" "+((e&&e.message)||"")+")";
+var dl=load();dl.push({r:"err",t:m});save(dl);add("err",m)}});}
 function authCard(j){
 var c=card(L.shell);
 var p=document.createElement("pre");p.textContent=j.cmd||"";
