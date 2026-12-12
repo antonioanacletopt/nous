@@ -12193,6 +12193,22 @@ fn data_pt(d: &str) -> String {
     }
 }
 
+/// 5.32: the credit's DUE display — the recurring installment's due
+/// is a DAY of the month (all the user's credits show the day; the
+/// DB had ONE full date among them — the user's review: "why does
+/// one have a full date?"). A full date shows its day; a day (or
+/// the missing "-") passes through. The data itself was normalized
+/// in the DB; this keeps the display coherent when the tool's
+/// validation (ISO dates) sends a full date on the next ingestion
+fn venc_dia(v: &str) -> String {
+    let b: Vec<&str> = v.split('-').collect();
+    if b.len() == 3 && b[0].len() == 4 && b[1].len() == 2 && b[2].len() == 2 {
+        b[2].to_string()
+    } else {
+        v.to_string()
+    }
+}
+
 /// 5.22: the month's REPORT's DETERMINISTIC FRAGMENTS — the money is
 /// always code-built (fin::report's JSONs), never the model's words.
 /// The multi-month page (5.21's spec): the dropbox's options (one per
@@ -12227,29 +12243,52 @@ fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String>
     let cr_rows = if creditos.is_empty() {
         "<tr><td colspan=\"6\">(sem creditos registados)</td></tr>".to_string()
     } else {
-        creditos
-            .iter()
-            .map(|c| {
-                let nome = c["instituicao"].as_str().unwrap_or("?");
-                let prod = c["produto"].as_str().unwrap_or("");
-                let rotulo = if prod.is_empty() {
-                    nome.to_string()
-                } else {
-                    format!("{nome} — {prod}")
-                };
-                format!(
-                    "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    html_escape(&rotulo),
-                    html_escape(c["saldo_eur"].as_str().unwrap_or("0.00")),
-                    html_escape(c["prestacao_eur"].as_str().unwrap_or("0.00")),
-                    // 5.28: the credit's dates in dd-mm-aaaa (the "-"
-                    // passes through data_pt unchanged)
-                    html_escape(&data_pt(c["vencimento"].as_str().unwrap_or("-"))),
-                    html_escape(&data_pt(c["fim_contrato"].as_str().unwrap_or("-"))),
-                    html_escape(c["taxa"].as_str().unwrap_or("-")),
-                )
-            })
-            .collect()
+        // 5.32: the money is summed in CENTS (exact; the same values
+        // the rows show — the user's "the total I pay per month")
+        let cents = |v: &str| {
+            v.trim()
+                .parse::<f64>()
+                .map(|x| (x * 100.0).round() as i64)
+                .unwrap_or(0)
+        };
+        let money = |c: i64| format!("{:.2}", c as f64 / 100.0);
+        let mut t_saldo = 0i64;
+        let mut t_prest = 0i64;
+        let mut rows = String::new();
+        for c in &creditos {
+            let nome = c["instituicao"].as_str().unwrap_or("?");
+            let prod = c["produto"].as_str().unwrap_or("");
+            let rotulo = if prod.is_empty() {
+                nome.to_string()
+            } else {
+                format!("{nome} — {prod}")
+            };
+            t_saldo += cents(c["saldo_eur"].as_str().unwrap_or("0.00"));
+            t_prest += cents(c["prestacao_eur"].as_str().unwrap_or("0.00"));
+            // 5.32: the DUE is a day (a full date shows its day —
+            // the DB's one full date, the user's review) and the
+            // dates never wrap mid-value (the phone's narrow column
+            // broke "31-08-2028" in two)
+            let venc = html_escape(&venc_dia(c["vencimento"].as_str().unwrap_or("-")));
+            let fim = html_escape(&data_pt(c["fim_contrato"].as_str().unwrap_or("-")));
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td><span style=\"white-space:nowrap\">{}</span></td><td><span style=\"white-space:nowrap\">{}</span></td><td>{}</td></tr>",
+                html_escape(&rotulo),
+                html_escape(c["saldo_eur"].as_str().unwrap_or("0.00")),
+                html_escape(c["prestacao_eur"].as_str().unwrap_or("0.00")),
+                venc,
+                fim,
+                html_escape(c["taxa"].as_str().unwrap_or("-")),
+            ));
+        }
+        // 5.32: the TOTALS' row (the user's review: the row with the
+        // totals, including the total paid per month)
+        rows.push_str(&format!(
+            "<tr class=\"tot\"><td>total</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td></td><td></td><td></td></tr>",
+            money(t_saldo),
+            money(t_prest),
+        ));
+        rows
     };
     let saldo_cred = first
         .and_then(|m| m["saldo_creditos_eur"].as_str())
@@ -17876,9 +17915,26 @@ mod tests {
         assert!(html.contains("<h2>03-2026</h2>"));
         // the movements' dates are dd-mm-aaaa (2026-03-01 -> 01-03-2026)
         assert!(html.contains(">01-03-2026<"));
-        // the credits' dates are dd-mm-aaaa too
-        assert!(html.contains(">09-03-2026<")); // vencimento
-        assert!(html.contains(">09-12-2033<")); // fim de contrato
+        // 5.32: the due is a DAY (the test's credit carries the full
+        // date — the DB's exception, the user's review — and it
+        // shows its day); the dates never wrap mid-value (the
+        // phone's narrow column broke "31-08-2028" in two)
+        assert!(
+            html.contains("<span style=\"white-space:nowrap\">09</span>"),
+            "the due's day"
+        );
+        assert!(
+            html.contains("<span style=\"white-space:nowrap\">09-12-2033</span>"),
+            "the fim's date, no mid-wrap"
+        );
+        // 5.32: the credits' TOTALS' row (the total's balance + the
+        // total paid per month — the user's review)
+        assert!(
+            html.contains(
+                "<tr class=\"tot\"><td>total</td><td class=\"num\">9921.16</td><td class=\"num\">153.81</td>"
+            ),
+            "the credits' totals' row"
+        );
         // the tabs
         assert!(html.contains("id=\"tab-meses\""));
         assert!(html.contains("id=\"tab-creditos\""));
