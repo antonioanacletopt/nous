@@ -12095,6 +12095,30 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </form>
 </body></html>"##;
 
+/// 5.28: the Portuguese month display — "YYYY-MM" -> "MM-YYYY"
+/// (the user's convention: in Portugal the month leads the year; a
+/// value that does not match the pattern is returned as-is)
+fn mes_pt(mm: &str) -> String {
+    let b: Vec<&str> = mm.split('-').collect();
+    if b.len() == 2 && b[0].len() == 4 && b[1].len() == 2 {
+        format!("{}-{}", b[1], b[0])
+    } else {
+        mm.to_string()
+    }
+}
+
+/// 5.28: the Portuguese date display — "YYYY-MM-DD" -> "DD-MM-YYYY"
+/// (the user's convention: dd-mm-aaaa; a value that does not match
+/// the pattern is returned as-is)
+fn data_pt(d: &str) -> String {
+    let b: Vec<&str> = d.split('-').collect();
+    if b.len() == 3 && b[0].len() == 4 && b[1].len() == 2 && b[2].len() == 2 {
+        format!("{}-{}-{}", b[2], b[1], b[0])
+    } else {
+        d.to_string()
+    }
+}
+
 /// 5.22: the month's REPORT's DETERMINISTIC FRAGMENTS — the money is
 /// always code-built (fin::report's JSONs), never the model's words.
 /// The multi-month page (5.21's spec): the dropbox's options (one per
@@ -12109,9 +12133,13 @@ fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String>
     let mut sections = String::new();
     for m in months {
         let mm = m["mes"].as_str().unwrap_or_default();
+        // 5.28: the LABEL is the Portuguese month (mm-aaaa); the
+        // VALUE stays the internal key (YYYY-MM) — the pickMes and
+        // the data-mes matching are untouched
         options.push_str(&format!(
-            "<option value=\"{mm}\"{}>{mm}</option>",
-            if mm == default_mes { " selected" } else { "" }
+            "<option value=\"{mm}\"{}>{}</option>",
+            if mm == default_mes { " selected" } else { "" },
+            html_escape(&mes_pt(mm))
         ));
         sections.push_str(&fin_month_section(m));
     }
@@ -12140,8 +12168,10 @@ fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String>
                     html_escape(&rotulo),
                     html_escape(c["saldo_eur"].as_str().unwrap_or("0.00")),
                     html_escape(c["prestacao_eur"].as_str().unwrap_or("0.00")),
-                    html_escape(c["vencimento"].as_str().unwrap_or("-")),
-                    html_escape(c["fim_contrato"].as_str().unwrap_or("-")),
+                    // 5.28: the credit's dates in dd-mm-aaaa (the "-"
+                    // passes through data_pt unchanged)
+                    html_escape(&data_pt(c["vencimento"].as_str().unwrap_or("-"))),
+                    html_escape(&data_pt(c["fim_contrato"].as_str().unwrap_or("-"))),
                     html_escape(c["taxa"].as_str().unwrap_or("-")),
                 )
             })
@@ -12210,7 +12240,6 @@ table.movs td,table.movs th{{padding:.3rem .5rem;font-size:.88rem}}\
 .sem{{border-color:#7a5a2a}}\
 </style></head><body>\
 <h1>Financas</h1>\
-<p class=\"sub\">cada folha e um mes — os numeros saem da base de dados</p>\
 <div class=\"bar\">\
 <select id=\"mespick\">{options}</select>\
 <button id=\"btn-meses\" class=\"on\" onclick=\"tabPg('meses')\">mes</button>\
@@ -12327,6 +12356,9 @@ fn page_template_ensure(
 fn fin_month_section(m: &J) -> String {
     let mes = m["mes"].as_str().unwrap_or("?");
     let mes_e = html_escape(mes);
+    // 5.28: the visible title is the Portuguese month (mm-aaaa);
+    // data-mes keeps the internal key (YYYY-MM) for the pickMes match
+    let mes_disp = html_escape(&mes_pt(mes));
     let s = |k: &str| m[k].as_str().unwrap_or("-").to_string();
     let orc = &m["orcamento"];
     let cats = m["categorias"].as_array().cloned().unwrap_or_default();
@@ -12431,7 +12463,7 @@ fn fin_month_section(m: &J) -> String {
     let prest_mes = s("prestacoes_mes_eur");
     format!(
         "<section class=\"mes\" data-mes=\"{mes_e}\">\
-<h2>{mes_e}</h2>\
+<h2>{mes_disp}</h2>\
 <div class=\"cards\">\
 <div class=\"card\"><div class=\"l\">receitas</div><div class=\"v pos\">{}</div></div>\
 <div class=\"card\"><div class=\"l\">despesas</div><div class=\"v neg\">{}</div></div>\
@@ -12472,7 +12504,7 @@ fn fin_movs_rows(movs: &[J]) -> String {
                 .unwrap_or(false);
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num{}\">{}</td></tr>",
-                html_escape(mv["data"].as_str().unwrap_or("?")),
+                html_escape(&data_pt(mv["data"].as_str().unwrap_or("?"))),
                 html_escape(mv["descricao"].as_str().unwrap_or("?")),
                 html_escape(mv["conta"].as_str().unwrap_or("?")),
                 if neg { "neg" } else { "pos" },
@@ -12493,7 +12525,7 @@ fn fin_movs_rows_ids(movs: &[J]) -> String {
             format!(
                 "<tr><td class=\"mv-id\">{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"num neg\">{}</td></tr>",
                 mv["id"].as_i64().unwrap_or(0),
-                html_escape(mv["data"].as_str().unwrap_or("?")),
+                html_escape(&data_pt(mv["data"].as_str().unwrap_or("?"))),
                 html_escape(mv["descricao"].as_str().unwrap_or("?")),
                 html_escape(mv["conta"].as_str().unwrap_or("?")),
                 html_escape(mv["montante_eur"].as_str().unwrap_or("0.00")),
@@ -17656,8 +17688,17 @@ mod tests {
         // the month dropbox: one option per sheet, the default
         // selected
         assert!(html.contains("<select id=\"mespick\">"));
-        assert!(html.contains("<option value=\"2026-03\" selected>2026-03</option>"));
-        assert!(html.contains("<option value=\"2026-02\">2026-02</option>"));
+        // 5.28: the dropbox's LABEL is the Portuguese month (mm-aaaa);
+        // the VALUE stays the internal key (YYYY-MM)
+        assert!(html.contains("<option value=\"2026-03\" selected>03-2026</option>"));
+        assert!(html.contains("<option value=\"2026-02\">02-2026</option>"));
+        // the sheet's title is mm-aaaa too
+        assert!(html.contains("<h2>03-2026</h2>"));
+        // the movements' dates are dd-mm-aaaa (2026-03-01 -> 01-03-2026)
+        assert!(html.contains(">01-03-2026<"));
+        // the credits' dates are dd-mm-aaaa too
+        assert!(html.contains(">09-03-2026<")); // vencimento
+        assert!(html.contains(">09-12-2033<")); // fim de contrato
         // the tabs
         assert!(html.contains("id=\"tab-meses\""));
         assert!(html.contains("id=\"tab-creditos\""));
