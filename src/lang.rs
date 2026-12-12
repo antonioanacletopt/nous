@@ -522,7 +522,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("pn_pendentes", "  {} pendentes", "  {} pending"),
     ("pn_sono_dormir", "sono: a dormir", "sleep: sleeping"),
     ("pn_sono_activo", "sono: activo", "sleep: active"),
-    ("pn_asks", "em curso: {}", "in flight: {}"),
+    // 5.26: this line shows the CUMULATIVE total (stats.asks, the
+    // lifetime counter) — it was labeled "em curso" (in flight), which
+    // the user read as "56 asks stuck" (it never moves while nothing
+    // runs). The in-flight count is the fundo's "pedidos em curso"
+    ("pn_asks", "pedidos: {}", "asks (total): {}"),
     ("pn_mcp_sem", "mcp: (sem dados)", "mcp: (no data)"),
     ("pn_mcp_nao", "mcp: (nao configurado)", "mcp: (not configured)"),
     ("pn_mcp_n", "mcp: {} servidores", "mcp: {} servers"),
