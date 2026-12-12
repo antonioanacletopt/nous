@@ -7062,7 +7062,7 @@ tools={tools_s})",
         // (2) the loop — a final answer WITHOUT a tool call from
         // one of these servers is bounced (2 nudges, then an
         // honest warning; the house never hides)
-        let mandatory: Vec<(String, Vec<String>)> = if from_chat {
+        let mut mandatory: Vec<(String, Vec<String>)> = if from_chat {
             last_user
                 .as_deref()
                 .filter(|q| !q.trim().is_empty())
@@ -7071,8 +7071,37 @@ tools={tools_s})",
         } else {
             Vec::new()
         };
+        // 5.31: the question asks for the FINANCIAL REPORT — the
+        // builtin fin_report joins the MANDATORY set (the 16j
+        // discipline: the system's section, the loop's bounce — an
+        // answer without the tool call is discarded and nudged, 2
+        // times — and the deep variant, thinking ON, the measured
+        // "with thinking OFF the model refused the tool"). The
+        // MEASURED failure it guards: "mostra-me o relatório
+        // financeiro" answered from the conversation's context
+        // (the wrong month, an invented url, fin_report never
+        // called)
+        if from_chat
+            && last_user
+                .as_deref()
+                .filter(|q| !q.trim().is_empty())
+                .is_some_and(asks_for_fin_report)
+        {
+            mandatory.push((
+                "financas".to_string(),
+                vec!["fin_report".to_string()],
+            ));
+            self.log(&format!(
+                "{rid}: mandatory tools: the question asks for the financial report (fin_report)"
+            ));
+        }
         if !mandatory.is_empty() {
             for (name, _) in &mandatory {
+                // the 5.31 report's entry is not an MCP server (it
+                // has its own log line above)
+                if name == "financas" {
+                    continue;
+                }
                 self.log(&format!(
                     "{rid}: mandatory tools: the question mentions the MCP server '{name}'"
                 ));
@@ -15960,10 +15989,15 @@ it is in the data dir and the web's canvas"
             }
             // 5.29: the model must know which sheet the page OPENS
             // on (default may differ from the requested month when
-            // the requested one has no data)
+            // the requested one has no data). 5.31: NEVER a url —
+            // the MEASURED fabrication (an invented
+            // localhost:8087 address in the answer, unreachable by
+            // the user): the page appears in the canvas, the model
+            // only says which month is open
             ToolResult::Material(format!(
-                "The report's page is open in the user's browser: the current sheet is {default} (the month {mes} was requested). A month dropbox (each sheet is a month), a credits tab, the plan vs real per category (each expands to its movements; the uncategorized's are listed), and the transito's section (the pass-through remittances: only the fee counts as expense). \
+                "The report's page is open: the current sheet is {default} (the month {mes} was requested). A month dropbox (each sheet is a month), a credits tab, the plan vs real per category (each expands to its movements; the uncategorized's are listed), and the transito's section (the pass-through remittances: only the fee counts as expense). \
 The numbers came from the database: incomes {}, expenses {}, budget remaining {}, credits balance {}.\n\
+Write no url, no file path, no address (the page appears in the canvas below your answer; the user cannot open machine addresses) — say ONLY which month is open and summarize.\n\
 Respond in 1-2 sentences summarizing the month; the full tables are in the page — do not repeat every number.",
                 j["receitas_eur"].as_str().unwrap_or("?"),
                 j["despesas_eur"].as_str().unwrap_or("?"),
@@ -17253,6 +17287,20 @@ fn is_complex_question(q: &str) -> bool {
 fn asks_for_drawing(q: &str) -> bool {
     let low = q.to_lowercase();
     low.contains("canvas") || low.contains("desenh")
+}
+
+/// 5.31: the question asks for the FINANCIAL REPORT (the builtin
+/// fin_report). The same criterion as asks_for_drawing: the signal
+/// is unambiguous (zero LLM). MEASURED (2026-12-12, "mostra-me o
+/// relatório financeiro"): without the mandatory discipline the
+/// model answered from the conversation's context (the wrong month,
+/// an INVENTED url — localhost:8087 does not exist — and fin_report
+/// was never called). "relat* + financ*" (pt, with or without the
+/// accent) or the English "financial report". Pure (testable)
+fn asks_for_fin_report(q: &str) -> bool {
+    let low = q.to_lowercase();
+    (low.contains("relat") && low.contains("financ"))
+        || low.contains("financial report")
 }
 
 /// the steps of the agent's transcript (shared by
@@ -20547,6 +20595,27 @@ considera que e mais confiavel.";
         assert!(!asks_for_drawing(
             "resolva o bug da funcao is_complex_question"
         ));
+    }
+
+    // 5.31: the financial report's signal (the mandatory tool's
+    // gate) — the MEASURED failure was "mostra-me o relatório
+    // financeiro" answered from memory (wrong month, an invented
+    // url, fin_report never called)
+    #[test]
+    fn asks_for_fin_report_is_the_signal_of_the_mandatory_tool() {
+        // the user's actual phrasing (pt, with the accent)
+        assert!(asks_for_fin_report("mostra-me o relatório financeiro"));
+        assert!(asks_for_fin_report("Mostra o relatorio financeiro de novembro"));
+        assert!(asks_for_fin_report("quero ver o RELATÓRIO FINANCEIRO"));
+        // the English's base (the house's language)
+        assert!(asks_for_fin_report("show me the financial report"));
+        // it's only the report's signal — the rest follows the
+        // common heuristic (a month's question without "financ" is
+        // NOT the report's door; the model may use the fin_* tools
+        // at its own discretion)
+        assert!(!asks_for_fin_report("que horas sao?"));
+        assert!(!asks_for_fin_report("quanto gastei no supermercado?"));
+        assert!(!asks_for_fin_report("relatorio de gastos do mes"));
     }
 
     #[test]
