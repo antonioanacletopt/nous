@@ -2886,6 +2886,25 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         );
                         let html =
                             render_slots(&tpl, &fin_report_slots(&months, &default));
+                        // 5.30: the delivery log (the 5.26b pattern):
+                        // what the client RECEIVED (the requested
+                        // month, the sheet opened, the opened
+                        // sheet's totals) — the ground truth for
+                        // "the phone shows the wrong page"
+                        let open = months
+                            .iter()
+                            .find(|m| m["mes"].as_str() == Some(default.as_str()));
+                        self.log(&format!(
+                            "relatorio: pedido={mes} aberto={default} ({} folha(s)) \
+receitas={} despesas={}",
+                            months.len(),
+                            open
+                                .and_then(|m| m["receitas_eur"].as_str())
+                                .unwrap_or("?"),
+                            open
+                                .and_then(|m| m["despesas_eur"].as_str())
+                                .unwrap_or("?"),
+                        ));
                         request.respond(Self::html_response(html, 200)).ok();
                     }
                     Err(e) => {
@@ -11797,7 +11816,12 @@ function showReport(mes){
  var c=document.getElementById("canvas");
  c.innerHTML="";
  var f=document.createElement("iframe");
- f.src="/v1/financas/relatorio?mes="+encodeURIComponent(mes);
+ // 5.30: the buster (a new URL on every load): the phone's browser
+ // held a STALE copy of the report's URL (an old page, the values
+ // missing). The no-store header only helps when the browser
+ // actually asks again — a new URL forces the fetch, always
+ // (server-side: the URL is built by the page the daemon serves)
+ f.src="/v1/financas/relatorio?mes="+encodeURIComponent(mes)+"&t="+Date.now();
  f.title=L.relatorio+" "+mesPt(mes);
  c.appendChild(f);
  c.hidden=false;
@@ -12279,10 +12303,17 @@ table.movs td,table.movs th{{padding:.3rem .5rem;font-size:.88rem}}\
 </table>\
 </div>\
 <script>\
+// 5.30: the month's switch must work in ANY browser (the user's
+// phone's browser is old — it has no ReadableStream.getReader, and
+// no NodeList.forEach either): a plain for loop over the
+// querySelectorAll list, getAttribute instead of dataset. If this
+// threw, the dropbox's pick would do nothing (MEASURED: the user
+// picked a month and the sheet never changed)
 function pickMes(m){{\
-  document.querySelectorAll('section.mes').forEach(function(s){{\
-    s.style.display=(s.dataset.mes===m)?'':'none';\
-  }});\
+  var ss=document.querySelectorAll('section.mes');\
+  for(var i=0;i<ss.length;i++){{\
+    ss[i].style.display=(ss[i].getAttribute('data-mes')===m)?'':'none';\
+  }}\
 }}\
 function tabPg(t){{\
   document.getElementById('tab-meses').style.display=(t==='meses')?'':'none';\
@@ -17777,6 +17808,18 @@ mod tests {
         // the month dropbox: one option per sheet, the default
         // selected
         assert!(html.contains("<select id=\"mespick\">"));
+        // 5.30: the month's switch is old-browser-safe (the user's
+        // phone's browser lacks NodeList.forEach and dataset): a
+        // plain for loop + getAttribute — without it, the dropbox's
+        // pick did nothing (MEASURED)
+        assert!(
+            html.contains("getAttribute('data-mes')"),
+            "the old-browser-safe switch"
+        );
+        assert!(
+            !html.contains("forEach(function(s)"),
+            "no NodeList.forEach (the old browser lacks it)"
+        );
         // 5.28: the dropbox's LABEL is the Portuguese month (mm-aaaa);
         // the VALUE stays the internal key (YYYY-MM)
         assert!(html.contains("<option value=\"2026-03\" selected>03-2026</option>"));
@@ -20305,6 +20348,13 @@ considera que e mais confiavel.";
         assert!(h.contains("/v1/tarefas"), "the alerts");
         // the doors: the report (the canvas's iframe route) and the exit
         assert!(h.contains("/v1/financas/relatorio?mes="), "the canvas's report");
+        // 5.30: the buster (a new URL on every load): the phone's
+        // browser held a stale copy of the report's page — a new
+        // URL forces the fresh fetch, always
+        assert!(
+            h.contains("\"&t=\"+Date.now()"),
+            "the report's cache buster"
+        );
         assert!(h.contains("/logout"), "the exit link");
     }
 
