@@ -2905,7 +2905,33 @@ receitas={} despesas={}",
                                 .and_then(|m| m["despesas_eur"].as_str())
                                 .unwrap_or("?"),
                         ));
-                        request.respond(Self::html_response(html, 200)).ok();
+                        // 5.33: the report must never be CACHED (the
+                        // user's phone showed a STALE, value-less
+                        // copy after the daemon's restart — the
+                        // browser held the error page and re-showed
+                        // it; the no-store header alone did not
+                        // stop the old browser from keeping it).
+                        // The report is a DOCUMENT (not an asset),
+                        // so the browser's "revalidate" logic does
+                        // not apply; force the re-fetch with
+                        // max-age=0 + the buster the page already
+                        // sends (a new URL on every load)
+                        let r = Self::html_response(html, 200);
+                        let r = r.with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Cache-Control"[..],
+                                &b"no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate"[..],
+                            )
+                            .expect("header valido"),
+                        );
+                        let r = r.with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Surrogate-Control"[..],
+                                &b"no-store"[..],
+                            )
+                            .expect("header valido"),
+                        );
+                        request.respond(r).ok();
                     }
                     Err(e) => {
                         Self::respond_json(request, json!({"error": e.to_string()}), 400);
@@ -11850,7 +11876,7 @@ function showReport(mes){
  // missing). The no-store header only helps when the browser
  // actually asks again — a new URL forces the fetch, always
  // (server-side: the URL is built by the page the daemon serves)
- f.src="/v1/financas/relatorio?mes="+encodeURIComponent(mes)+"&t="+Date.now();
+ f.src="/v1/financas/relatorio?mes="+encodeURIComponent(mes)+"&t="+Date.now()+"&r="+Math.random();
  f.title=L.relatorio+" "+mesPt(mes);
  c.appendChild(f);
  c.hidden=false;
