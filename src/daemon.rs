@@ -11911,20 +11911,41 @@ fetch("/v1/ask-stream",{method:"POST",signal:curCtrl.signal,
 headers:{"Content-Type":"application/json"},
 body:JSON.stringify({pergunta:t,imagens:img?[img]:[],ctx:"web",snap:true,rid:rid})})
 .then(function(r){
-if(!r.ok||!r.body){
+if(!r.ok){
 return r.json().then(function(d){
 finish((d&&d.error)?{error:d.error}:{});
 return})}
+// 5.27 (MEASURED on the user's phone: "TypeError r.body.getReader
+// is not a function"): not every browser can stream. And the old
+// code was broken even on the browsers that can: it called .then()
+// on the reader itself (getReader() returns a reader, not a
+// promise) — the correct call is reader.read(). So the stream never
+// worked in any browser (the probes were Python, not this JS). Now:
+// reader.read() for the browsers that can stream (the live UX), and
+// r.text() for the ones that can't (the whole body comes back when
+// the ask ends; the answer is read from the final "f" event; the
+// daemon's pings keep the connection alive meanwhile)
+if(r.body&&typeof r.body.getReader==="function"){
+var reader=r.body.getReader();
 var dec=new TextDecoder("utf-8"),buf="";
 function pump(){
-return r.body.getReader().then(function(res){
+return reader.read().then(function(res){
 if(res.done){if(buf){handle(buf);buf=""}return}
 buf+=dec.decode(res.value,{stream:true});
 var i;
 while((i=buf.indexOf("\n"))>=0){
 var line=buf.slice(0,i);buf=buf.slice(i+1);
-if(line){handle(line)}}}).then(pump)}
-return pump().then(function(){finish({})})})
+if(line){handle(line)}}
+return pump()})}
+return pump().then(function(){finish({})})}
+return r.text().then(function(txt){
+var lines=txt.split("\n"),fin=null;
+for(var i=lines.length-1;i>=0;i--){
+var s=lines[i].trim();
+if(!s){continue}
+try{var j=JSON.parse(s);
+if(j.t==="f"){fin=j.payload;break}}catch(e){}}
+finish(fin||{})})})
 .catch(function(e){
 if(e&&e.name==="AbortError"){
 settle();
@@ -20115,6 +20136,15 @@ considera que e mais confiavel.";
         assert!(h.contains("/v1/auth"), "the shell's authorization + the review");
         assert!(h.contains("/v1/approval"), "the tool's approval");
         assert!(h.contains("\"f\""), "the final event's reader");
+        // 5.27: the stream's feature check (the phone's browser has no
+        // getReader) + the r.text() fallback (the whole body, the
+        // answer from the final "f" event)
+        assert!(
+            h.contains("typeof r.body.getReader===\"function\""),
+            "the getReader's feature check"
+        );
+        assert!(h.contains("reader.read()"), "the correct stream's read");
+        assert!(h.contains("r.text()"), "the no-stream fallback");
         assert!(h.contains("parar"), "the stop's button (the pt string)");
         assert!(h.contains("aprovar"), "the review's approve (pt)");
         let e = web_html(crate::lang::Idioma::En);
