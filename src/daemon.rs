@@ -2857,27 +2857,35 @@ raw-archive.jsonl (buffer keeps only the pending)"
             // fin_report tool renders and opens on the machine).
             // `?mes=YYYY-MM` (without it, the current month)
             let q = url.split('?').nth(1).unwrap_or_default();
+            let now = chrono::Local::now().format("%Y-%m").to_string();
             let mes = q
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("mes="))
                 .map(str::to_string)
                 .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
+                .unwrap_or_else(|| now.clone());
             match &self.db {
                 Some(db) => match crate::fin::report(db, &mes) {
                     Ok(v) => {
                         // 5.21: the multi-month page (the dropbox
-                        // switches sheets; `mes` is the default).
-                        // 5.22: the SAVED template (the DB is the
-                        // source of truth; the seed is the bootstrap)
-                        let months = fin_report_months(db, &v);
+                        // switches sheets). 5.22: the SAVED
+                        // template (the DB is the source of truth;
+                        // the seed is the bootstrap). 5.29: the
+                        // dropbox has every month (oldest with
+                        // data .. the current one) and the sheet
+                        // opened is the current month unless the
+                        // requested one has data
+                        let months = fin_report_months(db, &v, &now);
+                        let data = fin_data_months(db, &now);
+                        let default = fin_default_mes(&mes, &now, &data);
                         let tpl = page_template_ensure(
                             Some(db),
                             "relatorio_financeiro",
                             "Financas",
                             &fin_report_template(),
                         );
-                        let html = render_slots(&tpl, &fin_report_slots(&months, &mes));
+                        let html =
+                            render_slots(&tpl, &fin_report_slots(&months, &default));
                         request.respond(Self::html_response(html, 200)).ok();
                     }
                     Err(e) => {
@@ -2917,18 +2925,29 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     String,
                 ) = match tipo.as_str() {
                     "relatorio_financeiro" => {
+                        // 5.29: the same rules as the report's own
+                        // route (every month in the dropbox; the
+                        // sheet opened = the current month unless
+                        // the requested one has data)
+                        let now =
+                            chrono::Local::now().format("%Y-%m").to_string();
                         let mes = q
                             .split('&')
                             .find_map(|kv| kv.strip_prefix("mes="))
                             .map(str::to_string)
                             .filter(|m| !m.is_empty())
-                            .unwrap_or_else(|| {
-                                chrono::Local::now().format("%Y-%m").to_string()
-                            });
+                            .unwrap_or_else(|| now.clone());
                         let slots = self.db.as_ref().and_then(|db| {
                             crate::fin::report(db, &mes)
                                 .ok()
-                                .map(|v| fin_report_slots(&fin_report_months(db, &v), &mes))
+                                .map(|v| {
+                                    let months = fin_report_months(db, &v, &now);
+                                    let data = fin_data_months(db, &now);
+                                    fin_report_slots(
+                                        &months,
+                                        &fin_default_mes(&mes, &now, &data),
+                                    )
+                                })
                         });
                         (slots, "Financas".to_string(), fin_report_template())
                     }
@@ -11770,14 +11789,16 @@ msgs.scrollTop=msgs.scrollHeight;return d}
 // the CANVAS: the ask's artifact (the report). The ONLY content
 // that is not textContent: a code-generated artifact, never the
 // model's text (the iframe points at the daemon's own route and
-// the mes is sanitized before the src)
+// the mes is sanitized before the src). 5.29: the label's month is
+// the Portuguese one (mm-aaaa), the same as the page's titles
+function mesPt(m){return /^[0-9]{4}-[0-9]{2}$/.test(m)?m.slice(5)+"-"+m.slice(0,4):m}
 function showReport(mes){
  if(!/^[0-9]{4}-[0-9]{2}$/.test(mes)){return}
  var c=document.getElementById("canvas");
  c.innerHTML="";
  var f=document.createElement("iframe");
  f.src="/v1/financas/relatorio?mes="+encodeURIComponent(mes);
- f.title=L.relatorio+" "+mes;
+ f.title=L.relatorio+" "+mesPt(mes);
  c.appendChild(f);
  c.hidden=false;
  c.scrollIntoView({behavior:"smooth"});}
@@ -11889,7 +11910,7 @@ if(d&&d.resposta){dl.push({r:"n",t:d.resposta});save(dl);
 add("nous",d.resposta);
 var cv=d.canvas||{};
 if(cv.tipo==="relatorio"&&cv.mes){
-add("nous",L.relatorio+" "+cv.mes);
+add("nous",L.relatorio+" "+mesPt(cv.mes));
 showReport(cv.mes)}}
 else{var e=(d&&d.error)||L.sem_resp;
 dl.push({r:"err",t:e});save(dl);add("err",e)}}
@@ -15704,22 +15725,78 @@ fn tool_fin_budget_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> T
     }
 }
 
-/// 5.21: all the SHEETS of the report's page (the user's spec: each
-/// sheet is a month, the dropbox switches). `first` = the
-/// requested month's report (its `meses` field lists the others);
-/// the requested month is the default (the one shown on the open).
-/// One page, no network: it works from the file and through the
-/// tunnel
-fn fin_report_months(db: &crate::db::Db, first: &J) -> Vec<J> {
-    let meses: Vec<String> = first["meses"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|m| m.as_str().map(String::from))
-        .collect();
+/// 5.29: the months WITH data (distinct, newest first, capped at
+/// the 12 most recent, only up to the current month)
+fn fin_data_months(db: &crate::db::Db, now: &str) -> Vec<String> {
+    db.with_conn(|c| {
+        let mut ps = c.prepare(
+            "SELECT DISTINCT substr(data, 1, 7) FROM fin_transaction
+             WHERE substr(data, 1, 7) <= ?1
+             ORDER BY 1 DESC LIMIT 12",
+        )?;
+        let v: Vec<String> = ps
+            .query_map([now], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(v)
+    })
+    .unwrap_or_default()
+}
+
+/// 5.29: the sheet the page OPENS on (the user's rule: "the
+/// default's month is the current one"): the requested month if it
+/// IS the current one or a month WITH data (a link to a real month
+/// honors it); otherwise the current month (an old link's empty
+/// month — the 2026-03 — no longer opens an empty sheet)
+fn fin_default_mes(mes: &str, now: &str, data: &[String]) -> String {
+    if mes == now || data.iter().any(|d| d == mes) {
+        mes.to_string()
+    } else {
+        now.to_string()
+    }
+}
+
+/// 5.21/5.29: all the SHEETS of the report's page (the user's
+/// review: the dropbox must have ALL the months): every month from
+/// the OLDEST one with data up to the CURRENT month — an empty
+/// month in between appears (it carries the plan), newest first.
+/// An old link's month outside that range (the 2026-03) no longer
+/// stretches it. No data at all = the current month's sheet.
+/// `first` = the requested month's report (the fallback if nothing
+/// computes). One page, no network: file and tunnel
+fn fin_report_months(db: &crate::db::Db, first: &J, now: &str) -> Vec<J> {
+    let data = fin_data_months(db, now);
+    let range: Vec<String> = match data.last() {
+        Some(oldest) => {
+            let (oy, om) = oldest
+                .split_once('-')
+                .and_then(|(y, m)| {
+                    Some((y.parse().ok()?, m.parse().ok()?))
+                })
+                .unwrap_or((0, 0));
+            let (ny, nm) = now
+                .split_once('-')
+                .and_then(|(y, m)| Some((y.parse().ok()?, m.parse().ok()?)))
+                .unwrap_or((0, 0));
+            let (mut y, mut m) = (oy, om);
+            let mut v = Vec::new();
+            while y < ny || (y == ny && m <= nm) {
+                v.push(format!("{y:04}-{m:02}"));
+                m += 1;
+                if m > 12 {
+                    m = 1;
+                    y += 1;
+                }
+            }
+            if v.len() > 12 {
+                v.drain(..v.len() - 12);
+            }
+            v
+        }
+        None => vec![now.to_string()],
+    };
     let mut all = Vec::new();
-    for mm in meses {
+    for mm in range.iter().rev() {
         if let Ok(r) = crate::fin::report(db, &mm) {
             all.push(r);
         }
@@ -15797,12 +15874,18 @@ fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolR
         .filter(|m| !m.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
+    let now = chrono::Local::now().format("%Y-%m").to_string();
     match crate::fin::report(db, &mes) {
         Ok(j) => {
             // 5.21: the multi-month page (each sheet is a month; the
-            // dropbox switches — the requested month is the default)
-            let months = fin_report_months(db, &j);
-            let html = fin_report_html(&months, &mes);
+            // dropbox switches). 5.29: the dropbox has every month
+            // (oldest with data .. the current one) and the sheet
+            // opened is the current month unless the requested one
+            // has data (the user's rule)
+            let months = fin_report_months(db, &j, &now);
+            let data = fin_data_months(db, &now);
+            let default = fin_default_mes(&mes, &now, &data);
+            let html = fin_report_html(&months, &default);
             let path = std::env::temp_dir().join("nous-financas.html");
             if let Err(e) = std::fs::write(&path, &html) {
                 return ToolResult::Error(format!(
@@ -15836,13 +15919,19 @@ it is in the data dir and the web's canvas"
             // 5.18d: the CANVAS - a small pointer (the type + the
             // month), never the HTML: the client (the web) fetches
             // the page from /v1/financas/relatorio?mes=<mes>. The
-            // response's canvas field carries it to the browser
+            // response's canvas field carries it to the browser.
+            // 5.29: it carries the DEFAULT's month (the sheet the
+            // page opens on) — an old empty month (the 2026-03)
+            // no longer opens an empty sheet
             if let Some(env) = env {
                 *env.artifact.lock().unwrap() =
-                    Some(json!({"tipo": "relatorio", "mes": mes}));
+                    Some(json!({"tipo": "relatorio", "mes": default}));
             }
+            // 5.29: the model must know which sheet the page OPENS
+            // on (default may differ from the requested month when
+            // the requested one has no data)
             ToolResult::Material(format!(
-                "The report of {mes} is open in the user's browser: a month dropbox (each sheet is a month), a credits tab, the plan vs real per category (each expands to its movements; the uncategorized's are listed), and the transito's section (the pass-through remittances: only the fee counts as expense). \
+                "The report's page is open in the user's browser: the current sheet is {default} (the month {mes} was requested). A month dropbox (each sheet is a month), a credits tab, the plan vs real per category (each expands to its movements; the uncategorized's are listed), and the transito's section (the pass-through remittances: only the fee counts as expense). \
 The numbers came from the database: incomes {}, expenses {}, budget remaining {}, credits balance {}.\n\
 Respond in 1-2 sentences summarizing the month; the full tables are in the page — do not repeat every number.",
                 j["receitas_eur"].as_str().unwrap_or("?"),
@@ -17918,22 +18007,95 @@ mod tests {
             ToolResult::Material(m) => assert!(m.contains("2026-03"), "the mes: {m}"),
             other => panic!("expected Material, got {other:?}"),
         }
-        // the CANVAS: the small pointer (type + month), never the HTML
+        // the CANVAS: the small pointer (type + month), never the
+        // HTML. 5.29: the month it carries is the DEFAULT's (the
+        // sheet the page opens on): the empty 2026-03 (no data in
+        // this fresh DB) no longer opens — the current month does
+        let now = chrono::Local::now().format("%Y-%m").to_string();
         let art = env.artifact.lock().unwrap().clone().expect("the canvas was stashed");
         assert_eq!(art["tipo"], "relatorio");
-        assert_eq!(art["mes"], "2026-03");
+        assert_eq!(art["mes"], now, "the default's month (the current one)");
         assert!(art.get("html").is_none(), "never the html in the pointer");
         // the ARTIFACT: the month's report persisted to the data dir
         let rel = data_dir.join("relatorios").join("2026-03.html");
         assert!(rel.exists(), "the artifact was persisted: {}", rel.display());
         let saved = std::fs::read_to_string(&rel).expect("read the artifact");
         // 5.21: the page is multi-month (the title is plain; the
-        // month is a sheet: the dropbox's option + the <h2>)
+        // month is a sheet: the dropbox's option + the <h2>). 5.29:
+        // the current month's sheet is the one (the empty 2026-03
+        // is not a sheet anymore)
         assert!(saved.contains("Financas"), "the artifact is the report");
-        assert!(saved.contains("2026-03"), "the month's sheet: {saved}");
+        assert!(saved.contains(&now), "the current month's sheet: {saved}");
         assert!(saved.contains("id=\"mespick\""), "the month's dropbox");
         let _ = std::fs::remove_dir_all(&db_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    // 5.29: the dropbox's months = the FULL range (the user's
+    // review: "the dropbox must have all the months"): every month
+    // from the oldest one with data up to the current one (the gap
+    // filled); and the sheet opened = the current month unless the
+    // requested one has data (an old link's empty month never
+    // opens an empty sheet)
+    #[test]
+    fn fin_report_months_fills_the_range_and_the_default_is_the_current_month() {
+        static N: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let id = std::process::id();
+        let dir = std::env::temp_dir().join(format!("nous-fin-529-{id}-{n}"));
+        let db = crate::db::Db::open(&dir).expect("open");
+        use chrono::Datelike;
+        let now = chrono::Local::now();
+        let now_s = now.format("%Y-%m").to_string();
+        let (ny, nm): (i32, u32) = (now.year(), now.month());
+        let (py, pm) = if nm == 1 { (ny - 1, 12) } else { (ny, nm - 1) };
+        let (py2, pm2) = if pm == 1 { (py - 1, 12) } else { (py, pm - 1) };
+        let now_f = |y: i32, m: u32| format!("{y:04}-{m:02}");
+        let prev_s = now_f(py, pm);
+        let prev2_s = now_f(py2, pm2);
+        // data in the current month and two months back — the
+        // MIDDLE month is the gap (no data there)
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO fin_account (id, nome, tipo)
+                 VALUES ('t', 'Teste', 'conta')",
+                [],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO fin_transaction
+                 (conta, data, descricao, montante, saldo, origem)
+                 VALUES ('t', ?1, 'a', 100, NULL, 'manual')",
+                [format!("{prev2_s}-05")],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO fin_transaction
+                 (conta, data, descricao, montante, saldo, origem)
+                 VALUES ('t', ?1, 'b', -50, NULL, 'manual')",
+                [format!("{now_s}-05")],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+        let first = crate::fin::report(&db, &now_s).expect("the report");
+        let months = fin_report_months(&db, &first, &now_s);
+        let ms: Vec<&str> = months
+            .iter()
+            .map(|m| m["mes"].as_str().unwrap_or_default())
+            .collect();
+        // newest first; the gap's month is in the range (filled)
+        assert_eq!(
+            ms,
+            vec![now_s.as_str(), prev_s.as_str(), prev2_s.as_str()],
+            "the full range, newest first: {ms:?}"
+        );
+        // the default's rules
+        let data = fin_data_months(&db, &now_s);
+        assert_eq!(fin_default_mes(&now_s, &now_s, &data), now_s, "the current month");
+        assert_eq!(fin_default_mes(&prev2_s, &now_s, &data), prev2_s, "a month with data is honored");
+        assert_eq!(fin_default_mes(&prev_s, &now_s, &data), now_s, "the gap's month (no data) falls to the current one");
+        assert_eq!(fin_default_mes("2026-03", &now_s, &data), now_s, "an old link's empty month falls to the current one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // 5.17 remote: the token is generated once (32 bytes, 64 hex chars),
