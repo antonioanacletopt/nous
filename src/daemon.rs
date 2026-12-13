@@ -291,7 +291,16 @@ impl Upstream {
                 "circuit breaker aberto ({key}): o provider esta em cooldown"
             ));
         }
-        self.with_retry(&key, || self.call_1(&p, &b))
+        let r = self.with_retry(&key, || self.call_1(&p, &b))?;
+        self.record_usage(body, &r);
+        Ok(r)
+    }
+
+    /// 5.37: every successful call's usage is recorded per provider
+    /// HERE (the one door all the model calls pass through)
+    fn record_usage(&self, body: &J, response: &J) {
+        let model_ref = body.get("model").and_then(|m| m.as_str()).unwrap_or_default();
+        self.providers.record_usage(model_ref, response);
     }
 
     /// 5.10 (C3): the retry shared by the buffered path and the stream.
@@ -460,7 +469,7 @@ impl Upstream {
         }
         // 5.37: Copilot answers whole (no SSE): the text is one delta
         if p.kind == "copilot" {
-            return self.with_retry(&key, || {
+            let r = self.with_retry(&key, || {
                 let r = self.call_1(&p, &b)?;
                 if let Some(t) = r.pointer("/choices/0/message/content").and_then(|t| t.as_str()) {
                     if !t.is_empty() && !on_delta(t) {
@@ -472,9 +481,13 @@ impl Upstream {
                     }
                 }
                 Ok(r)
-            });
+            })?;
+            self.record_usage(body, &r);
+            return Ok(r);
         }
-        self.with_retry(&key, || self.call_stream_1(&p, &b, on_delta))
+        let r = self.with_retry(&key, || self.call_stream_1(&p, &b, on_delta))?;
+        self.record_usage(body, &r);
+        Ok(r)
     }
 
     /// one attempt (stream): SSE read to the end; the failure triage
@@ -5062,6 +5075,7 @@ skipped (previous state kept)");
                 Ok(r) => {
                     if let Some(m) = &self.models {
                         m.on_success(&up.model, t0.elapsed().as_millis() as u64);
+                        m.observe_usage(&up.model, &r);
                     }
                     let txt = r
                         .get("choices")
@@ -6012,6 +6026,7 @@ bounded probe of the catalog (max {})",
                     match resp {
                         Ok(r) => {
                             r2.on_success(m, ms);
+                            r2.observe_usage(m, &r);
                             let txt = r
                                 .get("choices")
                                 .and_then(|c| c.get(0))
@@ -17624,6 +17639,7 @@ fn try_vision(
         Ok(r) => {
             if let Some(rt) = router {
                 rt.on_success(m, t0.elapsed().as_millis() as u64);
+                rt.observe_usage(m, &r);
             }
             let txt = vision_content(&r);
             if txt.trim().is_empty() {

@@ -554,8 +554,9 @@ impl ModelRouter {
 
     /// Record reported usage separately from health. This is not a
     /// billing ledger: some model calls and providers omit usage.
+    /// (the per-PROVIDER monthly usage is recorded by the Upstream,
+    /// the one door every call passes through)
     pub fn observe_usage(&self, model: &str, response: &serde_json::Value) {
-        self.providers.record_usage(model, response);
         let usage = response.get("usage");
         let input = usage.and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_u64());
         let output = usage.and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64());
