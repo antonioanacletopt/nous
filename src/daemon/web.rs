@@ -2,6 +2,11 @@
 //! login page and the canvas pages. Moved out of daemon.rs unchanged.
 use super::*;
 
+/// the Mermaid library the chat renders diagrams with (vendored:
+/// vendor/web/README.md), served at /static/mermaid.js
+pub(super) const MERMAID_VERSION: &str = "11.17.2";
+pub(super) const MERMAID_JS: &[u8] = include_bytes!("../../vendor/web/mermaid.min.js");
+
 /// trail B: HTML of the canvas — the on-demand visual surface of the
 /// agent (smile + greeting with the user's name). Pure (testable):
 /// the daemon only writes the file and opens the browser.
@@ -130,6 +135,7 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__FERR__", &l("wb_ferramenta"))
         .replace("__SUBAG__", &l("wb_subagente"))
         .replace("__MODELO__", &l("wb_modelo"))
+        .replace("__MERMAID_V__", MERMAID_VERSION)
         .replace("__APROVAR__", &l("wb_aprovar"))
         .replace("__RECUSAR__", &l("wb_recusar"))
         .replace("__SIM__", &l("wb_sim"))
@@ -203,6 +209,23 @@ flex-direction:column;gap:.7rem;-webkit-overflow-scrolling:touch}
 word-wrap:break-word;font-size:.95rem;line-height:1.45}
 .user{align-self:flex-end;background:rgba(31,111,235,.2);border:1px solid rgba(31,111,235,.4)}
 .nous{align-self:flex-start;background:#1c232b;border:1px solid #232b33}
+.md{white-space:normal}
+.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+.md p{margin:.4rem 0}.md h1,.md h2,.md h3,.md h4{margin:.7rem 0 .35rem;line-height:1.25;color:#e8eef4}
+.md h1{font-size:1.2rem}.md h2{font-size:1.08rem}.md h3,.md h4{font-size:.98rem}
+.md strong{color:#ffd166;font-weight:600}.md em{color:#c9d6e3}
+.md ul,.md ol{margin:.3rem 0;padding-left:1.3rem}.md li{margin:.15rem 0}
+.md a{color:#58a6ff}.md hr{border:0;border-top:1px solid #30363d;margin:.6rem 0}
+.md blockquote{margin:.4rem 0;padding:.2rem .7rem;border-left:3px solid #1f6feb;color:#a9b8c6}
+.md code{background:#0d1117;border:1px solid #30363d;border-radius:5px;padding:0 .25rem;font-size:.85em}
+.md pre{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.55rem .7rem;
+overflow-x:auto;white-space:pre;font-size:.8rem}
+.md pre code{border:0;padding:0;background:none}
+.md table{border-collapse:collapse;margin:.45rem 0;font-size:.85rem;display:block;overflow-x:auto;max-width:100%}
+.md th,.md td{border:1px solid #30363d;padding:.25rem .5rem;text-align:left}
+.md th{background:#161b22;color:#8fa3b5}.md tr:nth-child(even) td{background:rgba(255,255,255,.02)}
+.md pre.mermaid{background:#f6f8fa;color:#24292f;white-space:pre;text-align:center}
+.md img.svg{max-width:100%;height:auto;background:#fff;border-radius:8px;display:block;margin:.4rem 0}
 .err{align-self:flex-start;color:#f85149;font-size:.85rem}
 .sys{align-self:center;color:#8fa3b5;font-size:.8rem}
 .card{align-self:stretch;background:#161b22;border:1px solid #30363d;
@@ -289,8 +312,23 @@ var msgs=document.getElementById("msgs");
 function add(r,t){var d=document.createElement("div");
 d.className="msg "+r;d.textContent=t;msgs.appendChild(d);
 msgs.scrollTop=msgs.scrollHeight;return d}
+// the answer's Markdown, already rendered AND sanitized by the daemon
+// (src/markdown.rs); the diagrams load the local Mermaid on demand
+function addHtml(r,h){var d=document.createElement("div");
+d.className="msg md "+r;d.innerHTML=h;msgs.appendChild(d);
+mermaidRun(d);msgs.scrollTop=msgs.scrollHeight;return d}
+var mmP=null;
+function mermaidRun(el){var ns=el.querySelectorAll("pre.mermaid");
+if(!ns.length){return}
+if(!mmP){mmP=new Promise(function(ok,ko){var s=document.createElement("script");
+s.src="/static/mermaid.js?v=__MERMAID_V__";
+s.onload=function(){try{mermaid.initialize({startOnLoad:false,securityLevel:"strict",theme:"default"});ok()}catch(e){ko(e)}};
+s.onerror=ko;document.head.appendChild(s)})}
+mmP.then(function(){return mermaid.run({nodes:ns,suppressErrors:true})})
+.then(function(){msgs.scrollTop=msgs.scrollHeight}).catch(function(){})}
 function render(){var a=load();msgs.innerHTML="";
-a.forEach(function(m){add(m.r,m.t)})}
+var cls={u:"user",n:"nous"};
+a.forEach(function(m){var r=cls[m.r]||m.r;if(m.h){addHtml(r,m.h)}else{add(r,m.t)}})}
 // 5.19b: the approval's card (the authorization, the review, the
 // choice — the daemon's stream events, answered in the same page)
 function card(titulo){var c=document.createElement("div");
@@ -481,8 +519,11 @@ function finish(d){
 if(closed){return}
 settle();
 var dl=load();
-if(d&&d.resposta){dl.push({r:"n",t:d.resposta});save(dl);
-add("nous",d.resposta);
+if(d&&d.resposta){
+if(d.resposta_html){dl.push({r:"n",t:d.resposta,h:d.resposta_html});save(dl);
+addHtml("nous",d.resposta_html)}
+else{dl.push({r:"n",t:d.resposta});save(dl);
+add("nous",d.resposta)}
 var cv=d.canvas||{};
 if(cv.tipo==="relatorio"&&cv.mes){
 add("nous",L.relatorio+" "+mesPt(cv.mes));

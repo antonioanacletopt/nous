@@ -2554,6 +2554,21 @@ raw-archive.jsonl (buffer keeps only the pending)"
             request.respond(r).ok();
             return;
         }
+        // the chat's diagram library (a static file, no secret: the
+        // page loads it only when an answer has a diagram)
+        if !is_post && path == "/static/mermaid.js" {
+            let mut r = tiny_http::Response::from_data(web::MERMAID_JS.to_vec());
+            for (k, v) in [
+                ("Content-Type", "application/javascript; charset=utf-8"),
+                ("Cache-Control", "public, max-age=604800, immutable"),
+            ] {
+                if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                    r = r.with_header(h);
+                }
+            }
+            request.respond(r).ok();
+            return;
+        }
         if is_post && url == "/v1/chat/completions" {
             // v8 (step 2): the context can come in a header before reading
             // the body (reading the body consumes the reader)
@@ -4007,6 +4022,9 @@ degraded={degraded})"
                 // pointer) — Null when the ask rendered nothing
                 json!({
                     "resposta": ans,
+                    // the chat's Markdown as sanitized HTML (the web
+                    // shows this; the TUI keeps the text)
+                    "resposta_html": crate::markdown::to_html(&ans),
                     "status": status,
                     "claim_ids": ids,
                     "cerebro": brain,
@@ -6956,7 +6974,7 @@ tools={tools_s})",
         // stay byte for byte (the block stays in the system)
         let (tail, sess_msgs) = if from_chat {
             (
-                shared_tail_sections(self.lang(), None),
+                language_rich(self.lang()).to_string(),
                 session_messages(&self.secrets, Some(&session_entries)),
             )
         } else {
@@ -9714,6 +9732,39 @@ fn language_few_shot(lang: crate::lang::Idioma) -> &'static str {
     match lang {
         crate::lang::Idioma::Pt => LANGUAGE_FEW_SHOT_PT,
         crate::lang::Idioma::En => LANGUAGE_FEW_SHOT_EN,
+    }
+}
+
+/// The chat's language section: the same pt-PT rules, but the web
+/// chat RENDERS Markdown (sanitized HTML, server side), so the answer
+/// may be rich: headings, bold, lists, tables, a ```mermaid diagram,
+/// a ```svg drawing. The local oracle and the external agents keep the
+/// plain-text section (the golden set protects it)
+const LANGUAGE_RICH_PT: &str = "\nLINGUAGEM: a tua resposta e em \
+portugues de Portugal (pt-PT), nunca em pt-BR. Nunca uses gerundio \
+('garante', nao 'garantindo'). Vocabulario: 'utilizador' (nao \
+'usuario'), 'ficheiro' (nao 'arquivo'), 'ecra' (nao 'tela'). \
+FORMATO: o chat mostra Markdown. Usa-o quando ajuda a ler: titulos \
+curtos (##), negrito so no essencial, listas, tabelas para dados \
+comparaveis, `codigo` e blocos ```linguagem para codigo. Para um \
+diagrama (fluxo, arquitetura, sequencia, gantt) usa um bloco \
+```mermaid. Para um desenho simples usa um bloco ```svg com um <svg> \
+completo (sem scripts nem ligacoes externas). Respostas curtas ficam \
+em texto simples; nada de emoji.\n";
+
+const LANGUAGE_RICH_EN: &str = "\nLANGUAGE: your answer is in \
+English. FORMAT: the chat renders Markdown. Use it when it helps \
+reading: short headings (##), bold only for the essential, lists, \
+tables for comparable data, `code` and ```language blocks for code. \
+For a diagram (flow, architecture, sequence, gantt) use a ```mermaid \
+block. For a simple drawing use a ```svg block with a complete <svg> \
+(no scripts, no external links). Short answers stay plain text; no \
+emoji.\n";
+
+fn language_rich(lang: crate::lang::Idioma) -> &'static str {
+    match lang {
+        crate::lang::Idioma::Pt => LANGUAGE_RICH_PT,
+        crate::lang::Idioma::En => LANGUAGE_RICH_EN,
     }
 }
 

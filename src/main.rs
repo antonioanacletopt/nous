@@ -37,6 +37,7 @@ mod intent;
 mod lang;
 mod lint;
 mod llm;
+mod markdown;
 mod metrics;
 mod migrate;
 mod mcp;

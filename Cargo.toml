@@ -42,6 +42,8 @@ pdf-extract = "0.12"
 copilot-sdk = "=2.0.13-preview.2"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "time"] }
 minijinja = { version = "3", features = ["serde"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+ammonia = "4"
 
 # 5.17: the upstream pdf-extract 0.12.1 PANICS on font encodings
 # outside MacRoman/MacExpert/WinAnsi — MEASURED on a real bank
