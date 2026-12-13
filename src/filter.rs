@@ -88,10 +88,7 @@ pub fn keep(raw: &str) -> bool {
     }
     // short input only survives with signal; without signal, <6
     // tokens of content = conversation, not memory
-    if tokenize(t).len() < 6 && !has_signal(t) {
-        return false;
-    }
-    true
+    !(tokenize(t).len() < 6 && !has_signal(t))
 }
 
 #[cfg(test)]

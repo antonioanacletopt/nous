@@ -1131,7 +1131,7 @@ impl McpRegistry {
         if !live {
             return false;
         }
-        let mut p = self.paused.lock().unwrap();
+        let mut p = self.paused.lock().unwrap_or_else(|e| e.into_inner());
         if on {
             p.insert(name.to_string());
         } else {
@@ -1141,7 +1141,7 @@ impl McpRegistry {
     }
 
     pub fn is_paused(&self, name: &str) -> bool {
-        self.paused.lock().unwrap().contains(name)
+        self.paused.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 
     /// the tools of the live servers (unique names: the first

@@ -79,8 +79,8 @@ impl CallLog {
     }
 
     pub fn record(&self, r: &CallRecord) {
-        let _w = self.write_lock.lock().unwrap();
-        let mut n = *self.count.lock().unwrap();
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = *self.count.lock().unwrap_or_else(|e| e.into_inner());
         if n >= self.max_lines {
             // rotation: keep the most recent half (the file is small
             // and this happens rarely — once per 10k calls)
@@ -107,7 +107,7 @@ impl CallLog {
                 n += 1;
             }
         }
-        *self.count.lock().unwrap() = n;
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) = n;
     }
 
     /// Number of lines in the file (for tests / verification).
@@ -160,7 +160,7 @@ impl OpTracker {
 
     /// variant with an explicit timestamp (window tests)
     pub fn record_at(&self, stage: &str, ts: i64, ok: bool, latency_ms: u64) {
-        let mut h = self.inner.lock().unwrap();
+        let mut h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let v = h.entry(stage.to_string()).or_default();
         v.push_back((ts, ok, latency_ms));
         let cut = ts - WINDOW_SECS * 1000;
@@ -174,7 +174,7 @@ impl OpTracker {
     }
 
     pub fn stats(&self, stage: &str) -> StageStats {
-        let h = self.inner.lock().unwrap();
+        let h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let s = match h.get(stage) {
             Some(v) => compute(v.iter().copied(), now),
@@ -189,7 +189,7 @@ impl OpTracker {
 
     /// all observed operations (for /v1/stats), sorted
     pub fn all(&self) -> Vec<(String, StageStats)> {
-        let h = self.inner.lock().unwrap();
+        let h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let mut stages: Vec<&String> = h.keys().collect();
         stages.sort();
@@ -269,7 +269,7 @@ impl TraceRing {
     }
 
     pub fn push(&self, t: RequestTrace) {
-        let mut q = self.inner.lock().unwrap();
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(t);
         while q.len() > 200 {
             q.pop_front();
@@ -278,7 +278,7 @@ impl TraceRing {
 
     /// most recent first
     pub fn recent(&self, n: usize) -> Vec<RequestTrace> {
-        let q = self.inner.lock().unwrap();
+        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         q.iter().rev().take(n).cloned().collect()
     }
 }

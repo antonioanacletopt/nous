@@ -1146,19 +1146,19 @@ impl Daemon {
     /// TUI's door signals it (the web has its own alerts' door). Every
     /// section is fail-soft (an absent field drops out)
     fn stats_payload(&self) -> J {
-        let m = self.metrics.lock().unwrap().clone();
+        let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let pending = self
             .raw
             .total()
             .unwrap_or(0)
             .saturating_sub(self.graph.meta_value("raw_cursor").unwrap_or(0) as u64);
-        let last_sleep = self.last_sleep.lock().unwrap().clone();
+        let last_sleep = self.last_sleep.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // 5.17.2: the background's processes (running first, then
         // newest — deterministic, for the panel)
         // 5.17.3: the bank (the Enable Banking's sync state — a
         // small file read; the panel shows it)
         let banco_st = crate::eb::EbState::load(&self.data_dir);
-        let procs_map = self.procs.map.lock().unwrap();
+        let procs_map = self.procs.map.lock().unwrap_or_else(|e| e.into_inner());
         let mut ps: Vec<&Arc<Proc>> = procs_map.values().collect();
         ps.sort_by(|a, b| {
             let ra = a.state.load(Ordering::Relaxed) == 0;
@@ -1237,7 +1237,7 @@ impl Daemon {
                     .map(|(id, t0)| {
                         json!({"id": id, "segs": t0.elapsed().as_secs()})
                     }),
-                "eval": *self.eval_running.lock().unwrap(),
+                "eval": *self.eval_running.lock().unwrap_or_else(|e| e.into_inner()),
                 "warmup": self.embed_warm_running.load(Ordering::Relaxed),
                 "procs": procs_json
             },
@@ -1294,8 +1294,8 @@ impl Daemon {
             // 5.16t: the scheduled tasks (the panel shows the
             // counts only when non-zero; the details are in
             // /v1/tarefas)
-            "tarefas": self.tasks.lock().unwrap().len(),
-            "alertas": self.alerts.lock().unwrap().len(),
+            "tarefas": self.tasks.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            "alertas": self.alerts.lock().unwrap_or_else(|e| e.into_inner()).len(),
             // 5.17: the generic tabular layer (state only; Null
             // = it did not open, the daemon runs without it)
             "db": self
@@ -1599,7 +1599,7 @@ impl Daemon {
             // the whole time: /v1/stats would get blocked (and the API,
             // being single-thread, entirely with it). Work on a copy and
             // do the final commit with a millisecond lock.
-            let mut m = metrics.lock().unwrap().clone();
+            let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match sleep::run(
                 &cfg,
                 &graph,
@@ -1615,7 +1615,7 @@ impl Daemon {
                 Ok(rep) => {
                     m.raw_entries = raw.total().unwrap_or(0);
                     m.save(&mpath).ok();
-                    *metrics.lock().unwrap() = m;
+                    *metrics.lock().unwrap_or_else(|e| e.into_inner()) = m;
                     append_log(
                         &log_path,
                         &format!(
@@ -1624,7 +1624,7 @@ impl Daemon {
                             rep.entries, rep.claims_extracted, rep.secrets, rep.related
                         ),
                     );
-                    *last.lock().unwrap() = Some(json!({
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
                         "ts": started,
                         "entries": rep.entries,
                         "claims_extracted": rep.claims_extracted,
@@ -1661,9 +1661,9 @@ impl Daemon {
                 Err(e) => {
                     // partial commit: what was already processed is real
                     m.save(&mpath).ok();
-                    *metrics.lock().unwrap() = m;
+                    *metrics.lock().unwrap_or_else(|e| e.into_inner()) = m;
                     append_log(&log_path, &format!("on-demand sleep FAILED: {e}"));
-                    *last.lock().unwrap() = Some(json!({
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
                         "ts": started,
                         "erro": format!("{e}"),
                     }));
@@ -3265,8 +3265,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     .ok();
             }
         } else if url == "/v1/evals/stats" {
-            let running = *self.eval_running.lock().unwrap();
-            let last = self.last_eval.lock().unwrap().clone();
+            let running = *self.eval_running.lock().unwrap_or_else(|e| e.into_inner());
+            let last = self.last_eval.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let hist = self.graph.list_eval_runs(20).unwrap_or_default();
             let payload = json!({
                 "a_correr": running,
@@ -3992,7 +3992,7 @@ degraded={degraded})"
                     "status": status,
                     "claim_ids": ids,
                     "cerebro": brain,
-                    "canvas": canvas.lock().unwrap().clone().unwrap_or(J::Null)
+                    "canvas": canvas.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(J::Null)
                 }),
                 200,
             )
@@ -4018,7 +4018,7 @@ degraded={degraded})"
     /// delivery
     fn tick_tasks(self: &Arc<Daemon>) {
         let due: Vec<String> = {
-            let store = self.tasks.lock().unwrap();
+            let store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             store.due(now_ts())
         };
         for id in due {
@@ -4073,7 +4073,7 @@ degraded={degraded})"
                     let mut st2 = st.clone();
                     st2.last_alert = now;
                     st2.save(&self.data_dir).ok();
-                    self.alerts.lock().unwrap().push(crate::tasks::Alert {
+                    self.alerts.lock().unwrap_or_else(|e| e.into_inner()).push(crate::tasks::Alert {
                         ts: now,
                         texto: crate::lang::t(self.lang(), "eb_alerta_expirado").to_string(),
                     });
@@ -4125,7 +4125,7 @@ degraded={degraded})"
     /// run sees in the session and what the TUI's `tarefas` shows
     fn run_task(self: &Arc<Daemon>, id: &str) {
         let (texto, freq_disp) = {
-            let store = self.tasks.lock().unwrap();
+            let store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             match store.get(id) {
                 Some(t) => (t.texto.clone(), crate::tasks::freq_display(&t.freq)),
                 None => return,
@@ -4138,7 +4138,7 @@ degraded={degraded})"
         }
         let now = now_ts();
         {
-            let mut store = self.tasks.lock().unwrap();
+            let mut store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = store.get_mut(id) {
                 t.ultima = now;
             }
@@ -4160,10 +4160,10 @@ degraded={degraded})"
         });
         // 5.17.2: the panel's "a task is running" (the scheduler
         // runs one task at a time, so the flag is unambiguous)
-        *self.task_running.lock().unwrap() = Some((id.to_string(), Instant::now()));
+        *self.task_running.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_string(), Instant::now()));
         let t0 = Instant::now();
         let (payload, status) = self.handle_ask_core(&v, &rid, None);
-        *self.task_running.lock().unwrap() = None;
+        *self.task_running.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let obs = if status == 200 {
             payload
                 .get("resposta")
@@ -4185,7 +4185,7 @@ degraded={degraded})"
             obs.lines().next().unwrap_or("").chars().take(120).collect::<String>()
         ));
         {
-            let mut store = self.tasks.lock().unwrap();
+            let mut store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = store.get_mut(id) {
                 t.obs = obs.chars().take(500).collect();
             }
@@ -4204,7 +4204,7 @@ degraded={degraded})"
             return; // the TUI is open: the panel takes care of it
         }
         let pending: Vec<crate::tasks::Alert> = {
-            let q = self.alerts.lock().unwrap();
+            let q = self.alerts.lock().unwrap_or_else(|e| e.into_inner());
             q.clone()
         };
         if pending.is_empty() {
@@ -4223,7 +4223,7 @@ degraded={degraded})"
         }
         match open_in_browser(&path.to_string_lossy()) {
             Ok(()) => {
-                self.alerts.lock().unwrap().clear();
+                self.alerts.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.log(&format!(
                     "tarefas: {} alert(s) delivered (canvas page)",
                     pending.len()
@@ -4240,7 +4240,7 @@ degraded={degraded})"
     /// alerts
     fn handle_tarefas_list(&self) -> (J, u16) {
         let tarefas: Vec<J> = {
-            let store = self.tasks.lock().unwrap();
+            let store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             store
                 .list()
                 .into_iter()
@@ -4256,7 +4256,7 @@ degraded={degraded})"
                 .collect()
         };
         let alertas: Vec<J> = {
-            let q = self.alerts.lock().unwrap();
+            let q = self.alerts.lock().unwrap_or_else(|e| e.into_inner());
             q.iter()
                 .map(|a| json!({"ts": a.ts, "texto": a.texto}))
                 .collect()
@@ -4279,7 +4279,7 @@ degraded={degraded})"
             }
         };
         if v.get("lido").and_then(|x| x.as_bool()) == Some(true) {
-            self.alerts.lock().unwrap().clear();
+            self.alerts.lock().unwrap_or_else(|e| e.into_inner()).clear();
             return (json!({"ok": true}), 200);
         }
         if let Some(id) = v
@@ -4288,7 +4288,7 @@ degraded={degraded})"
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let mut store = self.tasks.lock().unwrap();
+            let mut store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if store.remove(id) {
                 let _ = store.save();
                 self.log(&format!("tarefas: task {id} stopped (by the user)"));
@@ -4327,10 +4327,10 @@ degraded={degraded})"
             "global" | "sempre" | "always" => "global",
             _ => "n",
         };
-        let m = self.auth_pending.lock().unwrap();
+        let m = self.auth_pending.lock().unwrap_or_else(|e| e.into_inner());
         match m.get(id) {
             Some(slot) => {
-                *slot.ans.lock().unwrap() = Some(r.to_string());
+                *slot.ans.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.to_string());
                 (json!({"ok": true}), 200)
             }
             None => (
@@ -4353,10 +4353,10 @@ degraded={degraded})"
         };
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
         let escolha = v.get("escolha").and_then(|x| x.as_str()).unwrap_or("-1");
-        let m = self.auth_pending.lock().unwrap();
+        let m = self.auth_pending.lock().unwrap_or_else(|e| e.into_inner());
         match m.get(id) {
             Some(slot) => {
-                *slot.ans.lock().unwrap() = Some(escolha.to_string());
+                *slot.ans.lock().unwrap_or_else(|e| e.into_inner()) = Some(escolha.to_string());
                 (json!({"ok": true}), 200)
             }
             None => (
@@ -4374,7 +4374,7 @@ degraded={degraded})"
             Err(e) => return (json!({"error": crate::lang::tf1(self.lang(), "json_invalido", e.to_string())}), 400),
         };
         let rid = v.get("rid").and_then(|x| x.as_str()).unwrap_or("");
-        let m = self.cancel_flags.lock().unwrap();
+        let m = self.cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
         match m.get(rid) {
             Some(f) => {
                 f.store(true, Ordering::SeqCst);
@@ -4807,7 +4807,7 @@ degraded={degraded})"
         }
         drop(w);
         ask_h.join().ok();
-        self.cancel_flags.lock().unwrap().remove(&rid);
+        self.cancel_flags.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
     }
 
     /// build 5.7 (compaction, the opencode concept — lazy, in the ask,
@@ -4835,7 +4835,7 @@ degraded={degraded})"
         // lock; the LLM call no longer is (it would run up to 10s and block
         // the other TUIs, 5.6.2)
         let work: Option<(Option<String>, Vec<(String, String)>, Vec<usize>)> = {
-            let mut st = self.compact.lock().unwrap();
+            let mut st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
             // end/start of conversation: the tail fits in the
             // verbatim window (the sleep consolidated it or the conversation restarted)
             // — the summary is obsolete: clear it (the state stays bounded)
@@ -5056,7 +5056,7 @@ state kept"
         // included are indices into `entries`, NOT into `pairs`
         // (MEASURED: the access pairs[i] panicked with i=36 and len 2)
         let (still, pairs_still): (Vec<usize>, Vec<(String, String)>) = {
-            let st = self.compact.lock().unwrap();
+            let st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
             included
                 .iter()
                 .enumerate()
@@ -5087,7 +5087,7 @@ state kept");
                 return;
             }
         };
-        let mut st = self.compact.lock().unwrap();
+        let mut st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
         for &i in &still {
             st.covered.push(compact_key(&entries[i]));
         }
@@ -6035,7 +6035,7 @@ bounded probe of the catalog (max {})",
             return (json!({"error": crate::lang::tf1(self.lang(), "grafo_erro", e.to_string())}), 500);
         }
         {
-            let mut m = self.metrics.lock().unwrap();
+            let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
             m.feedback_total += 1;
             match action {
                 "accept" => m.feedback_accept += 1,
@@ -7099,7 +7099,7 @@ instructions for this conversation):\n{}",
             };
             if has_todo {
                 if let Some(cwd) = body.get("cwd").and_then(|c| c.as_str()) {
-                    if let Some(list) = self.todos.lock().unwrap().get(cwd) {
+                    if let Some(list) = self.todos.lock().unwrap_or_else(|e| e.into_inner()).get(cwd) {
                         if !list.is_empty() {
                             s.push_str("\n\nCURRENT PLAN (update it with the todo \
 tool; always send the complete list):\n");
@@ -7795,14 +7795,14 @@ has no tools; the route passes to {m} (coding agent)"
             "ficheiro": file,
             "diff": diff
         })) {
-            self.auth_pending.lock().unwrap().remove(&id);
+            self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return false;
         }
         let limit = Duration::from_secs(SHELL_AUTH_TIMEOUT_SECS);
         let start = Instant::now();
         let mut resp = String::new();
         loop {
-            let g = slot.ans.lock().unwrap();
+            let g = slot.ans.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(v) = g.as_deref() {
                 resp = v.to_string();
                 break;
@@ -7818,7 +7818,7 @@ has no tools; the route passes to {m} (coding agent)"
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        self.auth_pending.lock().unwrap().remove(&id);
+        self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         if resp.is_empty() {
             let por_que: &str = if sink.cancelled() {
                 "o client saiu"
@@ -7876,7 +7876,7 @@ has no tools; the route passes to {m} (coding agent)"
             "mensagem": req.message,
             "escolhas": choices
         })) {
-            self.auth_pending.lock().unwrap().remove(&id);
+            self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return None;
         }
         self.log(&format!(
@@ -7887,7 +7887,7 @@ has no tools; the route passes to {m} (coding agent)"
         let start = Instant::now();
         let mut resp = String::new();
         loop {
-            let g = slot.ans.lock().unwrap();
+            let g = slot.ans.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(v) = g.as_deref() {
                 resp = v.to_string();
                 break;
@@ -7901,7 +7901,7 @@ has no tools; the route passes to {m} (coding agent)"
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        self.auth_pending.lock().unwrap().remove(&id);
+        self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         match resp.parse::<i64>() {
             Ok(i) if i >= 0 && (i as usize) < req.choices.len() => {
                 let label = &req.choices[i as usize].1;
@@ -9113,7 +9113,7 @@ proceder."
             }
             let dont_know = answer.trim_start().starts_with("Nao sei");
             {
-                let mut m = self.metrics.lock().unwrap();
+                let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
                 m.asks += 1;
                 if dont_know {
                     m.dont_know += 1;
@@ -9200,7 +9200,7 @@ fn spawn_eval_from_parts(
     log_path: PathBuf,
     embed: Option<Arc<crate::embed::EmbedClient>>,
 ) -> bool {
-    let mut r = running.lock().unwrap();
+    let mut r = running.lock().unwrap_or_else(|e| e.into_inner());
     if *r {
         return false;
     }
@@ -9215,7 +9215,7 @@ fn spawn_eval_from_parts(
         .is_ok();
     if !ok {
         // without a thread, the flag would stay stuck at true forever
-        *running.lock().unwrap() = false;
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
     ok
 }
@@ -9246,8 +9246,8 @@ fn eval_thread(
         );
         eprintln!("{msg}");
         append_log(&log_path, &msg);
-        *last.lock().unwrap() = Some(json!({"ts": t0, "erro": "sem golden set (data/golden.json vazio ou inexistente)"}));
-        *running.lock().unwrap() = false;
+        *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"ts": t0, "erro": "sem golden set (data/golden.json vazio ou inexistente)"}));
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = false;
         return;
     }
     // Cell: evals::run requires an Fn (immutable); the counter uses
@@ -9337,8 +9337,8 @@ fn eval_thread(
             res.avg_recall
         ),
     );
-    *last.lock().unwrap() = serde_json::to_value(&res).ok();
-    *running.lock().unwrap() = false;
+    *last.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::to_value(&res).ok();
+    *running.lock().unwrap_or_else(|e| e.into_inner()) = false;
 }
 
 /// 7 (debug): minimal percent-decode of the pergunta= parameter
@@ -10070,12 +10070,11 @@ fn copy_tree_bounded(
         let target = dst.join(e.file_name());
         match e.file_type()? {
             ft if ft.is_dir() => copy_tree_bounded(&e.path(), &target, n)?,
-            ft if ft.is_file() => {
-                if e.metadata()?.len() <= MAX_BYTES {
+            ft if ft.is_file()
+                && e.metadata()?.len() <= MAX_BYTES => {
                     std::fs::copy(e.path(), target)?;
                     *n += 1;
                 }
-            }
             _ => {}
         }
     }
@@ -10324,7 +10323,7 @@ fn drain_to_output(
         let mut buf = Vec::new();
         let mut r = pipe;
         let _ = r.read_to_end(&mut buf);
-        let mut g = o.lock().unwrap();
+        let mut g = o.lock().unwrap_or_else(|e| e.into_inner());
         g.push_str(&String::from_utf8_lossy(&buf));
         proc_cap(&mut g);
     });
@@ -10395,11 +10394,11 @@ impl ProcReg {
         // stdout and stderr go to the SAME output (the user/agents
         // don't need to know where it came from)
         drain_to_output(
-            p.child.lock().unwrap().as_mut().unwrap().stdout.take().unwrap(),
+            p.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().stdout.take().unwrap(),
             p.out.clone(),
         );
         drain_to_output(
-            p.child.lock().unwrap().as_mut().unwrap().stderr.take().unwrap(),
+            p.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().stderr.take().unwrap(),
             p.out.clone(),
         );
         // reap: wait for the child and close the cycle. The `state == 2`
@@ -10420,7 +10419,7 @@ impl ProcReg {
             // result)
             let reg2 = std::sync::Arc::clone(self);
             std::thread::spawn(move || {
-                let mut child = child_slot.lock().unwrap().take();
+                let mut child = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let code = match child.as_mut() {
                     Some(ch) => ch.wait().ok().and_then(|s| s.code()).unwrap_or(-1),
                     None => -1,
@@ -10448,7 +10447,7 @@ impl ProcReg {
                 }
             });
         }
-        self.map.lock().unwrap().insert(id.clone(), p);
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), p);
         self.adjust_cap(log);
         // 5.17.5: the entry is on disk while it runs (a crash or a
         // restart in the middle still shows it — as "lost", with the
@@ -10476,7 +10475,7 @@ impl ProcReg {
     /// under the lock; the persistence runs after, lock-free
     fn adjust_cap(&self, log: &dyn Fn(&str)) {
         {
-            let mut m = self.map.lock().unwrap();
+            let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
             while m.len() > PROC_CAP {
                 let victim = m
                     .iter()
@@ -10501,7 +10500,7 @@ impl ProcReg {
 
     /// 5.17.5: one process as the persistence file's entry (pure)
     fn entry_json(p: &Proc) -> J {
-        let full = p.out.lock().unwrap().clone();
+        let full = p.out.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let start = full.len().saturating_sub(Self::PROC_OBS_CAP);
         let mut b = start;
         while b < full.len() && !full.is_char_boundary(b) {
@@ -10524,8 +10523,8 @@ impl ProcReg {
     /// the next one retries)
     fn save_quiet(&self) -> std::io::Result<()> {
         let Some(path) = &self.persist else { return Ok(()) };
-        let _g = self.save_guard.lock().unwrap();
-        let m = self.map.lock().unwrap();
+        let _g = self.save_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let v: Vec<J> = m.values().map(|p| Self::entry_json(p)).collect();
         drop(m);
         if let Some(parent) = path.parent() {
@@ -10594,7 +10593,7 @@ impl ProcReg {
                 child: Arc::new(Mutex::new(None)),
                 notified: Arc::new(AtomicBool::new(e["not"].as_bool().unwrap_or(false))),
             });
-            self.map.lock().unwrap().insert(id.to_string(), p);
+            self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), p);
         }
         // the ids never repeat (the next launch is proc-(max+1))
         if max_n > self.seq.load(Ordering::SeqCst) {
@@ -10612,7 +10611,7 @@ impl ProcReg {
     /// 5.17.5: the finished (estado 1) processes whose ending's
     /// alert was not sent yet (the scheduler enqueues it)
     fn due_endings(&self) -> Vec<J> {
-        let m = self.map.lock().unwrap();
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
         m.values()
             .filter(|p| {
                 p.state.load(Ordering::SeqCst) == 1
@@ -10631,7 +10630,7 @@ impl ProcReg {
     /// 5.17.5: mark the ending's alert as sent (the caller persists
     /// with save)
     fn mark_notified(&self, id: &str) {
-        if let Some(p) = self.map.lock().unwrap().get(id) {
+        if let Some(p) = self.map.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
             p.notified.store(true, Ordering::SeqCst);
         }
     }
@@ -10657,18 +10656,18 @@ impl ProcReg {
 
     /// the table, one line per process (in launch order)
     fn table(&self) -> Vec<String> {
-        let m = self.map.lock().unwrap();
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let mut ps: Vec<&Arc<Proc>> = m.values().collect();
-        ps.sort_by(|a, b| a.created.cmp(&b.created));
+        ps.sort_by_key(|a| a.created);
         ps.iter().map(|p| self.line(p)).collect()
     }
 
     /// (state, code, retained output) — the output may already have
     /// content while the process runs (drained live)
     fn query(&self, id: &str) -> Option<(u8, i32, String)> {
-        let m = self.map.lock().unwrap();
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let p = m.get(id)?;
-        let output = p.out.lock().unwrap().clone();
+        let output = p.out.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((
             p.state.load(Ordering::SeqCst),
             p.code.load(Ordering::SeqCst),
@@ -10678,7 +10677,7 @@ impl ProcReg {
 
     /// kill the process (only the running ones; the reap confirms the state)
     fn kill(&self, id: &str) -> Result<(), String> {
-        let m = self.map.lock().unwrap();
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let p = m
             .get(id)
             .ok_or_else(|| format!("process not found: {id}"))?;
@@ -10689,7 +10688,7 @@ impl ProcReg {
             ));
         }
         p.state.store(2, Ordering::SeqCst);
-        if let Some(ch) = p.child.lock().unwrap().as_mut() { ch.kill().map_err(|e| format!("error killing: {e}"))? }
+        if let Some(ch) = p.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { ch.kill().map_err(|e| format!("error killing: {e}"))? }
         Ok(())
     }
 }
@@ -13653,7 +13652,7 @@ impl AskAuth for Daemon {
             None => false,
         };
         if !alive {
-            self.auth_pending.lock().unwrap().remove(&id);
+            self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return "n".to_string();
         }
         let limit = Duration::from_secs(SHELL_AUTH_TIMEOUT_SECS);
@@ -13662,7 +13661,7 @@ impl AskAuth for Daemon {
         // avoids the borrow traps of wait_timeout)
         let mut resp = String::new();
         loop {
-            let g = slot.ans.lock().unwrap();
+            let g = slot.ans.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(v) = g.as_deref() {
                 resp = v.to_string();
                 break;
@@ -13678,7 +13677,7 @@ impl AskAuth for Daemon {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        self.auth_pending.lock().unwrap().remove(&id);
+        self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         if resp.is_empty() {
             let por_que: &str = if sink.is_some_and(|s| s.cancelled()) {
                 "o client saiu"
@@ -14216,7 +14215,7 @@ fn tool_run(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
     if cmd.trim().is_empty() {
         return ToolResult::Error("error: missing 'cmd' argument".to_string());
     }
-    let session_now = env.session.lock().unwrap().clone();
+    let session_now = env.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let decision = shell_decision(
         &env.allow,
         &env.always,
@@ -14241,7 +14240,7 @@ fn tool_run(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
                 match resp.as_str() {
                     "s" | "sim" | "y" => authorized = true,
                     "sessao" => {
-                        let mut s = env.session.lock().unwrap();
+                        let mut s = env.session.lock().unwrap_or_else(|e| e.into_inner());
                         for p in &progs {
                             if !s.iter().any(|x| x.eq_ignore_ascii_case(p)) {
                                 s.push(p.clone());
@@ -14964,7 +14963,7 @@ fn tool_schedule_task(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> To
             "error: schedule_task needs the daemon's context (the chat)".to_string(),
         );
     };
-    let mut s = store.lock().unwrap();
+    let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
     let t = s.add(texto, freq);
     let id = t.id.clone();
     let freq_disp = crate::tasks::freq_display(&t.freq);
@@ -16182,7 +16181,7 @@ impl SleepWatcher {
         let started = now_ts();
         // as in the sleep on demand: work on a copy and a final
         // short commit (the lock cannot hold the API during the sleep)
-        let mut m = self.metrics.lock().unwrap().clone();
+        let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match sleep::run(
             &self.cfg,
             &self.graph,
@@ -16198,7 +16197,7 @@ impl SleepWatcher {
             Ok(rep) => {
                 m.raw_entries = self.raw.total().unwrap_or(0);
                 m.save(&self.mpath).ok();
-                *self.metrics.lock().unwrap() = m;
+                *self.metrics.lock().unwrap_or_else(|e| e.into_inner()) = m;
                 append_log(
                     &self.log_path,
                     &format!(
@@ -16210,7 +16209,7 @@ impl SleepWatcher {
                         rep.filtered, rep.deduped, rep.llm_calls, rep.lint_issues
                     ),
                 );
-                *self.last_sleep.lock().unwrap() = Some(json!({
+                *self.last_sleep.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
                     "ts": started,
                     "entries": rep.entries,
                     "claims_extracted": rep.claims_extracted,
@@ -16255,11 +16254,11 @@ impl SleepWatcher {
             }
             Err(e) => {
                 m.save(&self.mpath).ok();
-                *self.metrics.lock().unwrap() = m;
+                *self.metrics.lock().unwrap_or_else(|e| e.into_inner()) = m;
                 let msg = format!("sleep failed: {e}");
                 eprintln!("{msg}");
                 append_log(&self.log_path, &msg);
-                *self.last_sleep.lock().unwrap() = Some(json!({
+                *self.last_sleep.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
                     "ts": started,
                     "erro": format!("{e}"),
                 }));

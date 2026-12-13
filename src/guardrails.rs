@@ -95,7 +95,7 @@ impl CircuitBreaker {
     /// cooldown expired, moves to HalfOpen and lets ONE probe pass:
     /// success closes, failure reopens (again with a full cooldown).
     pub fn allow(&self, stage: &str) -> bool {
-        let mut m = self.inner.lock().unwrap();
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let s = self.stage(&mut m, stage);
         match s.state {
             BreakerState::Closed => true,
@@ -114,7 +114,7 @@ impl CircuitBreaker {
 
     /// Read-only (for /health and sleep deferral) — no side effects.
     pub fn is_open(&self, stage: &str) -> bool {
-        let m = self.inner.lock().unwrap();
+        let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         m.stages
             .get(stage)
             .map(|s| s.state == BreakerState::Open || s.state == BreakerState::HalfOpen)
@@ -122,14 +122,14 @@ impl CircuitBreaker {
     }
 
     pub fn on_success(&self, stage: &str) {
-        let mut m = self.inner.lock().unwrap();
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let s = self.stage(&mut m, stage);
         s.consecutive = 0;
         s.state = BreakerState::Closed;
     }
 
     pub fn on_failure(&self, stage: &str) {
-        let mut m = self.inner.lock().unwrap();
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let s = self.stage(&mut m, stage);
         s.consecutive += 1;
         if s.consecutive >= self.threshold {
@@ -140,18 +140,18 @@ impl CircuitBreaker {
     }
 
     pub fn opens_total(&self) -> u64 {
-        self.inner.lock().unwrap().opens_total
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).opens_total
     }
 
     /// The state of each known operation (for /v1/stats)
     pub fn all_states(&self) -> Vec<(String, BreakerState)> {
-        let m = self.inner.lock().unwrap();
+        let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         m.stages.iter().map(|(k, s)| (k.clone(), s.state)).collect()
     }
 
     /// Stages with the breaker open (for /v1/stats and /health)
     pub fn open_stages(&self) -> Vec<String> {
-        let m = self.inner.lock().unwrap();
+        let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         m.stages
             .iter()
             .filter(|(_, s)| s.state == BreakerState::Open || s.state == BreakerState::HalfOpen)
@@ -197,7 +197,7 @@ impl DoomLoop {
     /// of DOOM_WINDOW (the 8B looping, or sleep re-classifying the
     /// same chunk until the end of time).
     pub fn record(&self, signature: &str) -> bool {
-        let mut w = self.inner.lock().unwrap();
+        let mut w = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         w.push_back(signature.to_string());
         while w.len() > DOOM_WINDOW {
             w.pop_front();

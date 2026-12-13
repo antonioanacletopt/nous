@@ -198,7 +198,7 @@ impl ModelRouter {
     /// hammering.
     pub fn maybe_refresh(&self) {
         let stale = {
-            let mut t = self.last_refresh.lock().unwrap();
+            let mut t = self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
             // None (has not refreshed yet) = expired
             let stale = match *t {
                 None => true,
@@ -269,25 +269,25 @@ impl ModelRouter {
             anyhow::bail!("catalog: {}", errors.join("; "));
         }
         let n = ids.len();
-        *self.catalog.lock().unwrap() = ids;
+        *self.catalog.lock().unwrap_or_else(|e| e.into_inner()) = ids;
         Ok(n)
     }
 
     pub fn catalog(&self) -> Vec<String> {
-        self.catalog.lock().unwrap().clone()
+        self.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// build 5.4: reading of the empirical cache (for /v1/stats and
     /// the telemetry claim)
     pub fn vision_cache(&self) -> VisionCache {
-        self.vision.lock().unwrap().clone()
+        self.vision.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// only for other modules' tests (the real write is only from
     /// discovery)
     #[cfg(test)]
     pub fn set_vision(&self, v: Vec<String>) {
-        self.vision.lock().unwrap().vision = v;
+        self.vision.lock().unwrap_or_else(|e| e.into_inner()).vision = v;
     }
 
     fn call(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
@@ -357,7 +357,7 @@ impl ModelRouter {
     /// gets the stamp in the cooldown
     pub fn discover_vision(&self) -> (Vec<String>, bool) {
         let now = crate::raw::now_ts();
-        let cache = self.vision.lock().unwrap().clone();
+        let cache = self.vision.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !needs_discovery(now, &cache) {
             return (cache.vision, false);
         }
@@ -402,7 +402,7 @@ impl ModelRouter {
             );
             let _ = crate::fstools::write_atomic(&self.vision_path, t);
         }
-        *self.vision.lock().unwrap() = new_cache;
+        *self.vision.lock().unwrap_or_else(|e| e.into_inner()) = new_cache;
         (vision, true)
     }
 
@@ -414,7 +414,7 @@ impl ModelRouter {
     /// read — allow() transitions to half-open and is not for
     /// probing)
     fn healthy(&self, m: &str) -> bool {
-        let cat = self.catalog.lock().unwrap();
+        let cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
         cat.iter().any(|c| c == m)
             && !self.breaker.is_open(&Self::key(m))
             && !self.providers.over_limit(m)
@@ -429,7 +429,7 @@ impl ModelRouter {
             return self.caps.vision.clone();
         }
         let mut out = vec![preferred.to_string()];
-        for m in self.vision.lock().unwrap().vision.iter() {
+        for m in self.vision.lock().unwrap_or_else(|e| e.into_inner()).vision.iter() {
             if !out.contains(m) {
                 out.push(m.clone());
             }
@@ -499,7 +499,7 @@ impl ModelRouter {
         }
         cands.extend(self.caps.fast.iter().cloned());
         cands.extend(self.caps.vision.iter().cloned());
-        cands.extend(self.vision.lock().unwrap().vision.iter().cloned());
+        cands.extend(self.vision.lock().unwrap_or_else(|e| e.into_inner()).vision.iter().cloned());
         let fb = cands
             .into_iter()
             .find(|m| m != &primary && self.healthy(m));
@@ -531,7 +531,7 @@ impl ModelRouter {
     }
 
     fn record(&self, model: &str, ok: bool, latency_ms: u64, plan_402: bool) {
-        let mut m = self.metrics.lock().unwrap();
+        let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let s = m.models.entry(model.to_string()).or_default();
         s.n += 1;
         if ok {
@@ -560,7 +560,7 @@ impl ModelRouter {
         let usage = response.get("usage");
         let input = usage.and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_u64());
         let output = usage.and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64());
-        let mut m = self.metrics.lock().unwrap();
+        let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let stats = m.models.entry(model.to_string()).or_default();
         match (input, output) {
             (Some(i), Some(o)) => {
@@ -592,7 +592,7 @@ impl ModelRouter {
     /// spam). The live counters stay in model_metrics.json and in
     /// /v1/stats
     pub fn state_summary(&self) -> String {
-        let m = self.metrics.lock().unwrap();
+        let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let mut parts: Vec<String> = Vec::new();
         for (id, s) in m.models.iter() {
             if s.n == 0 {
@@ -622,7 +622,7 @@ impl ModelRouter {
 
     /// the state for /v1/stats and `nous models`
     pub fn json(&self) -> serde_json::Value {
-        let m = self.metrics.lock().unwrap();
+        let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let models: serde_json::Map<String, serde_json::Value> = m
             .models
             .iter()

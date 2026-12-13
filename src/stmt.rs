@@ -79,7 +79,8 @@ fn money_word(w: &str) -> Option<i64> {
         let int: i64 = int_s.parse().ok()?;
         let dec: i64 = b[1..].parse().ok()?;
         int * 100 + dec
-    } else if let Some(di) = body.rfind('.') {
+    } else {
+        let di = body.rfind('.')?;
         // no comma: a dot with 2 decimals is the decimal
         // ("658.20"); with 3 it is the thousands ("1.569")
         let (a, b) = body.split_at(di);
@@ -97,8 +98,6 @@ fn money_word(w: &str) -> Option<i64> {
         } else {
             return None;
         }
-    } else {
-        return None;
     };
     Some(if neg { -v } else { v })
 }

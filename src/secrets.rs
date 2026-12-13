@@ -137,13 +137,13 @@ impl SecretStore {
     }
 
     pub fn mode(&self) -> VaultMode {
-        *self.mode.lock().unwrap()
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 6.7: is the vault locked? (modes: random never; passphrase
     /// yes until there is a live session)
     pub fn is_locked(&self) -> bool {
-        self.mode() == VaultMode::Passphrase && crate::raw::now_ts() >= *self.session_until.lock().unwrap()
+        self.mode() == VaultMode::Passphrase && crate::raw::now_ts() >= *self.session_until.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 6.7: seconds left before the session expires (0 = locked)
@@ -151,7 +151,7 @@ impl SecretStore {
         if self.mode() != VaultMode::Passphrase {
             return 0;
         }
-        self.session_until.lock().unwrap().saturating_sub(crate::raw::now_ts()).max(0)
+        self.session_until.lock().unwrap_or_else(|e| e.into_inner()).saturating_sub(crate::raw::now_ts()).max(0)
     }
 
     /// 6.7: salt in the graph (claim SALT_CLAIM_ID; the hex lives in the
@@ -180,7 +180,7 @@ impl SecretStore {
         if self.is_locked() {
             anyhow::bail!("{}", crate::lang::ct("cofre_bloqueado"));
         }
-        Ok(self.enc.lock().unwrap().clone())
+        Ok(self.enc.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     /// 6.7: argon2id(passphrase, salt) -> AES-256 key (32 bytes).
@@ -218,8 +218,8 @@ impl SecretStore {
         if plain != CHECK_PLAINTEXT {
             anyhow::bail!("{}", crate::lang::ct("pp_invalida"));
         }
-        *self.enc.lock().unwrap() = enc;
-        *self.session_until.lock().unwrap() = crate::raw::now_ts() + SESSION_TTL_SECS;
+        *self.enc.lock().unwrap_or_else(|e| e.into_inner()) = enc;
+        *self.session_until.lock().unwrap_or_else(|e| e.into_inner()) = crate::raw::now_ts() + SESSION_TTL_SECS;
         Ok(())
     }
 
@@ -230,7 +230,7 @@ impl SecretStore {
     /// a restart starts locked.
     pub fn set_passphrase(&self, passphrase: &str, salt_hex: &str) -> Result<()> {
         let new_enc = Self::derive_key(passphrase, salt_hex)?;
-        let old = self.enc.lock().unwrap().clone();
+        let old = self.enc.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut map = self.load_map()?;
         for e in map.values_mut() {
             let plain = Self::decrypt_blob(&old, &e.enc)?;
@@ -248,9 +248,9 @@ impl SecretStore {
             },
         );
         self.save_map(&map)?;
-        *self.mode.lock().unwrap() = VaultMode::Passphrase;
-        *self.enc.lock().unwrap() = new_enc;
-        *self.session_until.lock().unwrap() = crate::raw::now_ts() + SESSION_TTL_SECS;
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = VaultMode::Passphrase;
+        *self.enc.lock().unwrap_or_else(|e| e.into_inner()) = new_enc;
+        *self.session_until.lock().unwrap_or_else(|e| e.into_inner()) = crate::raw::now_ts() + SESSION_TTL_SECS;
         Ok(())
     }
 
@@ -258,7 +258,7 @@ impl SecretStore {
     /// random key (the file is updated). Passphrase mode: a new salt
     /// (the caller writes it to the graph) + re-derivation.
     pub fn rotate(&self, passphrase: Option<&str>, salt_hex: Option<&str>) -> Result<()> {
-        let old = self.enc.lock().unwrap().clone();
+        let old = self.enc.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let new_enc = match self.mode() {
             VaultMode::Random => {
                 let mut key = [0u8; 32];
@@ -284,7 +284,7 @@ impl SecretStore {
             e.enc = encrypt_b64(&new_enc, &plain)?;
         }
         self.save_map(&map)?;
-        *self.enc.lock().unwrap() = new_enc;
+        *self.enc.lock().unwrap_or_else(|e| e.into_inner()) = new_enc;
         Ok(())
     }
 
