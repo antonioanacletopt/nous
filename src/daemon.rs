@@ -1559,6 +1559,16 @@ impl Daemon {
         })
     }
 
+    /// 5.40: the retrieval tuning's parameters (read from
+    /// data/retrieval_tuning.json on every ask — the file is small
+    /// and the read is cheap; the tuner writes it during the sleep
+    /// and the next ask sees the new values). The store loads the
+    /// defaults when the file is missing.
+    fn nav_params(&self) -> Option<crate::retrieval_tuning::TuningParams> {
+        let store = crate::retrieval_tuning::TuningStore::open(&self.data_dir);
+        Some(store.load())
+    }
+
     /// On-demand sleep (POST /v1/sleep): runs on a BACKGROUND THREAD and
     /// the answer comes back immediately (202) - the server is single-thread
     /// and sleep takes minutes; blocking the API in the meantime would leave
@@ -1625,6 +1635,7 @@ impl Daemon {
                 &gates,
                 &ops,
                 &lint_path,
+                &traces,
             ) {
                 Ok(rep) => {
                     m.raw_entries = raw.total().unwrap_or(0);
@@ -1781,7 +1792,7 @@ impl Daemon {
         };
         let sel = retrieval::select(question, &claims, &|id| {
             self.graph.relations(id).unwrap_or_default()
-        }, &ents, hybrid.as_ref(), &self.graph);
+        }, &ents, hybrid.as_ref(), &self.graph, self.nav_params());
         let in_primary: std::collections::HashSet<&str> = sel
             .primary
             .iter()
@@ -1889,6 +1900,8 @@ impl Daemon {
             None,
             self.lang(),
             &|msg| append_log(&self.log_path, msg),
+            // 5.40: the tuning's params (the real system)
+            self.nav_params(),
         );
         json!({
             "ok": ok,
@@ -4045,6 +4058,8 @@ degraded={degraded})"
                         conv_summary.as_deref(),
                         self.lang(),
                         &|msg| append_log(&self.log_path, msg),
+                        // 5.40: the tuning's params
+                        self.nav_params(),
                     );
                     // build 5.7: the continuity is STRUCTURAL (the
                     // opencode concept): the session enters the ask
@@ -4177,7 +4192,157 @@ degraded={degraded})"
         self.tick_proc_endings();
         self.tick_canaries();
         self.tick_verdicts();
+        self.tick_weekly_report();
         self.deliver_alerts();
+    }
+
+    /// 5.40: the weekly retrieval report — the system measures its
+    /// own retrieval (the window's latency + the user's verdicts)
+    /// and tells the user in an EMAIL: what it adjusted, the
+    /// metrics of the period. The text is assembled HERE (zero LLM,
+    /// deterministic — the user's flag: the pages/reports are
+    /// files, not prompts); the SENDING goes through the task's
+    /// normal ask (the Gmail MCP: the model calls the send tool
+    /// with the exact text; the task runs in an isolated session,
+    /// like all the scheduled tasks).
+    ///
+    /// The task is created by the USER through the normal door
+    /// (`schedule_task`); the tick only runs it when the week's
+    /// slot (Sunday 09:00 local) has passed. The Gmail server must
+    /// be live and expose a send tool (the config, not the code).
+    fn tick_weekly_report(self: &Arc<Daemon>) {
+        const TASK_ID: &str = "retrieval-weekly";
+        const SLOT_HOUR: u32 = 9;
+        const SLOT_MINUTE: u32 = 0;
+        let now = now_ts();
+        {
+            let store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if store.get(TASK_ID).is_none() {
+                return; // the user has not created the task yet
+            }
+        }
+        // the Gmail server must be able to send (the config decides;
+        // nothing is hardcoded — the tool name varies by server
+        // version, so ANY send-like tool in the live list is enough)
+        let has_send = self
+            .mcp
+            .tools_for("gmail")
+            .iter()
+            .any(|t| t.name.contains("send"));
+        if !has_send {
+            return;
+        }
+        // the task's instruction (assembled HERE — zero LLM: the
+        // text is deterministic, the user's flag). The SENDING is
+        // the model's job in the task's ask: the Gmail MCP (the
+        // config's live server) exposes the send tool; the model
+        // calls it with the EXACT body
+        let texto = format!(
+            "Envia por email o RELATORIO SEMANAL DO RETRIEVAL (5.40) ao \
+usuario (o mesmo email a que a casa responde). O corpo exato do email, \
+COMPLETO, sem adicionar, abreviar ou comentar nada:\n\n---\n{}\n---\n\nUsa a \
+ferramenta do Gmail (o servidor 'gmail' expoe as ferramentas de email; \
+procura a de ENVIAR um email) com a materia 'Relatorio semanal do \
+retrieval - Nous' e o corpo acima. Termina com 1 frase de confirmacao \
+curta; nao repitas o corpo do relatorio.",
+            self.weekly_report_text()
+        );
+        {
+            let mut store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            match store.get_mut(TASK_ID) {
+                Some(t) => t.texto = texto,
+                None => {
+                    drop(store);
+                    return;
+                }
+            }
+            if let Err(e) = store.save() {
+                self.log(&format!("tarefas: o texto do relatorio semanal nao guardou: {e}"));
+            }
+        }
+        // the slot: the task's daily ask fires when the week's slot
+        // (SLOT_HOUR:SLOT_MINUTE on a Sunday) has passed and the
+        // task has not run since it. The timestamp of the slot is
+        // computed from now (local time via chrono)
+        use chrono::{Datelike, NaiveDate, TimeZone};
+        let local = chrono::Local::now();
+        let weekday = local.weekday().number_from_monday(); // 7 = Sunday
+        let slot_for = |d: NaiveDate| -> i64 {
+            chrono::Local
+                .from_local_datetime(
+                    &d.and_hms_opt(SLOT_HOUR, SLOT_MINUTE, 0).unwrap(),
+                )
+                .single()
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0)
+        };
+        let today_slot = slot_for(local.naive_local().date());
+        let slot = if weekday == 7 && now >= today_slot {
+            today_slot
+        } else {
+            // the previous Sunday's slot (the week just ended)
+            let prev = local.naive_local().date() - chrono::Duration::days((weekday % 7).max(1) as i64);
+            slot_for(prev)
+        };
+        let ran_after_slot = {
+            let store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .get(TASK_ID)
+                .map(|t| t.ultima >= slot)
+                .unwrap_or(false)
+        };
+        if !ran_after_slot {
+            self.log("retrieval: relatorio semanal devido (slot passado)");
+            self.run_task(TASK_ID);
+        }
+    }
+
+    /// 5.40: the weekly report's TEXT (assembled in code — zero
+    /// LLM). The metrics are the same the tuner sees (the trace
+    /// ring's window + the turns' verdicts); the adjustments are
+    /// the tuner's state. The text is what the task sends.
+    fn weekly_report_text(&self) -> String {
+        use crate::retrieval_tuning::PeriodMetrics;
+        let now = now_ts();
+        let since = now.saturating_sub(7 * 86400);
+        let traces = self.traces.all();
+        let window: Vec<&crate::telemetry::RequestTrace> =
+            traces.iter().filter(|t| t.kind == "ask" && t.ts >= since).collect();
+        let mut m = PeriodMetrics {
+            asks: window.len() as u64,
+            retrieval_asks: window.len() as u64,
+            retrieval_latency_ms: window.iter().map(|t| t.total_ms).sum(),
+            ..Default::default()
+        };
+        for t in crate::verdict::turns(&self.data_dir) {
+            if t.ts < since {
+                continue;
+            }
+            if let Some(v) = t.verdict {
+                m.asks += 1;
+                m.retrieval_asks += 1;
+                match v {
+                    crate::verdict::Verdict::Approved => m.verdicts_approved += 1,
+                    crate::verdict::Verdict::Rejected => m.verdicts_rejected += 1,
+                    crate::verdict::Verdict::Neutral => m.verdicts_neutral += 1,
+                }
+            }
+        }
+        let store = crate::retrieval_tuning::TuningStore::open(&self.data_dir);
+        let tuner = crate::retrieval_tuning::Tuner::new(&self.data_dir, &self.graph);
+        let mut s = tuner.weekly_report(&m);
+        s.push_str("\n");
+        s.push_str("\nAjustes do periodo: ");
+        let params = store.load();
+        if params.adjustments > 0 {
+            s.push_str(&format!(
+                "{} (o sistema ajustou a sua navegacao do grafico com base nas tuas reacoes)",
+                params.adjustments
+            ));
+        } else {
+            s.push_str("nenhum (o sistema nao alterou a sua navegacao do grafico)");
+        }
+        s
     }
 
     /// The user's verdicts (verdict.rs): the reactions waiting are
@@ -7049,6 +7214,7 @@ bounded probe of the catalog (max {})",
                     &ents,
                     hybrid.as_ref(),
                     &self.graph,
+                    self.nav_params(),
                 );
                 let p: Vec<crate::graph::Claim> =
                     sel.primary.iter().map(|s| s.claim.clone()).collect();
@@ -7910,6 +8076,8 @@ has no tools; the route passes to {m} (coding agent)"
                     None,
                     self.lang(),
                     &|s| self.log(s),
+                    // 5.40: the tuning's params
+                    self.nav_params(),
                 );
                 if !ok {
                     let msg = format!(
@@ -9537,6 +9705,8 @@ proceder."
             None,
             self.lang(),
             &|msg| self.log(msg),
+            // 5.40: the tuning's params
+            self.nav_params(),
         );
         let total_ms = t0.elapsed().as_millis() as u64;
         if ok {
@@ -9752,6 +9922,14 @@ fn eval_thread(
             None,
             crate::lang::Idioma::Pt,
             &|msg| append_log(&log_path, msg),
+            // 5.40: the eval measures the system as configured
+            // (the tuner's params apply here too)
+            Some(
+                crate::retrieval_tuning::TuningStore::open(
+                    golden.parent().unwrap_or_else(|| std::path::Path::new("data")),
+                )
+                .load(),
+            ),
         );
         // 7 (calibration): the answer in daemon.log, like in real
         // asks — without this a sample's "0 keywords" cannot be
@@ -12181,6 +12359,9 @@ fn ask_once(
     // variant)
     lang: crate::lang::Idioma,
     log: &dyn Fn(&str),
+    // 5.40: the retrieval tuning's parameters (the tuner's output,
+    // loaded at startup; None = the STRUCT_* defaults)
+    nav_params: Option<crate::retrieval_tuning::TuningParams>,
 ) -> (String, String, bool, Vec<String>, u64, String, Option<String>) {
     // 6.5: intent → prompt layers. Greeting = minimal layer:
     // deterministic answer, no claims, no LLM (greeting doesn't spend
@@ -12285,7 +12466,7 @@ fn ask_once(
     };
     let sel = retrieval::select(user_text, &claims, &|id| {
         graph.relations(id).unwrap_or_default()
-    }, &ents, hybrid.as_ref(), graph);
+    }, &ents, hybrid.as_ref(), graph, nav_params.clone());
     let mut claim_ids: Vec<String> = sel.gates.iter().map(|c| c.id.clone()).collect();
     claim_ids.extend(sel.primary.iter().map(|s| s.claim.id.clone()));
     claim_ids.extend(sel.expanded.iter().map(|s| s.claim.id.clone()));
@@ -14308,6 +14489,7 @@ impl SleepWatcher {
             &self.gates,
             &self.ops,
             &self.lint_path,
+            &self.traces,
         ) {
             Ok(rep) => {
                 m.raw_entries = self.raw.total().unwrap_or(0);

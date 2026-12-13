@@ -174,6 +174,9 @@ pub fn run(
     gates: &Gates,
     ops: &crate::telemetry::OpTracker,
     lint_path: &Path,
+    // 5.40: the traces ring (the latency of the asks, in memory) —
+    // the retrieval tuner reads the window from here
+    traces: &crate::telemetry::TraceRing,
 ) -> Result<Report> {
     let cursor = g.meta_value("raw_cursor")? as u64;
     let mut entries = raw.pending(cursor)?;
@@ -689,7 +692,77 @@ the rest stays pending",
         }
         Err(e) => eprintln!("core memory: listing claims failed: {e}"),
     }
+
+    // 5.40: the retrieval's self-tuning — the system measures its
+    // own performance (the window's latency + the user's verdicts)
+    // and adjusts the navigation's parameters (the change is
+    // recorded in the graph, kind="decisao"). Zero LLM.
+    let data_dir = lint_path.parent().unwrap_or_else(|| Path::new("data"));
+    tune_retrieval(g, data_dir, traces, now_ts());
+
     Ok(rep)
+}
+
+/// 5.40: the retrieval's self-tuning (zero LLM). Measures the
+/// window (7 days): the latency of the asks (the trace ring, the
+/// in-memory measurement) and the user's verdicts (the turns of
+/// 5.39c). When the signals are strong enough the Tuner adjusts
+/// the navigation's parameters (data/retrieval_tuning.json) and
+/// records the change in the graph. Fail-soft: a failure here
+/// never blocks the sleep.
+fn tune_retrieval(
+    g: &Graph,
+    data_dir: &Path,
+    traces: &crate::telemetry::TraceRing,
+    now: i64,
+) {
+    use crate::retrieval_tuning::{PeriodMetrics, Tuner};
+    let since = now.saturating_sub(7 * 86400);
+    // the latency: the traces of the window (the ring keeps the
+    // most recent 200; the window cuts the older ones)
+    let all_traces = traces.all();
+    let window: Vec<&crate::telemetry::RequestTrace> =
+        all_traces.iter().filter(|t| t.kind == "ask" && t.ts >= since).collect();
+    let mut m = PeriodMetrics {
+        asks: window.len() as u64,
+        retrieval_asks: window.len() as u64,
+        retrieval_latency_ms: window.iter().map(|t| t.total_ms).sum(),
+        ..Default::default()
+    };
+    // the verdicts: the turns of the window (every turn is an ask;
+    // the retrieval enters in all of them)
+    for t in crate::verdict::turns(data_dir) {
+        if t.ts < since {
+            continue;
+        }
+        if let Some(v) = t.verdict {
+            m.asks += 1;
+            m.retrieval_asks += 1;
+            match v {
+                crate::verdict::Verdict::Approved => m.verdicts_approved += 1,
+                crate::verdict::Verdict::Rejected => m.verdicts_rejected += 1,
+                crate::verdict::Verdict::Neutral => m.verdicts_neutral += 1,
+            }
+        }
+    }
+    // not enough signal = no adjustment (the system does not
+    // punish itself for the silence: the rule 1/2/3 needs verdicts
+    // or a clear latency)
+    if m.verdicts_approved + m.verdicts_rejected == 0 && m.retrieval_asks < 10 {
+        return;
+    }
+    let tuner = Tuner::new(data_dir, g);
+    match tuner.adjust(&m) {
+        Ok(n) if n > 0 => {
+            eprintln!(
+                "retrieval tuning: {n} adjustment(s) (latency {:.0}ms, approval {:.0}%)",
+                m.avg_latency_ms(),
+                m.approval_rate() * 100.0
+            );
+        }
+        Err(e) => eprintln!("retrieval tuning: adjust failed (continues): {e}"),
+        _ => {}
+    }
 }
 
 /// 5.16r (1): prune the learned routes to the cap — keeps the

@@ -281,6 +281,13 @@ impl TraceRing {
         let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         q.iter().rev().take(n).cloned().collect()
     }
+
+    /// 5.40: every trace in the ring (newest last) — the retrieval
+    /// tuner aggregates the window's latency from here.
+    pub fn all(&self) -> Vec<RequestTrace> {
+        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter().cloned().collect()
+    }
 }
 
 // ----- tests (RAG stance: exact shapes + false positives) -----

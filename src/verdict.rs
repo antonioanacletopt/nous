@@ -102,6 +102,12 @@ fn load(data_dir: &Path) -> TurnsFile {
         .unwrap_or_default()
 }
 
+/// The recorded turns (the raw file, newest last). Used by the
+/// retrieval tuner (5.40) to count the period's verdicts.
+pub fn turns(data_dir: &Path) -> Vec<Turn> {
+    load(data_dir).turns
+}
+
 fn save(data_dir: &Path, f: &TurnsFile) -> Result<()> {
     let p = turns_path(data_dir);
     if let Some(d) = p.parent() {

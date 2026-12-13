@@ -841,6 +841,9 @@ pub fn select(
     hybrid: Option<&HybridData>,
     // 9: the graph (for the multi-hop expansion)
     graph: &crate::graph::Graph,
+    // 5.40: the navigation's parameters (the tuner's output; None =
+    // the STRUCT_* defaults)
+    nav_params: Option<crate::retrieval_tuning::TuningParams>,
 ) -> Selection {
     // 4.5 (RAG plan): only the ACTIVE (verified) gates enter the
     // prompt — the proposed (doxa) and the dead ones stay out
@@ -903,25 +906,36 @@ pub fn select(
         .iter()
         .map(|s| s.claim.id.clone())
         .collect();
-    let nav = crate::graph_edges::structural_navigate(graph, &anchors, &selected_so_far);
+    // 5.40: the navigation's parameters (the daemon loads them from
+    // data/retrieval_tuning.json on startup and passes them in; the
+    // defaults are the STRUCT_* constants when None)
+    let nav_cfg = nav_params.map(|p| crate::graph_edges::NavConfig {
+        depth: p.nav_depth,
+        max_claims: p.nav_max_claims,
+        per_anchor: p.nav_per_anchor,
+        attenuation: p.attenuation,
+    }).unwrap_or_default();
+    let nav =
+        crate::graph_edges::structural_navigate(graph, &anchors, &selected_so_far, nav_cfg);
     // merge the navigated claims into primary (depth-attenuated
-    // score: depth 1 = anchor_score / 1.5, depth 2 = / 2.25,
-    // depth 3 = / 3.375). The label shows the edge kind.
-    // The base score is computed BEFORE the loop (no borrow conflict).
+    // score: depth 1 = anchor_score / attenuation, depth 2 = /
+    // attenuation^2, ...). The label shows the edge kind.
+    // The base score is computed BEFORE the loop (no borrow
+    // conflict).
     let base_score = primary.iter().map(|s| s.score).fold(0.0f64, f64::max);
     let existing_ids: HashSet<String> = primary
         .iter()
         .map(|s| s.claim.id.clone())
         .collect();
     for nc in &nav {
-        if primary.len() >= CAP_PRIMARY + crate::graph_edges::STRUCT_MAX_CLAIMS {
+        if primary.len() >= CAP_PRIMARY + nav_cfg.max_claims {
             break;
         }
         if existing_ids.contains(&nc.claim.id) {
             continue;
         }
         // the score: the MAX anchor score, attenuated by depth
-        let attenuated = base_score / 1.5f64.powi(nc.depth as i32);
+        let attenuated = base_score / nav_cfg.attenuation.powi(nc.depth as i32);
         let label = match nc.edge_kind.as_str() {
             "CONTRADICTS" => format!("conflito ({}) [depth {}]", nc.reason, nc.depth),
             "SUPPORTS" => format!("apoia ({}) [depth {}]", nc.reason, nc.depth),
@@ -1163,7 +1177,7 @@ mod tests {
             claim("c3", "Custo mensal da Netflix e 15,99 EUR", "cost", "verified", 1767225600),
         ];
         let g = crate::graph::Graph::open(":memory:").unwrap();
-        let sel = select("Qual e o custo da Netflix?", &claims, &|_| vec![], &[], None, &g);
+        let sel = select("Qual e o custo da Netflix?", &claims, &|_| vec![], &[], None, &g, None);
         assert_eq!(sel.primary.len(), 1);
         assert_eq!(sel.primary[0].claim.id, "c3");
     }
@@ -1188,6 +1202,7 @@ mod tests {
             &[],
             None,
             &g,
+            None,
         );
         assert_eq!(sel.primary[0].claim.id, "c1");
         assert_eq!(sel.expanded.len(), 1);
@@ -1222,6 +1237,7 @@ mod tests {
             &[],
             None,
             &g,
+            None,
         );
         let pos = sel
             .primary
@@ -1264,7 +1280,7 @@ mod tests {
         let claims = vec![claim("c1", "X", "fact", "doxa", 0)];
         let g = crate::graph::Graph::open(":memory:").unwrap();
         // question with no overlap at all: ranked empty
-        let sel = select("banana", &claims, &|_| vec![], &[], None, &g);
+        let sel = select("banana", &claims, &|_| vec![], &[], None, &g, None);
         assert!(sel.primary.is_empty());
         assert!(sel.top_rel < GATE_LOW);
     }
@@ -1316,9 +1332,9 @@ mod tests {
             now: 2000,
         };
         let g = crate::graph::Graph::open(":memory:").unwrap();
-        let sel0 = select("acme", &claims, &|_| vec![], &[], None, &g);
+        let sel0 = select("acme", &claims, &|_| vec![], &[], None, &g, None);
         assert_eq!(sel0.primary[0].claim.id, "c1");
-        let sel1 = select("acme", &claims, &|_| vec![], &[], Some(&h), &g);
+        let sel1 = select("acme", &claims, &|_| vec![], &[], Some(&h), &g, None);
         assert_eq!(sel1.primary[0].claim.id, "c2");
         // rel keeps being the LEXICAL one (the 2.6 gate does not change)
         let rel1: f64 = sel1.ranked.iter().map(|s| s.rel).fold(0.0, f64::max);

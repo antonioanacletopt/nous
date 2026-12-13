@@ -2712,6 +2712,9 @@ fn main() -> Result<()> {
             // telemetry (empty tracker = never "unstable"); it only
             // serves the CLI
             let ops = telemetry::OpTracker::new();
+            // 5.40: the CLI's sleep does not have the daemon's traces
+            // (empty ring: the tuner sees only the verdicts)
+            let traces = telemetry::TraceRing::new();
             let rep = sleep::run(
                 &cfg,
                 g,
@@ -2723,6 +2726,7 @@ fn main() -> Result<()> {
                 &gates,
                 &ops,
                 &data.join("lint.jsonl"),
+                &traces,
             )?;
             m.raw_entries = raw.total()?;
             m.save(&mpath)?;

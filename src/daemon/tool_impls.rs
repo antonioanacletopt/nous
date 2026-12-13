@@ -599,6 +599,7 @@ pub(super) fn tool_memoria(
         &ents,
         hybrid.as_ref(),
         graph,
+        None, // 5.40: the tool's door uses the STRUCT_* defaults
     );
     let mut out = String::new();
     for s in sel.primary.iter().take(5) {
