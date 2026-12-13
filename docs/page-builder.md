@@ -17,7 +17,8 @@ case. A new kind of page adds data, not code in this door.
 | role | where it lives | who writes it |
 | --- | --- | --- |
 | the **data** (the numbers) | the database, computed by the code | the CODE (deterministic — never the model's words) |
-| the **template** (the skeleton) | the `page_template` table (a VALUE, per tipo) | saved once per tipo, reusable; the user edits it without a rebuild |
+| the **template** (the skeleton) | a FILE: `data/templates/<tipo>/<tipo>.html` | the user (or the assistant, on request) edits it; read on every render |
+| the **instructions** | a FILE: `data/templates/<tipo>/<tipo>.md` | the user; what the page shows and where the data comes from |
 | the **requirements** (the spec) | the knowledge graph (a claim of kind `requisito`, per tipo) | the house's knowledge; the user edits the claim to change the requirement |
 | the **narrative** (the analysis) | the model's reply | the MODEL (its intelligence) |
 
@@ -28,12 +29,14 @@ the saved template.
 
 ## The mechanism
 
-### 1. The saved template (`page_template` table, v6)
-`page_template (tipo PRIMARY KEY, titulo, html, versao, actualizado)`.
-The template is an HTML skeleton with `[[slot]]` tokens. It is a
-**value in the DB** — editable without a rebuild. The code SEEDS it
-the first time (the bootstrap) and then reads it from the DB (the DB
-is the operational source of truth).
+### 1. The template file (`data/templates/<tipo>/`)
+One folder per tipo: `<tipo>.html` (the skeleton with `[[slot]]`
+tokens) and `<tipo>.md` (the instructions). The daemon reads the HTML
+on every render, so an edit applies at once: no rebuild, no restart.
+A tipo is a plain name (letters, digits, `_`, `-`), never a path. A
+missing file renders a visible "template not found" message. Schema
+v7 removed the old `page_template` table; its rows were exported to
+these files first (an existing file is never overwritten).
 
 ### 2. The generic filler (`render_slots`)
 One function renders ANY template: it replaces each `[[slot]]` token
@@ -52,11 +55,11 @@ This is the only per-tipo code: the data is domain-specific (the
 financial data vs. the shopping list's items).
 
 ### 4. The generic door (`/v1/paginas/{tipo}`)
-Renders any saved template by tipo. It loads the template from the DB
-(seeding the known types), builds the slots via the tipo's data
-provider, and renders with `render_slots`. A tipo with a saved
-template but no data provider renders a template-only page. This door
-never changes when a new kind arrives.
+Renders any tipo from its template file. It reads
+`data/templates/<tipo>/<tipo>.html`, builds the slots via the tipo's
+data provider, and renders with `render_slots`. A tipo with a file but
+no data provider renders the template as-is. A tipo without a file is
+a 404. This door never changes when a new kind arrives.
 
 ### 5. The requirements (the graph)
 A claim of kind `requisito`, one per tipo (a deterministic id,
@@ -71,7 +74,7 @@ edits the claim to change the requirement — zero rebuild.
 
 - **data**: `fin::report` (the DB's numbers) + `fin_report_months`
   (the multi-month sheets)
-- **template**: `relatorio_financeiro` (the saved skeleton — the
+- **template**: `data/templates/relatorio_financeiro/` (the skeleton — the
   multi-month page, the credits' tab, the expandable movements, the
   transito's section)
 - **requirements**: the `relatorio_financeiro` requirement (the spec:
@@ -79,16 +82,16 @@ edits the claim to change the requirement — zero rebuild.
 - **narrative**: the model's summary (in the reply, guided by the
   requirement)
 
-The page is served at `/v1/paginas/relatorio_financeiro?mes=` (and the
-`/v1/financas/relatorio?mes=` alias, which now reads the SAVED
-template from the DB).
+The page is served at `/v1/paginas/relatorio_financeiro?mes=` and at
+the `/v1/financas/relatorio?mes=` alias; both read the template file.
 
 ## Adding a new kind (e.g. the shopping list)
 
 No change to the mechanism or the door:
 
-1. **the template**: save a `page_template` row for
-   `tipo="lista_compras"` (the skeleton with its `[[slots]]`).
+1. **the template**: create `data/templates/lista_compras/` with
+   `lista_compras.html` (the skeleton with its `[[slots]]`) and
+   `lista_compras.md` (the instructions).
 2. **the requirements**: store a `requisito` claim for
    `tipo="lista_compras"` (the spec: what a shopping list shows).
 3. **the data provider**: a small function that builds the slot
@@ -99,11 +102,14 @@ No change to the mechanism or the door:
 
 ## The honest state
 
-- **proven**: the mechanism (the saved template + the generic filler +
-  the generic door) and the financial report as its instance. The
-  report now reads its template from the DB (byte-identical to the
-  in-code seed, covered by a test). The requirements live in the
-  graph and the model reads them.
+- **proven**: the template files (read on every render, covered by a
+  test), the generic filler, the generic door, and the financial report
+  as an instance. The requirements live in the graph and the model
+  reads them.
+- **not yet generic**: the data provider (`fin_report_slots`) still
+  builds HTML fragments in Rust, so changing what the financial page
+  computes or how its rows look still needs code. The next step is a
+  data-only provider (JSON) with the presentation in the template.
 - **next**: a second kind (the shopping list) to demonstrate the
   mechanism end to end beyond the finances (it needs its data). The
   model's narrative is currently in the reply (the page is the

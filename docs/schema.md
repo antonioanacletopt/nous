@@ -3,7 +3,7 @@
 One file in the data dir: `nous.db` (SQLite, bundled — no external
 DLL). The stable contract is the SCHEMA, kept by numbered
 migrations (`MIGRATIONS` in `src/db.rs`); the version lives in
-`PRAGMA user_version`. As of build 5.21 the version is **v5**.
+`PRAGMA user_version`. As of build 5.36 the version is **v7**.
 
 The whole house's tabular data lives here. The finances are the
 first user; any later feature reuses the same layer. Amounts are
@@ -144,6 +144,12 @@ nome, desde)` — the id is `slug("<cat> <nome> <desde>")`. `valor` and
 rent when it rises is an UPDATE of the same row, not a duplicate.
 `valor` NULL = "follows the real": the plan is the average of the
 up-to-3 months BEFORE with movement (the bills that vary).
+
+### page_template (v6, removed in v7)
+v6 stored page templates as rows. v7 (5.36) moved them to files,
+`data/templates/<tipo>/<tipo>.html` + `<tipo>.md`: before the table is
+dropped, each row is exported to its file (an existing file is never
+overwritten). The database holds data only, never presentation.
 
 ## The plan's precedence (how a month's number is chosen)
 
