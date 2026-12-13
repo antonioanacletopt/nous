@@ -443,7 +443,9 @@ pub fn chunk(text: &str, part: usize, size: usize) -> (String, usize) {
 }
 
 /// the visible TEXT of a rendered page (no style, script or tags;
-/// whitespace collapsed; capped): what the assistant may describe
+/// entities decoded; capped) WITH its structure: one line per table
+/// row or block, the cells separated by " | " (MEASURED: flattened to
+/// one line, the model merged the rows' names)
 pub fn text_of(html: &str, cap: usize) -> String {
     let mut s = html.to_string();
     for tag in ["style", "script"] {
@@ -456,16 +458,27 @@ pub fn text_of(html: &str, cap: usize) -> String {
         }
     }
     let mut out = String::new();
+    let mut tag = String::new();
     let mut in_tag = false;
     for c in s.chars() {
         match c {
             '<' => {
                 in_tag = true;
-                out.push(' ');
+                tag.clear();
             }
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+            '>' if in_tag => {
+                in_tag = false;
+                let t = tag.to_ascii_lowercase();
+                let name = t.split_whitespace().next().unwrap_or("");
+                match name {
+                    "/td" | "/th" => out.push_str(" | "),
+                    "/tr" | "br" | "br/" | "/p" | "/li" | "/div" | "/section" | "/table"
+                    | "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6" | "/summary" => out.push('\n'),
+                    _ => out.push(' '),
+                }
+            }
+            _ if in_tag => tag.push(c),
+            _ => out.push(c),
         }
     }
     let out = out
@@ -474,8 +487,15 @@ pub fn text_of(html: &str, cap: usize) -> String {
         .replace("&quot;", "\"")
         .replace("&#x27;", "'")
         .replace("&amp;", "&");
-    let words: Vec<&str> = out.split_whitespace().collect();
-    let text = words.join(" ");
+    let lines: Vec<String> = out
+        .lines()
+        .map(|l| {
+            let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
+            l.trim_end_matches(" |").trim_end_matches('|').trim().to_string()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    let text = lines.join("\n");
     if text.chars().count() > cap {
         format!("{}...", text.chars().take(cap).collect::<String>())
     } else {
@@ -639,8 +659,10 @@ mod tests {
     #[test]
     fn text_of_keeps_only_the_visible_text() {
         let h = "<html><head><style>td{x:1}</style></head><body><h1>Contas</h1>\n<table><tr><td>A &amp; B</td><td>conta</td></tr></table><script>var x=1;</script></body></html>";
-        assert_eq!(text_of(h, 100), "Contas A & B conta");
+        assert_eq!(text_of(h, 100), "Contas\nA & B | conta");
         assert_eq!(text_of(h, 6), "Contas...");
+        let t = "<table><tr><th>Nome</th><th>Tipo</th></tr><tr><td>X Y</td><td>c</td></tr><tr><td>Z</td><td>d</td></tr></table>";
+        assert_eq!(text_of(t, 100), "Nome | Tipo\nX Y | c\nZ | d");
     }
 
     #[test]
