@@ -14667,6 +14667,17 @@ fn exec_tool_1(
         // (the house's knowledge of the spec, in the graph)
         "page_requirements" => tool_page_requirements(env, args, log),
         "page_get" => tool_page_get(env, args),
+        "fin_category_set" => {
+            let Some(db) = fin_db(env) else {
+                return ToolResult::Error("error: the financial database is not available".to_string());
+            };
+            let cat = args.get("categoria").and_then(|c| c.as_str()).unwrap_or_default();
+            let dia = args.get("mes_seguinte_dia").and_then(|d| d.as_i64());
+            match crate::fin::category_set(db, cat, dia) {
+                Ok(v) => ToolResult::Material(v.to_string()),
+                Err(e) => ToolResult::Error(format!("error: {e}")),
+            }
+        }
         "page_set" => tool_page_write(env, args, log, false),
         "page_edit" => tool_page_write(env, args, log, true),
         "page_show" => tool_page_show(env, args),
@@ -18823,8 +18834,16 @@ considera que e mais confiavel.";
             .launch("echo persist-teste", "", None, &|_| {})
             .unwrap();
         assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
-        // the entry is on disk (estado 1 = finished, code 0)
-        let raw = std::fs::read_to_string(&path).unwrap();
+        // the entry is on disk (estado 1 = finished, code 0). The save
+        // follows the state change (the reap thread): wait for it
+        let mut raw = String::new();
+        for _ in 0..50 {
+            raw = std::fs::read_to_string(&path).unwrap_or_default();
+            if raw.contains("\"estado\":1") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         assert!(raw.contains(&id), "file without the entry: {raw}");
         assert!(raw.contains("\"estado\":1"), "estado not persisted: {raw}");
         // the "restart": a new table, the same file

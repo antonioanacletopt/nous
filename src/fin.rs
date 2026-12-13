@@ -356,7 +356,7 @@ pub fn list_rows(
             return Err(anyhow!("mes invalido: {m} (usa YYYY-MM)"));
         }
     }
-    let like = mes.map(|m| format!("{m}%"));
+    let em = mes.map(str::to_string);
     let (rows, total, count) = db.with_conn(|conn| -> Result<_> {
         let mut ps = conn.prepare(
             "SELECT t.id, t.data, t.descricao, t.montante, c.nome, a.nome
@@ -364,14 +364,14 @@ pub fn list_rows(
              JOIN fin_account a ON a.id = t.conta
              LEFT JOIN fin_category c ON c.id = t.categoria
              WHERE (?1 IS NULL OR lower(a.nome) = lower(?1))
-               AND (?2 IS NULL OR t.data LIKE ?3)
+               AND (?2 IS NULL OR t.mes = ?3)
                AND (?4 IS NULL OR lower(c.nome) = lower(?4))
              ORDER BY t.data DESC, t.id DESC
              LIMIT 50",
         )?;
         let rows: Vec<J> = ps
             .query_map(
-                params![conta, mes, like, categoria],
+                params![conta, mes, em, categoria],
                 |r| {
                     Ok(json!({
                         "id": r.get::<_, i64>(0)?,
@@ -391,9 +391,9 @@ pub fn list_rows(
              JOIN fin_account a ON a.id = t.conta
              LEFT JOIN fin_category c ON c.id = t.categoria
              WHERE (?1 IS NULL OR lower(a.nome) = lower(?1))
-               AND (?2 IS NULL OR t.data LIKE ?3)
+               AND (?2 IS NULL OR t.mes = ?3)
                AND (?4 IS NULL OR lower(c.nome) = lower(?4))",
-            params![conta, mes, like, categoria],
+            params![conta, mes, em, categoria],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok((rows, total, count))
@@ -429,6 +429,30 @@ pub fn set_category(db: &Db, ids: &[i64], categoria: &str, tipo: &str) -> Result
         Ok(ps.execute(refs.as_slice())?)
     })?;
     Ok(json!({"ok": true, "categoria": categoria, "atualizadas": n}))
+}
+
+/// 5.38: a category's month rule — from which day of the month its
+/// movements count for the NEXT month (the user's salary arrives at
+/// the end of the previous month). None = never (the calendar month).
+/// The effective month of the existing movements is recomputed by the
+/// database's trigger
+pub fn category_set(db: &Db, categoria: &str, mes_seguinte_dia: Option<i64>) -> Result<J> {
+    if let Some(d) = mes_seguinte_dia {
+        if !(1..=31).contains(&d) {
+            return Err(anyhow!("dia invalido: {d} (1 a 31)"));
+        }
+    }
+    let n = db.with_conn(|conn| -> Result<usize> {
+        Ok(conn.execute(
+            "UPDATE fin_category SET mes_seguinte_dia = ?2
+             WHERE lower(nome) = lower(?1) OR id = ?1",
+            params![categoria.trim(), mes_seguinte_dia],
+        )?)
+    })?;
+    if n == 0 {
+        return Err(anyhow!("categoria nao encontrada: {categoria}"));
+    }
+    Ok(json!({"ok": true, "categoria": categoria, "mes_seguinte_dia": mes_seguinte_dia}))
 }
 
 /// teaches a classification rule: a description containing the
@@ -900,10 +924,10 @@ fn mov_row(
 fn follow_real(conn: &Connection, mes: &str, cat_id: &str) -> i64 {
     let rows: Vec<(String, i64)> = {
         let Ok(mut ps) = conn.prepare(
-            "SELECT substr(data, 1, 7), SUM(-montante)
+            "SELECT mes, SUM(-montante)
              FROM fin_transaction
-             WHERE categoria = ?1 AND montante < 0 AND substr(data, 1, 7) < ?2
-             GROUP BY substr(data, 1, 7)
+             WHERE categoria = ?1 AND montante < 0 AND mes < ?2
+             GROUP BY mes
              ORDER BY 1 DESC LIMIT 3",
         ) else {
             return 0;
@@ -934,7 +958,8 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
     if !valid_mes(mes) {
         return Err(anyhow!("mes invalido: {mes} (usa YYYY-MM)"));
     }
-    let like = format!("{mes}%");
+    // 5.38: the EFFECTIVE month (fin_transaction.mes, kept by triggers)
+    let em = mes.to_string();
     db.with_conn(|conn| -> Result<J> {
         // the TRANSITO categories (5.21): the pass-through money —
         // out of the incomes/expenses, into their own section
@@ -984,11 +1009,11 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                                       THEN t.montante END), 0),
                         COALESCE(SUM(CASE WHEN t.montante < 0 THEN -t.montante END), 0)
                   FROM fin_transaction t
-                  WHERE t.data LIKE ?1
+                  WHERE t.mes = ?1
                     AND (t.categoria IS NULL
                          OR t.categoria NOT IN
                              (SELECT id FROM fin_category WHERE tipo = 'transito'))",
-                params![like],
+                params![em],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
         // the real spending of the month, per category (key = the
@@ -1006,11 +1031,11 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                         COALESCE(SUM(CASE WHEN t.montante < 0 THEN -t.montante ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN t.montante > 0 THEN t.montante ELSE 0 END), 0)
                   FROM fin_transaction t
-                  WHERE t.data LIKE ?1
+                  WHERE t.mes = ?1
                   GROUP BY t.categoria",
             )?;
             for r in ps
-                .query_map(params![like], |r| {
+                .query_map(params![em], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?,
                         r.get::<_, i64>(1)?,
@@ -1054,7 +1079,7 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                 Some(_) => (
                     "SELECT t.id, t.data, t.descricao, t.montante, COALESCE(a.nome, t.conta)
                      FROM fin_transaction t LEFT JOIN fin_account a ON a.id = t.conta
-                     WHERE t.data LIKE ?1 AND t.categoria = ?2 ORDER BY t.data, t.id",
+                     WHERE t.mes = ?1 AND t.categoria = ?2 ORDER BY t.data, t.id",
                     true,
                 ),
                 None => (
@@ -1065,7 +1090,7 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                     // be classified)
                     "SELECT t.id, t.data, t.descricao, t.montante, COALESCE(a.nome, t.conta)
                      FROM fin_transaction t LEFT JOIN fin_account a ON a.id = t.conta
-                     WHERE t.data LIKE ?1 AND t.categoria IS NULL
+                     WHERE t.mes = ?1 AND t.categoria IS NULL
                      ORDER BY t.data, t.id",
                     false,
                 ),
@@ -1075,9 +1100,9 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                 // ONE named row-mapper (both branches share it: two
                 // closure literals are two types, a fn is one)
                 let rows = if has_cat {
-                    ps.query_map(params![like, cat.unwrap()], mov_row).ok()
+                    ps.query_map(params![em, cat.unwrap()], mov_row).ok()
                 } else {
-                    ps.query_map(params![like], mov_row).ok()
+                    ps.query_map(params![em], mov_row).ok()
                 };
                 if let Some(rows) = rows {
                     for r in rows.filter_map(|r| r.ok()) {
@@ -1125,13 +1150,13 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
             let mut ps = conn.prepare(
                 "SELECT t.categoria, COALESCE(SUM(t.montante), 0)
                   FROM fin_transaction t
-                  WHERE t.data LIKE ?1 AND t.montante > 0
+                  WHERE t.mes = ?1 AND t.montante > 0
                     AND t.categoria IN (SELECT id FROM fin_category WHERE tipo = 'transito')
                   GROUP BY t.categoria",
             )?;
             let mut in_tr: BTreeMap<String, i64> = BTreeMap::new();
             for r in ps
-                .query_map(params![like], |r| {
+                .query_map(params![em], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })?
                 .filter_map(|r| r.ok())
@@ -1203,7 +1228,7 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
         // appears (even empty: it carries the plan)
         let meses_v: Vec<String> = {
             let mut ps = conn.prepare(
-                "SELECT DISTINCT substr(data, 1, 7) FROM fin_transaction
+                "SELECT DISTINCT mes FROM fin_transaction
                  ORDER BY 1 DESC LIMIT 12",
             )?;
             let mut v: Vec<String> = ps
@@ -1272,8 +1297,8 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
 pub fn data_months(db: &Db, now: &str) -> Vec<String> {
     db.with_conn(|c| {
         let mut ps = c.prepare(
-            "SELECT DISTINCT substr(data, 1, 7) FROM fin_transaction
-             WHERE substr(data, 1, 7) <= ?1
+            "SELECT DISTINCT mes FROM fin_transaction
+             WHERE mes <= ?1
              ORDER BY 1 DESC LIMIT 12",
         )?;
         let v: Vec<String> = ps
@@ -1363,16 +1388,15 @@ pub fn summary(db: &Db, mes: Option<&str>) -> Result<J> {
         None => chrono::Local::now().format("%Y-%m").to_string(),
     };
     let rep = report(db, &mes)?;
-    let like = format!("{mes}%");
     let (linhas, contas): (i64, i64) = db.with_conn(|conn| -> Result<_> {
         let l: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM fin_transaction WHERE data LIKE ?1",
-            params![like],
+            "SELECT COUNT(*) FROM fin_transaction WHERE mes = ?1",
+            params![mes],
             |r| r.get(0),
         )?;
         let c: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT conta) FROM fin_transaction WHERE data LIKE ?1",
-            params![like],
+            "SELECT COUNT(DISTINCT conta) FROM fin_transaction WHERE mes = ?1",
+            params![mes],
             |r| r.get(0),
         )?;
         Ok((l, c))
@@ -1645,6 +1669,34 @@ mod tests {
         assert_eq!(l["creditos"][0]["extratos"], 2);
         assert_eq!(l["saldo_total_eur"], "9766.23");
         assert_eq!(l["creditos"][0]["pago_ultimo_eur"], "153.81");
+    }
+
+    /// 5.38: the effective month — a category's day moves its late
+    /// movements to the next month (the salary on the 30th is next
+    /// month's income); the triggers keep it on insert, on a new
+    /// category and on the rule's change
+    #[test]
+    fn a_category_day_moves_its_late_movements_to_the_next_month() {
+        let (_dir, db) = tmp_db("mes-efetivo");
+        add_row(&db, "Santander", "conta", "2026-11-30", "ORDENADO X", 298000, Some("Salario")).unwrap();
+        add_row(&db, "Santander", "conta", "2026-12-02", "COMPRA", -1000, Some("Mercados")).unwrap();
+        assert_eq!(report(&db, "2026-11").unwrap()["receitas_eur"], "2980.00");
+        category_set(&db, "Salario", Some(25)).unwrap();
+        assert_eq!(report(&db, "2026-11").unwrap()["receitas_eur"], "0.00", "moved out of November");
+        let dez = report(&db, "2026-12").unwrap();
+        assert_eq!(dez["receitas_eur"], "2980.00", "December's income");
+        assert_eq!(dez["despesas_eur"], "10.00");
+        // a new movement of the category follows the rule at insert
+        add_row(&db, "Santander", "conta", "2026-12-30", "ORDENADO Y", 160000, Some("Salario")).unwrap();
+        assert_eq!(report(&db, "2027-01").unwrap()["receitas_eur"], "1600.00");
+        // a movement BEFORE the day stays in its month
+        add_row(&db, "Santander", "conta", "2026-12-10", "ACERTO", 5000, Some("Salario")).unwrap();
+        assert_eq!(report(&db, "2026-12").unwrap()["receitas_eur"], "3030.00");
+        // the rule removed: the calendar month again
+        category_set(&db, "Salario", None).unwrap();
+        assert_eq!(report(&db, "2026-11").unwrap()["receitas_eur"], "2980.00");
+        assert!(category_set(&db, "Salario", Some(40)).is_err());
+        assert!(category_set(&db, "nao existe", Some(5)).is_err());
     }
 
     #[test]

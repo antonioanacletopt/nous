@@ -776,6 +776,20 @@ per call; call again for each distinct fact."
         // template, the data sources, the instructions). These tools
         // let the assistant read, change, create and show them on the
         // user's request — no code change, no restart
+        // 5.38: a category's month rule (the effective month)
+        ToolDef {
+            name: "fin_category_set".to_string(),
+            read_only_hint: None,
+            description: "Sets a category's month rule: from which day of the month its movements count for the NEXT month (e.g. the salary that arrives at the end of the month counts for the next one: mes_seguinte_dia 25). Without mes_seguinte_dia the rule is removed (the calendar month). All the reports follow it at once.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "categoria": { "type": "string", "description": "the category's name (e.g. 'Salario')" },
+                    "mes_seguinte_dia": { "type": "integer", "description": "the day (1-31) from which a movement counts for the next month; absent = remove the rule" }
+                },
+                "required": ["categoria"]
+            }),
+        },
         ToolDef {
             name: "page_get".to_string(),
             read_only_hint: Some(true),
@@ -1066,7 +1080,8 @@ mod tests {
         // 5.22: +1 (page_requirements — the generic page builder's
         // requirements' door, in the graph)
         // 5.38: +4 (page_get, page_edit, page_set, page_show)
-        assert_eq!(defs.len(), 36);
+        // + 1 (fin_category_set — a category's month rule)
+        assert_eq!(defs.len(), 37);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");

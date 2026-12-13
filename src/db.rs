@@ -149,6 +149,29 @@ const MIGRATIONS: &[&str] = &[
     // never rows. Db::open exports any saved row to its file first
     // (export_legacy_templates); then the table goes
     "DROP TABLE IF EXISTS page_template;",
+    // v8: 5.38 — the EFFECTIVE month of a movement (the user's rule:
+    // "my salary arrives at the end of the previous month"). A
+    // category may say from which day of the month its movements
+    // count for the NEXT month (mes_seguinte_dia, NULL = never).
+    // fin_transaction.mes is kept by triggers (insert, a new date or
+    // category, a category's new day): no code path can forget it.
+    // Every monthly figure uses it
+    "ALTER TABLE fin_category ADD COLUMN mes_seguinte_dia INTEGER;
+    ALTER TABLE fin_transaction ADD COLUMN mes TEXT;
+    UPDATE fin_transaction SET mes = substr(data, 1, 7);
+    CREATE INDEX IF NOT EXISTS fin_transaction_mes ON fin_transaction(mes);
+    CREATE TRIGGER fin_tx_mes_ins AFTER INSERT ON fin_transaction BEGIN
+        UPDATE fin_transaction SET mes = CASE WHEN (SELECT mes_seguinte_dia FROM fin_category WHERE id = NEW.categoria) IS NOT NULL AND CAST(substr(NEW.data, 9, 2) AS INTEGER) >= (SELECT mes_seguinte_dia FROM fin_category WHERE id = NEW.categoria) THEN substr(date(substr(NEW.data, 1, 7) || '-01', '+1 month'), 1, 7) ELSE substr(NEW.data, 1, 7) END
+        WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER fin_tx_mes_upd AFTER UPDATE OF data, categoria ON fin_transaction BEGIN
+        UPDATE fin_transaction SET mes = CASE WHEN (SELECT mes_seguinte_dia FROM fin_category WHERE id = NEW.categoria) IS NOT NULL AND CAST(substr(NEW.data, 9, 2) AS INTEGER) >= (SELECT mes_seguinte_dia FROM fin_category WHERE id = NEW.categoria) THEN substr(date(substr(NEW.data, 1, 7) || '-01', '+1 month'), 1, 7) ELSE substr(NEW.data, 1, 7) END
+        WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER fin_cat_mes_upd AFTER UPDATE OF mes_seguinte_dia ON fin_category BEGIN
+        UPDATE fin_transaction SET mes = CASE WHEN (SELECT mes_seguinte_dia FROM fin_category WHERE id = NEW.id) IS NOT NULL AND CAST(substr(data, 9, 2) AS INTEGER) >= (SELECT mes_seguinte_dia FROM fin_category WHERE id = NEW.id) THEN substr(date(substr(data, 1, 7) || '-01', '+1 month'), 1, 7) ELSE substr(data, 1, 7) END
+        WHERE categoria = NEW.id;
+    END;",
 ];
 
 pub struct Db {
