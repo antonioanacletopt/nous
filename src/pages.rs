@@ -442,6 +442,47 @@ pub fn chunk(text: &str, part: usize, size: usize) -> (String, usize) {
     (chars[from..to].iter().collect(), parts)
 }
 
+/// the visible TEXT of a rendered page (no style, script or tags;
+/// whitespace collapsed; capped): what the assistant may describe
+pub fn text_of(html: &str, cap: usize) -> String {
+    let mut s = html.to_string();
+    for tag in ["style", "script"] {
+        while let Some(i) = s.to_ascii_lowercase().find(&format!("<{tag}")) {
+            let end = s.to_ascii_lowercase()[i..]
+                .find(&format!("</{tag}>"))
+                .map(|j| i + j + tag.len() + 3)
+                .unwrap_or(s.len());
+            s.replace_range(i..end, " ");
+        }
+    }
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&");
+    let words: Vec<&str> = out.split_whitespace().collect();
+    let text = words.join(" ");
+    if text.chars().count() > cap {
+        format!("{}...", text.chars().take(cap).collect::<String>())
+    } else {
+        text
+    }
+}
+
 /// parse a URL query ("a=1&b=x%20y") into params
 pub fn parse_query(q: &str) -> BTreeMap<String, String> {
     q.split('&')
@@ -593,6 +634,13 @@ mod tests {
         let (c, n) = chunk("abcdefg", 1, 3);
         assert_eq!((c.as_str(), n), ("def", 3));
         assert_eq!(chunk("", 0, 3), (String::new(), 1));
+    }
+
+    #[test]
+    fn text_of_keeps_only_the_visible_text() {
+        let h = "<html><head><style>td{x:1}</style></head><body><h1>Contas</h1>\n<table><tr><td>A &amp; B</td><td>conta</td></tr></table><script>var x=1;</script></body></html>";
+        assert_eq!(text_of(h, 100), "Contas A & B conta");
+        assert_eq!(text_of(h, 6), "Contas...");
     }
 
     #[test]

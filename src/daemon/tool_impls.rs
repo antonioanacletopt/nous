@@ -1424,9 +1424,13 @@ pub(super) fn tool_page_show(env: Option<&ToolEnv>, args: &J) -> ToolResult {
                 .join("&");
             *env.artifact.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(json!({"tipo": "pagina", "pagina": tipo, "query": query}));
+            // MEASURED: told only "rendered", the model described the
+            // page from imagination (two accounts with invented names;
+            // the page had three). It gets the page's real text
             ToolResult::Material(format!(
-                "The page '{tipo}' rendered ({} bytes) and is shown in the canvas below your answer. Write no url or path.",
-                html.len()
+                "The page '{tipo}' rendered and is shown in the canvas below your answer. Write no url or path. \
+Its visible text (describe ONLY what is here; never add or rename items):\n{}",
+                crate::pages::text_of(&html, 3000)
             ))
         }
         Err(e) => ToolResult::Error(format!("error: {e:#}")),
