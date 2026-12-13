@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(ctx["fin"]["mes_aberto"], now.as_str());
         let mes_pt_now = mes_pt(&now);
         assert!(html.contains(&format!("<option value=\"{now}\" selected>{mes_pt_now}</option>")), "{html}");
-        assert!(html.contains("2.510,00"), "receitas (the salary + the transfer)");
+        assert!(html.contains("<div class=\"l\">receitas</div><div class=\"v pos\">2.500,00</div>"), "the income is the classified salary, not the transfer: {html}");
         assert!(html.contains("Salario &lt;Acme&gt;"), "escaped");
         assert!(!html.contains("<Acme>"));
         // credit/debit columns: the debit in the debit column

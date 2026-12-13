@@ -971,10 +971,17 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
         };
         // the incomes/expenses of the month (5.21: the transito's
         // principal is excluded — it cancels out; the fee remains
-        // visible in the transito's section)
+        // visible in the transito's section). 5.38 (the user's review:
+        // "217,31 is obviously not my income — they are transfers"):
+        // the INCOME is what is classified as income; an unclassified
+        // credit is not income until the user says what it is (it is
+        // listed among the uncategorized)
         let (receitas, despesas): (i64, i64) = conn
             .query_row(
-                "SELECT COALESCE(SUM(CASE WHEN t.montante > 0 THEN t.montante END), 0),
+                "SELECT COALESCE(SUM(CASE WHEN t.montante > 0
+                                           AND t.categoria IN
+                                               (SELECT id FROM fin_category WHERE tipo = 'receita')
+                                      THEN t.montante END), 0),
                         COALESCE(SUM(CASE WHEN t.montante < 0 THEN -t.montante END), 0)
                   FROM fin_transaction t
                   WHERE t.data LIKE ?1
@@ -1883,7 +1890,7 @@ mod tests {
         })
         .expect("cat");
         // the month's normal money
-        add_row(&db, "Santander", "conta", "2026-06-01", "Salario Acme", 250000, None).expect("ok");
+        add_row(&db, "Santander", "conta", "2026-06-01", "Salario Acme", 250000, Some("Salario")).expect("ok");
         add_row(&db, "Santander", "conta", "2026-06-03", "COMPRA CONTINENTE", -4520, Some("Mercados")).expect("ok");
         // the pass-through: in (the wife's) and out (the MoneyGram)
         add_row(&db, "Santander", "conta", "2026-06-05", "RECEBIDO KATIA", 31000, Some("Remessas")).expect("ok");
