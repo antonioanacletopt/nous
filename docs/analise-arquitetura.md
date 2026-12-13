@@ -175,23 +175,31 @@ relacoes, nao uma promessa de que cada seta e uma chave relacional.
 O estado e a proveniencia ajudam a manter contradicoes e historico;
 limiares e regras de recuperacao estao atualmente no codigo.
 
-## Relatorios: resposta direta
+## Relatorios: resposta direta (atualizado na 5.38)
 
-Nao: hoje o Nous nao demonstrou que consegue mudar toda a logica de
-um relatorio autonomamente pelo chat. `render_slots` e generico, mas
-`fin_report_slots`, `fin_month_section`, a rota e calculos em `fin.rs`
-sao especificos. A copia em SQLite tem prioridade na rota existente;
-os ficheiros `data/templates` criados em preparacao ainda nao sao a
-fonte operacional. O Markdown tambem nao substitui automaticamente
-as ferramentas ou as regras de calculo.
+Sim, demonstrado em producao. Uma pagina e uma pasta de ficheiros
+(`data/templates/<tipo>/`: o template Jinja, as fontes de dados em
+toml e as instrucoes em md), ver `docs/page-builder.md`. O Rust ja
+nao tem HTML nem logica de nenhum relatorio: so o motor generico, os
+filtros de apresentacao e as fontes de dados (com o dinheiro sempre
+calculado em centimos pela camada de dados).
 
-Para chegar ao comportamento pedido: definir um contrato de template
-e instrucoes versionados; carregamento dinamico a partir do diretorio
-configurado; fontes de dados e transformacoes externas declaradas;
-ferramentas de leitura, criacao e alteracao com validacao e revisao;
-resultados deterministas; e testes end-to-end de um segundo relatorio
-sem acrescentar um caso particular ao daemon. A migracao deve preservar
-e comparar o template existente antes de trocar a fonte de verdade.
+Teste real pelo chat (2026-12-13): "Cria uma pagina nova chamada
+teste_contas: uma tabela com o nome e o tipo de cada conta (fonte
+sql)". O Nous leu o formato e o esquema da base, escreveu o toml e o
+html (validados antes de gravar), mostrou a pagina no canvas e
+descreveu corretamente as tres contas. Sem codigo e sem reinicio.
+
+O que o teste revelou e ficou corrigido: o modelo dizia que tinha
+criado a pagina sem chamar nenhuma ferramenta (agora a escrita e
+obrigatoria e o pedido nunca vai para a cache); o toml aceitava
+campos errados; o template era aceite com fontes partidas; o modelo
+adivinhava nomes de colunas; e descrevia a pagina sem a ver.
+
+Limites atuais: as fontes nomeadas sao as financeiras; dados novos de
+outros dominios entram por SQL de leitura sobre a base, ou por uma
+fonte nomeada nova (codigo). Uma alteracao muito grande feita pelo
+modelo deve ser revista por ti, como qualquer alteracao.
 
 ## Copilot e selecao de modelos (atualizado na 5.37)
 
