@@ -618,6 +618,16 @@ the rest stays pending",
                 Err(e) => eprintln!("routes: prune failed (continues): {e}"),
                 _ => {}
             }
+            // 5.40: prune obsolete edges (resolved contradictions
+            // between dead claims, relations between two dead
+            // claims). Zero LLM, idempotent.
+            match g.prune_obsolete_edges() {
+                Ok(n) if n > 0 => {
+                    eprintln!("edges: pruned {n} obsolete")
+                }
+                Err(e) => eprintln!("edges: prune failed (continues): {e}"),
+                _ => {}
+            }
             if let Ok(Some(m)) = core.replenish_from_claims(&all, now_ts()) {
                 eprintln!(
                     "core memory: replenished ({} chars, v{})",

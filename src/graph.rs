@@ -653,6 +653,40 @@ impl Graph {
         Ok(())
     }
 
+    // ----- 5.40: edge pruning (safe cleanup) -----
+
+    /// 5.40: prune obsolete edges. An edge is "obsolete" when:
+    /// - it is a CONTRADICTS edge with resolved=true (the user
+    ///   already decided which wins; the edge is history, not
+    ///   active conflict) AND both claims are "dead" (false,
+    ///   superseded, or deprecated) — the conflict is fully resolved
+    /// - it is a SUPPORTS/RELATED_TO edge where BOTH endpoints are
+    ///   dead (the relation is between two non-live claims)
+    ///
+    /// Zero LLM, idempotent (a re-run on a pruned graph deletes
+    /// nothing). Returns the number of edges deleted.
+    pub fn prune_obsolete_edges(&self) -> Result<usize> {
+        // CONTRADICTS edges that are resolved AND both ends dead
+        let n1 = self.run(
+            "MATCH (x:Claim)-[r:CONTRADICTS {resolved: true}]-(y:Claim) \
+             WHERE (x.status IN ['false','superseded','deprecated']) \
+               AND (y.status IN ['false','superseded','deprecated']) \
+             DELETE r RETURN count(r) AS n",
+            &[],
+        )?;
+        // SUPPORTS/RELATED_TO edges where both ends are dead
+        let n2 = self.run(
+            "MATCH (x:Claim)-[r:SUPPORTS|RELATED_TO]-(y:Claim) \
+             WHERE (x.status IN ['false','superseded','deprecated']) \
+               AND (y.status IN ['false','superseded','deprecated']) \
+             DELETE r RETURN count(r) AS n",
+            &[],
+        )?;
+        let c1 = n1.first().and_then(|r| r[0].as_int()).unwrap_or(0) as usize;
+        let c2 = n2.first().and_then(|r| r[0].as_int()).unwrap_or(0) as usize;
+        Ok(c1 + c2)
+    }
+
     // ----- phase 4: contradiction arbitration (4.4) -----
 
     /// 4.4: mark the CONTRADICTS edge (either direction) as

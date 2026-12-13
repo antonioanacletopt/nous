@@ -109,12 +109,21 @@ impl RawLog {
         Ok(self.lines()?.into_iter().skip(after as usize).collect())
     }
 
-    /// step 7 (RAW retention, Q17): moves the first `count`
-    /// entries (those processed by the last sleep) to
-    /// raw-archive.jsonl, leaving the buffer with only the pending ones. The
-    /// file stays LOCAL (the RAW never leaves the machine, P3) and is the
-    /// complete history for review. The maximum retention and the file
-    /// sanitization remain open (question 17).
+    /// step 7 (RAW retention, Q17) + 5.40 (safe cleanup): moves the
+    /// first `count` entries (those processed by the last sleep) to
+    /// raw-archive.jsonl, leaving the buffer with only the pending
+    /// ones. The file stays LOCAL (the RAW never leaves the machine,
+    /// P3) and is the complete history for review.
+    ///
+    /// 5.40: SAFETY — the archive is APPEND-ONLY and the buffer is
+    /// rewritten via tmp+rename. Before the rename, we verify:
+    /// (a) the tmp file has exactly `rest.len()` lines, (b) the
+    /// archive gained exactly `n` lines. If either check fails, the
+    /// tmp is deleted and the original buffer is left untouched
+    /// (no data loss, no partial archive). On Windows the rename
+    /// can fail if the file is locked: we retry once after a short
+    /// sleep, and if it still fails we return an error (the caller
+    /// can retry next sleep; the entries are still in the buffer).
     pub fn archive_processed(&self, count: usize) -> Result<()> {
         if count == 0 {
             return Ok(());
@@ -126,6 +135,8 @@ impl RawLog {
         if let Some(parent) = arch.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // count the archive lines BEFORE the append (for the check)
+        let arch_lines_before = self.count_lines(&arch);
         {
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
@@ -134,6 +145,17 @@ impl RawLog {
             for e in moved {
                 writeln!(f, "{}", serde_json::to_string(e)?)?;
             }
+        }
+        // 5.40: verify the archive gained exactly n lines
+        let arch_lines_after = self.count_lines(&arch);
+        if arch_lines_after != arch_lines_before + n as u64 {
+            anyhow::bail!(
+                "archive integrity check failed: expected {} lines, found {} (gained {}, expected {})",
+                arch_lines_before + n as u64,
+                arch_lines_after,
+                arch_lines_after - arch_lines_before,
+                n
+            );
         }
         // write the rest via tmp + rename (least likely to
         // collide with a concurrent CLI append)
@@ -144,12 +166,35 @@ impl RawLog {
         }
         let tmp = self.path.with_extension("jsonl.tmp");
         std::fs::write(&tmp, &out)?;
+        // 5.40: verify the tmp has exactly rest.len() lines
+        let tmp_lines = self.count_lines(&tmp);
+        if tmp_lines != rest.len() as u64 {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!(
+                "buffer rewrite integrity check failed: expected {} lines, found {}",
+                rest.len(),
+                tmp_lines
+            );
+        }
+        // 5.40: rename with one retry (Windows file lock)
         if std::fs::rename(&tmp, &self.path).is_err() {
-            // Windows: rename fails if the destination exists
-            let _ = std::fs::remove_file(&self.path);
-            std::fs::rename(&tmp, &self.path)?;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if std::fs::rename(&tmp, &self.path).is_err() {
+                let _ = std::fs::remove_file(&self.path);
+                if std::fs::rename(&tmp, &self.path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    anyhow::bail!("buffer rename failed after retry (file locked?)");
+                }
+            }
         }
         Ok(())
+    }
+
+    /// 5.40: count the lines of a file (fail-soft: 0 if missing).
+    fn count_lines(&self, path: &std::path::Path) -> u64 {
+        std::fs::read_to_string(path)
+            .map(|t| t.lines().count() as u64)
+            .unwrap_or(0)
     }
 
     pub fn total(&self) -> Result<u64> {

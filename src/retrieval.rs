@@ -1,6 +1,17 @@
 /// Phase 2 (RAG plan): deterministic retrieval + answer path.
 /// No new LLM: token matching against the graph.
 ///
+/// 5.40 (graph/sleep rework, structural core): the retrieval is no
+/// longer a syntactic scan (token overlap + vector cosine over the
+/// whole graph) with edges as an add-on. After the lexical/semantic
+/// ranking finds the anchors, the retrieval NAVIGATES the graph by
+/// edges (depth 3) and the linked claims enter the PRIMARY context
+/// (with a depth-attenuated score), not just the expanded add-on.
+/// A question about "projeto X" resolves the entity, follows
+/// OWNER_OF / PART_OF / RELATED_TO, and the linked claims enter
+/// WITHOUT needing token overlap with the question. The graph is a
+/// graph, not a bag of texts.
+///
 /// - 2.1 Keyword scorer: question token vs claim — text 2.0,
 ///   domain 1.5, kind 3.0. Absent score (0) = "never cut by the
 ///   floor": absence of evidence != irrelevance, so a weak item
@@ -880,10 +891,67 @@ pub fn select(
             primary.push(t.clone());
         }
     }
+    // 5.40: STRUCTURAL NAVIGATION — the graph is a graph, not a bag
+    // of texts. From the anchors (the primary's top claims) follow
+    // edges (depth 3) and the linked claims enter the PRIMARY
+    // context (with a depth-attenuated score), not just the expanded
+    // add-on. A question about "projeto X" resolves the entity,
+    // follows OWNER_OF / PART_OF / RELATED_TO, and the linked claims
+    // enter WITHOUT needing token overlap with the question.
+    let anchors: Vec<Claim> = primary.iter().map(|s| s.claim.clone()).collect();
+    let selected_so_far: HashSet<String> = primary
+        .iter()
+        .map(|s| s.claim.id.clone())
+        .collect();
+    let nav = crate::graph_edges::structural_navigate(graph, &anchors, &selected_so_far);
+    // merge the navigated claims into primary (depth-attenuated
+    // score: depth 1 = anchor_score / 1.5, depth 2 = / 2.25,
+    // depth 3 = / 3.375). The label shows the edge kind.
+    // The base score is computed BEFORE the loop (no borrow conflict).
+    let base_score = primary.iter().map(|s| s.score).fold(0.0f64, f64::max);
+    let existing_ids: HashSet<String> = primary
+        .iter()
+        .map(|s| s.claim.id.clone())
+        .collect();
+    for nc in &nav {
+        if primary.len() >= CAP_PRIMARY + crate::graph_edges::STRUCT_MAX_CLAIMS {
+            break;
+        }
+        if existing_ids.contains(&nc.claim.id) {
+            continue;
+        }
+        // the score: the MAX anchor score, attenuated by depth
+        let attenuated = base_score / 1.5f64.powi(nc.depth as i32);
+        let label = match nc.edge_kind.as_str() {
+            "CONTRADICTS" => format!("conflito ({}) [depth {}]", nc.reason, nc.depth),
+            "SUPPORTS" => format!("apoia ({}) [depth {}]", nc.reason, nc.depth),
+            "REFINES" => format!("refina ({}) [depth {}]", nc.reason, nc.depth),
+            "DUPLICATES" => format!("duplica ({}) [depth {}]", nc.reason, nc.depth),
+            "RELATED_TO" => format!("relacionada ({}) [depth {}]", nc.reason, nc.depth),
+            k => format!("{} ({}) [depth {}]", k, nc.reason, nc.depth),
+        };
+        primary.push(Scored {
+            claim: nc.claim.clone(),
+            score: attenuated,
+            rel: 0.0,
+            label: Some(label),
+        });
+    }
+    // re-sort primary by score (the navigated claims are now in)
+    primary.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.claim.event_time.cmp(&a.claim.event_time))
+            .then(a.claim.id.cmp(&b.claim.id))
+    });
     let selected: HashSet<String> = primary
         .iter()
         .map(|s| s.claim.id.clone())
         .collect();
+    // the expanded add-on: the old multi-hop (depth 2, 8 claims)
+    // still runs, but now it sees the full primary (including the
+    // navigated claims) as anchors
     let mut expanded = expand(claims, &primary, &selected, relations, graph);
     // 10f: strong dominance -> the narratives of the same family
     // (near-duplicates of the anchor) leave the context; the anchor
