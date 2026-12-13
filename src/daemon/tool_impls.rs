@@ -1345,8 +1345,14 @@ pub(super) fn tool_page_get(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let (tipo, file) = page_args(args);
     if tipo.is_empty() {
         let list = crate::pages::list(data_dir);
+        let schema = env
+            .and_then(|e| e.db)
+            .and_then(|db| crate::pages::schema(db).ok())
+            .unwrap_or_default();
         return ToolResult::Material(format!(
-            "The pages (data/templates/<tipo>/): {}. Read one with page_get {{tipo, file: html|md|toml}}.",
+            "The pages (data/templates/<tipo>/): {}. Read one with page_get {{tipo, file: html|md|toml}}.\n\
+A page's toml: title = \"...\" and [[data]] entries with name, source (fin.report, fin.summary, fin.credits, fin.accounts, or sql) and, for sql, a `sql` field with ONE read-only statement (:name binds the page's parameter).\n\
+The database (table(columns)) — use these exact names: {schema}",
             if list.is_empty() { "(none)".to_string() } else { list.join(", ") }
         ));
     }

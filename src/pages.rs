@@ -56,6 +56,7 @@ const DEFAULTS: &[(&str, &str, &str)] = &[(
 pub const KINDS: &[&str] = &["html", "md", "toml"];
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PageDef {
     #[serde(default)]
     pub title: String,
@@ -64,6 +65,7 @@ pub struct PageDef {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DataSource {
     pub name: String,
     pub source: String,
@@ -143,7 +145,7 @@ fn named_source(
         "fin.summary" => crate::fin::summary(db, params.get("mes").map(String::as_str)),
         "fin.credits" => crate::fin::credit_list(db),
         "fin.accounts" => crate::fin::accounts(db),
-        other => Err(anyhow!("unknown data source '{other}' (known: fin.report, fin.summary, fin.credits, fin.accounts, sql)")),
+        other => Err(anyhow!("unknown data source '{other}' (known: {}, sql)", NAMED.join(", "))),
     }
 }
 
@@ -181,6 +183,63 @@ fn sql_source(db: Option<&crate::db::Db>, sql: &str, params: &BTreeMap<String, S
             }
         }
         Ok(J::Array(out))
+    })
+}
+
+const NAMED: &[&str] = &["fin.report", "fin.summary", "fin.credits", "fin.accounts"];
+
+/// a page's sources are valid: a known named source, or one read-only
+/// SQL statement that prepares on the database
+fn check_sources(def: &PageDef, db: Option<&crate::db::Db>) -> Result<()> {
+    for d in &def.data {
+        if d.name.trim().is_empty() {
+            return Err(anyhow!("a [[data]] has no name"));
+        }
+        if d.source == "sql" {
+            if d.sql.trim().is_empty() {
+                return Err(anyhow!("data '{}': source = \"sql\" needs a `sql` field", d.name));
+            }
+            if let Some(db) = db {
+                db.with_conn(|c| {
+                    let ps = c
+                        .prepare(&d.sql)
+                        .map_err(|e| anyhow!("data '{}': the sql does not prepare: {e}", d.name))?;
+                    if !ps.readonly() {
+                        return Err(anyhow!("data '{}': the sql must be read-only", d.name));
+                    }
+                    Ok(())
+                })?;
+            }
+        } else if !NAMED.contains(&d.source.as_str()) {
+            return Err(anyhow!(
+                "data '{}': unknown source '{}' (known: {}, sql)",
+                d.name,
+                d.source,
+                NAMED.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// the database's tables and columns (the assistant writes SQL
+/// sources against them; it must not guess the names)
+pub fn schema(db: &crate::db::Db) -> Result<String> {
+    db.with_conn(|c| {
+        let mut ps = c.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let tables: Vec<String> = ps.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::new();
+        for t in tables {
+            let mut pc = c.prepare(&format!("PRAGMA table_info(\"{t}\")"))?;
+            let cols: Vec<String> = pc
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            out.push(format!("{t}({})", cols.join(", ")));
+        }
+        Ok(out.join("; "))
     })
 }
 
@@ -327,11 +386,16 @@ pub fn write_file(
         .ok_or_else(|| anyhow!("invalid page '{tipo}' or file '{kind}' (html, md, toml)"))?;
     match kind {
         "toml" => {
-            toml::from_str::<PageDef>(content).context("the toml does not parse")?;
+            let def: PageDef = toml::from_str(content).context(
+                "the toml does not parse (fields: title, and [[data]] with name, source, sql)",
+            )?;
+            check_sources(&def, db)?;
         }
         "html" => {
+            // the page's data must work first (MEASURED: a template
+            // was accepted while its sources were broken)
             let ctx = context(data_dir, db, tipo, &BTreeMap::new())
-                .unwrap_or_else(|_| json!({"params": {}}));
+                .context("the page's data sources fail: fix the toml first")?;
             render_source(content, &ctx).context("the template does not render")?;
         }
         _ => {}
@@ -481,6 +545,29 @@ mod tests {
         assert!(write_file(&d, Some(&db), "../x", "html", "ok").is_err(), "a path");
         assert!(write_file(&d, Some(&db), "x", "exe", "ok").is_err(), "a file kind");
         assert!(render(&d, Some(&db), "missing", &BTreeMap::new()).is_err());
+        drop(db);
+    }
+
+    /// MEASURED (the assistant's first page): `query` instead of
+    /// `sql`, guessed column names, and a template accepted over broken
+    /// sources — each is now refused with the reason
+    #[test]
+    fn bad_sources_are_refused_with_the_reason() {
+        let d = dir("sources");
+        let db = crate::db::Db::open(&d).unwrap();
+        let e = write_file(&d, Some(&db), "c", "toml", "[[data]]\nname = \"r\"\nsource = \"sql\"\nquery = \"SELECT 1\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("unknown field"), "{e:#}");
+        let e = write_file(&d, Some(&db), "c", "toml", "[[data]]\nname = \"r\"\nsource = \"sql\"\nsql = \"SELECT name FROM fin_account\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("does not prepare"), "{e:#}");
+        let e = write_file(&d, Some(&db), "c", "toml", "[[data]]\nname = \"r\"\nsource = \"fin.nada\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("unknown source"), "{e:#}");
+        write_file(&d, Some(&db), "c", "toml", "[[data]]\nname = \"r\"\nsource = \"sql\"\nsql = \"SELECT nome FROM fin_account\"\n").unwrap();
+        // broken sources (written by hand) block the template
+        std::fs::write(file_path(&d, "c", "toml").unwrap(), "[[data]]\nname = \"r\"\nsource = \"sql\"\nsql = \"SELECT x FROM nada\"\n").unwrap();
+        let e = write_file(&d, Some(&db), "c", "html", "<p>ok</p>").unwrap_err();
+        assert!(format!("{e:#}").contains("fix the toml first"), "{e:#}");
+        let sc = schema(&db).unwrap();
+        assert!(sc.contains("fin_account(id, nome, tipo, iban)"), "{sc}");
         drop(db);
     }
 
