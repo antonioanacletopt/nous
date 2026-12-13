@@ -54,6 +54,15 @@ pub struct ProviderConfig {
     /// false = configured but not used (kept for later)
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// true = every call spends a paid allowance (the Copilot plan's
+    /// premium requests). The router prefers the free providers and
+    /// stops using a paid one the moment its allowance runs out
+    #[serde(default)]
+    pub paid: bool,
+    /// a paid plan is treated as exhausted when its reported
+    /// remaining percentage drops to this value (0 = use it all)
+    #[serde(default)]
+    pub quota_reserve_pct: f64,
 }
 
 fn default_true() -> bool {
@@ -72,6 +81,8 @@ pub struct Provider {
     pub models: Vec<String>,
     pub api_key: String,
     pub monthly_token_limit: Option<u64>,
+    pub paid: bool,
+    pub quota_reserve_pct: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -103,6 +114,54 @@ struct UsageFile {
     /// provider -> the last reported quota
     #[serde(default)]
     quota: BTreeMap<String, Quota>,
+    /// provider -> blocked until (RFC 3339): a call failed for lack
+    /// of allowance, so the provider is skipped until then
+    #[serde(default)]
+    blocked: BTreeMap<String, String>,
+}
+
+/// the price rank of a model of a paid provider when its catalog does
+/// not tell (Copilot's "auto", a declared model)
+const UNKNOWN_PRICE: u8 = 2;
+/// how long a provider is skipped after a quota error with no reset
+/// date to wait for
+const QUOTA_BLOCK_SECS: i64 = 3600;
+
+/// The call failed because the plan's allowance ran out (not a fault
+/// of the model): the whole provider is skipped, not just the model.
+/// A model outside the plan (402 gold_only) is a per-model fact and
+/// stays with the router
+pub fn is_quota_error(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    if r.contains("gold_only") {
+        return false;
+    }
+    ["quota", "insufficient_quota", "exceeded your", "premium requests", "out of credits", "billing"]
+        .iter()
+        .any(|k| r.contains(k))
+}
+
+/// a reset/blocked date still ahead (empty = no date: treated as
+/// ahead, the allowance stays exhausted until a new report)
+fn in_future(ts: &str) -> bool {
+    if ts.is_empty() {
+        return true;
+    }
+    match chrono::DateTime::parse_from_rfc3339(ts) {
+        Ok(t) => t > chrono::Utc::now(),
+        Err(_) => ts > chrono::Utc::now().to_rfc3339().as_str(),
+    }
+}
+
+/// Copilot's price category of a model as a rank (1 = cheapest)
+pub fn price_rank(category: &str) -> u8 {
+    match category.to_ascii_lowercase().as_str() {
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "veryhigh" | "very_high" | "very-high" => 4,
+        _ => UNKNOWN_PRICE,
+    }
 }
 
 pub struct Providers {
@@ -111,6 +170,9 @@ pub struct Providers {
     data_dir: PathBuf,
     usage: Mutex<UsageFile>,
     usage_path: PathBuf,
+    /// model reference -> price rank (paid providers, from their
+    /// catalog; refreshed with it)
+    prices: Mutex<BTreeMap<String, u8>>,
 }
 
 impl Providers {
@@ -164,6 +226,8 @@ impl Providers {
                 models: c.models.clone(),
                 api_key,
                 monthly_token_limit: c.monthly_token_limit,
+                paid: c.paid,
+                quota_reserve_pct: c.quota_reserve_pct,
             });
         }
         let mut default = String::new();
@@ -180,6 +244,8 @@ impl Providers {
                             models: Vec::new(),
                             api_key,
                             monthly_token_limit: None,
+                            paid: false,
+                            quota_reserve_pct: 0.0,
                         });
                         default = "upstream".to_string();
                     }
@@ -204,6 +270,7 @@ impl Providers {
                 data_dir: data_dir.to_path_buf(),
                 usage: Mutex::new(usage),
                 usage_path,
+                prices: Mutex::new(BTreeMap::new()),
             },
             notes,
         )
@@ -220,11 +287,14 @@ impl Providers {
                 models: Vec::new(),
                 api_key: api_key.to_string(),
                 monthly_token_limit: None,
+                paid: false,
+                quota_reserve_pct: 0.0,
             }],
             default: name.to_string(),
             data_dir: data_dir.to_path_buf(),
             usage: Mutex::new(UsageFile::default()),
             usage_path: data_dir.join("provider_usage.json"),
+            prices: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -249,13 +319,61 @@ impl Providers {
     }
 
     /// The catalog of a provider that has no HTTP listing ("copilot",
-    /// or a declared `models`)
+    /// or a declared `models`). Copilot's listing also brings each
+    /// model's price category (kept for cost_tier)
     pub fn declared_or_sdk_models(&self, p: &Provider) -> Result<Vec<String>> {
         if p.kind == "copilot" {
-            crate::copilot::models(p, &self.data_dir)
+            let list = crate::copilot::models(p, &self.data_dir)?;
+            let mut prices = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, price) in &list {
+                if let Some(rank) = price {
+                    prices.insert(self.model_ref(&p.name, id), *rank);
+                }
+            }
+            Ok(list.into_iter().map(|(id, _)| id).collect())
         } else {
             Ok(p.models.clone())
         }
+    }
+
+    /// What a call to the model costs, as a rank: 0 = free (a provider
+    /// that is not `paid`), then 1 (cheapest) .. 4 (the dearest
+    /// models of a paid plan)
+    pub fn cost_tier(&self, model_ref: &str) -> u8 {
+        let Some((p, _)) = self.resolve(model_ref) else {
+            return 0;
+        };
+        if !p.paid {
+            return 0;
+        }
+        self.prices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_ref)
+            .copied()
+            .unwrap_or(UNKNOWN_PRICE)
+    }
+
+    /// A call to the model failed for lack of allowance: its provider
+    /// is skipped for QUOTA_BLOCK_SECS (a real exhaustion is also in
+    /// the reported quota, which holds it until the reset; a passing
+    /// error heals by itself)
+    pub fn mark_exhausted(&self, model_ref: &str) {
+        let Some(name) = self.provider_of(model_ref) else {
+            return;
+        };
+        let until = (chrono::Utc::now() + chrono::Duration::seconds(QUOTA_BLOCK_SECS)).to_rfc3339();
+        let mut f = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        f.blocked.insert(name, until);
+        if let Ok(t) = serde_json::to_string_pretty(&*f) {
+            let _ = crate::fstools::write_atomic(&self.usage_path, t);
+        }
+    }
+
+    fn blocked_until(&self, provider: &str) -> Option<String> {
+        let f = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let until = f.blocked.get(provider)?;
+        in_future(until).then(|| until.clone())
     }
 
     /// `<provider>/<model>` -> (the provider, the model id it
@@ -310,21 +428,26 @@ impl Providers {
             _ => m.missing = m.missing.saturating_add(1),
         }
         // the plan's real allowance, when the provider reports it
-        // (Copilot: the "chat" quota snapshot)
-        let chat = response.pointer("/x_copilot/quota/chat");
-        if let Some(q) = chat.filter(|q| q.is_object()) {
-            let pname = self.provider_of(model_ref).unwrap_or_default();
-            f.quota.insert(
-                pname,
-                Quota {
-                    remaining_pct: q["remainingPercentage"].as_f64().unwrap_or(100.0),
-                    allowed_when_exhausted: q["usageAllowedWithExhaustedQuota"]
-                        .as_bool()
-                        .unwrap_or(false)
-                        || q["isUnlimitedEntitlement"].as_bool().unwrap_or(false),
-                    reset: q["resetDate"].as_str().unwrap_or_default().to_string(),
-                },
-            );
+        // (Copilot: the "chat" quota snapshot, and the premium
+        // requests every model call spends)
+        let pname = self.provider_of(model_ref).unwrap_or_default();
+        for (snapshot, key) in [("chat", pname.clone()), ("premium_interactions", format!("{pname}:premium"))] {
+            let q = response.pointer(&format!("/x_copilot/quota/{snapshot}"));
+            if let Some(q) = q.filter(|q| q.is_object()) {
+                // the premium allowance ignores the overage (billed
+                // apart): only an unlimited entitlement passes it
+                let overage = snapshot == "chat"
+                    && q["usageAllowedWithExhaustedQuota"].as_bool().unwrap_or(false);
+                f.quota.insert(
+                    key,
+                    Quota {
+                        remaining_pct: q["remainingPercentage"].as_f64().unwrap_or(100.0),
+                        allowed_when_exhausted: overage
+                            || q["isUnlimitedEntitlement"].as_bool().unwrap_or(false),
+                        reset: q["resetDate"].as_str().unwrap_or_default().to_string(),
+                    },
+                );
+            }
         }
         if let Ok(t) = serde_json::to_string_pretty(&*f) {
             let _ = crate::fstools::write_atomic(&self.usage_path, t);
@@ -352,12 +475,28 @@ impl Providers {
         let Some((p, _)) = self.resolve(model_ref) else {
             return false;
         };
+        // a quota error stopped the provider (until its reset)
+        if self.blocked_until(&p.name).is_some() {
+            return true;
+        }
         // the plan's reported allowance first (the real one): exhausted
         // and not served past it = skipped until the reset date
         if let Some(q) = self.quota(&p.name) {
-            let now = chrono::Utc::now().to_rfc3339();
-            if q.remaining_pct <= 0.0 && !q.allowed_when_exhausted && (q.reset.is_empty() || q.reset > now) {
+            if q.remaining_pct <= 0.0 && !q.allowed_when_exhausted && in_future(&q.reset) {
                 return true;
+            }
+        }
+        // a paid plan's premium allowance: at the reserve it stops,
+        // even when GitHub would serve past it (the overage is billed;
+        // the free providers keep the house working)
+        if p.paid {
+            if let Some(q) = self.quota(&format!("{}:premium", p.name)) {
+                if !q.allowed_when_exhausted
+                    && q.remaining_pct <= p.quota_reserve_pct
+                    && in_future(&q.reset)
+                {
+                    return true;
+                }
             }
         }
         let Some(limit) = p.monthly_token_limit else {
@@ -378,12 +517,18 @@ impl Providers {
             .map(|p| {
                 let u = self.month_usage(&p.name, &month);
                 let q = self.quota(&p.name);
+                let premium = self.quota(&format!("{}:premium", p.name));
                 serde_json::json!({
                     "name": p.name,
                     "kind": p.kind,
                     "base_url": p.base_url,
+                    "paid": p.paid,
                     "quota_remaining_pct": q.as_ref().map(|q| q.remaining_pct),
                     "quota_reset": q.as_ref().map(|q| q.reset.clone()),
+                    "premium_remaining_pct": premium.as_ref().map(|q| q.remaining_pct),
+                    "premium_reset": premium.as_ref().map(|q| q.reset.clone()),
+                    "quota_reserve_pct": p.quota_reserve_pct,
+                    "blocked_until": self.blocked_until(&p.name),
                     "default": p.name == self.default,
                     "monthly_token_limit": p.monthly_token_limit,
                     "month": month,
@@ -391,9 +536,7 @@ impl Providers {
                     "completion_tokens": u.completion_tokens,
                     "responses_with_usage": u.observed,
                     "responses_without_usage": u.missing,
-                    "over_limit": p.monthly_token_limit.is_some_and(|l| {
-                        u.prompt_tokens.saturating_add(u.completion_tokens) >= l
-                    }),
+                    "over_limit": self.over_limit(&self.model_ref(&p.name, "_")),
                 })
             })
             .collect();
@@ -437,6 +580,8 @@ mod tests {
             api_key_env: String::new(),
             monthly_token_limit: limit,
             enabled: true,
+            paid: false,
+            quota_reserve_pct: 0.0,
         }
     }
 
@@ -532,6 +677,66 @@ mod tests {
         p.record_usage("copilot/m", &snap(0.0, false, "2000-01-01T00:00:00Z"));
         assert!(!p.over_limit("copilot/m"), "the reset date passed");
         assert_eq!(p.json()["providers"][0]["quota_remaining_pct"], 0.0);
+    }
+
+    #[test]
+    fn quota_errors_stop_the_provider_but_an_out_of_plan_model_does_not() {
+        assert!(is_quota_error("HTTP 402: You have exceeded your premium requests quota"));
+        assert!(is_quota_error("insufficient_quota"));
+        assert!(!is_quota_error("HTTP 402 Payment Required: gold_only (quota)"), "a per-model fact");
+        assert!(!is_quota_error("timeout"));
+        let d = dir("block");
+        let (p, _) = Providers::from_config(
+            &[cfg("copilot", "http://c/v1", None), cfg("siemens", "http://s/v1", None)],
+            Some(("http://s/v1", "NOUS_TEST_UNSET_KEY")),
+            &d,
+        );
+        assert!(!p.over_limit("copilot/m"));
+        p.mark_exhausted("copilot/m");
+        assert!(p.over_limit("copilot/m") && p.over_limit("copilot/other"), "the whole provider");
+        assert!(!p.over_limit("qwen"), "the free one keeps working");
+        assert!(p.json()["providers"][0]["blocked_until"].is_string());
+        let (again, _) = Providers::from_config(&[cfg("copilot", "http://c/v1", None)], None, &d);
+        assert!(again.over_limit("copilot/m"), "persisted across a restart");
+    }
+
+    #[test]
+    fn a_paid_plan_stops_at_its_premium_reserve_and_the_overage_is_not_used() {
+        let d = dir("premium");
+        let mut paid = cfg("copilot", "http://c/v1", None);
+        paid.paid = true;
+        paid.quota_reserve_pct = 5.0;
+        let (p, _) = Providers::from_config(&[paid, cfg("free", "http://f/v1", None)], None, &d);
+        let snap = |pct: f64, overage: bool, unlimited: bool| serde_json::json!({
+            "x_copilot": {"quota": {"premium_interactions": {
+                "remainingPercentage": pct,
+                "usageAllowedWithExhaustedQuota": overage,
+                "isUnlimitedEntitlement": unlimited,
+                "resetDate": "2999-01-01T00:00:00Z"
+            }}}
+        });
+        p.record_usage("copilot/m", &snap(42.0, true, false));
+        assert!(!p.over_limit("copilot/m"));
+        p.record_usage("copilot/m", &snap(5.0, true, false));
+        assert!(p.over_limit("copilot/m"), "at the reserve, overage or not");
+        p.record_usage("copilot/m", &snap(0.0, false, true));
+        assert!(!p.over_limit("copilot/m"), "an unlimited entitlement passes");
+        p.record_usage("free/m", &snap(0.0, false, false));
+        assert!(!p.over_limit("free/m"), "a free provider ignores premium snapshots");
+        assert_eq!(p.json()["providers"][0]["premium_remaining_pct"], 0.0);
+    }
+
+    #[test]
+    fn the_cost_tier_is_zero_for_free_providers_and_the_price_rank_for_paid() {
+        let d = dir("cost");
+        let mut paid = cfg("copilot", "http://c/v1", None);
+        paid.paid = true;
+        let (p, _) = Providers::from_config(&[cfg("siemens", "http://s/v1", None), paid], None, &d);
+        assert_eq!(p.cost_tier("siemens/x"), 0);
+        assert_eq!(p.cost_tier("copilot/auto"), UNKNOWN_PRICE);
+        p.prices.lock().unwrap().insert("copilot/haiku".into(), price_rank("low"));
+        p.prices.lock().unwrap().insert("copilot/fable".into(), price_rank("very_high"));
+        assert_eq!((p.cost_tier("copilot/haiku"), p.cost_tier("copilot/fable")), (1, 4));
     }
 
     #[test]

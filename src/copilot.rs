@@ -217,16 +217,29 @@ pub fn chat(p: &Provider, data_dir: &Path, body: &J, timeout: Duration) -> Resul
     })
 }
 
-/// The catalog: the provider's declared models, else the SDK's list
-pub fn models(p: &Provider, data_dir: &Path) -> Result<Vec<String>> {
+/// The catalog: the provider's declared models, else the SDK's list,
+/// each with its price rank when the plan tells it (the "auto" entry
+/// and the declared models have none)
+pub fn models(p: &Provider, data_dir: &Path) -> Result<Vec<(String, Option<u8>)>> {
     if !p.models.is_empty() {
-        return Ok(p.models.clone());
+        return Ok(p.models.iter().map(|m| (m.clone(), None)).collect());
     }
     let c = client(p, data_dir)?;
     let list = runtime()?
         .block_on(c.list_models())
         .map_err(|e| anyhow!("copilot: models: {e}"))?;
-    Ok(list.into_iter().map(|m| m.id).collect())
+    Ok(list
+        .into_iter()
+        .map(|m| {
+            // the category's wire name ("low", "veryHigh"), never Debug
+            let price = m
+                .model_picker_price_category
+                .as_ref()
+                .and_then(|c| serde_json::to_value(c).ok())
+                .and_then(|v| v.as_str().map(crate::providers::price_rank));
+            (m.id, price)
+        })
+        .collect())
 }
 
 #[cfg(test)]

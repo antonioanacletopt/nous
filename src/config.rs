@@ -277,7 +277,7 @@ pub struct UpstreamConfig {
 
 /// build 3: what each model family knows how to do (declared by the
 /// config owner; names exactly as in the provider's GET /models).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Capabilities {
     /// models that understand images (a request with an image only
     /// goes to one of these)
@@ -301,6 +301,33 @@ pub struct Capabilities {
     /// (e.g. "copilot/auto")
     #[serde(default)]
     pub review: Vec<String>,
+    /// the analysis models of a complex chat request (robust ones,
+    /// in order): the chosen one writes a plan first, then the
+    /// executor (the tools model, usually a free one) carries it out.
+    /// Empty = no planning stage
+    #[serde(default, alias = "plano")]
+    pub plan: Vec<String>,
+    /// a complex question only gets the planning stage from this
+    /// many characters (a short "porque ...?" is not worth a plan)
+    #[serde(default = "default_plan_min_chars")]
+    pub plan_min_chars: usize,
+}
+
+fn default_plan_min_chars() -> usize {
+    120
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            vision: Vec::new(),
+            fast: Vec::new(),
+            tools: Vec::new(),
+            review: Vec::new(),
+            plan: Vec::new(),
+            plan_min_chars: default_plan_min_chars(),
+        }
+    }
 }
 
 fn default_upstream_timeout() -> u64 {

@@ -108,6 +108,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("tarefa_nao_existe", "tarefa nao encontrada: {}", "task not found: {}"),
     ("aviso_degradado", "[aviso] O LLM principal ({}) falhou: {}. Esta resposta e do modelo local 8B (modo degradado).\n\n", "[warning] The main LLM ({}) failed: {}. This answer is from the local 8B model (degraded mode).\n\n"),
     ("aviso_fallback", "[aviso] O modelo {} falhou: {}. Esta resposta e do modelo {} (fallback automatico).\n\n", "[warning] The model {} failed: {}. This answer is from model {} (automatic fallback).\n\n"),
+    // daemon: the planning stage and the models shown in the chat
+    ("plano_sistema", "Es o analista. Analisa o pedido do utilizador e escreve um plano curto e concreto (passos numerados, no maximo 10) para outro modelo o executar com ferramentas (ficheiros, shell, financas, paginas, servidores MCP). Nao executes nada nem inventes dados: so o metodo, os riscos e o que verificar. Responde em portugues.", "You are the analyst. Analyze the user's request and write a short, concrete plan (numbered steps, at most 10) for another model to carry out with tools (files, shell, finances, pages, MCP servers). Do not execute anything or invent data: only the method, the risks and what to check."),
+    ("plano_pedido", "Conversa recente:\n{}\n\nPedido a analisar:\n{}", "Recent conversation:\n{}\n\nRequest to analyze:\n{}"),
+    ("plano_injetado", "PLANO DE ANALISE (feito por {}). Segue-o, verificando cada passo com as ferramentas; se um passo estiver errado, corrige-o e diz porque:\n{}", "ANALYSIS PLAN (written by {}). Follow it, checking each step with the tools; if a step is wrong, fix it and say why:\n{}"),
+    ("etapa_plano", "plano", "plan"),
+    ("etapa_resposta", "resposta", "answer"),
+    ("etapa_fallback", "fallback", "fallback"),
+    ("modelos_usados", "modelos: {}", "models: {}"),
     // daemon: authorization
     ("auth_desconhecida", "autorizacao desconhecida (ja respondeu ou expirou)", "unknown authorization (already answered or expired)"),
     // daemon: gates (level 1) + proxy
@@ -216,6 +224,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("proc_arrancado_l", "[processo: {} a correr: {}]", "[process: {} running: {}]"),
     ("proc_fim_l", "[processo: {} {} (exit {})]", "[process: {} {} (exit {})]"),
     ("subagente_l", "[subagente {}: {}]", "[sub-agent {}: {}]"),
+    ("modelo_l", "[{}: {}]", "[{}: {}]"),
     ("shell_auth", "[shell] autorizacao pedida: `{}`", "[shell] authorization requested: `{}`"),
     ("aprovacao_pref", "[aprovacao: {} {}]", "[approval: {} {}]"),
     // 5.16m: the selection card (the OpenCode style) — the shared
@@ -596,6 +605,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_parar", "parar", "stop"),
     ("wb_ferramenta", "ferramenta: {}", "tool: {}"),
     ("wb_subagente", "subagente: {}", "subagent: {}"),
+    ("wb_modelo", "{} com {}...", "{} with {}..."),
     ("wb_aprovar", "aprovar", "approve"),
     ("wb_recusar", "recusar", "reject"),
     ("wb_sim", "sim", "yes"),

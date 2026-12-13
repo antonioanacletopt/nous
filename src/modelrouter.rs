@@ -73,7 +73,7 @@ pub fn needs_discovery(agora: i64, cache: &VisionCache) -> bool {
     agora.saturating_sub(cache.last_probe) >= window
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ModelStats {
     n: u64,
     // alias: data/model_metrics.json from older builds uses the pt names
@@ -98,6 +98,68 @@ struct ModelStats {
     prompt_tokens_observed: u64,
     #[serde(default)]
     completion_tokens_observed: u64,
+    /// the same outcome per TASK type (TASK_*): what the router
+    /// learns from - a model good at the simple chat may be bad at
+    /// the tool loop
+    #[serde(default)]
+    tasks: BTreeMap<String, TaskStats>,
+}
+
+/// One model's record on one task type
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct TaskStats {
+    /// calls
+    n: u64,
+    /// calls that failed (error, timeout, empty answer)
+    failures: u64,
+    /// calls that answered but the house had to step in (a guard
+    /// bounced the answer: a mandatory tool skipped, an invented id,
+    /// a claimed registration) - the answer's quality, not the
+    /// transport
+    #[serde(default)]
+    bad: u64,
+    /// latency of the successful calls
+    total_ms: u64,
+}
+
+/// the task types the router learns per model
+pub const TASK_SIMPLE: &str = "simple";
+pub const TASK_COMPLEX: &str = "complex";
+pub const TASK_TOOLS: &str = "tools";
+pub const TASK_VISION: &str = "vision";
+pub const TASK_REVIEW: &str = "review";
+pub const TASK_PLAN: &str = "plan";
+pub const TASK_SUMMARY: &str = "summary";
+
+/// calls on a task before its score is trusted over the declared order
+const MIN_SAMPLES: u64 = 5;
+/// the score of a model with too few calls (optimistic: a new model
+/// gets its chance before a measured mediocre one)
+const PRIOR_SCORE: f64 = 0.75;
+/// below this measured score a model goes to the end of the line
+const DEMOTE_BELOW: f64 = 0.5;
+/// scores this close count as equal (the declared order decides)
+const SCORE_BUCKET: f64 = 0.1;
+
+impl TaskStats {
+    /// Laplace-smoothed share of good calls
+    fn score(&self) -> f64 {
+        let good = self.n.saturating_sub(self.failures).saturating_sub(self.bad);
+        (good as f64 + 1.0) / (self.n as f64 + 2.0)
+    }
+}
+
+/// the task of a request (the chat path's classes)
+pub fn task_of(has_image: bool, tools: bool, complex: bool) -> &'static str {
+    if has_image {
+        TASK_VISION
+    } else if tools {
+        TASK_TOOLS
+    } else if complex {
+        TASK_COMPLEX
+    } else {
+        TASK_SIMPLE
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -336,13 +398,13 @@ impl ModelRouter {
         let t0 = std::time::Instant::now();
         match self.call(&body) {
             Ok(_) => {
-                self.on_success(model, t0.elapsed().as_millis() as u64);
+                self.on_success(model, TASK_VISION, t0.elapsed().as_millis() as u64);
                 (true, String::new())
             }
             Err(e) => {
                 let msg = e.to_string();
                 if msg.contains("402") || msg.contains("gold_only") {
-                    self.record(model, false, 0, true);
+                    self.record(model, TASK_VISION, false, 0, true);
                 }
                 (false, msg.chars().take(120).collect())
             }
@@ -452,20 +514,73 @@ impl ModelRouter {
         self.caps.tools.iter().any(|t| t == model)
     }
 
+    /// The healthy candidates for a task, best first. Learned, not
+    /// fixed: a model whose measured score on THIS task fell below
+    /// DEMOTE_BELOW goes to the end; with `cheap_first` the free
+    /// providers come before the paid ones (and the cheaper paid
+    /// before the dearer); then the measured score (models with few
+    /// calls get PRIOR_SCORE); ties keep the declared order (the
+    /// user's choice)
+    pub fn rank(&self, task: &str, cands: &[String], cheap_first: bool) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for c in cands {
+            if !seen.contains(c) && self.healthy(c) {
+                seen.push(c.clone());
+            }
+        }
+        let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keyed: Vec<(bool, u8, i64, usize, String)> = seen
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let st = m.models.get(&id).and_then(|s| s.tasks.get(task)).copied().unwrap_or_default();
+                let (score, trusted) = if st.n >= MIN_SAMPLES {
+                    (st.score(), true)
+                } else {
+                    (PRIOR_SCORE, false)
+                };
+                let demoted = trusted && score < DEMOTE_BELOW;
+                let cost = if cheap_first { self.providers.cost_tier(&id) } else { 0 };
+                let bucket = -((score / SCORE_BUCKET).floor() as i64);
+                (demoted, cost, bucket, i, id)
+            })
+            .collect();
+        keyed.sort();
+        keyed.into_iter().map(|(_, _, _, _, id)| id).collect()
+    }
+
+    /// the minimum size of a complex question to get a plan
+    pub fn plan_min_chars(&self) -> usize {
+        self.caps.plan_min_chars
+    }
+
     /// build 5.8: the first HEALTHY model with the "tools"
-    /// capability (declared first, then the preferred). None if no
-    /// healthy one has it (fail-soft: the route goes on without
+    /// capability (the declared ones ranked: free first, then the
+    /// measured score on the tool loop; then the preferred). None if
+    /// no healthy one has it (fail-soft: the route goes on without
     /// tools and the model answers without the agem loop)
     pub fn first_tools_healthy(&self) -> Option<String> {
-        let decl = self.caps.tools.iter().find(|m| self.healthy(m));
-        if let Some(m) = decl {
-            return Some(m.to_string());
+        if let Some(m) = self.rank(TASK_TOOLS, &self.caps.tools, true).into_iter().next() {
+            return Some(m);
         }
         if self.healthy(&self.preferred) {
             Some(self.preferred.clone())
         } else {
             None
         }
+    }
+
+    /// The analysis model of a complex request (`capabilities.plan`,
+    /// the robust ones, in the declared order unless one measured
+    /// badly), never the executor itself. None = no planning stage
+    pub fn select_planner(&self, executor: &str) -> Option<String> {
+        if self.caps.plan.is_empty() {
+            return None;
+        }
+        self.maybe_refresh();
+        self.rank(TASK_PLAN, &self.caps.plan, false)
+            .into_iter()
+            .find(|m| m != executor)
     }
 
     /// the request's choice: (primary model, optional fallback).
@@ -477,32 +592,31 @@ impl ModelRouter {
         }
         self.maybe_refresh();
         let primary = if has_image {
-            self.vision_candidates(&self.preferred)
+            self.rank(TASK_VISION, &self.vision_candidates(&self.preferred), true)
                 .into_iter()
-                .find(|m| self.healthy(m))
+                .next()
                 .unwrap_or_else(|| self.preferred.clone())
         } else if !complex {
-            self.caps
-                .fast
-                .iter()
-                .find(|m| self.healthy(m))
-                .cloned()
+            self.rank(TASK_SIMPLE, &self.caps.fast, true)
+                .into_iter()
+                .next()
                 .unwrap_or_else(|| self.preferred.clone())
         } else {
             self.preferred.clone()
         };
-        // fallback: the first healthy one DIFFERENT from the
-        // primary — the preferred has priority (the user's choice)
-        let mut cands: Vec<String> = Vec::new();
-        if self.preferred != primary {
-            cands.push(self.preferred.clone());
-        }
+        // fallback: the best healthy one DIFFERENT from the primary,
+        // free first (an exhausted paid plan never leaves the house
+        // without an answer) — the preferred leads the declared order
+        let mut cands: Vec<String> = vec![self.preferred.clone()];
         cands.extend(self.caps.fast.iter().cloned());
+        cands.extend(self.caps.tools.iter().cloned());
         cands.extend(self.caps.vision.iter().cloned());
         cands.extend(self.vision.lock().unwrap_or_else(|e| e.into_inner()).vision.iter().cloned());
-        let fb = cands
+        let task = task_of(has_image, false, complex);
+        let fb = self
+            .rank(task, &cands, true)
             .into_iter()
-            .find(|m| m != &primary && self.healthy(m));
+            .find(|m| m != &primary);
         (primary, fb)
     }
 
@@ -513,8 +627,9 @@ impl ModelRouter {
     /// that of the slowest, not the sum.
     pub fn select_reviewers(&self, author: &str, n: usize) -> Vec<String> {
         self.maybe_refresh();
-        // 5.37: the declared review panel first (config)
-        let mut cands: Vec<String> = self.caps.review.clone();
+        // 5.37: the declared review panel first (config), in its
+        // order unless a reviewer measured badly
+        let mut cands: Vec<String> = self.rank(TASK_REVIEW, &self.caps.review, false);
         cands.push(self.preferred.clone());
         cands.extend(self.caps.fast.iter().cloned());
         cands.extend(self.caps.vision.iter().cloned());
@@ -530,7 +645,7 @@ impl ModelRouter {
         out
     }
 
-    fn record(&self, model: &str, ok: bool, latency_ms: u64, plan_402: bool) {
+    fn record(&self, model: &str, task: &str, ok: bool, latency_ms: u64, plan_402: bool) {
         let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let s = m.models.entry(model.to_string()).or_default();
         s.n += 1;
@@ -542,14 +657,38 @@ impl ModelRouter {
                 s.plan_402 += 1;
             }
         }
+        if !task.is_empty() {
+            let t = s.tasks.entry(task.to_string()).or_default();
+            t.n += 1;
+            if ok {
+                t.total_ms += latency_ms;
+            } else {
+                t.failures += 1;
+            }
+        }
         if let Ok(t) = serde_json::to_string_pretty(&*m) {
             let _ = crate::fstools::write_atomic(&self.metrics_path, t);
         }
     }
 
-    pub fn on_success(&self, model: &str, latency_ms: u64) {
+    pub fn on_success(&self, model: &str, task: &str, latency_ms: u64) {
         self.breaker.on_success(&Self::key(model));
-        self.record(model, true, latency_ms, false);
+        self.record(model, task, true, latency_ms, false);
+    }
+
+    /// The answer's quality on a task, judged by the house AFTER a
+    /// successful call (a guard had to bounce it = bad). Only the
+    /// task's score moves; the breaker is about the transport
+    pub fn quality(&self, model: &str, task: &str, good: bool) {
+        if good {
+            return;
+        }
+        let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        let s = m.models.entry(model.to_string()).or_default();
+        s.tasks.entry(task.to_string()).or_default().bad += 1;
+        if let Ok(t) = serde_json::to_string_pretty(&*m) {
+            let _ = crate::fstools::write_atomic(&self.metrics_path, t);
+        }
     }
 
     /// Record reported usage separately from health. This is not a
@@ -578,10 +717,14 @@ impl ModelRouter {
     /// `reason` is the call's error: 402 gold_only (out of plan) is
     /// counted separately because it is a stable fact of the
     /// provider, not a model instability — and it is what reaches
-    /// the graph
-    pub fn on_failure(&self, model: &str, reason: &str) {
+    /// the graph. A quota error stops the whole PROVIDER at once (the
+    /// next choice already skips it: the free ones take over)
+    pub fn on_failure(&self, model: &str, task: &str, reason: &str) {
         self.breaker.on_failure(&Self::key(model));
-        self.record(model, false, 0, reason.contains("402") || reason.contains("gold_only"));
+        if crate::providers::is_quota_error(reason) {
+            self.providers.mark_exhausted(model);
+        }
+        self.record(model, task, false, 0, reason.contains("402") || reason.contains("gold_only"));
     }
 
     /// build 3: the STABLE summary of the plan state (for the claim
@@ -633,6 +776,22 @@ impl ModelRouter {
                     ((s.failures as f64 / s.n as f64) * 100.0).round() / 100.0
                 };
                 let avg = if s.n == 0 { 0 } else { s.total_ms / (s.n - s.failures).max(1) };
+                let tasks: serde_json::Map<String, serde_json::Value> = s
+                    .tasks
+                    .iter()
+                    .map(|(t, st)| {
+                        (
+                            t.clone(),
+                            serde_json::json!({
+                                "n": st.n,
+                                "falhas": st.failures,
+                                "intervencoes": st.bad,
+                                "score": (st.score() * 100.0).round() / 100.0,
+                                "media_ms": st.total_ms / st.n.saturating_sub(st.failures).max(1),
+                            }),
+                        )
+                    })
+                    .collect();
                 (
                     id.clone(),
                     serde_json::json!({
@@ -640,6 +799,8 @@ impl ModelRouter {
                         "falhas": s.failures,
                         "taxa_falhas": rate,
                         "media_ms_sucesso": avg,
+                        "custo": self.providers.cost_tier(id),
+                        "tarefas": tasks,
                         "usage_observations": s.usage_observations,
                         "usage_missing": s.usage_missing,
                         "prompt_tokens_observed": s.prompt_tokens_observed,
@@ -661,6 +822,9 @@ impl ModelRouter {
                 "visao_empirica": vc.vision,
                 "ultima_sonda": vc.last_probe,
                 "rapido": self.caps.fast,
+                "ferramentas": self.caps.tools,
+                "revisao": self.caps.review,
+                "plano": self.caps.plan,
             },
             "metricas": models,
             "providers": self.providers.json(),
@@ -701,6 +865,7 @@ mod tests {
             fast: vec!["rapido-a".into(), "rapido-b".into()],
             tools: vec![],
             review: vec![],
+            ..Default::default()
         };
         let r = ModelRouter::new(
             "http://127.0.0.1:1/v1",
@@ -721,6 +886,110 @@ mod tests {
         *r.catalog.lock().unwrap() = ids.iter().map(|s| s.to_string()).collect();
     }
 
+    /// a free default provider ("siemens": bare ids) and a paid one
+    /// ("copilot/...")
+    fn mixed_router(caps: Capabilities) -> ModelRouter {
+        let d = tempfile_dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let mk = |name: &str, base: &str, paid: bool| crate::providers::ProviderConfig {
+            name: name.into(),
+            kind: "openai".into(),
+            base_url: base.into(),
+            models: Vec::new(),
+            api_key_env: String::new(),
+            monthly_token_limit: None,
+            enabled: true,
+            paid,
+            quota_reserve_pct: 0.0,
+        };
+        let (p, _) = crate::providers::Providers::from_config(
+            &[mk("siemens", "http://127.0.0.1:1/v1", false), mk("copilot", "http://127.0.0.1:2/v1", true)],
+            Some(("http://127.0.0.1:1/v1", "NOUS_TEST_UNSET_KEY")),
+            &d,
+        );
+        ModelRouter::with_providers(Arc::new(p), "preferred", &caps, &d, &GuardrailsConfig::default())
+    }
+
+    #[test]
+    fn free_models_come_before_paid_ones_and_learning_reorders() {
+        let caps = Capabilities {
+            fast: vec!["copilot/fast".into(), "free-a".into(), "free-b".into()],
+            ..Default::default()
+        };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "copilot/fast", "free-a", "free-b"]);
+        assert_eq!(r.select(true, false, false).0, "free-a", "free first, declared order");
+        // free-a keeps failing the simple task: it measures below the
+        // line and goes to the end; free-b takes its place
+        for _ in 0..6 {
+            r.on_failure("free-a", TASK_SIMPLE, "timeout");
+            r.on_success("free-a", TASK_SIMPLE, 100);
+        }
+        for _ in 0..3 {
+            r.on_failure("free-a", TASK_SIMPLE, "timeout");
+        }
+        r.breaker.on_success(&ModelRouter::key("free-a"));
+        assert_eq!(
+            r.rank(TASK_SIMPLE, &r.caps.fast, true),
+            vec!["free-b", "copilot/fast", "free-a"],
+            "the demoted one is last, even after the paid one"
+        );
+        // the score is per task: free-a is still fine for another task
+        assert_eq!(r.rank(TASK_TOOLS, &["free-a".to_string(), "free-b".to_string()], true)[0], "free-a");
+    }
+
+    #[test]
+    fn the_guards_count_against_the_model_on_the_task() {
+        let caps = Capabilities { tools: vec!["t-a".into(), "t-b".into()], ..Default::default() };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "t-a", "t-b"]);
+        assert_eq!(r.first_tools_healthy().as_deref(), Some("t-a"));
+        for _ in 0..6 {
+            r.on_success("t-a", TASK_TOOLS, 100);
+            r.quality("t-a", TASK_TOOLS, false);
+        }
+        assert_eq!(r.first_tools_healthy().as_deref(), Some("t-b"), "answers that needed the guards");
+        assert_eq!(r.json()["metricas"]["t-a"]["tarefas"]["tools"]["intervencoes"], 6);
+    }
+
+    #[test]
+    fn the_planner_is_the_declared_robust_one_never_the_executor() {
+        let r = mixed_router(Capabilities::default());
+        fill(&r, &["preferred", "copilot/strong"]);
+        assert!(r.select_planner("preferred").is_none(), "no plan list = no planning stage");
+        let caps = Capabilities {
+            plan: vec!["copilot/strong".into(), "preferred".into()],
+            ..Default::default()
+        };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "copilot/strong"]);
+        assert_eq!(r.select_planner("preferred").as_deref(), Some("copilot/strong"), "robust first, paid or not");
+        assert_eq!(r.select_planner("copilot/strong").as_deref(), Some("preferred"));
+    }
+
+    #[test]
+    fn a_quota_error_moves_the_work_to_the_free_models_at_once() {
+        let caps = Capabilities {
+            plan: vec!["copilot/strong".into(), "free-strong".into()],
+            review: vec!["copilot/rev".into()],
+            ..Default::default()
+        };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "copilot/strong", "copilot/rev", "free-strong"]);
+        assert_eq!(r.select_planner("preferred").as_deref(), Some("copilot/strong"));
+        r.on_failure("copilot/strong", TASK_PLAN, "HTTP 402: quota exceeded for premium requests");
+        assert_eq!(r.select_planner("preferred").as_deref(), Some("free-strong"));
+        assert_eq!(r.select_reviewers("x", 1), vec!["preferred"], "every model of the provider is skipped");
+    }
+
+    #[test]
+    fn the_task_of_a_request() {
+        assert_eq!(task_of(true, true, true), TASK_VISION);
+        assert_eq!(task_of(false, true, true), TASK_TOOLS);
+        assert_eq!(task_of(false, false, true), TASK_COMPLEX);
+        assert_eq!(task_of(false, false, false), TASK_SIMPLE);
+    }
+
     #[test]
     fn the_declared_review_panel_comes_first() {
         let d = tempfile_dir();
@@ -729,6 +998,7 @@ mod tests {
             fast: vec!["rapido-a".into()],
             tools: vec![],
             review: vec!["rev-1".into(), "rev-2".into()],
+            ..Default::default()
         };
         let r = ModelRouter::new("http://127.0.0.1:1/v1", "preferred", "k", &caps, &d, &GuardrailsConfig::default());
         fill(&r, &["preferred", "rapido-a", "rev-1", "rev-2"]);
@@ -828,7 +1098,7 @@ ponto morto do endpoint)"
         fill(&r, &["preferred", "rapido-a", "rapido-b"]);
         // rapido-a opens the breaker (default threshold = 5)
         for _ in 0..5 {
-            r.on_failure("rapido-a", "timeout");
+            r.on_failure("rapido-a", "", "timeout");
         }
         assert!(r.breaker.is_open(&model_key("rapido-a")));
         let (p, _fb) = r.select(true, false, false);
@@ -867,9 +1137,9 @@ ponto morto do endpoint)"
     fn metrics_persist_and_sum() {
         let (r, d) = router();
         std::fs::create_dir_all(&d).ok();
-        r.on_success("m1", 1000);
-        r.on_success("m1", 3000);
-        r.on_failure("m1", "timeout");
+        r.on_success("m1", "", 1000);
+        r.on_success("m1", "", 3000);
+        r.on_failure("m1", "", "timeout");
         let v = r.json();
         assert_eq!(v["metricas"]["m1"]["n"], 3);
         assert_eq!(v["metricas"]["m1"]["falhas"], 1);
@@ -903,27 +1173,27 @@ ponto morto do endpoint)"
         // healthy: the text does not depend on the counters (two
         // equal calls = same string; the graph does not receive
         // spam)
-        r.on_success("q", 400);
+        r.on_success("q", "", 400);
         let a = r.state_summary();
-        r.on_success("q", 900);
+        r.on_success("q", "", 900);
         assert_eq!(a, r.state_summary(), "sucesso extra nao muda a classe");
         assert!(a.contains("q: sadio"), "{a}");
         // 402 gold_only: stable fact of the plan
-        r.on_failure("q", "HTTP 402 Payment Required: gold_only");
+        r.on_failure("q", "", "HTTP 402 Payment Required: gold_only");
         assert!(r.state_summary().contains("fora do plano (402 gold_only)"));
         // failures without 402: unstable only with a sample
         // (n>=3, >50%)
         let (r2, _d2) = router();
-        r2.on_success("m", 100);
-        r2.on_failure("m", "timeout");
-        r2.on_failure("m", "timeout");
+        r2.on_success("m", "", 100);
+        r2.on_failure("m", "", "timeout");
+        r2.on_failure("m", "", "timeout");
         assert!(r2.state_summary().contains("m: instavel"));
         // an isolated failure amid many successes: still healthy
         let (r3, _d3) = router();
         for _ in 0..4 {
-            r3.on_success("s", 100);
+            r3.on_success("s", "", 100);
         }
-        r3.on_failure("s", "timeout");
+        r3.on_failure("s", "", "timeout");
         assert!(r3.state_summary().contains("s: sadio"));
     }
 

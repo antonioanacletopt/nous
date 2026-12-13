@@ -1541,6 +1541,15 @@ fn ask_stream(
                         face.line(face::Tone::Meta, &s);
                     }
                 }
+                // the stage and its model (plan, answer) — the meta
+                // line: the user follows who does what
+                Some("modelo") => {
+                    let stage = ev.get("etapa").and_then(|t| t.as_str()).unwrap_or("");
+                    let model = ev.get("modelo").and_then(|m| m.as_str()).unwrap_or("");
+                    if !stage.is_empty() && !model.is_empty() {
+                        face.line(face::Tone::Meta, &cf2("modelo_l", stage, model));
+                    }
+                }
                 // 5.12 (P1.4): a sub-agent started/finished — the
                 // meta line in the TUI (the sub's internal work is
                 // invisible; the summary comes back in the tool result)

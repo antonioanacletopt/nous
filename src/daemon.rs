@@ -4983,7 +4983,7 @@ skipped (previous state kept)");
             match up.call(&b) {
                 Ok(r) => {
                     if let Some(m) = &self.models {
-                        m.on_success(&up.model, t0.elapsed().as_millis() as u64);
+                        m.on_success(&up.model, crate::modelrouter::TASK_SUMMARY, t0.elapsed().as_millis() as u64);
                         m.observe_usage(&up.model, &r);
                     }
                     let txt = r
@@ -5033,7 +5033,7 @@ local 8B");
                 }
                 Err(e) => {
                     if let Some(m) = &self.models {
-                        m.on_failure(&up.model, &e.to_string());
+                        m.on_failure(&up.model, crate::modelrouter::TASK_SUMMARY, &e.to_string());
                     }
                     self.log(&format!(
                         "compaction: upstream failed ({e}) — \
@@ -5934,7 +5934,7 @@ bounded probe of the catalog (max {})",
                     let ms = t0.elapsed().as_millis() as u64;
                     match resp {
                         Ok(r) => {
-                            r2.on_success(m, ms);
+                            r2.on_success(m, crate::modelrouter::TASK_REVIEW, ms);
                             r2.observe_usage(m, &r);
                             let txt = r
                                 .get("choices")
@@ -5948,7 +5948,7 @@ bounded probe of the catalog (max {})",
                             (m.clone(), json!({"modelo": m, "duvidas": d}))
                         }
                         Err(e) => {
-                            r2.on_failure(m, &e.to_string());
+                            r2.on_failure(m, crate::modelrouter::TASK_REVIEW, &e.to_string());
                             (
                                 m.clone(),
                                 json!({"modelo": m, "duvidas": [crate::lang::tf1(self.lang(), "revisor_indisponivel", e.to_string())]}),
@@ -7180,6 +7180,15 @@ tool; always send the complete list):\n");
             // "I don't understand" then the user clarifies; next
             // time it should already know)
             s.push_str(&idiom_section());
+            // the date, always in the chat: without it the model
+            // guesses (MEASURED 2026-12-13: "hoje e 17 de dezembro,
+            // sexta" on Sunday the 13th; the web chat sends no CWD, so
+            // the <env> block with the date was absent). The day only:
+            // the chat cache keeps working within the day
+            s.push_str(&format!(
+                "\n\nTODAY: {}",
+                chrono::Local::now().format("%Y-%m-%d (%A)")
+            ));
             s
         } else {
             sys_text
@@ -7406,6 +7415,13 @@ has no tools; the route passes to {m} (coding agent)"
                 });
             }
         }
+        // the task the router learns from (per model): the tool loop,
+        // an image, a complex or a simple question
+        let task = crate::modelrouter::task_of(
+            has_image,
+            b2.get("tools").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty()),
+            complex,
+        );
         // 5.16r (2): chat answer cache (the kernel's 6.4 pattern in the
         // upstream path). Generation = fingerprint of the EXACT prompt
         // minus the conversation (messages reduced to the system): any
@@ -7455,6 +7471,62 @@ has no tools; the route passes to {m} (coding agent)"
             }
             None => None,
         };
+        // the stages of this answer and the model of each (the chat
+        // shows them: the user follows who did what)
+        let mut stages: Vec<(String, String)> = Vec::new();
+        // the planning stage (capabilities.plan): a complex chat
+        // request is first analyzed by a robust model, then carried
+        // out by the executor (the tools model, usually a free one).
+        // The planner gets only the question and the recent turns -
+        // never the memory sections (they stay with the executor).
+        // Fail-soft: no planner, or it failed = the executor alone
+        if cache_resp.is_none() && from_chat && complex && !has_image {
+            if let (Some(r), Some(q)) = (self.models.as_ref(), last_user.as_deref()) {
+                if q.chars().count() >= r.plan_min_chars() {
+                    if let Some(pm) = r.select_planner(&model) {
+                        if let Some(sc) = stream {
+                            sc.sink.event(json!({"t": "modelo", "etapa": crate::lang::t(self.lang(), "etapa_plano"), "modelo": &pm}));
+                        }
+                        let tp = Instant::now();
+                        let pb = plan_body(&pm, q, &sess_msgs, self.lang());
+                        match upstream_call(&up, &pb, None) {
+                            Ok(pr) => {
+                                let plan = final_answer_content(&pr);
+                                if plan.trim().is_empty() {
+                                    r.on_failure(&pm, crate::modelrouter::TASK_PLAN, "empty plan");
+                                    self.log(&format!("{rid}: plan: {pm} returned nothing - the executor answers alone"));
+                                } else {
+                                    r.on_success(&pm, crate::modelrouter::TASK_PLAN, tp.elapsed().as_millis() as u64);
+                                    r.observe_usage(&pm, &pr);
+                                    self.log(&format!(
+                                        "{rid}: plan: {pm} wrote the plan ({} chars, {}ms); {model} carries it out",
+                                        plan.chars().count(),
+                                        tp.elapsed().as_millis()
+                                    ));
+                                    let note = crate::lang::tf2(self.lang(), "plano_injetado", &pm, plan.trim());
+                                    if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                                        if let Some(sys) = ms.iter_mut().find(|m| {
+                                            m.get("role").and_then(|r| r.as_str()) == Some("system")
+                                        }) {
+                                            let cur = sys.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                                            sys["content"] = json!(format!("{cur}\n\n{note}"));
+                                        }
+                                    }
+                                    stages.push((crate::lang::t(self.lang(), "etapa_plano").to_string(), pm));
+                                }
+                            }
+                            Err(e) => {
+                                r.on_failure(&pm, crate::modelrouter::TASK_PLAN, &e.to_string());
+                                self.log(&format!("{rid}: plan: {pm} failed ({e}) - the executor answers alone"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(sc), false) = (stream, chat_cached) {
+            sc.sink.event(json!({"t": "modelo", "etapa": crate::lang::t(self.lang(), "etapa_resposta"), "modelo": &model}));
+        }
         // 5.10 (B): with stream, the call goes in stream (the deltas
         // of the final text go to the TUI as they arrive); without,
         // the buffered `call` (byte for byte as before)
@@ -7466,14 +7538,14 @@ has no tools; the route passes to {m} (coding agent)"
             None => match upstream_call(&up, &b2, stream.map(|sc| sc.sink.as_ref())) {
             Ok(r) => {
                 if let Some(m) = &self.models {
-                    m.on_success(&model, t0.elapsed().as_millis() as u64);
+                    m.on_success(&model, task, t0.elapsed().as_millis() as u64);
                     m.observe_usage(&model, &r);
                 }
                 (r, false, None, model.clone())
             }
             Err(e) => {
                 if let Some(m) = &self.models {
-                    m.on_failure(&model, &e.to_string());
+                    m.on_failure(&model, task, &e.to_string());
                 }
                 // 5.10 (B): the client already left (Esc/cancel) — no one
                 // is listening: no fallback, no oracle, stop now
@@ -7507,7 +7579,7 @@ has no tools; the route passes to {m} (coding agent)"
                             upstream_call(&up, &b3, stream.map(|sc| sc.sink.as_ref()))
                                 .ok()
                                 .map(|r| {
-                                    m.on_success(fb, t0.elapsed().as_millis() as u64);
+                                    m.on_success(fb, task, t0.elapsed().as_millis() as u64);
                                     m.observe_usage(fb, &r);
                                     (r, fb.to_string())
                                 })
@@ -7621,6 +7693,12 @@ has no tools; the route passes to {m} (coding agent)"
         } else {
             Vec::new()
         };
+        // an empty final answer counts against the model on its task
+        if from_chat && !chat_cached && !degraded && final_answer_content(&resp).trim().is_empty() {
+            if let Some(r) = self.models.as_ref() {
+                r.quality(&used_model, task, false);
+            }
+        }
         // real usage of the upstream (the fallback's 8B also
         // returns it); without it, zeros
         let usage = resp
@@ -7680,6 +7758,36 @@ has no tools; the route passes to {m} (coding agent)"
                 .to_string();
             message["content"] = json!(warn + &c);
         }
+        // the answer's stage: who wrote it (the cache, the local 8B of
+        // the degraded mode, the fallback or the chosen model)
+        let answer_by = if chat_cached {
+            "cache".to_string()
+        } else if degraded {
+            self.cfg.llm.model.clone()
+        } else {
+            used_model.clone()
+        };
+        let answer_stage = if used_model != model && !degraded {
+            crate::lang::t(self.lang(), "etapa_fallback")
+        } else {
+            crate::lang::t(self.lang(), "etapa_resposta")
+        };
+        stages.push((answer_stage.to_string(), answer_by));
+        if from_chat {
+            let line = stages
+                .iter()
+                .map(|(s, m)| format!("{s} {m}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let c = message.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+            if !c.trim().is_empty() {
+                message["content"] = json!(format!(
+                    "{}\n\n[{}]",
+                    c.trim_end(),
+                    crate::lang::tf1(self.lang(), "modelos_usados", line)
+                ));
+            }
+        }
         // capture (agreed option A): user messages >= 120 chars
         // enter the RAW as a structured turn (question +
         // answer + status); the sleep (local 8B) consolidates into the graph
@@ -7723,6 +7831,11 @@ has no tools; the route passes to {m} (coding agent)"
             // through the primary)
             "nous_model": used_model,
             "nous_degraded": degraded,
+            // the stages and the model of each (plan, answer, fallback)
+            "nous_stages": stages
+                .iter()
+                .map(|(s, m)| json!({"etapa": s, "modelo": m}))
+                .collect::<Vec<_>>(),
             // build 5.8: the WITH-TOKEN version (before the local
             // resolution of secrets and the degraded warning) — the chat
             // stores THIS text in the RAW (the value never touches
@@ -8074,6 +8187,8 @@ request.".to_string()
         let mut authorized: std::collections::HashSet<String> =
             authorized_claim_ids(b2.get("messages").unwrap_or(&J::Null));
         let mut id_nudges = 0;
+        // the loop broke on a failed re-call (the router's quality)
+        let mut recall_failed = false;
         // 5.10: the context of the new tools (files + shell).
         // The CWD comes from the body (the TUI sends the user's CWD). auth/sink
         // only exist when there is a stream (B): without a stream, the shell tool
@@ -8729,8 +8844,19 @@ proceder."
                 Ok(r) => *resp = r,
                 Err(e) => {
                     self.log(&format!("{rid}: chat tools: re-call failed ({e}) — loop closed"));
+                    recall_failed = true;
                     break;
                 }
+            }
+        }
+        // the answer's quality on the tool loop, for the router: a
+        // guard had to bounce it (a mandatory tool skipped, an
+        // invented id, a claimed registration) or the loop broke
+        if let (Some(r), Some(m)) = (self.models.as_ref(), b2.get("model").and_then(|m| m.as_str())) {
+            let clean = mandatory_nudges == 0 && gate_nudges == 0 && id_nudges == 0 && !recall_failed;
+            r.quality(m, crate::modelrouter::TASK_TOOLS, clean);
+            if !clean {
+                self.log(&format!("{rid}: router: {m} needed the house's guards on the tool loop (counted against it)"));
             }
         }
         // 5.16r (1): the deduplicated list (the order of the first
@@ -13936,12 +14062,18 @@ impl SleepWatcher {
 }
 
 pub(crate) fn append_log(path: &Path, msg: &str) {
+    // one whole line per write, under a lock: writeln! issues several
+    // writes and the parallel tool threads interleaved them (MEASURED
+    // 2026-12-13: "797167063] ] a2: tool fin_list..." in daemon.log)
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "[{}] {msg}", now_ts());
+        let line = format!("[{}] {msg}\n", now_ts());
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -14379,6 +14511,35 @@ meaning — use to understand)\n",
 /// LLM). If the question is long (>300 chars) or has complexity keywords,
 /// it uses the "deep" variant (thinking on). Only if
 /// auto_variant=true in the config and the user hasn't sent a variant.
+/// The planner's request: the analyst instructions, the last turns of
+/// the conversation (short) and the question. Never the memory
+/// sections or the tools: the plan is about the method; the executor
+/// has the data
+fn plan_body(model: &str, q: &str, sess: &[J], lang: crate::lang::Idioma) -> J {
+    const TURNS: usize = 4;
+    const TURN_CHARS: usize = 600;
+    let recent: Vec<String> = sess
+        .iter()
+        .filter_map(|m| {
+            let role = m.get("role").and_then(|r| r.as_str())?;
+            let text = m.get("content").and_then(|c| c.as_str())?;
+            (role == "user" || role == "assistant").then(|| {
+                let t: String = text.chars().take(TURN_CHARS).collect();
+                format!("[{role}] {t}")
+            })
+        })
+        .collect();
+    let tail = recent[recent.len().saturating_sub(TURNS)..].join("\n");
+    json!({
+        "model": model,
+        "stream": false,
+        "messages": [
+            {"role": "system", "content": crate::lang::t(lang, "plano_sistema")},
+            {"role": "user", "content": crate::lang::tf2(lang, "plano_pedido", if tail.is_empty() { "-" } else { tail.as_str() }, q)},
+        ]
+    })
+}
+
 fn is_complex_question(q: &str) -> bool {
     if q.chars().count() > 300 {
         return true;
@@ -14677,7 +14838,7 @@ fn try_vision(
     match up.call(&b) {
         Ok(r) => {
             if let Some(rt) = router {
-                rt.on_success(m, t0.elapsed().as_millis() as u64);
+                rt.on_success(m, crate::modelrouter::TASK_VISION, t0.elapsed().as_millis() as u64);
                 rt.observe_usage(m, &r);
             }
             let txt = vision_content(&r);
@@ -14688,7 +14849,7 @@ fn try_vision(
         }
         Err(e) => {
             if let Some(rt) = router {
-                rt.on_failure(m, &e.to_string());
+                rt.on_failure(m, crate::modelrouter::TASK_VISION, &e.to_string());
             }
             let msg = e.to_string();
             log(&format!(

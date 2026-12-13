@@ -129,6 +129,7 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__PARAR__", &l("wb_parar"))
         .replace("__FERR__", &l("wb_ferramenta"))
         .replace("__SUBAG__", &l("wb_subagente"))
+        .replace("__MODELO__", &l("wb_modelo"))
         .replace("__APROVAR__", &l("wb_aprovar"))
         .replace("__RECUSAR__", &l("wb_recusar"))
         .replace("__SIM__", &l("wb_sim"))
@@ -269,7 +270,7 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 <script>
 var L={pensar:"__PENSAR__",sem_resp:"__SEM_RESP__",erro_lig:"__ERRO_LIG__",
 sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__",
-parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",aprovar:"__APROVAR__",
+parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",modelo:"__MODELO__",aprovar:"__APROVAR__",
 recusar:"__RECUSAR__",sim:"__SIM__",nao:"__NAO__",sempre:"__SEMPRE__",
 shell:"__SHELL__",revisao:"__REVISAO__",aprovacao:"__APROVACAO__",
 parado:"__PARADO__",env:"__ENV__",
@@ -501,6 +502,8 @@ if(j.t==="tool"){
 if(curSt){curSt.textContent=L.ferr.replace("{}",j.name||"")}}
 else if(j.t==="subagente"){
 if(curSt){curSt.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
+else if(j.t==="modelo"){
+if(curSt){curSt.textContent=L.modelo.replace("{}",j.etapa||"").replace("{}",j.modelo||"")}}
 else if(j.t==="auth"){authCard(j)}
 else if(j.t==="revisao"){revCard(j)}
 else if(j.t==="aprovacao"){aprCard(j)}

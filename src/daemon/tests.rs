@@ -2666,6 +2666,26 @@ fn asks_for_drawing_is_the_signal_of_the_canvas_swap() {
     ));
 }
 
+// the planner's request: the analyst instructions, the question and
+// only the last turns (short) - never the memory sections nor tools
+#[test]
+fn the_plan_body_carries_the_question_and_the_recent_turns_only() {
+    let long = "x".repeat(2000);
+    let sess: Vec<J> = (0..6)
+        .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": format!("turn{i} {long}")}))
+        .collect();
+    let b = plan_body("copilot/strong", "analisa a arquitetura", &sess, crate::lang::Idioma::Pt);
+    assert_eq!(b["model"], "copilot/strong");
+    assert!(b.get("tools").is_none());
+    let ms = b["messages"].as_array().unwrap();
+    assert_eq!(ms.len(), 2);
+    assert_eq!(ms[0]["content"], crate::lang::t(crate::lang::Idioma::Pt, "plano_sistema"));
+    let user = ms[1]["content"].as_str().unwrap();
+    assert!(user.ends_with("analisa a arquitetura"));
+    assert!(!user.contains("turn0") && !user.contains("turn1") && user.contains("turn2") && user.contains("turn5"));
+    assert!(user.chars().count() < 4 * 620 + 200, "each turn is cut");
+}
+
 // 5.31: the financial report's signal (the mandatory tool's
 // gate) — the MEASURED failure was "mostra-me o relatório
 // financeiro" answered from memory (wrong month, an invented
@@ -2779,6 +2799,7 @@ fn router_telemetry_enters_the_graph_and_supersedes() {
         fast: vec!["rapido-a".into()],
         tools: vec![],
         review: vec![],
+        ..Default::default()
     };
     let r = crate::modelrouter::ModelRouter::new(
         "http://127.0.0.1:1/v1",
@@ -2791,17 +2812,17 @@ fn router_telemetry_enters_the_graph_and_supersedes() {
     // without metrics: writes nothing
     assert!(upsert_model_telemetry_claim(&g, &r).unwrap().is_none());
     // first measurement: the claim is born
-    r.on_success("preferred", 1000);
+    r.on_success("preferred", "", 1000);
     let id1 = upsert_model_telemetry_claim(&g, &r).unwrap().unwrap();
     let c1 = g.claim(&id1).unwrap().unwrap();
     assert!(c1.text.starts_with(TELEMETRY_CLAIM_PREFIX), "{}", c1.text);
     assert_eq!(c1.status, "verified");
     // up to date: an extra success doesn't change the class = nothing (no spam)
-    r.on_success("preferred", 2000);
+    r.on_success("preferred", "", 2000);
     assert!(upsert_model_telemetry_claim(&g, &r).unwrap().is_none());
     // class change (402 of the plan): new claim + the old one
     // superseded (the house's mechanism for updated knowledge)
-    r.on_failure("preferred", "HTTP 402 gold_only");
+    r.on_failure("preferred", "", "HTTP 402 gold_only");
     let id2 = upsert_model_telemetry_claim(&g, &r).unwrap().unwrap();
     assert_ne!(id1, id2);
     assert_eq!(
