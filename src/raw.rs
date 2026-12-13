@@ -82,7 +82,7 @@ impl RawLog {
                 && (0..DEDUP_WINDOW_SECS).contains(&(ts - e.ts))
         });
         if is_resend {
-            return Ok(self.total()?);
+            return self.total();
         }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -101,7 +101,7 @@ impl RawLog {
             .append(true)
             .open(&self.path)?;
         writeln!(f, "{line}")?;
-        Ok(self.total()?)
+        self.total()
     }
 
     /// Entries not yet processed by the sleep (after line `after`).

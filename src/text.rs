@@ -1,9 +1,9 @@
-/// Phase 2 (RAG plan): deterministic text utilities — the foundation of the
-/// keyword scorer and the grounding check. No LLM.
-///
-/// norm_pt is shared with the evals (which used it privately): the
-/// accuracy scoring and the relevance scoring must use the same
-/// normalization, otherwise the numbers are not comparable.
+//! Phase 2 (RAG plan): deterministic text utilities — the foundation of the
+//! keyword scorer and the grounding check. No LLM.
+//!
+//! norm_pt is shared with the evals (which used it privately): the
+//! accuracy scoring and the relevance scoring must use the same
+//! normalization, otherwise the numbers are not comparable.
 
 /// Lowercase + no accents (pt). Term comparison across the whole
 /// system goes through here.

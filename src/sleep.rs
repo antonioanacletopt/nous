@@ -235,9 +235,9 @@ pub fn run(
     let graph_texts: HashSet<String> =
         existing.iter().map(|c| norm_key(&c.text)).collect();
 
-    let max_calls = cfg.idle.max_llm_calls as u64;
-    let max_merges = cfg.idle.max_merges as u64;
-    let max_inval = cfg.idle.max_invalidations as u64;
+    let max_calls = cfg.idle.max_llm_calls;
+    let max_merges = cfg.idle.max_merges;
+    let max_inval = cfg.idle.max_invalidations;
     let mut llm_calls = 0u64;
     let mut merges = 0u64;
     let mut invalidations = 0u64;
@@ -349,7 +349,7 @@ If there are no claims in the text, respond [].";
         // 8B in a loop, or the pathological entry coming back sleep
         // after sleep after caps). Entry goes through without
         // claims, like junk.
-        let sig = call_signature("extract", &system, &user);
+        let sig = call_signature("extract", system, &user);
         if llm.doom().record(&sig) {
             rep.doom_loops += 1;
             eprintln!("extract {rid}: doom-loop (3 identical calls in 5) - abort");
@@ -360,7 +360,7 @@ If there are no claims in the text, respond [].";
         // 5.4: minimum pace between calls
         pace.wait();
         llm_calls += 1;
-        let v = match llm.chat_json("extract", &rid, &system, &user, true) {
+        let v = match llm.chat_json("extract", &rid, system, &user, true) {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("{e}");
@@ -910,7 +910,7 @@ fn sanity(
                 );
                 out.action = "new".to_string();
                 out.ref_id = None;
-                out.reason = format!("sem sobreposicao minima (sanity)");
+                out.reason = "sem sobreposicao minima (sanity)".to_string();
                 return Ok(out);
             }
         }
@@ -1106,8 +1106,8 @@ fn parse_verdict(
 ) -> Result<Verdict> {
     // level 1 gates (v5): secret values never enter the LLM context
     // (the new fact's text can contain one)
-    let system = gates::prompt_gated(gates, secrets, &system)?;
-    let body = gates::prompt_gated(gates, secrets, &body)?;
+    let system = gates::prompt_gated(gates, secrets, system)?;
+    let body = gates::prompt_gated(gates, secrets, body)?;
     let v = match llm.chat_json("classify", rid, &system, &body, true) {
         Ok(v) => v,
         Err(e) => {

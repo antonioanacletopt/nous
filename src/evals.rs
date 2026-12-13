@@ -3,8 +3,8 @@
 /// Each sample: {pergunta, esperadas, proibidas, espera_naosei, claim?,
 /// segredo?}. Scoring is deterministic (keywords + calibrated "Nao sei"
 /// + recall@K over the claim selection + resolved secret).
-/// The set grows with use (phase 4: each user rejection becomes a
-/// sample) — the initial seed is generated from the graph and approved by the user.
+///   The set grows with use (phase 4: each user rejection becomes a
+///   sample) — the initial seed is generated from the graph and approved by the user.
 ///
 /// Secret invariant: the sample stores ONLY the secret's id
 /// (e.g., "c61"); the value is read from the vault HERE, at scoring time —
@@ -109,9 +109,7 @@ pub fn score_sample(
     let is_dont_know = a.starts_with("nao sei");
     let dont_know = if s.expect_dont_know {
         if is_dont_know { 1.0 } else { 0.0 }
-    } else {
-        if is_dont_know { 0.0 } else { 1.0 }
-    };
+    } else if is_dont_know { 0.0 } else { 1.0 };
     let recall = match &s.claim {
         Some(cid) => {
             if claim_ids.iter().take(top_k).any(|c| c == cid) { 1.0 } else { 0.0 }
@@ -130,12 +128,12 @@ pub fn score_sample(
     let overall = 0.5 * kw + 0.3 * hall + 0.2 * dont_know;
     let passed = overall >= 0.6
         && (!s.expect_dont_know || dont_know == 1.0)
-        && (!s.secret.is_some() || secret_ok == 1.0);
+        && (s.secret.is_none() || secret_ok == 1.0);
     SampleScore {
         id: s.id.clone(),
         keyword: round3(kw),
         hallucination: round3(hall),
-        dont_know: dont_know,
+        dont_know,
         recall,
         secret_ok,
         overall: round3(overall),

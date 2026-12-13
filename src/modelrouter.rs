@@ -393,7 +393,7 @@ impl ModelRouter {
     /// on every greeting
     pub fn tools_capable(&self, model: &str) -> bool {
         if self.caps.tools.is_empty() {
-            return model == &self.preferred;
+            return model == self.preferred;
         }
         self.caps.tools.iter().any(|t| t == model)
     }

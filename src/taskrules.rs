@@ -111,7 +111,7 @@ pub fn propose_source(g: &Graph, text: &str, force: bool, source: &str) -> Resul
         event_time: now_ts(),
     };
     g.create_claim(&id, &draft)?;
-    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("gate_nao_criada")))?)
+    g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("gate_nao_criada")))
 }
 
 /// explicit approval: proposed -> verified (enters the prompt).
@@ -125,8 +125,8 @@ pub fn approve(g: &Graph, id: &str) -> Result<Claim> {
         "verified" => anyhow::bail!("{}", crate::lang::ct("gate_verified")),
         st => anyhow::bail!("{}", crate::lang::cf2("gate_morto", id, st)),
     }
-    g.update_claim(&id, Some("verified"), Some(1.0))?;
-    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("gate_nao_atualizada")))?)
+    g.update_claim(id, Some("verified"), Some(1.0))?;
+    g.claim(id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("gate_nao_atualizada")))
 }
 
 /// correction = new version (task_rules): the old one becomes
@@ -173,7 +173,7 @@ pub fn correct(g: &Graph, id: &str, new_text: &str) -> Result<Claim> {
     g.create_claim(&nid, &draft)?;
     g.add_edge(&nid, &old.id, "SUPERSEDES", "correccao de gate (4.5: nova versao)")?;
     g.update_claim(&old.id, Some("superseded"), None)?;
-    Ok(g.claim(&nid)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("versao_nao_criada")))?)
+    g.claim(&nid)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("versao_nao_criada")))
 }
 
 /// promotion by repetition: an accepted ask where the gate was in

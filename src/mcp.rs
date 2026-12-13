@@ -701,8 +701,8 @@ impl McpServer {
                 accept_language: accept_language.to_string(),
             })
         } else {
-            let stdio = Self::start_stdio(&cfg)?;
-            stdio
+            
+            Self::start_stdio(&cfg)?
         };
         Ok(Self {
             cfg,

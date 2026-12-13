@@ -104,7 +104,7 @@ fn money_word(w: &str) -> Option<i64> {
 }
 
 fn date_full(l: &str) -> Option<(i32, i32, i32)> {
-    let p: Vec<&str> = l.split(|c| c == '-' || c == '/').collect();
+    let p: Vec<&str> = l.split(['-', '/']).collect();
     if p.len() != 3 {
         return None;
     }
@@ -121,7 +121,7 @@ fn date_full(l: &str) -> Option<(i32, i32, i32)> {
 }
 
 fn date_short(l: &str) -> Option<(i32, i32)> {
-    let p: Vec<&str> = l.split(|c| c == '-' || c == '/').collect();
+    let p: Vec<&str> = l.split(['-', '/']).collect();
     if p.len() != 2 || p[0].len() != 2 || p[1].len() != 2 {
         return None;
     }

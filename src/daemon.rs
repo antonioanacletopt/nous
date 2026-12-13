@@ -2279,7 +2279,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // form-encoded: token=<value> (the token is hex, so no percent
         // escapes to worry about; trim is enough)
         let token = body
-            .split(|c| c == '&' || c == '\r' || c == '\n')
+            .split(['&', '\r', '\n'])
             .filter_map(|kv| kv.trim().strip_prefix("token="))
             .map(|v| v.trim().to_string())
             .next()
@@ -2766,7 +2766,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 None => {
                     let claims = self.graph.list_claims(limit).unwrap_or_default();
                     let lines: Vec<String> =
-                        claims.iter().map(|c| claim_line_full(c)).collect();
+                        claims.iter().map(claim_line_full).collect();
                     json!({"object": "list", "claims": lines})
                 }
             };
@@ -3188,7 +3188,7 @@ receitas={} despesas={}",
                 .split('?')
                 .nth(1)
                 .and_then(|s| s.split('&').find_map(|kv| kv.strip_prefix("pergunta=")))
-                .map(|v| url_decode(v))
+                .map(url_decode)
                 .unwrap_or_default();
             let limit = url
                 .split('?')
@@ -3210,7 +3210,7 @@ receitas={} despesas={}",
                 .split('?')
                 .nth(1)
                 .and_then(|s| s.split('&').find_map(|kv| kv.strip_prefix("pergunta=")))
-                .map(|v| url_decode(v))
+                .map(url_decode)
                 .unwrap_or_default();
             let payload = if q.is_empty() {
                 json!({"error": crate::lang::t(self.lang(), "falta_pergunta_param")})
@@ -3226,13 +3226,13 @@ receitas={} despesas={}",
                 .split('?')
                 .nth(1)
                 .and_then(|s| s.split('&').find_map(|kv| kv.strip_prefix("pergunta=")))
-                .map(|v| url_decode(v))
+                .map(url_decode)
                 .unwrap_or_default();
             let ctx = url
                 .split('?')
                 .nth(1)
                 .and_then(|s| s.split('&').find_map(|kv| kv.strip_prefix("ctx=")))
-                .map(|v| url_decode(v))
+                .map(url_decode)
                 .unwrap_or_else(|| "eval (golden set)".to_string());
             let payload = if q.is_empty() {
                 json!({"error": crate::lang::t(self.lang(), "falta_pergunta_param")})
@@ -3368,7 +3368,7 @@ receitas={} despesas={}",
                 .split('?')
                 .nth(1)
                 .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("cwd=")))
-                .map(|v| url_decode(v));
+                .map(url_decode);
             let turns = self.session_history(cwd.as_deref(), 20);
             let payload = json!({
                 "trocas": turns.iter().map(|(q, a)| json!({
@@ -3916,7 +3916,7 @@ degraded={degraded})"
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
                         &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
                         &self.core, &self.entities, Some(&self.cache),
-                        self.embed.as_deref(), &self.embed_cache, &rid,
+                        self.embed.as_deref(), &self.embed_cache, rid,
                         None, &q, &ctx, &[],
                         Some(&session_entries),
                         // build 5.7: the user's door has the
@@ -3962,7 +3962,7 @@ degraded={degraded})"
                 // TUI: "não tenho memória entre conversas separadas")
                 let session_entries = self.session_for(cwd.as_deref());
                 let (ans, ok, ids, status, error, model) =
-                    self.ask_vision(&q, &images, &rid, &session_entries);
+                    self.ask_vision(&q, &images, rid, &session_entries);
                 if ok {
                     self.routing_vision.fetch_add(1, Ordering::SeqCst);
                 }
@@ -4134,7 +4134,7 @@ degraded={degraded})"
                         "proc_fim_aviso",
                         &id,
                         &cmd,
-                        &code.to_string(),
+                        code.to_string(),
                     ),
                 });
             self.procs.mark_notified(&id);
@@ -4323,7 +4323,7 @@ degraded={degraded})"
                 return (json!({"ok": true, "parada": id}), 200);
             }
             return (
-                json!({"error": crate::lang::tf1(self.lang(), "tarefa_nao_existe", id.to_string())}),
+                json!({"error": crate::lang::tf1(self.lang(), "tarefa_nao_existe", id)}),
                 404,
             );
         }
@@ -4518,7 +4518,7 @@ degraded={degraded})"
         // as a new file (all lines "+"): the user sees what
         // the revert will DELETE
         for rel in snap_created_files(&root, &rid) {
-            if n <= 0 {
+            if n == 0 {
                 break;
             }
             let p = root.join(&rel);
@@ -5139,8 +5139,9 @@ new exchanges, {} covered, {} chars) via {}",
     ///   1. declared in the config (capabilities.vision — the override)
     ///   2. the preferred one (the user's daily experience with the model)
     ///   3. the ones MEASURED by empirical discovery (model_vision.json)
-    /// All reject = bounded probe of the catalog (the discovery),
-    /// persisted, with a claim in the graph (telemetry as always)
+    ///
+    ///   All reject = bounded probe of the catalog (the discovery),
+    ///   persisted, with a claim in the graph (telemetry as always)
     // build 5.8: the 6th field is the model that answered (the
     // TUI's badge: "visao: <modelo>"); on failures, "desconhecido"
     fn ask_vision(
@@ -5382,7 +5383,7 @@ bounded probe of the catalog (max {})",
             .into_iter()
             .filter(|c| {
                 c.source == "web"
-                    && crate::graph::claim_attr(&c, "url").as_deref() == Some(url.as_str())
+                    && crate::graph::claim_attr(c, "url").as_deref() == Some(url.as_str())
                     && c.status != "false"
             })
             .map(|c| c.id)
@@ -5488,7 +5489,7 @@ bounded probe of the catalog (max {})",
             .into_iter()
             .filter(|c| {
                 c.source == "ficheiro"
-                    && crate::graph::claim_attr(&c, "caminho").as_deref() == Some(cam_s.as_str())
+                    && crate::graph::claim_attr(c, "caminho").as_deref() == Some(cam_s.as_str())
                     && c.status != "false"
             })
             .collect();
@@ -5817,7 +5818,7 @@ bounded probe of the catalog (max {})",
             Ok(o) => o,
             Err(e) => return (json!({"error": format!("kernel: {e}")}), 502),
         };
-        let text = plainify(&out.text.trim().to_string());
+        let text = plainify(out.text.trim());
         match parse_agent_reply(&text) {
             AgentDecision::Action(cmd) => {
                 self.log(&format!(
@@ -5916,7 +5917,7 @@ bounded probe of the catalog (max {})",
         let mut results: Vec<J> = Vec::new();
         std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for m in reviewers.iter().cloned() {
+            for m in reviewers.iter() {
                 let up2 = up.clone();
                 let r2 = router.clone();
                 let g2 = gated.clone();
@@ -5942,7 +5943,7 @@ bounded probe of the catalog (max {})",
                     let ms = t0.elapsed().as_millis() as u64;
                     match resp {
                         Ok(r) => {
-                            r2.on_success(&m, ms);
+                            r2.on_success(m, ms);
                             let txt = r
                                 .get("choices")
                                 .and_then(|c| c.get(0))
@@ -5955,7 +5956,7 @@ bounded probe of the catalog (max {})",
                             (m.clone(), json!({"modelo": m, "duvidas": d}))
                         }
                         Err(e) => {
-                            r2.on_failure(&m, &e.to_string());
+                            r2.on_failure(m, &e.to_string());
                             (
                                 m.clone(),
                                 json!({"modelo": m, "duvidas": [crate::lang::tf1(self.lang(), "revisor_indisponivel", e.to_string())]}),
@@ -6366,7 +6367,7 @@ bounded probe of the catalog (max {})",
         // 5.18d: no cwd (the web, the oracle, the eval) = the GLOBAL
         // session — its /novo lives in its own marker (the web sends
         // the "__global__" sentinel)
-        let start = match cwd.as_deref() {
+        let start = match cwd {
             Some(c) if !c.trim().is_empty() => self.session_start(c),
             _ => self.session_start_global(),
         };
@@ -6550,7 +6551,7 @@ bounded probe of the catalog (max {})",
             return; // the first conversation has no marker to save
         }
         let mut m = self.sessao_markers_global();
-        if !m.iter().any(|&x| x == atual) {
+        if !m.contains(&atual) {
             m.push(atual);
         }
         m.sort_unstable();
@@ -7454,7 +7455,7 @@ has no tools; the route passes to {m} (coding agent)"
             // with-tokens version; the tail (secret resolution,
             // payload, stream) is byte for byte the one of a miss
             Some(r) => (r, false, None, model.clone()),
-            None => match upstream_call(&up, &b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
+            None => match upstream_call(&up, &b2, stream.map(|sc| sc.sink.as_ref())) {
             Ok(r) => {
                 if let Some(m) = &self.models {
                     m.on_success(&model, t0.elapsed().as_millis() as u64);
@@ -7495,7 +7496,7 @@ has no tools; the route passes to {m} (coding agent)"
                                     o.remove("tools");
                                 }
                             }
-                            upstream_call(&up, &b3, stream.as_deref().map(|sc| sc.sink.as_ref()))
+                            upstream_call(&up, &b3, stream.map(|sc| sc.sink.as_ref()))
                                 .ok()
                                 .map(|r| {
                                     m.on_success(fb, t0.elapsed().as_millis() as u64);
@@ -7768,7 +7769,7 @@ has no tools; the route passes to {m} (coding agent)"
                         &exposed,
                         &tools_called,
                         &used_model,
-                        effective_variant.as_deref() == Some("deep"),
+                        effective_variant == Some("deep"),
                         t0.elapsed().as_millis(),
                     ) {
                         self.log(&format!("{rid}: route 16r: store failed: {e}"));
@@ -7966,7 +7967,7 @@ has no tools; the route passes to {m} (coding agent)"
         req: &crate::mcp::McpApproval,
         stream: Option<&StreamCtx>,
     ) -> String {
-        let sink = stream.as_deref().map(|sc| sc.sink.as_ref());
+        let sink = stream.map(|sc| sc.sink.as_ref());
         let Some(idx) = self.ask_approval(rid, server, tool, req, sink) else {
             // the user said no (or left): the model must stop and
             // say so — not retry, not route around it
@@ -8106,7 +8107,7 @@ request.".to_string()
             always_proj,
             always_proj_path: Some(proj_always),
             session: self.shell_session.clone(),
-            auth: has_sink.then(|| self as &dyn AskAuth),
+            auth: has_sink.then_some(self as &dyn AskAuth),
             sink: stream.map(|sc| sc.sink.clone()),
             snap_rid,
             // 5.12 (P1.4): the sub-agent inherits the parent's Esc (the
@@ -8114,7 +8115,7 @@ request.".to_string()
             cancel: sub
                 .and_then(|s| s.cancel.cloned())
                 .or(stream.map(|sc| sc.cancel.clone())),
-            procs: has_sink.then(|| &self.procs),
+            procs: has_sink.then_some(&self.procs),
             // 5.12 (P1.4): the sub-agent has its own plan (isolated —
             // it never touches the parent's)
             todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
@@ -8136,7 +8137,7 @@ request.".to_string()
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
             // in the sub-agent (P1.4) the parent's Esc does the same
-            if stream_cancelled(stream.as_deref())
+            if stream_cancelled(stream)
                 || sub.is_some_and(|s| {
                     s.cancel.is_some_and(|c| c.load(Ordering::SeqCst))
                 })
@@ -8177,7 +8178,7 @@ upstream - retry 1x"
                         match upstream_call(
                             up,
                             b2,
-                            stream.as_deref().map(|sc| sc.sink.as_ref()),
+                            stream.map(|sc| sc.sink.as_ref()),
                         ) {
                             Ok(r) => *resp = r,
                             Err(e) => {
@@ -8225,7 +8226,7 @@ retry failed ({e})"
                             match upstream_call(
                                 up,
                                 b2,
-                                stream.as_deref().map(|sc| sc.sink.as_ref()),
+                                stream.map(|sc| sc.sink.as_ref()),
                             ) {
                                 Ok(r) => *resp = r,
                                 Err(e) => {
@@ -8284,7 +8285,7 @@ retry failed ({e})"
                             match upstream_call(
                                 up,
                                 b2,
-                                stream.as_deref().map(|sc| sc.sink.as_ref()),
+                                stream.map(|sc| sc.sink.as_ref()),
                             ) {
                                 Ok(r) => *resp = r,
                                 Err(e) => {
@@ -8337,7 +8338,7 @@ retry failed ({e})"
                             match upstream_call(
                                 up,
                                 b2,
-                                stream.as_deref().map(|sc| sc.sink.as_ref()),
+                                stream.map(|sc| sc.sink.as_ref()),
                             ) {
                                 Ok(r) => *resp = r,
                                 Err(e) => {
@@ -8442,7 +8443,7 @@ retry failed ({e})"
                         "content": "MAXIMUM NUMBER OF TOOL ROUNDS REACHED. Answer the user now in plain text, without calling more tools: what you already did and what is missing, if anything."
                     }));
                 }
-                match upstream_call(up, b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
+                match upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref())) {
                     Ok(r) => *resp = r,
                     Err(e) => {
                         self.log(&format!("{rid}: chat tools: the final call failed ({e})"))
@@ -8637,11 +8638,11 @@ retry failed ({e})"
                             .get("new_string")
                             .and_then(|x| x.as_str())
                             .unwrap_or("");
-                        before.replace(old, &new_txt)
+                        before.replace(old, new_txt)
                     };
                     let d = crate::diff::diff_lines(&before, &after);
                     let preview = crate::diff::review_preview(&d);
-                    if !self.ask_review(p, &preview, stream.as_deref().map(|sc| sc.sink.as_ref())) {
+                    if !self.ask_review(p, &preview, stream.map(|sc| sc.sink.as_ref())) {
                         self.log(&format!(
                             "{rid}: tool {name}: user refusal in review"
                         ));
@@ -8711,7 +8712,7 @@ proceder."
                     }));
                 }
             }
-            match upstream_call(up, b2, stream.as_deref().map(|sc| sc.sink.as_ref())) {
+            match upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref())) {
                 Ok(r) => *resp = r,
                 Err(e) => {
                     self.log(&format!("{rid}: chat tools: re-call failed ({e}) — loop closed"));
@@ -9923,7 +9924,7 @@ fn compact_select(
     let old_end = entries.len() - recent_k;
     (0..old_end)
         .filter(|&i| {
-            let k = compact_key(&entries[i]);
+            let k = compact_key(entries[i]);
             !covered.iter().any(|c| c.ts == k.ts && c.h == k.h)
         })
         .collect()
@@ -10078,7 +10079,7 @@ fn backup_info(cwd: &str) -> J {
 
 /// build 4: BOUNDED recursive copy (backup outside git): files
 /// > 50MB are skipped and at 5000 files it stops (a backup that hangs
-/// the machine is not a backup). Symlinks and other entries: skipped
+/// > the machine is not a backup). Symlinks and other entries: skipped
 fn copy_tree_bounded(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -10278,7 +10279,7 @@ fn spawn_shell(
         c.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let child = c.spawn()?;
-        Ok((child, written.then(|| bat)))
+        Ok((child, written.then_some(bat)))
     }
     #[cfg(not(windows))]
     {
@@ -10714,10 +10715,7 @@ impl ProcReg {
             ));
         }
         p.state.store(2, Ordering::SeqCst);
-        match p.child.lock().unwrap().as_mut() {
-            Some(ch) => ch.kill().map_err(|e| format!("error killing: {e}"))?,
-            None => {}
-        }
+        if let Some(ch) = p.child.lock().unwrap().as_mut() { ch.kill().map_err(|e| format!("error killing: {e}"))? }
         Ok(())
     }
 }
@@ -10857,7 +10855,7 @@ fn cut_repetition(s: &str) -> (String, bool) {
             for i in 0..=n - 3 * p {
                 if (0..p).all(|k| (0..3).all(|r| lines[i + k] == lines[i + r * p + k])) {
                     let cut = i + p;
-                    if best.map_or(true, |m| cut < m) {
+                    if best.is_none_or(|m| cut < m) {
                         best = Some(cut);
                     }
                 }
@@ -10910,7 +10908,7 @@ fn cut_repetition(s: &str) -> (String, bool) {
             for i in 0..=n - 3 * p {
                 if (0..p).all(|k| (0..3).all(|r| norm[i + k] == norm[i + r * p + k])) {
                     let cortar = i + p;
-                    if melhor.map_or(true, |m| cortar < m) {
+                    if melhor.is_none_or(|m| cortar < m) {
                         melhor = Some(cortar);
                     }
                 }
@@ -11481,8 +11479,8 @@ fn strip_marker_prefix(t: &str) -> String {
 /// - [DATA]: the question anchors a date (same parser as dbonus,
 ///   retrieval 7) and the primary has claims from different moments:
 ///   privilege the ones with [quando] on that date.
-/// trail B: escape text for HTML (the canvas interpolates the name of the
-/// user and the message — never raw).
+///   trail B: escape text for HTML (the canvas interpolates the name of the
+///   user and the message — never raw).
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -11564,7 +11562,7 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 ///   own route (/v1/financas/relatorio?mes=). It is the ONLY
 ///   content that is not textContent: a code-generated artifact,
 ///   never the model's text (the mes is sanitized before the src)
-/// What the page does (all code, no model in the loop):
+///   What the page does (all code, no model in the loop):
 /// - the chat: POST /v1/ask-stream {pergunta, ctx:"web", snap:true,
 ///   rid} — the TUI's door (the JSON lines). The events (the tools,
 ///   the shell's authorization, the diff's review, the tool's
@@ -11585,9 +11583,9 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 ///   to the house's announcements; "ok" marks them read (POST
 ///   {"lido": true})
 /// - the door: /logout (the report's door is the canvas)
-/// The data never goes through innerHTML (textContent only — the
-/// answers are the model's and the page is the user's screen);
-/// the clears (innerHTML="") are the exception, like before
+///   The data never goes through innerHTML (textContent only — the
+///   answers are the model's and the page is the user's screen);
+///   the clears (innerHTML="") are the exception, like before
 pub fn web_html(idioma: crate::lang::Idioma) -> String {
     let l = |k: &str| crate::lang::t(idioma, k).to_string();
     WEB_TEMPLATE
@@ -12293,7 +12291,7 @@ fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String>
             let s = (c / 100).to_string();
             let mut out = String::new();
             for (i, ch) in s.chars().enumerate() {
-                if i > 0 && (s.len() - i) % 3 == 0 { out.push('.'); }
+                if i > 0 && (s.len() - i).is_multiple_of(3) { out.push('.'); }
                 out.push(ch);
             }
             format!("{}{},{:02}", if neg { "-" } else { "" }, out, c % 100)
@@ -12729,7 +12727,7 @@ fn identity_display_name(graph: &Graph) -> String {
 
 /// - [DOMINANCIA]: claim #1 has relevance well above #2
 ///   (rel > 1.5x): if it answers, the answer is its content.
-/// Pure (testable); returns empty when none applies.
+///   Pure (testable); returns empty when none applies.
 fn integration_hints(user_text: &str, primary: &[retrieval::Scored]) -> String {
     let mut out = String::new();
     let (qd, qm, qy) = retrieval::question_date(&crate::text::tokenize(user_text));
@@ -13117,14 +13115,14 @@ abstention without LLM",
     let rules: Vec<String> = sel.gates.iter().map(|c| c.text.clone()).collect();
     let working = feedback::working_block(user_text, &rules, errors);
     if !working.is_empty() {
-        system.push_str("\n");
+        system.push('\n');
         system.push_str(&working);
     }
     // trail B: "SYSTEM CONTEXT" — facts about "now" (the
     // memory cannot know them): local date/time, OS, machine,
     // who the user is. The username -> name alias comes from the claim of
     // identity (knowledge in the graph); without it, only the username.
-    system.push_str("\n");
+    system.push('\n');
     system.push_str(&system_context_block(graph));
     // the instruction goes next to the data (rule only at the end of the list, the
     // 8B kernel only partially follows long lists)
@@ -13590,7 +13588,7 @@ force final answer with the material already obtained",
                 entities,
                 embed,
                 embed_cache,
-                tool_env.as_deref(),
+                tool_env,
                 &tc.name,
                 &tc.arguments,
                 log,
@@ -13713,7 +13711,7 @@ fn route_best<'a>(
     for c in routes {
         if let Some(v) = h.cemb.get(&c.id) {
             let sim = crate::embed::cosine(&h.qemb, v);
-            if best.map_or(true, |(_, b)| sim > b) {
+            if best.is_none_or(|(_, b)| sim > b) {
                 best = Some((c, sim));
             }
         }
@@ -13862,7 +13860,6 @@ fn shell_segments(cmd: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for segment in clean.split(['&', '|', ';']) {
         let p = segment
-            .trim()
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -14155,14 +14152,14 @@ impl AskAuth for Daemon {
             }
             // 5.12 (P2.5): the client left — don't keep the ask alive
             // until the timeout
-            if sink.map_or(false, |s| s.cancelled()) {
+            if sink.is_some_and(|s| s.cancelled()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
         self.auth_pending.lock().unwrap().remove(&id);
         if resp.is_empty() {
-            let por_que: &str = if sink.map_or(false, |s| s.cancelled()) {
+            let por_que: &str = if sink.is_some_and(|s| s.cancelled()) {
                 "o client saiu"
             } else {
                 &format!("sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s)")
@@ -14543,7 +14540,7 @@ fn snap_created_files(root: &Path, rid: &str) -> Vec<String> {
 /// 5.10 (A4): walks the snapshot directory of an rid (bounded);
 /// the callback receives (snapshot path, path relative to the CWD)
 fn walk_snap(d: &Path, limit: &mut usize, f: &mut impl FnMut(&Path, &Path)) {
-    if *limit <= 0 {
+    if *limit == 0 {
         return;
     }
     let rd = match std::fs::read_dir(d) {
@@ -14551,7 +14548,7 @@ fn walk_snap(d: &Path, limit: &mut usize, f: &mut impl FnMut(&Path, &Path)) {
         Err(_) => return,
     };
     for e in rd.flatten() {
-        if *limit <= 0 {
+        if *limit == 0 {
             return;
         }
         let p = e.path();
@@ -14614,7 +14611,7 @@ fn tool_file_write(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     // creations gets registered AFTER the write (the canonicalize only
     // matches when the file exists) — the revert deletes it and the diff
     // shows it (all the lines "+")
-    let new_file = std::fs::metadata(&crate::fstools::resolve_path(
+    let new_file = std::fs::metadata(crate::fstools::resolve_path(
         &env.cwd,
         &path,
     ))
@@ -15021,7 +15018,7 @@ fn shell_always_add(path: &Path, prog: &str, log: &dyn Fn(&str)) {
     let mut v = shell_always_load(path);
     if !v.iter().any(|p| p.eq_ignore_ascii_case(prog)) {
         v.push(prog.to_string());
-        if let Err(e) = std::fs::write(path, &serde_json::to_string(&v).unwrap_or_default()) {
+        if let Err(e) = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default()) {
             log(&format!("shell: failed to save the exceptions (sempre): {e}"));
         } else {
             log(&format!("shell: {prog} added to the exceptions (sempre)"));
@@ -15900,7 +15897,7 @@ fn fin_report_months(db: &crate::db::Db, first: &J, now: &str) -> Vec<J> {
     };
     let mut all = Vec::new();
     for mm in range.iter().rev() {
-        if let Ok(r) = crate::fin::report(db, &mm) {
+        if let Ok(r) = crate::fin::report(db, mm) {
             all.push(r);
         }
     }
@@ -17392,7 +17389,7 @@ fn parse_review_reply(text: &str) -> Vec<String> {
         return Vec::new();
     }
     let pontos: Vec<String> = if lower.starts_with("duvida") {
-        let after = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
+        let after = t.split_once(':').map(|x| x.1).unwrap_or("").trim().to_string();
         after
             .split(';')
             .map(|p| p.trim().to_string())
@@ -17408,14 +17405,6 @@ fn parse_review_reply(text: &str) -> Vec<String> {
     }
 }
 
-/// build 3: the AUTOMATIC consolidation of the router's telemetry in
-/// the graph (the user's decision: "always automatic"). Deterministic,
-/// zero LLM. A live claim with a stable prefix: if the summary changes
-/// (a model changes class — sadio/instavel/fora-do-plano — or
-/// a new model appears), it creates the new claim + SUPERSEDES edge
-/// (house convention: new -> old) and the old one becomes superseded.
-/// Equal summary = nothing happens (the graph is not spam of counters).
-/// The live counters stay in model_metrics.json and in /v1/stats;
 // ===== build 5.4: vision (pure functions alongside; testable) =====
 
 /// the cap of an image per ask (base64 inflates by 4/3; 10 MB of
@@ -17649,6 +17638,14 @@ const TELEMETRY_CLAIM_PREFIX: &str = "[telemetria-modelos]";
 /// the interval between telemetry syncs in the graph (seconds)
 const TELEMETRY_SYNC_SECS: u64 = 3600;
 
+/// build 3: the AUTOMATIC consolidation of the router's telemetry in
+/// the graph (the user's decision: "always automatic"). Deterministic,
+/// zero LLM. A live claim with a stable prefix: if the summary changes
+/// (a model changes class — sadio/instavel/fora-do-plano — or
+/// a new model appears), it creates the new claim + SUPERSEDES edge
+/// (house convention: new -> old) and the old one becomes superseded.
+/// Equal summary = nothing happens (the graph is not spam of counters).
+/// The live counters stay in model_metrics.json and in /v1/stats
 fn upsert_model_telemetry_claim(
     graph: &Graph,
     router: &crate::modelrouter::ModelRouter,
@@ -17781,7 +17778,7 @@ fn leaf_project(path: &str) -> Option<String> {
         "work", "workspace", "dev", "tmp", "temp", "appdata", "local",
         "documents", "code", "repos", "repo", "c", "windows", "data",
     ];
-    path.split(|c| c == '\\' || c == '/')
+    path.split(['\\', '/'])
         .rev()
         .find(|s| !s.is_empty() && !generic.contains(&s.to_lowercase().as_str()))
         .map(|s| s.to_string())

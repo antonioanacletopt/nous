@@ -1685,7 +1685,7 @@ fn message_lines(msgs: &[Msg]) -> Vec<Line<'static>> {
 /// text does.
 /// 5.12 (P1.2): the plan block's lines — header with the progress
 /// + the tasks (cap 7 + marker). Pure and testable.
-/// States: pendente [ ] / em_curso [>] / concluido [x]
+///   States: pendente [ ] / em_curso [>] / concluido [x]
 fn todo_lines(tasks: &[(String, String)]) -> Vec<Line<'static>> {
     if tasks.is_empty() {
         return Vec::new();
@@ -1851,16 +1851,16 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                 let after: String = chs[cc..].iter().collect();
                 let mut spans = vec![
                     prompt,
-                    Span::styled(before, input_style.clone()),
+                    Span::styled(before, input_style),
                     Span::styled("█", Style::default().bg(block_bg)),
-                    Span::styled(after, input_style.clone()),
+                    Span::styled(after, input_style),
                 ];
                 if let Some(c) = chip_here {
                     spans.push(c);
                 }
                 Line::from(spans)
             } else {
-                let mut spans = vec![prompt, Span::styled(txt.clone(), input_style.clone())];
+                let mut spans = vec![prompt, Span::styled(txt.clone(), input_style)];
                 if let Some(c) = chip_here {
                     spans.push(c);
                 }

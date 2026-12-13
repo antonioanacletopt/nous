@@ -323,7 +323,7 @@ const MONTHS: [&str; 12] = [
 /// - "23 de outubro de 2026" -> (23, 10, 2026)
 /// - "22 10 2026" (numeric date) -> (22, 10, 2026)
 /// - "de 23 de 2026" (month omitted) -> (23, 0, 2026)
-/// Public for the /v1/debug/select route to recompute the same anchor.
+///   Public for the /v1/debug/select route to recompute the same anchor.
 pub fn question_date(qtok: &[String]) -> (u32, u32, u32) {
     let mut year = 0u32;
     let mut month = 0u32;

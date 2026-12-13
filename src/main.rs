@@ -1067,7 +1067,7 @@ fn tarefas_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
             if !linha.trim().is_empty() {
                 face.line(
                     face::Tone::Meta,
-                    &cf1("tarefa_obs", &linha.chars().take(80).collect::<String>()),
+                    &cf1("tarefa_obs", linha.chars().take(80).collect::<String>()),
                 );
             }
         }
@@ -1078,7 +1078,7 @@ fn tarefas_action(base: &str, face: &mut dyn face::Face) -> Result<()> {
         let texto = a["texto"].as_str().unwrap_or("");
         face.line(
             face::Tone::Meta,
-            &cf2("alerta_item", &crate::tasks::hms(ts), &texto.chars().take(120).collect::<String>()),
+            &cf2("alerta_item", crate::tasks::hms(ts), texto.chars().take(120).collect::<String>()),
         );
     }
     // the read is here: the queue clears (a silent failure is
@@ -1159,7 +1159,7 @@ fn financas_action(base: &str, face: &mut dyn face::Face, mes: Option<&str>) -> 
             &cf3(
                 "fin_creditos",
                 v["saldo_creditos_eur"].as_str().unwrap_or("0.00"),
-                &n.to_string(),
+                n.to_string(),
                 v["proximo_vencimento"].as_str().unwrap_or("-"),
             ),
         );
@@ -1168,8 +1168,8 @@ fn financas_action(base: &str, face: &mut dyn face::Face, mes: Option<&str>) -> 
         face::Tone::Meta,
         &cf2(
             "fin_linhas",
-            &v["linhas_mes"].as_u64().unwrap_or(0).to_string(),
-            &v["contas_mes"].as_u64().unwrap_or(0).to_string(),
+            v["linhas_mes"].as_u64().unwrap_or(0).to_string(),
+            v["contas_mes"].as_u64().unwrap_or(0).to_string(),
         ),
     );
     Ok(())
@@ -1837,7 +1837,7 @@ fn repl_ask(
                 face::Tone::Meta,
                 &cf1(
                     "resposta_em",
-                    &format!("{:.1}s", t0.elapsed().as_secs_f64()),
+                    format!("{:.1}s", t0.elapsed().as_secs_f64()),
                 ),
             );
         }
@@ -2589,7 +2589,7 @@ fn main() -> Result<()> {
             let domain = domain.unwrap_or_else(|| "desconhecido".into());
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             g.add_source(&name, &domain, reliability)?;
             println!("{}", cf3("fonte_registada", &name, &domain, reliability.to_string()));
         }
@@ -2680,7 +2680,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let llm = llm::Llm::new(
                 &cfg.llm.base_url,
                 &cfg.llm.model,
@@ -2749,7 +2749,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let claims = g.list_claims(10000)?;
             // detailed line (sensitivity + created/updated); only the
             // LLM prompt uses the lean version
@@ -2775,7 +2775,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             match g.claim(&id)? {
                 Some(c) => println!("{}", graph::claim_line_full(&c)),
                 None => anyhow::bail!("{}", cf1("claim_nao_existe", &id)),
@@ -2803,7 +2803,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let items = g.list_sources()?;
             if items.is_empty() {
                 println!("(nenhuma fonte)");
@@ -2815,7 +2815,7 @@ fn main() -> Result<()> {
         Cmd::Forget { id } => {
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             if g.claim(&id)?.is_none() {
                 anyhow::bail!("{}", cf1("claim_nao_existe", &id));
             }
@@ -2827,7 +2827,7 @@ fn main() -> Result<()> {
         Cmd::SetStatus { id, status } => {
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             if g.claim(&id)?.is_none() {
                 anyhow::bail!("{}", cf1("claim_nao_existe", &id));
             }
@@ -2837,7 +2837,7 @@ fn main() -> Result<()> {
         Cmd::ClaimAdd { text, domain, kind, source, status, score, attrs } => {
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             if text.trim().is_empty() {
                 anyhow::bail!("{}", ct("texto_vazio"));
             }
@@ -2878,7 +2878,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             for (o, k, rr) in g.relations(&id)? {
                 println!("[{id} -{k}-> {o}] {rr}");
             }
@@ -2910,7 +2910,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let items: Vec<_> = g
                 .list_claims(1000)?
                 .into_iter()
@@ -2934,7 +2934,7 @@ fn main() -> Result<()> {
         Cmd::SecretRotate { id, new } => {
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let old = g
                 .claim(&id)?
                 .ok_or_else(|| anyhow::anyhow!("claim '{id}' nao existe"))?;
@@ -2953,7 +2953,7 @@ fn main() -> Result<()> {
                 kind: "secret".into(),
                 sensitivity: "secret".into(),
                 attrs: old.attrs.clone(),
-                event_time: raw::now_ts() as i64,
+                event_time: raw::now_ts(),
             };
             g.create_claim(&nid, &draft)?;
             // 6.7: the scope (domain) of the old secret carries over to the new one
@@ -2970,7 +2970,7 @@ fn main() -> Result<()> {
         Cmd::SecretRevoke { id } => {
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let c = g
                 .claim(&id)?
                 .ok_or_else(|| anyhow::anyhow!("claim '{id}' nao existe"))?;
@@ -2998,7 +2998,7 @@ fn main() -> Result<()> {
                         }
                         return Ok(());
                     }
-                    let g = graph.as_ref().expect(ct("grafo_short"));
+                    let g = graph.as_ref().unwrap_or_else(|| panic!("{}", ct("grafo_short")));
                     if secrets::SecretStore::read_salt(g).is_some() {
                         println!("{}", ct("modo_passphrase"));
                         println!("{}", ct("bloqueado_sim"));
@@ -3019,7 +3019,7 @@ fn main() -> Result<()> {
                         .ok_or_else(|| {
                             anyhow::anyhow!("{}", ct("falta_pp_enable"))
                         })?;
-                    let g = graph.as_ref().expect(ct("grafo_short"));
+                    let g = graph.as_ref().unwrap_or_else(|| panic!("{}", ct("grafo_short")));
                     secrets::enable_passphrase(g, &vault, pp)?;
                     println!("{}", ct("pp_ativada"));
                     println!("{}", ct("reboot_bloqueado"));
@@ -3057,7 +3057,7 @@ fn main() -> Result<()> {
                         println!("{}", cf1("rotacao_lbl", v["modo"].as_str().unwrap_or(ct("cofre_reencryptado"))));
                         return Ok(());
                     }
-                    let g = graph.as_ref().expect(ct("grafo_short"));
+                    let g = graph.as_ref().unwrap_or_else(|| panic!("{}", ct("grafo_short")));
                     if secrets::SecretStore::read_salt(g).is_some() {
                         let pp = passphrase
                             .as_deref()
@@ -3098,7 +3098,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_daemon"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_daemon")));
             let dir = std::path::Path::new(&path);
             let nodes: Vec<migrate::ExportNode> = serde_json::from_str(
                 &std::fs::read_to_string(dir.join("neo4j_nodes.json"))
@@ -3135,7 +3135,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_daemon"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_daemon")));
             let rep = dedupe::run(g, dry_run)?;
             let args: Vec<String> = vec![
                 if dry_run { " [dry-run]".to_string() } else { String::new() },
@@ -3185,7 +3185,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let gates = gates::Gates::from_config(&cfg.gates);
             println!("{}", ct("gates_n1"));
             for (id, desc, on) in gates.list_level1() {
@@ -3234,7 +3234,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let items: Vec<_> = g
                 .list_claims(100_000)?
                 .into_iter()
@@ -3270,7 +3270,7 @@ fn main() -> Result<()> {
                 )
             );
             if let Some(e) = v["erro_renovacao"].as_str() {
-                println!("{}", cf1("erro_renovacao", e.to_string()));
+                println!("{}", cf1("erro_renovacao", e));
             }
             if let Some(p) = v["preferred"].as_str() {
                 println!("{}", cf1("preferido", p));
@@ -3321,7 +3321,7 @@ fn main() -> Result<()> {
             // (gate-approve) makes it active in the prompt
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let c = taskrules::propose(g, &text, force)?;
             println!("{}", cf1("gate_proposto", &c.id));
             println!("{}", cf1("gate_aprovar", &c.id));
@@ -3341,7 +3341,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             taskrules::approve(g, &id)?;
             println!("{}", cf1("gate_aprovado", &id));
         }
@@ -3360,7 +3360,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let c = taskrules::correct(g, &id, &text)?;
             println!("{}", cf2("gate_versao", c.id, &id));
         }
@@ -3384,7 +3384,7 @@ fn main() -> Result<()> {
             // of the learning loop are in the data_dir)
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let ask_log = feedback::AskLog::open(data.join("ask_log.jsonl"));
             let error_log = feedback::ErrorLog::open(data.join("error_log.jsonl"));
             let record = ask_log.lookup(&ask_id).ok_or_else(|| {
@@ -3398,7 +3398,7 @@ fn main() -> Result<()> {
             if !["accept", "reject", "edit"].contains(&action.as_str()) {
                 anyhow::bail!("{}", ct("action_invalida"));
             }
-            let ts = raw::now_ts() as i64;
+            let ts = raw::now_ts();
             g.store_feedback(&format!("fb-{ask_id}"), &ask_id, ts, &action, &reason, &edited)?;
             {
                 let mut m = metrics::Metrics::load(&mpath);
@@ -3470,7 +3470,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let pairs = arbitration::open_pairs(g)?;
             if pairs.is_empty() {
                 println!("{}", ct("sem_contradicoes"));
@@ -3501,7 +3501,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let c = arbitration::resolve(g, &winner, &loser, &motivo.unwrap_or_default(), "user")?;
             println!("{}", cf3("decisao_registada", c.id, &winner, &loser));
         }
@@ -3537,7 +3537,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let m = metrics::Metrics::load(&mpath);
             let total = g.total_claims()?;
             let raw_total = raw.total()?;
@@ -3586,7 +3586,7 @@ fn main() -> Result<()> {
             }
             let g = graph
                 .as_ref()
-                .expect(ct("grafo_casa"));
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
             let r = lint::run(g)?;
             let path = data.join("lint.jsonl");
             lint::store(&path, &r)?;
@@ -3772,7 +3772,7 @@ fn main() -> Result<()> {
             // dies on the storage lock with a misleading error;
             // MEASURED: two houses running at the same time with a
             // single probe)
-            let g = graph.expect(ct("daemon_grafo"));
+            let g = graph.unwrap_or_else(|| panic!("{}", ct("daemon_grafo")));
             let llm = llm::Llm::new(
                 &cfg.llm.base_url,
                 &cfg.llm.model,

@@ -127,8 +127,9 @@ pub fn jaccard(a: &[String], b: &[String]) -> f64 {
 ///    ("me", "te"), it is a different question: "em que projeto estamos" is NOT
 ///    "como me chamo e em que projeto estamos".
 /// 3. Jaccard >= HIT_JACCARD (paraphrase with nearly identical vocabulary)
-/// Tokens that mark a new aspect in the difference (interrogatives +
-/// personal pronouns):
+///
+///   Tokens that mark a new aspect in the difference (interrogatives +
+///   personal pronouns):
 const ASPECT_MARKERS: &[&str] = &[
     "que", "qual", "quais", "quem", "quando", "onde", "quanto", "como",
     "me", "te", "eu", "tu", "vos", "lhes", "ele", "ela",

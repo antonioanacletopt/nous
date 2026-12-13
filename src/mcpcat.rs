@@ -366,8 +366,9 @@ fn tstr(s: &str) -> String {
 /// 3. the generated section is valid TOML (verified before writing)
 /// 4. the backup (config.toml.bak-mcp-<ts>)
 /// 5. the write
-/// The returned lines are the instructions the user follows (the
-/// token file, the restart).
+///
+///   The returned lines are the instructions the user follows (the
+///   token file, the restart).
 pub fn add(
     cfg_file: &str,
     key: &str,
@@ -403,10 +404,10 @@ pub fn add(
     };
     let path = Path::new(cfg_file);
     let text = std::fs::read_to_string(path)
-        .map_err(|err| cf1("mcps_config_erro", &format!("ilegivel: {err}")))?;
+        .map_err(|err| cf1("mcps_config_erro", format!("ilegivel: {err}")))?;
     // idempotence: the same name already in the config = nothing to do
     let parsed: J = toml::from_str(&text)
-        .map_err(|err| cf1("mcps_config_erro", &format!("invalido: {err}")))?;
+        .map_err(|err| cf1("mcps_config_erro", format!("invalido: {err}")))?;
     let names: Vec<&str> = parsed
         .get("mcp")
         .and_then(|m| m.get("server"))
@@ -417,7 +418,7 @@ pub fn add(
                 .collect()
         })
         .unwrap_or_default();
-    if names.iter().any(|n| *n == e.key) {
+    if names.contains(&e.key) {
         return Err(cf1("mcps_ja_ligado", e.key));
     }
     let token = entry_token_path(e, tokens_dir);
@@ -483,7 +484,7 @@ pub fn add(
     novo.push_str(&sec);
     // verify BEFORE writing (a failure leaves the config untouched)
     toml::from_str::<toml::Value>(&novo)
-        .map_err(|err| cf1("mcps_config_erro", &format!("seccao gerada invalida: {err}")))?;
+        .map_err(|err| cf1("mcps_config_erro", format!("seccao gerada invalida: {err}")))?;
     // the token/refresh files (created empty when missing; an
     // EXISTING one is never touched — it may already hold a live
     // token)
@@ -491,10 +492,10 @@ pub fn add(
         if !f.exists() {
             if let Some(parent) = f.parent() {
                 std::fs::create_dir_all(parent)
-                    .map_err(|err| cf1("mcps_config_erro", &format!("pasta de tokens: {err}")))?;
+                    .map_err(|err| cf1("mcps_config_erro", format!("pasta de tokens: {err}")))?;
             }
             std::fs::File::create(f)
-                .map_err(|err| cf1("mcps_config_erro", &format!("ficheiro de token: {err}")))?;
+                .map_err(|err| cf1("mcps_config_erro", format!("ficheiro de token: {err}")))?;
         }
     }
     // the backup (always, before the write). Two adds in the same
@@ -510,21 +511,21 @@ pub fn add(
         bak = format!("{}.bak-mcp-{ts}-{n}", cfg_file);
     }
     std::fs::copy(path, &bak)
-        .map_err(|err| cf1("mcps_config_erro", &format!("backup: {err}")))?;
+        .map_err(|err| cf1("mcps_config_erro", format!("backup: {err}")))?;
     std::fs::write(path, &novo)
-        .map_err(|err| cf1("mcps_config_erro", &format!("escrita: {err}")))?;
+        .map_err(|err| cf1("mcps_config_erro", format!("escrita: {err}")))?;
     // the instructions the user follows
     let mut out = Vec::new();
     out.push(cf1("mcps_adicionado", cfg_file));
     out.push(cf1("mcps_backup", &bak));
     if let Some(t) = &token {
-        out.push(cf1("mcps_token_para", &t.display().to_string()));
+        out.push(cf1("mcps_token_para", t.display().to_string()));
     }
     if let Some(r) = &refresh {
-        out.push(cf1("mcps_refresh_para", &r.display().to_string()));
+        out.push(cf1("mcps_refresh_para", r.display().to_string()));
     }
     if let Some(sf) = &secret {
-        out.push(cf1("mcps_secret_para", &sf.display().to_string()));
+        out.push(cf1("mcps_secret_para", sf.display().to_string()));
     }
     let setup = pick(lang, e.setup);
     if !setup.is_empty() {

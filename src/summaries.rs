@@ -188,7 +188,7 @@ pub fn refresh_summaries(
         if !needs_refresh(cur, dclaims.len(), &gen, crate::raw::now_ts()) {
             continue;
         }
-        let lines: Vec<String> = dclaims.iter().map(|c| claim_line(c)).collect();
+        let lines: Vec<String> = dclaims.iter().map(claim_line).collect();
         // 5.4: the minimum pace between calls applies here too
         pace.wait();
         match summarize_one(llm, &domain, &lines, rid) {
@@ -262,7 +262,7 @@ pub fn panorama(
         let lines: Vec<String> = dclaims
             .iter()
             .take(PANORAMA_CLAIM_LINES)
-            .map(|c| claim_line(c))
+            .map(claim_line)
             .collect();
         let user = format!(
             "Question: {user_text}\nDomain: {domain}\nClaims:\n{}",

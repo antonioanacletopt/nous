@@ -177,7 +177,7 @@ impl OpTracker {
         let h = self.inner.lock().unwrap();
         let now = now_ms();
         let s = match h.get(stage) {
-            Some(v) => compute(v.iter().map(|x| *x), now),
+            Some(v) => compute(v.iter().copied(), now),
             None => StageStats::default(),
         };
         s
@@ -197,7 +197,7 @@ impl OpTracker {
             .into_iter()
             .map(|st| {
                 let v = h.get(st).unwrap();
-                (st.clone(), compute(v.iter().map(|x| *x), now))
+                (st.clone(), compute(v.iter().copied(), now))
             })
             .collect()
     }

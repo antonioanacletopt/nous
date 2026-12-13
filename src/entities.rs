@@ -74,7 +74,7 @@ pub fn resolve(ents: &[Entity], name: &str) -> String {
         }
     }
     for e in ents {
-        if e.aliases.iter().any(|a| *a == c) {
+        if e.aliases.contains(&c) {
             return e.canonical.clone();
         }
     }
@@ -98,7 +98,7 @@ pub fn grow(ents: &mut Vec<Entity>, name: &str, ts: i64) -> String {
     if let Some(e) = ents.iter_mut().find(|e| e.canonical == c) {
         return e.canonical.clone();
     }
-    if let Some(e) = ents.iter_mut().find(|e| e.aliases.iter().any(|a| *a == c)) {
+    if let Some(e) = ents.iter_mut().find(|e| e.aliases.contains(&c)) {
         return e.canonical.clone();
     }
     // 2. automatic alias: word content, short side >= 2
@@ -112,7 +112,7 @@ pub fn grow(ents: &mut Vec<Entity>, name: &str, ts: i64) -> String {
                 (&new_tokens, &old_tokens)
             };
             if short.len() >= 2 && short.iter().all(|t| long.contains(t)) {
-                if !e.aliases.iter().any(|a| *a == c) {
+                if !e.aliases.contains(&c) {
                     e.aliases.push(c.clone());
                 }
                 return e.canonical.clone();
@@ -154,7 +154,7 @@ pub fn add_alias(
             ents.last_mut().unwrap()
         }
     };
-    if !a.is_empty() && a != c && !e.aliases.iter().any(|x| *x == a) {
+    if !a.is_empty() && a != c && !e.aliases.contains(&a) {
         e.aliases.push(a);
     }
     c

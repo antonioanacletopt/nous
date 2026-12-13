@@ -1,8 +1,8 @@
-/// System monitor for autonomous sleep (P6): CPU and free RAM,
-/// portable on Windows and Linux.
-///
-/// CPU: two cumulative samples since boot; usage is the difference
-/// in occupancy between them. RAM: point-in-time reading.
+//! System monitor for autonomous sleep (P6): CPU and free RAM,
+//! portable on Windows and Linux.
+//!
+//! CPU: two cumulative samples since boot; usage is the difference
+//! in occupancy between them. RAM: point-in-time reading.
 
 /// (idle ticks, total ticks) since system boot.
 pub fn cpu_sample() -> Option<(u64, u64)> {

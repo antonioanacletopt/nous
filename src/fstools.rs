@@ -279,7 +279,7 @@ file: read the file (file_read) to copy the exact text"
 /// the lines of a file that contain the pattern (case-insensitive),
 /// "path:line: text", up to the global cap (the caller splits it)
 fn grep_file(path: &Path, pattern: &str, cap: &mut usize) -> String {
-    if *cap <= 0 {
+    if *cap == 0 {
         return String::new();
     }
     let text = match read_text(path) {
@@ -289,7 +289,7 @@ fn grep_file(path: &Path, pattern: &str, cap: &mut usize) -> String {
     let low_pattern = pattern.to_lowercase();
     let mut out = String::new();
     for (i, l) in text.lines().enumerate() {
-        if *cap <= 0 {
+        if *cap == 0 {
             break;
         }
         if l.to_lowercase().contains(&low_pattern) {
@@ -309,7 +309,7 @@ fn grep_file(path: &Path, pattern: &str, cap: &mut usize) -> String {
 /// walk a directory recursively (bounded: WALK_MAX_FILES, without the
 /// noisy directories). The callback receives each file
 fn walk(d: &Path, limit: &mut usize, f: &mut impl FnMut(&Path)) {
-    if *limit <= 0 {
+    if *limit == 0 {
         return;
     }
     let rd = match std::fs::read_dir(d) {
@@ -317,7 +317,7 @@ fn walk(d: &Path, limit: &mut usize, f: &mut impl FnMut(&Path)) {
         Err(_) => return,
     };
     for e in rd.flatten() {
-        if *limit <= 0 {
+        if *limit == 0 {
             return;
         }
         let p = e.path();

@@ -119,7 +119,7 @@ pub fn claim_line(c: &Claim) -> String {
     if !c.attrs.is_empty() && c.attrs != "{}" {
         line.push_str(&format!(" [atr: {}]", c.attrs));
     }
-    line.push_str(" ");
+    line.push(' ');
     line.push_str(&c.text);
     if c.kind == "secret" {
         line.push_str(" (valor encriptado; nao mostrado)");
@@ -319,7 +319,7 @@ impl Graph {
             &format!("MATCH (cl:Claim {{id: $id}}) {CLAIM_PROJ}"),
             &[("id", str_val(id))],
         )?;
-        Ok(rows.first().map(|r| parse_claim(r)).flatten())
+        Ok(rows.first().and_then(|r| parse_claim(r)))
     }
 
     /// 5.22: the deterministic id of a tipo's requirement claim
@@ -384,7 +384,7 @@ impl Graph {
             ),
             &[],
         )?;
-        Ok(rows.first().map(|r| parse_claim(r)).flatten())
+        Ok(rows.first().and_then(|r| parse_claim(r)))
     }
 
     pub fn list_claims(&self, limit: usize) -> Result<Vec<Claim>> {
@@ -436,7 +436,7 @@ impl Graph {
             .into_iter()
             .filter_map(|r| {
                 Some((
-                    r.get(0)?.as_string()?.to_string(),
+                    r.first()?.as_string()?.to_string(),
                     r.get(1)?.as_string()?.to_string(),
                 ))
             })
@@ -456,7 +456,7 @@ impl Graph {
             .into_iter()
             .filter_map(|r| {
                 Some((
-                    r.get(0)?.as_string()?.to_string(),
+                    r.first()?.as_string()?.to_string(),
                     r.get(1)?.as_string()?.to_string(),
                 ))
             })
@@ -491,7 +491,7 @@ impl Graph {
         Ok(rows
             .into_iter()
             .filter_map(|r| {
-                let o = r.get(0).and_then(|v| v.as_string())?.to_string();
+                let o = r.first().and_then(|v| v.as_string())?.to_string();
                 let k = r.get(1).and_then(|v| v.as_string()).map(|x| x.to_string()).unwrap_or_default();
                 let rr = r.get(2).and_then(|v| v.as_string()).map(|x| x.to_string()).unwrap_or_default();
                 Some((o, k, rr))
@@ -579,7 +579,7 @@ impl Graph {
             &[("a", str_val(ask_id))],
         )?;
         Ok(rows.first().map(|r| Feedback {
-            id: r.get(0).and_then(|v| v.as_string()).unwrap_or_default().to_string(),
+            id: r.first().and_then(|v| v.as_string()).unwrap_or_default().to_string(),
             ask_id: ask_id.to_string(),
             ts: r.get(1).and_then(|v| v.as_int()).unwrap_or(0),
             action: r.get(2).and_then(|v| v.as_string()).unwrap_or_default().to_string(),
@@ -600,7 +600,7 @@ impl Graph {
             .into_iter()
             .filter_map(|r| {
                 Some(Feedback {
-                    id: r.get(0)?.as_string()?.to_string(),
+                    id: r.first()?.as_string()?.to_string(),
                     ask_id: r.get(1)?.as_string()?.to_string(),
                     ts: r.get(2).and_then(|v| v.as_int()).unwrap_or(0),
                     action: r.get(3).and_then(|v| v.as_string()).unwrap_or_default().to_string(),

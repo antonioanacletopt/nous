@@ -371,10 +371,7 @@ pub fn warmup(
     store: &EmbedCacheStore,
     texts: &[(String, String)],
 ) -> (usize, usize) {
-    let mut cache = match store.load() {
-        Ok(c) => c,
-        Err(_) => EmbedCache::default(),
-    };
+    let mut cache = store.load().unwrap_or_default();
     let mut in_cache: HashMap<String, ()> = HashMap::with_capacity(cache.entries.len());
     for (h, _) in &cache.entries {
         in_cache.insert(h.clone(), ());

@@ -1,29 +1,29 @@
-/// Dedupe of the graph (maintenance).
-///
-/// Root cause of the problem: re-running the migration (migrate) created the
-/// same claims again — the migration's dedupe is INSIDE the batch and the
-/// migration writes straight into the graph (the sleep dedupe only sees the RAW).
-/// Measured 2026-11-27: 17,890 claims, 5,367 groups shared the same
-/// neo4j_id (30% of the graph redundant): 5,130 pure duplicates (same
-/// text) + 237 versions (text changed on the re-import).
-///
-/// Rules (deterministic, zero LLM, idempotent — re-running on a clean
-/// graph changes nothing):
-/// - groups with the same neo4j_id (the migration's origin attribute):
-///   - SAME normalized text = pure duplicate: delete everything but
-///     the OLDEST (created, then id) — a stable id is left behind
-///   - DIFFERENT text = versions: the newest stays; the older ones
-///     become superseded (superseded = old but true) + edge
-///     SUPERSEDES (new -> old, the house convention)
-/// - the "kept" one is preferably a LIVE claim (verified/doxa):
-///   if the user marked the old one false and the new one lives, the new one stays
-/// - claims WITHOUT neo4j_id are never touched (native claims; the dedupe
-///   of them is the sleep's job via the RAW)
-/// - kind=secret is never touched by this tool (irreversible
-///   operation reserved for `nous forget`, with the vault)
-///
-/// Dry-run: the report without writing. The daemon has to be STOPPED
-/// (single writer, like the migrate).
+//! Dedupe of the graph (maintenance).
+//!
+//! Root cause of the problem: re-running the migration (migrate) created the
+//! same claims again — the migration's dedupe is INSIDE the batch and the
+//! migration writes straight into the graph (the sleep dedupe only sees the RAW).
+//! Measured 2026-11-27: 17,890 claims, 5,367 groups shared the same
+//! neo4j_id (30% of the graph redundant): 5,130 pure duplicates (same
+//! text) + 237 versions (text changed on the re-import).
+//!
+//! Rules (deterministic, zero LLM, idempotent — re-running on a clean
+//! graph changes nothing):
+//! - groups with the same neo4j_id (the migration's origin attribute):
+//!   - SAME normalized text = pure duplicate: delete everything but
+//!     the OLDEST (created, then id) — a stable id is left behind
+//!   - DIFFERENT text = versions: the newest stays; the older ones
+//!     become superseded (superseded = old but true) + edge
+//!     SUPERSEDES (new -> old, the house convention)
+//! - the "kept" one is preferably a LIVE claim (verified/doxa):
+//!   if the user marked the old one false and the new one lives, the new one stays
+//! - claims WITHOUT neo4j_id are never touched (native claims; the dedupe
+//!   of them is the sleep's job via the RAW)
+//! - kind=secret is never touched by this tool (irreversible
+//!   operation reserved for `nous forget`, with the vault)
+//!
+//! Dry-run: the report without writing. The daemon has to be STOPPED
+//! (single writer, like the migrate).
 
 use std::collections::HashMap;
 

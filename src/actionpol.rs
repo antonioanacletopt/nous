@@ -76,7 +76,7 @@ pub fn remember(g: &Graph, cmd: &str, force: bool) -> Result<Claim> {
         event_time: now_ts(),
     };
     g.create_claim(&id, &draft)?;
-    Ok(g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("regra_nao_criada")))?)
+    g.claim(&id)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("regra_nao_criada")))
 }
 
 /// build 4: DESTRUCTIVE command (backup guard; the rule is the

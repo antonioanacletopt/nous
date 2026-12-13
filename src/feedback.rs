@@ -303,7 +303,7 @@ pub fn number_spans(text: &str) -> Vec<String> {
 
 /// content terms: number spans first (the most distinctive)
 /// + unique tokens (>=3 chars) longest first (the most
-/// specific), original order on ties.
+///   specific), original order on ties.
 pub fn key_terms(text: &str, cap: usize) -> Vec<String> {
     let out: Vec<String> = number_spans(text);
     let toks = tokenize(text);
@@ -360,8 +360,8 @@ pub fn golden_sample(record: &AskRecord, correction: &str) -> Option<Sample> {
     Some(Sample {
         id: format!("f-{}", record.id),
         question: record.question.clone(),
-        expected: expected,
-        forbidden: forbidden,
+        expected,
+        forbidden,
         // the user corrected to "nao sei" (the right answer is to abstain)
         expect_dont_know: norm_pt(correction).starts_with("nao sei"),
         claim: None,

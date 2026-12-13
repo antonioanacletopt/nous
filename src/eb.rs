@@ -490,11 +490,11 @@ fn row_from_transaction(t: &J) -> Option<(String, String, i64, Option<i64>)> {
     };
     let saldo = t["balance_after_transaction"]
         .as_str()
-        .and_then(|s| eur_to_cents(s))
+        .and_then(eur_to_cents)
         .or_else(|| {
             t["balance_after_transaction"]["amount"]
                 .as_str()
-                .and_then(|s| eur_to_cents(s))
+                .and_then(eur_to_cents)
         });
     Some((data, descricao, montante, saldo))
 }

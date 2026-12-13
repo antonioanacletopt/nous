@@ -71,7 +71,7 @@ pub trait Face {
         }
         let r = self.question(&crate::lang::cf1(
             "select_q",
-            &format!("1-{}", options.len().max(1)),
+            format!("1-{}", options.len().max(1)),
         ))?;
         Ok(parse_select_answer(&r, options.len()))
     }

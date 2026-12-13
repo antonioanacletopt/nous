@@ -123,7 +123,7 @@ pub fn resolve(
     g.create_claim(&did, &draft)?;
     g.add_edge(&did, &w.id, "RELATED_TO", "arbitragem: vencedor")?;
     g.add_edge(&did, &l.id, "RELATED_TO", "arbitragem: perdedor")?;
-    Ok(g.claim(&did)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("decisao_nao")))?)
+    g.claim(&did)?.ok_or_else(|| anyhow!("{}", crate::lang::ct("decisao_nao")))
 }
 
 #[cfg(test)]

@@ -1,23 +1,23 @@
-/// 5.16t: the scheduled tasks of the daemon — the long-duration
-/// work that survives the window closed and the restarts.
-///
-/// Design (user's decisions, 16t):
-/// - tasks.json in the data dir (the same pattern of the
-///   answer_cache_chat.json): the daemon loads it at startup ->
-///   the tasks survive a restart
-/// - ONE scheduler thread in the daemon (pure code, a tick every
-///   30s): "which task is due?" -> each trigger = ONE NORMAL ASK
-///   (the exact same path as the chat: tools, routes, cache, RAW)
-///   in an ISOLATED session — a dedicated CWD per task (this
-///   module's task_cwd): the task sees its own previous runs and
-///   nothing of the user's conversation
-/// - the alert is a tool call (`notify`): the signal is the call
-///   itself — zero vocabulary in the prompt
-///
-/// This module is pure data + pure decisions (parse_freq, is_due,
-/// the store): the LLM never sees a "scheduler" — it just calls
-/// the tools. All the time is unix seconds (now_ts); the local
-/// time appears only in the display (hms, daily_slot)
+//! 5.16t: the scheduled tasks of the daemon — the long-duration
+//! work that survives the window closed and the restarts.
+//!
+//! Design (user's decisions, 16t):
+//! - tasks.json in the data dir (the same pattern of the
+//!   answer_cache_chat.json): the daemon loads it at startup ->
+//!   the tasks survive a restart
+//! - ONE scheduler thread in the daemon (pure code, a tick every
+//!   30s): "which task is due?" -> each trigger = ONE NORMAL ASK
+//!   (the exact same path as the chat: tools, routes, cache, RAW)
+//!   in an ISOLATED session — a dedicated CWD per task (this
+//!   module's task_cwd): the task sees its own previous runs and
+//!   nothing of the user's conversation
+//! - the alert is a tool call (`notify`): the signal is the call
+//!   itself — zero vocabulary in the prompt
+//!
+//! This module is pure data + pure decisions (parse_freq, is_due,
+//! the store): the LLM never sees a "scheduler" — it just calls
+//! the tools. All the time is unix seconds (now_ts); the local
+//! time appears only in the display (hms, daily_slot)
 
 use crate::raw::now_ts;
 use serde::{Deserialize, Serialize};
@@ -166,8 +166,8 @@ pub fn task_cwd(data_dir: &Path, id: &str) -> PathBuf {
 ///   ("every 15 min", "every 2 h")
 /// - "diario 09:00" / "todos os dias 08:30" ("daily 09:00", a
 ///   bare "09:00" too — a clock is unambiguously a daily slot)
-/// anything else = None (the tool returns the error to the model
-/// with the expected formats; the loop continues)
+///   anything else = None (the tool returns the error to the model
+///   with the expected formats; the loop continues)
 pub fn parse_freq(s: &str) -> Option<TaskFreq> {
     let t = s.trim().to_lowercase();
     if t.is_empty() {

@@ -97,8 +97,8 @@ pub fn classify(text: &str) -> Intent {
         n == *w || n.ends_with(&format!(" {w}")) || n.starts_with(&format!("{w} "))
     };
     if content.len() <= 2
-        && (GREETINGS.iter().any(|g| is_greet(*g))
-            || GREETINGS_EN.iter().any(|g| is_greet(*g)))
+        && (GREETINGS.iter().any(|g| is_greet(g))
+            || GREETINGS_EN.iter().any(|g| is_greet(g)))
     {
         return Intent::Greeting;
     }
