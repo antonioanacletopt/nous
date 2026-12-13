@@ -1,117 +1,87 @@
-# The generic page builder
+# Pages
 
-The house builds ANY page by "tipo" — the financial report today,
-the shopping list tomorrow. Nothing about the page is hardcoded in
-the code: the template is a SAVED value, the requirements are the
-house's knowledge (the graph), the data is deterministic (the code),
-and the model composes (its intelligence). This is the user's flag:
-"the house must know how to build reports and other things by its own
-intelligence and the requirements stored in the graph, reusing the
-template if it exists — never something hardcoded."
+Every page is files, never code. The daemon only gives data and a
+generic engine; the template decides the layout and the display.
 
-The financial report is ONE instance of this mechanism, not a special
-case. A new kind of page adds data, not code in this door.
+```mermaid
+flowchart LR
+  ASK[chat: page_show / fin_report] --> ENGINE[pages.rs]
+  DOOR[/v1/paginas/tipo/] --> ENGINE
+  ENGINE --> TOML[tipo.toml: the data sources]
+  TOML --> NAMED[named sources: fin.report, fin.summary, fin.credits, fin.accounts]
+  TOML --> SQL[read-only SQL on nous.db]
+  ENGINE --> HTML[tipo.html: the template, Jinja syntax]
+  ENGINE --> OUT[the page, HTML-escaped values]
+  MD[tipo.md: the instructions] --> ASSISTANT[the assistant]
+```
 
-## The four roles (who does what)
+## A page
 
-| role | where it lives | who writes it |
-| --- | --- | --- |
-| the **data** (the numbers) | the database, computed by the code | the CODE (deterministic — never the model's words) |
-| the **template** (the skeleton) | a FILE: `data/templates/<tipo>/<tipo>.html` | the user (or the assistant, on request) edits it; read on every render |
-| the **instructions** | a FILE: `data/templates/<tipo>/<tipo>.md` | the user; what the page shows and where the data comes from |
-| the **requirements** (the spec) | the knowledge graph (a claim of kind `requisito`, per tipo) | the house's knowledge; the user edits the claim to change the requirement |
-| the **narrative** (the analysis) | the model's reply | the MODEL (its intelligence) |
+A folder `data/templates/<tipo>/`:
 
-The money is ALWAYS code-built: the model never types a number. The
-model reads the requirement, gets the data (the code's), and writes
-the analysis. The page itself is the deterministic data rendered from
-the saved template.
+| file | role |
+| --- | --- |
+| `<tipo>.html` | the template (Jinja syntax, rendered by minijinja). Layout, loops, conditions, display. Every value is HTML-escaped |
+| `<tipo>.toml` | the data sources (optional) |
+| `<tipo>.md` | the instructions: what the page shows and its rules; the assistant reads them (`page_requirements`) before it builds or changes the page |
 
-## The mechanism
+The files are read on every request: an edit applies at once, with no
+rebuild and no restart. A tipo is a plain name (letters, digits, `_`,
+`-`), never a path.
 
-### 1. The template file (`data/templates/<tipo>/`)
-One folder per tipo: `<tipo>.html` (the skeleton with `[[slot]]`
-tokens) and `<tipo>.md` (the instructions). The daemon reads the HTML
-on every render, so an edit applies at once: no rebuild, no restart.
-A tipo is a plain name (letters, digits, `_`, `-`), never a path. A
-missing file renders a visible "template not found" message. Schema
-v7 removed the old `page_template` table; its rows were exported to
-these files first (an existing file is never overwritten).
+```toml
+title = "Financas"
 
-### 2. The generic filler (`render_slots`)
-One function renders ANY template: it replaces each `[[slot]]` token
-with the fragment from a `slot -> html` map. The fragments are
-inserted VERBATIM (the money is already code-built in the fragment).
-An unknown token is left as-is: a missing slot is VISIBLE, never a
-silent hole. The SAME filler renders the financial report and any
-future kind.
+[[data]]
+name = "fin"            # the template's variable
+source = "fin.report"   # a named source of the house
 
-### 3. The data provider (the deterministic fragments)
-Per tipo, a small piece of code builds the slot fragments from the
-database (the money). For the financial report it is
-`fin_report_slots` (the month's dropbox options, the per-month
-sections, the credits' rows, the credits' total, the default month).
-This is the only per-tipo code: the data is domain-specific (the
-financial data vs. the shopping list's items).
+[[data]]
+name = "cartoes"
+source = "sql"          # a read-only query; :params are the page's query
+sql = "SELECT nome FROM fin_account WHERE tipo = :tipo"
+```
 
-### 4. The generic door (`/v1/paginas/{tipo}`)
-Renders any tipo from its template file. It reads
-`data/templates/<tipo>/<tipo>.html`, builds the slots via the tipo's
-data provider, and renders with `render_slots`. A tipo with a file but
-no data provider renders the template as-is. A tipo without a file is
-a 404. This door never changes when a new kind arrives.
+The template's context holds the sources by name, `params` (the
+page's query parameters) and `now` (the current month).
 
-### 5. The requirements (the graph)
-A claim of kind `requisito`, one per tipo (a deterministic id,
-`requisito-<slug(tipo)>`). The `page_requirements {tipo}` tool is the
-model's door to it: before it builds the page of a kind, the model
-reads the requirement (the house's knowledge of the spec) and lets it
-guide its analysis. The stored requirement wins; the first call seeds
-the bootstrap into the graph (so a fresh house still works). The user
-edits the claim to change the requirement — zero rebuild.
+Display filters: `eur` (1.234,56), `data_pt` (dd-mm-aaaa), `mes_pt`
+(mm-aaaa), `dia` (the day of a date); test `negative`.
 
-## The financial report (the first instance)
+Money is computed by the data layer, in cents. A template presents
+it; it never adds money. A new total is added to the data source.
 
-- **data**: `fin::report` (the DB's numbers) + `fin_report_months`
-  (the multi-month sheets)
-- **template**: `data/templates/relatorio_financeiro/` (the skeleton — the
-  multi-month page, the credits' tab, the expandable movements, the
-  transito's section)
-- **requirements**: the `relatorio_financeiro` requirement (the spec:
-  what the page shows, what to highlight)
-- **narrative**: the model's summary (in the reply, guided by the
-  requirement)
+## Doors
 
-The page is served at `/v1/paginas/relatorio_financeiro?mes=` and at
-the `/v1/financas/relatorio?mes=` alias; both read the template file.
+- `GET /v1/paginas/<tipo>?<params>` renders a page;
+  `GET /v1/financas/relatorio?mes=` is the financial report's alias.
+- The chat shows a page in its canvas from a pointer
+  (`{"tipo":"pagina","pagina":...,"query":...}`), never from HTML in
+  the reply.
 
-## Adding a new kind (e.g. the shopping list)
+## The assistant's tools
 
-No change to the mechanism or the door:
+| tool | does |
+| --- | --- |
+| `page_requirements` | reads a page's instructions (its md) |
+| `page_get` | lists the pages, or reads one file in parts |
+| `page_edit` | replaces one exact piece of a file |
+| `page_set` | writes a whole file (a new page) |
+| `page_show` | renders a page and shows it in the canvas |
 
-1. **the template**: create `data/templates/lista_compras/` with
-   `lista_compras.html` (the skeleton with its `[[slots]]`) and
-   `lista_compras.md` (the instructions).
-2. **the requirements**: store a `requisito` claim for
-   `tipo="lista_compras"` (the spec: what a shopping list shows).
-3. **the data provider**: a small function that builds the slot
-   fragments from the data (the items, the quantities, the prices —
-   the code's, never the model's).
-4. the model reads the requirement (`page_requirements`), gets the
-   data, and writes the analysis.
+Every write is validated before it is saved (a template must render
+with the page's current data; a toml must parse) and the previous
+version is kept as `<file>.bak`.
 
-## The honest state
+## Defaults
 
-- **proven**: the template files (read on every render, covered by a
-  test), the generic filler, the generic door, and the financial report
-  as an instance. The requirements live in the graph and the model
-  reads them.
-- **not yet generic**: the data provider (`fin_report_slots`) still
-  builds HTML fragments in Rust, so changing what the financial page
-  computes or how its rows look still needs code. The next step is a
-  data-only provider (JSON) with the presentation in the template.
-- **next**: a second kind (the shopping list) to demonstrate the
-  mechanism end to end beyond the finances (it needs its data). The
-  model's narrative is currently in the reply (the page is the
-  deterministic data); putting the narrative in the page itself (a
-  `[[analise]]` slot) is a small extension.
+The house ships `templates/` (the financial report). At start the
+daemon writes the shipped files that are missing in the data dir; an
+existing (edited) file is never overwritten.
+
+## Safety
+
+- the SQL sources must be one read-only statement (SQLite checks it);
+  at most 5000 rows per source;
+- the values are escaped; the canvas loads only the daemon's own
+  pages; the close message is accepted only from the same origin.
