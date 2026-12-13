@@ -2674,6 +2674,7 @@ fn asks_for_drawing_is_the_signal_of_the_canvas_swap() {
 #[test]
 fn asks_for_page_change_needs_an_object_and_a_change() {
     assert!(asks_for_page_change("Cria uma pagina nova chamada teste_contas"));
+    assert!(asks_for_page_change("Cria uma pagina nova chamada teste_contas: uma tabela com o nome e o tipo de cada conta financeira (usa uma fonte de dados sql sobre a tabela fin_account) e um titulo 'Contas'. Depois mostra-ma."));
     assert!(asks_for_page_change("muda a cor do titulo do relatório financeiro"));
     assert!(asks_for_page_change("acrescenta uma coluna de saldo à página"));
     assert!(asks_for_page_change("add a column to the report"));

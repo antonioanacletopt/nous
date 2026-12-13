@@ -7404,7 +7404,7 @@ has no tools; the route passes to {m} (coding agent)"
         // still hits). Images are NOT cached (the picture rides in the
         // user's message, outside the generation: the same text with and
         // without an image would otherwise hit).
-        let chat_cache_gen: Option<String> = if from_chat && !has_image {
+        let chat_cache_gen: Option<String> = if from_chat && !has_image && mandatory.is_empty() {
             last_user
                 .as_deref()
                 .filter(|q| !q.trim().is_empty())
@@ -7726,12 +7726,17 @@ has no tools; the route passes to {m} (coding agent)"
         // user never receives a degraded answer twice). The WITH-TOKEN
         // version: the value never touches the file (the secrets
         // invariant) and a hit re-resolves it locally, as the tail does
+        // 5.38: a question with MANDATORY tools (a live state, or an
+        // ACTION such as creating a page) is never stored — MEASURED:
+        // "cria uma pagina ..." was answered without the tool, stored,
+        // and the same request got "created" again with nothing done
         if from_chat
             && !has_image
             && !chat_cached
             && !degraded
             && upstream_ok
             && finish == "stop"
+            && mandatory.is_empty()
         {
             if let (Some(q), Some(gen), Some(c)) =
                 (&last_user, &chat_cache_gen, &content_raw)
