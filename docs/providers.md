@@ -89,4 +89,5 @@ why the chat with tools keeps using the `tools` model.
 The account matters: Copilot answers with the plan of the GitHub
 account it is authenticated with. To use another account, sign it in
 (for example with `gh auth login`) or set `api_key_env` to a variable
-holding that account's token.
+holding that account's token. `authentication.md` has the steps used
+for the license account.
