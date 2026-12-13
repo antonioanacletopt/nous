@@ -1014,9 +1014,14 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
                     true,
                 ),
                 None => (
+                    // 5.34: the uncategorized's list shows BOTH the
+                    // debits and the credits (the user's "I only see
+                    // the debits, not the credits" — the income's
+                    // movements, the transfers in, must be visible to
+                    // be classified)
                     "SELECT t.id, t.data, t.descricao, t.montante, COALESCE(a.nome, t.conta)
                      FROM fin_transaction t LEFT JOIN fin_account a ON a.id = t.conta
-                     WHERE t.data LIKE ?1 AND t.montante < 0 AND t.categoria IS NULL
+                     WHERE t.data LIKE ?1 AND t.categoria IS NULL
                      ORDER BY t.data, t.id",
                     false,
                 ),
@@ -1159,9 +1164,41 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
             }
             v
         };
+        // Imported transactions alone do not establish an opening
+        // balance. Until statement anchors are reconciled, expose
+        // unknown balances rather than fabricate an account position.
+        let contas_v: Vec<J> = {
+            let mut ps = conn.prepare(
+                "SELECT a.id, a.nome, a.tipo FROM fin_account a
+                 WHERE EXISTS (SELECT 1 FROM fin_transaction t WHERE t.conta = a.id)
+                 ORDER BY a.tipo, a.nome",
+            )?;
+            let rows: Vec<(String, String, String)> = ps
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+                .into_iter()
+                .map(|(id, nome, tipo)| {
+                    json!({
+                        "id": id,
+                        "nome": nome,
+                        "tipo": tipo,
+                        "final_eur": null,
+                        "anterior_eur": null,
+                    })
+                })
+                .collect()
+        };
         Ok(json!({
             "mes": mes,
             "meses": meses_v,
+            "contas": contas_v,
             "receitas_eur": euros(receitas),
             "despesas_eur": euros(despesas),
             "orcamento": {
@@ -1481,6 +1518,9 @@ mod tests {
         credit_set(&db, "Santander", Some("2"), None, 500000, 25000, None, Some("2026-04-15"), None, None, None, None).expect("cred2");
         let v = report(&db, "2026-03").expect("report");
         assert_eq!(v["mes"], "2026-03");
+        assert_eq!(v["contas"].as_array().unwrap().len(), 1);
+        assert!(v["contas"][0]["anterior_eur"].is_null());
+        assert!(v["contas"][0]["final_eur"].is_null());
         assert_eq!(v["receitas_eur"], "2500.00");
         assert_eq!(v["despesas_eur"], "48.70");
         assert_eq!(v["orcamento"]["plano_eur"], "600.00");

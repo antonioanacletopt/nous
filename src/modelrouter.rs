@@ -88,6 +88,16 @@ struct ModelStats {
     /// automatic")
     #[serde(default)]
     plan_402: u64,
+    /// Usage is partial: only upstream responses explicitly observed
+    /// by the proxy are counted. Missing fields are never treated as 0.
+    #[serde(default)]
+    usage_observations: u64,
+    #[serde(default)]
+    usage_missing: u64,
+    #[serde(default)]
+    prompt_tokens_observed: u64,
+    #[serde(default)]
+    completion_tokens_observed: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -486,6 +496,27 @@ impl ModelRouter {
         self.record(model, true, latency_ms, false);
     }
 
+    /// Record reported usage separately from health. This is not a
+    /// billing ledger: some model calls and providers omit usage.
+    pub fn observe_usage(&self, model: &str, response: &serde_json::Value) {
+        let usage = response.get("usage");
+        let input = usage.and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_u64());
+        let output = usage.and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64());
+        let mut m = self.metrics.lock().unwrap();
+        let stats = m.models.entry(model.to_string()).or_default();
+        match (input, output) {
+            (Some(i), Some(o)) => {
+                stats.usage_observations = stats.usage_observations.saturating_add(1);
+                stats.prompt_tokens_observed = stats.prompt_tokens_observed.saturating_add(i);
+                stats.completion_tokens_observed = stats.completion_tokens_observed.saturating_add(o);
+            }
+            _ => stats.usage_missing = stats.usage_missing.saturating_add(1),
+        }
+        if let Ok(t) = serde_json::to_string_pretty(&*m) {
+            let _ = std::fs::write(&self.metrics_path, t);
+        }
+    }
+
     /// `reason` is the call's error: 402 gold_only (out of plan) is
     /// counted separately because it is a stable fact of the
     /// provider, not a model instability — and it is what reaches
@@ -551,6 +582,10 @@ impl ModelRouter {
                         "falhas": s.failures,
                         "taxa_falhas": rate,
                         "media_ms_sucesso": avg,
+                        "usage_observations": s.usage_observations,
+                        "usage_missing": s.usage_missing,
+                        "prompt_tokens_observed": s.prompt_tokens_observed,
+                        "completion_tokens_observed": s.completion_tokens_observed,
                         "breaker": self.breaker.is_open(&Self::key(id)),
                     }),
                 )
@@ -624,6 +659,28 @@ mod tests {
 
     fn fill(r: &ModelRouter, ids: &[&str]) {
         *r.catalog.lock().unwrap() = ids.iter().map(|s| s.to_string()).collect();
+    }
+
+    #[test]
+    fn observed_usage_is_partial_and_persists_per_model() {
+        let (r, dir) = router();
+        std::fs::create_dir_all(&dir).expect("data dir");
+        r.observe_usage("one", &serde_json::json!({"usage": {
+            "prompt_tokens": 12, "completion_tokens": 3
+        }}));
+        r.observe_usage("one", &serde_json::json!({}));
+        r.observe_usage("two", &serde_json::json!({"usage": {
+            "prompt_tokens": 7
+        }}));
+        let saved: MetricsFile = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("model_metrics.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(saved.models["one"].usage_observations, 1);
+        assert_eq!(saved.models["one"].usage_missing, 1);
+        assert_eq!(saved.models["one"].prompt_tokens_observed, 12);
+        assert_eq!(saved.models["one"].completion_tokens_observed, 3);
+        assert_eq!(saved.models["two"].usage_missing, 1);
+        assert_eq!(saved.models["two"].usage_observations, 0);
     }
 
     #[test]

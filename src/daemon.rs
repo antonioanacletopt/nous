@@ -2878,12 +2878,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         let months = fin_report_months(db, &v, &now);
                         let data = fin_data_months(db, &now);
                         let default = fin_default_mes(&mes, &now, &data);
-                        let tpl = page_template_ensure(
-                            Some(db),
-                            "relatorio_financeiro",
-                            "Financas",
-                            &fin_report_template(),
-                        );
+                        // 5.36: data/templates is the source of truth.
+                        // SQLite page_template is ignored for rendering.
+                        let tpl = fin_report_template(&self.data_dir);
                         let html =
                             render_slots(&tpl, &fin_report_slots(&months, &default));
                         // 5.30: the delivery log (the 5.26b pattern):
@@ -2944,83 +2941,55 @@ receitas={} despesas={}",
                 ),
             }
         } else if !is_post && path.starts_with("/v1/paginas/") {
-            // 5.22: the GENERIC page builder's door — renders ANY
-            // saved template by "tipo". The financial report is ONE
-            // instance (relatorio_financeiro). A new kind = a new
-            // saved template (the page_template table) + its
-            // requirements (the graph) + its data provider (the
-            // deterministic fragments) — this door never changes.
-            // The money is always code-built (the provider), never
-            // the model's words
+            // 5.36: the GENERIC page door — renders ANY tipo from its
+            // template FILE (data/templates/<tipo>/<tipo>.html). A new
+            // kind = a new folder; this door never changes. The money
+            // is always code-built (the provider), never the model's
             let tipo = path
                 .strip_prefix("/v1/paginas/")
                 .map(str::to_string)
-                .filter(|t| !t.is_empty() && !t.contains('/'))
                 .unwrap_or_default();
             let q = url.split('?').nth(1).unwrap_or_default();
-            if tipo.is_empty() {
-                Self::respond_json(request, json!({"error": "tipo invalido"}), 400);
-            } else {
-                // the data provider per tipo (the only per-tipo code:
-                // the deterministic fragments). None = a template-only
-                // page (no data provider registered for the tipo yet)
-                let (slots, titulo, seed): (
-                    Option<BTreeMap<String, String>>,
-                    String,
-                    String,
-                ) = match tipo.as_str() {
-                    "relatorio_financeiro" => {
-                        // 5.29: the same rules as the report's own
-                        // route (every month in the dropbox; the
-                        // sheet opened = the current month unless
-                        // the requested one has data)
-                        let now =
-                            chrono::Local::now().format("%Y-%m").to_string();
-                        let mes = q
-                            .split('&')
-                            .find_map(|kv| kv.strip_prefix("mes="))
-                            .map(str::to_string)
-                            .filter(|m| !m.is_empty())
-                            .unwrap_or_else(|| now.clone());
-                        let slots = self.db.as_ref().and_then(|db| {
-                            crate::fin::report(db, &mes)
-                                .ok()
-                                .map(|v| {
-                                    let months = fin_report_months(db, &v, &now);
-                                    let data = fin_data_months(db, &now);
-                                    fin_report_slots(
-                                        &months,
-                                        &fin_default_mes(&mes, &now, &data),
-                                    )
+            match page_template_load(&self.data_dir, &tipo) {
+                None => Self::respond_json(
+                    request,
+                    json!({"error": format!("template not found: data/templates/{tipo}/{tipo}.html")}),
+                    404,
+                ),
+                Some(tpl) => {
+                    // the data provider per tipo (deterministic
+                    // fragments). A tipo without one renders its
+                    // template as-is (unknown slots stay visible)
+                    let slots: BTreeMap<String, String> = match tipo.as_str() {
+                        "relatorio_financeiro" => {
+                            let now =
+                                chrono::Local::now().format("%Y-%m").to_string();
+                            let mes = q
+                                .split('&')
+                                .find_map(|kv| kv.strip_prefix("mes="))
+                                .map(str::to_string)
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or_else(|| now.clone());
+                            self.db
+                                .as_ref()
+                                .and_then(|db| {
+                                    crate::fin::report(db, &mes).ok().map(|v| {
+                                        let months = fin_report_months(db, &v, &now);
+                                        let data = fin_data_months(db, &now);
+                                        fin_report_slots(
+                                            &months,
+                                            &fin_default_mes(&mes, &now, &data),
+                                        )
+                                    })
                                 })
-                        });
-                        (slots, "Financas".to_string(), fin_report_template())
-                    }
-                    _ => (None, tipo.clone(), String::new()),
-                };
-                let html = if seed.is_empty() {
-                    // no bootstrap seed: the template must already be
-                    // SAVED (a page is never invented from nothing)
-                    match self
-                        .db
-                        .as_ref()
-                        .and_then(|d| d.page_template(&tipo).ok().flatten())
-                    {
-                        Some(tpl) => render_slots(&tpl, &slots.unwrap_or_default()),
-                        None => {
-                            Self::respond_json(
-                                request,
-                                json!({"error": format!("no template saved for tipo: {}", tipo)}),
-                                404,
-                            );
-                            return;
+                                .unwrap_or_default()
                         }
-                    }
-                } else {
-                    let tpl = page_template_ensure(self.db.as_ref(), &tipo, &titulo, &seed);
-                    render_slots(&tpl, &slots.unwrap_or_default())
-                };
-                request.respond(Self::html_response(html, 200)).ok();
+                        _ => BTreeMap::new(),
+                    };
+                    request
+                        .respond(Self::html_response(render_slots(&tpl, &slots), 200))
+                        .ok();
+                }
             }
         } else if url == "/v1/stats" {
             // 5.16t: the TUI's panel polls this every 10s - the
@@ -7489,6 +7458,7 @@ has no tools; the route passes to {m} (coding agent)"
             Ok(r) => {
                 if let Some(m) = &self.models {
                     m.on_success(&model, t0.elapsed().as_millis() as u64);
+                    m.observe_usage(&model, &r);
                 }
                 (r, false, None, model.clone())
             }
@@ -7529,6 +7499,7 @@ has no tools; the route passes to {m} (coding agent)"
                                 .ok()
                                 .map(|r| {
                                     m.on_success(fb, t0.elapsed().as_millis() as u64);
+                                    m.observe_usage(fb, &r);
                                     (r, fb.to_string())
                                 })
                         } else {
@@ -12087,6 +12058,17 @@ btns(c,items)}
 env.addEventListener("click",ask);
 q.addEventListener("keydown",function(e){
 if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();ask()}});
+// 5.34: the report's CLOSE (the user's "if I no longer need the
+// report, how do I close it? just ask, or is there a cross?"): the
+// iframe's button posts {tipo:'fechar_relatorio'} — the chat's page
+// hides the canvas (the report is gone, the chat remains)
+window.addEventListener("message",function(e){
+try{
+var d=JSON.parse(typeof e.data==="string"?e.data:"{}");
+if(d.tipo==="fechar_relatorio"){
+var cv=document.getElementById("canvas");
+cv.innerHTML="";cv.hidden=true;}
+}catch(x){}});
 // the Esc (the TUI's cancel): the stop, from anywhere on the page
 window.addEventListener("keydown",function(e){
 if(e.key==="Escape"){stop()}});
@@ -12207,6 +12189,34 @@ fn mes_pt(mm: &str) -> String {
     }
 }
 
+/// 5.34: the thousand's separator (the user's "I want the thousand's
+/// separators"): 12386.23 -> "12.386,23" (the Portuguese's
+/// convention: the '.' separates the thousands, the ',' the
+/// decimals). A value that does not parse is returned as-is
+fn milhar(v: &str) -> String {
+    let value = v.trim();
+    let (sign, unsigned) = match value.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", value),
+    };
+    let Some((s, dec)) = unsigned.split_once('.') else {
+        return html_escape(v);
+    };
+    if s.is_empty() || dec.len() != 2 || !s.bytes().all(|c| c.is_ascii_digit())
+        || !dec.bytes().all(|c| c.is_ascii_digit())
+    {
+        return html_escape(v);
+    }
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    format!("{sign}{out},{dec}")
+}
+
 /// 5.28: the Portuguese date display — "YYYY-MM-DD" -> "DD-MM-YYYY"
 /// (the user's convention: dd-mm-aaaa; a value that does not match
 /// the pattern is returned as-is)
@@ -12277,7 +12287,17 @@ fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String>
                 .map(|x| (x * 100.0).round() as i64)
                 .unwrap_or(0)
         };
-        let money = |c: i64| format!("{:.2}", c as f64 / 100.0);
+        let money = |c: i64| {
+            let neg = c < 0;
+            let c = c.abs();
+            let s = (c / 100).to_string();
+            let mut out = String::new();
+            for (i, ch) in s.chars().enumerate() {
+                if i > 0 && (s.len() - i) % 3 == 0 { out.push('.'); }
+                out.push(ch);
+            }
+            format!("{}{},{:02}", if neg { "-" } else { "" }, out, c % 100)
+        };
         let mut t_saldo = 0i64;
         let mut t_prest = 0i64;
         let mut rows = String::new();
@@ -12300,8 +12320,8 @@ fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String>
             rows.push_str(&format!(
                 "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td><span style=\"white-space:nowrap\">{}</span></td><td><span style=\"white-space:nowrap\">{}</span></td><td>{}</td></tr>",
                 html_escape(&rotulo),
-                html_escape(c["saldo_eur"].as_str().unwrap_or("0.00")),
-                html_escape(c["prestacao_eur"].as_str().unwrap_or("0.00")),
+                milhar(c["saldo_eur"].as_str().unwrap_or("0.00")),
+                milhar(c["prestacao_eur"].as_str().unwrap_or("0.00")),
                 venc,
                 fim,
                 html_escape(c["taxa"].as_str().unwrap_or("-")),
@@ -12328,103 +12348,39 @@ fn fin_report_slots(months: &[J], default_mes: &str) -> BTreeMap<String, String>
     s
 }
 
-/// 5.22: the financial report's SKELETON — the SAVED template's SEED
-/// (tipo='relatorio_financeiro'). This is the bootstrap: the
-/// operational copy lives in the page_template table, editable without
-/// a rebuild (the user's flag: the template is a value, never a
-/// hardcoded one). The body is the SAME page as before 5.22 — only
-/// the five data spots became [[slot]] tokens (replaced by
-/// render_slots with the deterministic fragments of fin_report_slots)
-pub fn fin_report_template() -> String {
+/// 5.36: the page templates are FILES, one folder per tipo:
+/// data/templates/<tipo>/<tipo>.html (the skeleton with [[slot]]
+/// tokens) + <tipo>.md (the instructions). Read on EVERY render: an
+/// edit applies without a rebuild or a restart. The tipo is a plain
+/// name (letters, digits, '_' and '-'): never a path
+pub fn page_template_path(data_dir: &std::path::Path, tipo: &str) -> Option<PathBuf> {
+    if tipo.is_empty()
+        || !tipo.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(data_dir.join("templates").join(tipo).join(format!("{tipo}.html")))
+}
+
+/// 5.36: the tipo's template (None = no file)
+pub fn page_template_load(data_dir: &std::path::Path, tipo: &str) -> Option<String> {
+    page_template_path(data_dir, tipo).and_then(|p| std::fs::read_to_string(p).ok())
+}
+
+/// 5.36: the page shown when a tipo has no template file (a message,
+/// not a template: the user creates the file)
+fn page_template_missing(tipo: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"pt\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>Nous — financas</title><style>\
-body{{font-family:system-ui,sans-serif;background:#101418;color:#e8eef4;\
-margin:0;padding:1.5rem;max-width:900px;margin-inline:auto;}}\
-h1{{font-weight:500;font-size:1.4rem;margin:0 0 .3rem}}\
-h2{{font-weight:500;font-size:.95rem;margin:1.6rem 0 .5rem;color:#9fb4c8;\
-text-transform:uppercase;letter-spacing:.04em}}\
-h3{{font-weight:500;font-size:.85rem;margin:1.2rem 0 .4rem;color:#8fa3b5;\
-text-transform:uppercase;letter-spacing:.04em}}\
-.sub{{color:#8fa3b5;margin:0 0 1rem}}\
-table{{width:100%;border-collapse:collapse}}\
-th,td{{padding:.45rem .5rem;text-align:left;border-bottom:1px solid #24313d;font-size:.95rem}}\
-th{{color:#8fa3b5;font-weight:500;font-size:.82rem}}\
-td.num,th.num{{text-align:right;font-variant-numeric:tabular-nums}}\
-.neg{{color:#e07a7a}} .pos{{color:#7ac48f}}\
-.tot td{{border-top:2px solid #24313d;border-bottom:none;font-weight:600}}\
-.cards{{display:flex;gap:.8rem;flex-wrap:wrap}}\
-.card{{background:#161d24;border:1px solid #24313d;border-radius:8px;\
-padding:.8rem 1rem;min-width:150px;flex:1;}}\
-.card .l{{color:#8fa3b5;font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}}\
-.card .v{{font-size:1.25rem;font-weight:600;margin-top:.25rem;font-variant-numeric:tabular-nums}}\
-.bar{{display:flex;gap:.5rem;align-items:center;margin:1rem 0;flex-wrap:wrap}}\
-.bar select{{background:#161d24;color:#e8eef4;border:1px solid #24313d;\
-border-radius:6px;padding:.45rem .6rem;font-size:.95rem}}\
-.bar button{{background:#161d24;color:#e8eef4;border:1px solid #24313d;\
-border-radius:6px;padding:.45rem .9rem;font-size:.9rem;cursor:pointer}}\
-.bar button.on{{background:#24405a;border-color:#3a6a94}}\
-details.catrow{{border:1px solid #24313d;border-radius:8px;margin-bottom:.5rem;\
-background:#141b21}}\
-details.catrow summary{{cursor:pointer;padding:.6rem .8rem;display:flex;\
-gap:.8rem;align-items:baseline;list-style:none}}\
-details.catrow summary::-webkit-details-marker{{display:none}}\
-details.catrow summary .catname{{flex:1;font-weight:600}}\
-details.catrow summary .n{{font-variant-numeric:tabular-nums;color:#c7d5e2;\
-min-width:5.2rem;text-align:right}}\
-details.catrow table{{margin:0 .4rem .4rem 0}}\
-table.movs td,table.movs th{{padding:.3rem .5rem;font-size:.88rem}}\
-.mv-id{{color:#5f7386;font-size:.78rem;font-variant-numeric:tabular-nums}}\
-.sem{{border-color:#7a5a2a}}\
-</style></head><body>\
-<h1>Financas</h1>\
-<div class=\"bar\">\
-<select id=\"mespick\">{options}</select>\
-<button id=\"btn-meses\" class=\"on\" onclick=\"tabPg('meses')\">mes</button>\
-<button id=\"btn-creditos\" onclick=\"tabPg('creditos')\">creditos</button>\
-</div>\
-<div id=\"tab-meses\">\
-{sections}\
-</div>\
-<div id=\"tab-creditos\" style=\"display:none\">\
-<h2>creditos</h2>\
-<div class=\"cards\">\
-<div class=\"card\"><div class=\"l\">saldo total</div><div class=\"v neg\">{saldo_cred}</div></div>\
-</div>\
-<table><tr><th>credito</th><th class=\"num\">saldo</th><th class=\"num\">prestacao</th><th>vencimento</th><th>fim contrato</th><th>taxa</th></tr>\
-{cr_rows}\
-</table>\
-</div>\
-<script>\
-// 5.30: the month's switch must work in ANY browser (the user's
-// phone's browser is old — it has no ReadableStream.getReader, and
-// no NodeList.forEach either): a plain for loop over the
-// querySelectorAll list, getAttribute instead of dataset. If this
-// threw, the dropbox's pick would do nothing (MEASURED: the user
-// picked a month and the sheet never changed)
-function pickMes(m){{\
-  var ss=document.querySelectorAll('section.mes');\
-  for(var i=0;i<ss.length;i++){{\
-    ss[i].style.display=(ss[i].getAttribute('data-mes')===m)?'':'none';\
-  }}\
-}}\
-function tabPg(t){{\
-  document.getElementById('tab-meses').style.display=(t==='meses')?'':'none';\
-  document.getElementById('tab-creditos').style.display=(t==='creditos')?'':'none';\
-  document.getElementById('btn-meses').className=(t==='meses')?'on':'';\
-  document.getElementById('btn-creditos').className=(t==='creditos')?'on':'';\
-}}\
-document.getElementById('mespick').onchange=function(){{pickMes(this.value);}};\
-pickMes('{default_e}');\
-</script>\
-</body></html>",
-        options = "[[mes_options]]",
-        sections = "[[mes_sections]]",
-        cr_rows = "[[creditos_rows]]",
-        saldo_cred = "[[credito_saldo]]",
-        default_e = "[[mes_default]]",
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>\
+<p>template not found: data/templates/{t}/{t}.html</p></body></html>",
+        t = html_escape(tipo)
     )
+}
+
+/// the financial report's template (the file; see page_template_load)
+pub fn fin_report_template(data_dir: &std::path::Path) -> String {
+    page_template_load(data_dir, "relatorio_financeiro")
+        .unwrap_or_else(|| page_template_missing("relatorio_financeiro"))
 }
 
 /// 5.22: the GENERIC filler — the mechanism that makes the page
@@ -12470,30 +12426,11 @@ pub fn render_slots(template: &str, slots: &BTreeMap<String, String>) -> String 
 /// builder: fin_report_slots builds the deterministic fragments and
 /// fin_report_template is the saved skeleton (the seed; the serve
 /// route reads the DB's copy)
-pub fn fin_report_html(months: &[J], default_mes: &str) -> String {
-    render_slots(&fin_report_template(), &fin_report_slots(months, default_mes))
-}
-
-/// 5.22: the SAVED template of a tipo (the page_template table) —
-/// the DB is the operational source of truth (editable without a
-/// rebuild). If the tipo has no template yet, SEED it from the given
-/// skeleton (the bootstrap: the page works from a fresh DB) and
-/// return the seed. If the DB is unavailable, return the seed (the
-/// page never breaks)
-fn page_template_ensure(
-    db: Option<&crate::db::Db>,
-    tipo: &str,
-    titulo: &str,
-    seed: &str,
-) -> String {
-    let Some(db) = db else {
-        return seed.to_string();
-    };
-    if let Ok(Some(h)) = db.page_template(tipo) {
-        return h;
-    }
-    let _ = db.page_template_set(tipo, titulo, seed);
-    seed.to_string()
+pub fn fin_report_html(data_dir: &std::path::Path, months: &[J], default_mes: &str) -> String {
+    render_slots(
+        &fin_report_template(data_dir),
+        &fin_report_slots(months, default_mes),
+    )
 }
 
 /// 5.21: one month's sheet (the cards, the budget with the
@@ -12536,12 +12473,12 @@ fn fin_month_section(m: &J) -> String {
 <span class=\"catname\">{}</span>\
 <span class=\"n\">{}</span><span class=\"n\">{}</span>\
 <span class=\"n {cls}\">{}</span></summary>\
-<table class=\"movs\"><tr><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">valor</th></tr>\
+<table class=\"movs\"><tr><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">credito</th><th class=\"num\">debito</th></tr>\
 {}</table></details>",
             html_escape(nome),
-            html_escape(c["plano_eur"].as_str().unwrap_or("0.00")),
-            html_escape(c["real_eur"].as_str().unwrap_or("0.00")),
-            html_escape(c["resta_eur"].as_str().unwrap_or("0.00")),
+            milhar(c["plano_eur"].as_str().unwrap_or("0.00")),
+            milhar(c["real_eur"].as_str().unwrap_or("0.00")),
+            milhar(c["resta_eur"].as_str().unwrap_or("0.00")),
             fin_movs_rows(&movs),
         ));
     }
@@ -12566,7 +12503,7 @@ fn fin_month_section(m: &J) -> String {
         format!(
             "<h3>sem categoria ({n} movimento(s), {t:.2} EUR) — diz o que e cada um</h3>\
 <details class=\"catrow sem\" open><summary><span class=\"catname\">movimentos do mes</span></summary>\
-<table class=\"movs\"><tr><th>#</th><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">valor</th></tr>\
+<table class=\"movs\"><tr><th>#</th><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">credito</th><th class=\"num\">debito</th></tr>\
 {rows}</table></details>",
             n = sem_movs.len(),
             t = total,
@@ -12588,12 +12525,12 @@ fn fin_month_section(m: &J) -> String {
 <span class=\"catname\">{}</span>\
 <span class=\"n\">{}</span><span class=\"n\">{}</span>\
 <span class=\"n {cls}\">{}</span></summary>\
-<table class=\"movs\"><tr><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">valor</th></tr>\
+<table class=\"movs\"><tr><th>data</th><th>descricao</th><th>conta</th><th class=\"num\">credito</th><th class=\"num\">debito</th></tr>\
 {}</table></details>",
             html_escape(t["categoria"].as_str().unwrap_or("?")),
-            html_escape(t["entradas_eur"].as_str().unwrap_or("0.00")),
-            html_escape(t["saidas_eur"].as_str().unwrap_or("0.00")),
-            html_escape(t["net_eur"].as_str().unwrap_or("0.00")),
+            milhar(t["entradas_eur"].as_str().unwrap_or("0.00")),
+            milhar(t["saidas_eur"].as_str().unwrap_or("0.00")),
+            milhar(t["net_eur"].as_str().unwrap_or("0.00")),
             fin_movs_rows(&movs),
         ));
     }
@@ -12606,7 +12543,31 @@ fn fin_month_section(m: &J) -> String {
         )
     };
     // the month's due credits (one row, per sheet)
-    let prest_mes = s("prestacoes_mes_eur");
+    let prest_mes = milhar(s("prestacoes_mes_eur").as_str());
+    // 5.34: the account's balances (the user's "the real position of
+    // each one": the running account + the credit card) — the
+    // 'anterior' (the month's start) + the 'final' (the month's end)
+    let contas = m["contas"].as_array().cloned().unwrap_or_default();
+    let contas_html = if contas.is_empty() {
+        String::new()
+    } else {
+        let mut rows = String::new();
+        for a in &contas {
+            let nome = html_escape(a["nome"].as_str().unwrap_or("?"));
+            let ant = a["anterior_eur"].as_str().map(milhar).unwrap_or_else(|| "indisponivel".to_string());
+            let fim = a["final_eur"].as_str().map(milhar).unwrap_or_else(|| "indisponivel".to_string());
+            let cls = if a["final_eur"].as_str().unwrap_or("").starts_with('-') { "neg" } else { "" };
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num {cls}\">{}</td></tr>",
+                nome, ant, fim
+            ));
+        }
+        format!(
+            "<h3>contas (saldos por conciliar)</h3>\
+<table class=\"contas\"><tr><th>conta</th><th class=\"num\">antes do mes</th><th class=\"num\">fim do mes</th></tr>\
+{rows}</table>",
+        )
+    };
     format!(
         "<section class=\"mes\" data-mes=\"{mes_e}\">\
 <h2>{mes_disp}</h2>\
@@ -12616,6 +12577,7 @@ fn fin_month_section(m: &J) -> String {
 <div class=\"card\"><div class=\"l\">orcamento: resta</div><div class=\"v{}\">{}</div></div>\
 <div class=\"card\"><div class=\"l\">prestacoes do mes</div><div class=\"v\">{}</div></div>\
 </div>\
+{contas_html}\
 <h2>orcamento do mes</h2>\
 <p class=\"sub\">categoria | plano | real | resta — expande para os movimentos</p>\
 {cat_rows}\
@@ -12623,61 +12585,77 @@ fn fin_month_section(m: &J) -> String {
 {sem_html}\
 {tr_html}\
 </section>",
-        s("receitas_eur"),
-        s("despesas_eur"),
+        milhar(s("receitas_eur").as_str()),
+        milhar(s("despesas_eur").as_str()),
         if resta_orc < 0 { "neg" } else { "" },
-        orc["resta_eur"].as_str().unwrap_or("0.00"),
+        milhar(orc["resta_eur"].as_str().unwrap_or("0.00")),
         prest_mes,
-        orc["plano_eur"].as_str().unwrap_or("0.00"),
-        orc["real_eur"].as_str().unwrap_or("0.00"),
+        milhar(orc["plano_eur"].as_str().unwrap_or("0.00")),
+        milhar(orc["real_eur"].as_str().unwrap_or("0.00")),
         if resta_orc < 0 { "neg" } else { "" },
-        orc["resta_eur"].as_str().unwrap_or("0.00"),
+        milhar(orc["resta_eur"].as_str().unwrap_or("0.00")),
     )
 }
 
 /// 5.21: the movements' mini-table rows (date, description, account,
-/// value)
+/// value). 5.34: the credit/debit columns (the user's "I want the
+/// credit and the debit columns, not the plus/minus signs": the
+/// debit goes in the 'debito' column, the credit in the 'credito'
+/// column, the other empty) + the thousand's separators
 fn fin_movs_rows(movs: &[J]) -> String {
-    if movs.is_empty() {
-        return "<tr><td colspan=\"4\" class=\"sub\">(sem movimentos)</td></tr>".to_string();
-    }
-    movs.iter()
-        .map(|mv| {
-            let neg = mv["montante_eur"]
-                .as_str()
-                .and_then(|x| x.parse::<f64>().ok())
-                .map(|v| v < 0.0)
-                .unwrap_or(false);
-            format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num{}\">{}</td></tr>",
-                html_escape(&data_pt(mv["data"].as_str().unwrap_or("?"))),
-                html_escape(mv["descricao"].as_str().unwrap_or("?")),
-                html_escape(mv["conta"].as_str().unwrap_or("?")),
-                if neg { "neg" } else { "pos" },
-                html_escape(mv["montante_eur"].as_str().unwrap_or("0.00")),
-            )
-        })
-        .collect()
-}
-
-/// 5.21: the movements' rows WITH the id (the uncategorized's list:
-/// the user points at the number and says what the value is)
-fn fin_movs_rows_ids(movs: &[J]) -> String {
     if movs.is_empty() {
         return "<tr><td colspan=\"5\" class=\"sub\">(sem movimentos)</td></tr>".to_string();
     }
-    movs.iter()
-        .map(|mv| {
-            format!(
-                "<tr><td class=\"mv-id\">{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"num neg\">{}</td></tr>",
-                mv["id"].as_i64().unwrap_or(0),
-                html_escape(&data_pt(mv["data"].as_str().unwrap_or("?"))),
-                html_escape(mv["descricao"].as_str().unwrap_or("?")),
-                html_escape(mv["conta"].as_str().unwrap_or("?")),
-                html_escape(mv["montante_eur"].as_str().unwrap_or("0.00")),
-            )
-        })
-        .collect()
+    let mut html = String::new();
+    for mv in movs {
+        let val = mv["montante_eur"].as_str().unwrap_or("0.00");
+        let n: f64 = val.parse().unwrap_or(0.0);
+        let (credito, debito) = if n < 0.0 {
+            (String::new(), milhar(val)) // the debit: the value
+        } else {
+            (milhar(val), String::new()) // the credit: the value
+        };
+        let debito_disp = debito;
+        html.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num pos\">{}</td><td class=\"num neg\">{}</td></tr>",
+            html_escape(&data_pt(mv["data"].as_str().unwrap_or("?"))),
+            html_escape(mv["descricao"].as_str().unwrap_or("?")),
+            html_escape(mv["conta"].as_str().unwrap_or("?")),
+            credito,
+            debito_disp,
+        ));
+    }
+    html
+}
+
+/// 5.21: the movements' rows WITH the id (the uncategorized's list:
+/// the user points at the number and says what the value is).
+/// 5.34: the credit/debit columns (the same as fin_movs_rows)
+fn fin_movs_rows_ids(movs: &[J]) -> String {
+    if movs.is_empty() {
+        return "<tr><td colspan=\"6\" class=\"sub\">(sem movimentos)</td></tr>".to_string();
+    }
+    let mut html = String::new();
+    for mv in movs {
+        let val = mv["montante_eur"].as_str().unwrap_or("0.00");
+        let n: f64 = val.parse().unwrap_or(0.0);
+        let (credito, debito) = if n < 0.0 {
+            (String::new(), milhar(val))
+        } else {
+            (milhar(val), String::new())
+        };
+        let debito_disp = debito;
+        html.push_str(&format!(
+            "<tr><td class=\"mv-id\">{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"num pos\">{}</td><td class=\"num neg\">{}</td></tr>",
+            mv["id"].as_i64().unwrap_or(0),
+            html_escape(&data_pt(mv["data"].as_str().unwrap_or("?"))),
+            html_escape(mv["descricao"].as_str().unwrap_or("?")),
+            html_escape(mv["conta"].as_str().unwrap_or("?")),
+            credito,
+            debito_disp,
+        ));
+    }
+    html
 }
 
 /// trail B: open a file or URL with the system's handler (the
@@ -16010,26 +15988,10 @@ fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolR
             let months = fin_report_months(db, &j, &now);
             let data = fin_data_months(db, &now);
             let default = fin_default_mes(&mes, &now, &data);
-            let html = fin_report_html(&months, &default);
-            let path = std::env::temp_dir().join("nous-financas.html");
-            if let Err(e) = std::fs::write(&path, &html) {
-                return ToolResult::Error(format!(
-                    "error: could not write the report: {e}"
-                ));
-            }
-            // 5.18d: the browser is the MACHINE's door - best effort
-            // (a headless server has no xdg-open; the report still
-            // lives in the data dir and in the web's canvas)
-            match open_in_browser(&path.to_string_lossy()) {
-                Ok(()) => log(&format!(
-                    "fin: report {mes} opened in the browser ({})",
-                    path.display()
-                )),
-                Err(e) => log(&format!(
-                    "fin: report {mes} not opened in the browser ({e}) - \
-it is in the data dir and the web's canvas"
-                )),
-            }
+            let dd = env
+                .and_then(|e| e.data_dir)
+                .unwrap_or(std::path::Path::new("."));
+            let html = fin_report_html(dd, &months, &default);
             // 5.18d: the ARTIFACT (reuse without regeneration) - the
             // month's report in the data dir (data/relatorios/<mes>.html)
             if let Some(data_dir) = env.and_then(|e| e.data_dir) {
@@ -17916,7 +17878,35 @@ mod tests {
             "saldo_creditos_eur": "10074.97",
             "prestacoes_mes_eur": "153.81"
         });
-        let html = fin_report_html(&[data.clone(), other], "2026-03");
+        // the test's template dir (a minimal template with the slots,
+        // so the test is self-contained and does not depend on the
+        // user's data dir)
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = std::env::temp_dir().join(format!("nous-tpl-test-{}-{}", std::process::id(), n));
+        let _ = std::fs::create_dir_all(tmp.join("templates").join("relatorio_financeiro"));
+        let _ = std::fs::write(
+            tmp.join("templates").join("relatorio_financeiro").join("relatorio_financeiro.html"),
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Financas</title></head><body>\
+<h1>Financas</h1>\
+<div class=\"bar\"><select id=\"mespick\">[[mes_options]]</select>\
+<button id=\"btn-meses\" class=\"on\" onclick=\"tabPg('meses')\">mes</button>\
+<button id=\"btn-creditos\" onclick=\"tabPg('creditos')\">creditos</button></div>\
+<div id=\"tab-meses\">[[mes_sections]]</div>\
+<div id=\"tab-creditos\" style=\"display:none\">\
+<h2>creditos</h2>\
+<div class=\"cards\"><div class=\"card\"><div class=\"l\">saldo total</div><div class=\"v neg\">[[credito_saldo]]</div></div></div>\
+<table><tr><th>credito</th><th class=\"num\">saldo</th><th class=\"num\">prestacao</th><th>vencimento</th><th>fim contrato</th><th>taxa</th></tr>\
+[[creditos_rows]]\
+</table></div>\
+<script>\
+function pickMes(m){var ss=document.querySelectorAll('section.mes');for(var i=0;i<ss.length;i++){ss[i].style.display=(ss[i].getAttribute('data-mes')===m)?'':'none';}}\
+function tabPg(t){document.getElementById('tab-meses').style.display=(t==='meses')?'':'none';document.getElementById('tab-creditos').style.display=(t==='creditos')?'':'none';}\
+document.getElementById('mespick').onchange=function(){pickMes(this.value);};\
+pickMes('[[mes_default]]');\
+</script></body></html>",
+        );
+        let html = fin_report_html(&tmp, &[data.clone(), other], "2026-03");
         assert!(html.contains("2026-03"), "o mes: {html}");
         // the month dropbox: one option per sheet, the default
         // selected
@@ -17957,7 +17947,7 @@ mod tests {
         // total paid per month — the user's review)
         assert!(
             html.contains(
-                "<tr class=\"tot\"><td>total</td><td class=\"num\">9921.16</td><td class=\"num\">153.81</td>"
+                "<tr class=\"tot\"><td>total</td><td class=\"num\">9.921,16</td><td class=\"num\">153,81</td>"
             ),
             "the credits' totals' row"
         );
@@ -17965,8 +17955,11 @@ mod tests {
         assert!(html.contains("id=\"tab-meses\""));
         assert!(html.contains("id=\"tab-creditos\""));
         assert!(html.contains("id=\"tab-creditos\" style=\"display:none\""));
-        assert!(html.contains("2500.00") && html.contains("48.70") && html.contains("551.30"));
-        assert!(html.contains("9921.16") && html.contains("153.81"));
+        // 5.34: the thousand's separators (2500.00 -> "2.500,00";
+        // the '.' separates the thousands, the ',' the decimals —
+        // the Portuguese's convention)
+        assert!(html.contains("2.500,00") && html.contains("48,70") && html.contains("551,30"));
+        assert!(html.contains("9.921,16") && html.contains("153,81"));
         // the model's data is escaped (never raw html)
         assert!(html.contains("Mercados &lt;x&gt;"));
         assert!(!html.contains("<x>"));
@@ -17976,11 +17969,12 @@ mod tests {
         // the uncategorized's list: the id + the value, always open
         assert!(html.contains("class=\"catrow sem\" open"));
         assert!(html.contains(">42<"));
-        assert!(html.contains("-3.50"));
+        // 5.34: the debit's column (the value, the thousand's separator)
+        assert!(html.contains("-3,50"));
         // the transito's section (in, out, net + the movement)
         assert!(html.contains("transito (o principal se anula; fica a taxa)"));
-        assert!(html.contains("380.00"));
-        assert!(html.contains("313.99"));
+        assert!(html.contains("380,00"));
+        assert!(html.contains("313,99"));
         // the credit's label joins institution + product
         assert!(html.contains("Credibom — auto"));
         // the empty variants (a month with nothing)
@@ -17996,7 +17990,7 @@ mod tests {
             "saldo_creditos_eur": "0.00",
             "prestacoes_mes_eur": "0.00"
         });
-        let hv = fin_report_html(std::slice::from_ref(&vazio), "2030-01");
+        let hv = fin_report_html(&tmp, std::slice::from_ref(&vazio), "2030-01");
         assert!(hv.contains("(sem orcamento nem despesas no mes)"));
         assert!(hv.contains("(sem creditos registados)"));
     }
@@ -18018,13 +18012,11 @@ mod tests {
         assert_eq!(render_slots("no tokens", &s), "no tokens");
     }
 
-    // 5.22: the SAVED template is the source of truth — the first
-    // render seeds it, it round-trips, and the page rendered from the
-    // DB's copy is byte-identical to the in-code one (the financial
-    // report is ONE instance of the generic mechanism, not a special
-    // case)
+    // 5.36: the template is a FILE read on every render — an edit
+    // applies at once (no rebuild, no restart); a tipo is a name,
+    // never a path; a missing file is a visible message
     #[test]
-    fn the_saved_template_matches_the_seed_render() {
+    fn page_templates_are_files_read_on_every_render() {
         static N: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -18033,15 +18025,9 @@ mod tests {
             std::process::id(),
             n
         ));
-        let db = crate::db::Db::open(&dir).expect("open");
-        let seed = fin_report_template();
-        let tpl = page_template_ensure(Some(&db), "relatorio_financeiro", "Financas", &seed);
-        assert_eq!(tpl, seed, "the first ensure returns the seed");
-        assert_eq!(
-            db.page_template("relatorio_financeiro").expect("read"),
-            Some(seed.clone()),
-            "the seed is stored in the page_template table"
-        );
+        let f = page_template_path(&dir, "relatorio_financeiro").expect("path");
+        std::fs::create_dir_all(f.parent().unwrap()).expect("dir");
+        std::fs::write(&f, "<p>v1 [[mes_default]]</p>").expect("write");
         let months: Vec<J> = vec![json!({
             "mes": "2026-03",
             "meses": ["2026-03"],
@@ -18054,14 +18040,14 @@ mod tests {
             "saldo_creditos_eur": "0.00",
             "prestacoes_mes_eur": "0.00"
         })];
-        let from_db = render_slots(
-            &db.page_template("relatorio_financeiro")
-                .expect("read")
-                .expect("tpl"),
-            &fin_report_slots(&months, "2026-03"),
-        );
-        let from_seed = fin_report_html(&months, "2026-03");
-        assert_eq!(from_db, from_seed, "the saved template renders identically");
+        assert_eq!(fin_report_html(&dir, &months, "2026-03"), "<p>v1 2026-03</p>");
+        std::fs::write(&f, "<p>v2 [[mes_default]]</p>").expect("edit");
+        assert_eq!(fin_report_html(&dir, &months, "2026-03"), "<p>v2 2026-03</p>");
+        assert!(page_template_path(&dir, "../x").is_none());
+        assert!(page_template_path(&dir, "a/b").is_none());
+        assert!(page_template_path(&dir, "").is_none());
+        assert!(page_template_load(&dir, "nenhum").is_none());
+        assert!(fin_report_template(&dir.join("vazio")).contains("template not found"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -18147,6 +18133,16 @@ mod tests {
         let db_dir = std::env::temp_dir().join(format!("nous-fin-canvas-db-{id}-{n}"));
         let data_dir = std::env::temp_dir().join(format!("nous-fin-canvas-data-{id}-{n}"));
         let db = crate::db::Db::open(&db_dir).expect("open");
+        // the template (the test creates a minimal one so the tool
+        // can render the report)
+        let _ = std::fs::create_dir_all(data_dir.join("templates").join("relatorio_financeiro"));
+        let _ = std::fs::write(
+            data_dir.join("templates").join("relatorio_financeiro").join("relatorio_financeiro.html"),
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Financas</title></head><body>\
+<h1>Financas</h1><select id=\"mespick\">[[mes_options]]</select><div id=\"tab-meses\">[[mes_sections]]</div>\
+<div id=\"tab-creditos\">[[creditos_rows]]</div>\
+<script>pickMes('[[mes_default]]');</script></body></html>",
+        );
         let artifact = Arc::new(Mutex::new(None::<J>));
         let reg = Arc::new(ProcReg::new());
         let todos = Mutex::new(HashMap::new());

@@ -746,7 +746,7 @@ per call; call again for each distinct fact."
         ToolDef {
             name: "fin_report".to_string(),
             read_only_hint: Some(true),
-            description: "Generates the month's FINANCIAL REPORT and opens it in the user's browser. The page has a MONTH DROPBOX (each sheet is a month — the user switches there, or ask for another month: it is YYYY-MM, default the current one), a tab for the CREDITS, the plan vs real per category (each category expands to its month's movements — the uncategorized's movements are listed so the user can say what each one is), and the TRANSITO section (the pass-through remittances: the principal cancels out, only the fee remains — detailed). The numbers are computed by the code from the database (never invented). Use when the user asks for the monthly report, how the month is going, or a financial review."
+            description: "Generates the month's financial report for the chat canvas. Data comes from the financial database; never invent missing amounts. Use when the user asks for a monthly report or financial review. The optional month is YYYY-MM."
                 .to_string(),
             parameters: json!({
                 "type": "object",

@@ -145,6 +145,10 @@ const MIGRATIONS: &[&str] = &[
         versao INTEGER NOT NULL DEFAULT 1,
         actualizado TEXT
     );",
+    // v7: 5.36 — the templates are FILES (data/templates/<tipo>/),
+    // never rows. Db::open exports any saved row to its file first
+    // (export_legacy_templates); then the table goes
+    "DROP TABLE IF EXISTS page_template;",
 ];
 
 pub struct Db {
@@ -172,12 +176,48 @@ impl Db {
         // fin_rule / fin_transaction / fin_budget reference it —
         // with it ON the DROP of the parent is refused and the
         // whole DB failed to open (production, 2026-12-11)
+        Self::export_legacy_templates(&conn, data_dir)?;
         Self::migrate(&mut conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Db {
             path,
             conn: Mutex::new(conn),
         })
+    }
+
+    /// 5.36: before v7 drops page_template, every saved row becomes
+    /// data/templates/<tipo>/<tipo>.html. An existing file always
+    /// wins (never overwritten). No table = nothing to do
+    fn export_legacy_templates(conn: &Connection, data_dir: &Path) -> Result<()> {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='page_template'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        if !exists {
+            return Ok(());
+        }
+        let mut ps = conn.prepare("SELECT tipo, html FROM page_template")?;
+        let rows: Vec<(String, String)> = ps
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (tipo, html) in rows {
+            if tipo.is_empty()
+                || !tipo.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                continue;
+            }
+            let dir = data_dir.join("templates").join(&tipo);
+            let file = dir.join(format!("{tipo}.html"));
+            if file.exists() {
+                continue;
+            }
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("templates dir: {}", dir.display()))?;
+            std::fs::write(&file, html)
+                .with_context(|| format!("template export: {}", file.display()))?;
+        }
+        Ok(())
     }
 
     /// the pending migrations (user_version < step index + 1), in
@@ -244,40 +284,6 @@ impl Db {
         }
     }
 
-    /// 5.22: read a SAVED page template (the generic page builder:
-    /// the page's skeleton per "tipo", a VALUE in the DB — editable
-    /// without a rebuild). None when the tipo has no template yet.
-    pub fn page_template(&self, tipo: &str) -> Result<Option<String>> {
-        let conn = self.lock()?;
-        match conn.query_row(
-            "SELECT html FROM page_template WHERE tipo = ?1",
-            params![tipo],
-            |r| r.get::<_, String>(0),
-        ) {
-            Ok(s) => Ok(Some(s)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// 5.22: upsert a SAVED page template (the seed of a tipo's
-    /// skeleton; a later edit is an UPDATE, never a duplicate).
-    pub fn page_template_set(&self, tipo: &str, titulo: &str, html: &str) -> Result<()> {
-        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO page_template (tipo, titulo, html, versao, actualizado)
-             VALUES (?1, ?2, ?3, 1, ?4)
-             ON CONFLICT(tipo) DO UPDATE SET
-                titulo = excluded.titulo,
-                html = excluded.html,
-                versao = versao + 1,
-                actualizado = excluded.actualizado",
-            params![tipo, titulo, html, now],
-        )?;
-        Ok(())
-    }
-
     /// the connection, for the modules that use this layer (the
     /// domain tables run their own SQL here). The closure returns
     /// the module's result
@@ -308,6 +314,50 @@ mod tests {
         assert_eq!(db.version(), MIGRATIONS.len() as i64);
         assert!(dir.join("nous.db").exists());
         assert!(db.get("nope").expect("get").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 5.36: v6 -> v7 — each saved page_template row becomes its
+    /// file (an existing file is never overwritten; a tipo that is a
+    /// path is skipped), then the table is dropped
+    #[test]
+    fn migration_v7_exports_templates_to_files() {
+        let dir = tmp("tpl-export");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            std::fs::create_dir_all(&dir).expect("dir");
+            let conn = Connection::open(dir.join("nous.db")).expect("open raw");
+            for step in &MIGRATIONS[..6] {
+                conn.execute_batch(step).expect("base steps");
+            }
+            conn.execute_batch(
+                "INSERT INTO page_template (tipo, html) VALUES ('novo', '<p>db novo</p>');
+                 INSERT INTO page_template (tipo, html) VALUES ('existe', '<p>db existe</p>');
+                 INSERT INTO page_template (tipo, html) VALUES ('../fora', '<p>x</p>');",
+            )
+            .expect("rows");
+            conn.pragma_update(None, "user_version", 6).expect("pin v6");
+        }
+        let kept = dir.join("templates").join("existe").join("existe.html");
+        std::fs::create_dir_all(kept.parent().unwrap()).expect("dir");
+        std::fs::write(&kept, "<p>ficheiro</p>").expect("file");
+        let db = Db::open(&dir).expect("open must migrate v6 -> v7");
+        assert_eq!(db.version(), MIGRATIONS.len() as i64);
+        let novo = dir.join("templates").join("novo").join("novo.html");
+        assert_eq!(std::fs::read_to_string(novo).expect("exported"), "<p>db novo</p>");
+        assert_eq!(std::fs::read_to_string(&kept).expect("kept"), "<p>ficheiro</p>");
+        assert!(!dir.join("fora").exists());
+        let tables: i64 = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'page_template'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count");
+        assert_eq!(tables, 0, "the table is gone");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
