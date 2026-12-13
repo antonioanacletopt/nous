@@ -241,48 +241,6 @@ impl<'a> Tuner<'a> {
         Ok(adjustments)
     }
 
-    /// Generate the weekly report (the email body).
-    pub fn weekly_report(&self, m: &PeriodMetrics) -> String {
-        let p = self.store.load();
-        let nl = "\n";
-        let last_str = if p.last_adjusted > 0 {
-            crate::raw::fmt_ts(p.last_adjusted)
-        } else {
-            "nunca".to_string()
-        };
-        let mut s = String::new();
-        s.push_str("Relatorio semanal do retrieval (5.40)");
-        s.push_str(nl);
-        s.push_str(&format!(
-            "Asks: {} (retrieval: {})",
-            m.asks, m.retrieval_asks
-        ));
-        s.push_str(nl);
-        s.push_str(&format!(
-            "Latencia media: {:.0}ms",
-            m.avg_latency_ms()
-        ));
-        s.push_str(nl);
-        s.push_str(&format!(
-            "Verdicts: {} aprovados, {} rejeitados, {} neutros",
-            m.verdicts_approved, m.verdicts_rejected, m.verdicts_neutral
-        ));
-        s.push_str(nl);
-        s.push_str(&format!(
-            "Taxa de aprovacao: {:.0}%",
-            m.approval_rate() * 100.0
-        ));
-        s.push_str(nl);
-        s.push_str(&format!(
-            "Parametros atuais: depth={} max_claims={} per_anchor={} attenuation={:.2}",
-            p.nav_depth, p.nav_max_claims, p.nav_per_anchor, p.attenuation
-        ));
-        s.push_str(nl);
-        s.push_str(&format!("Total de ajustes: {}", p.adjustments));
-        s.push_str(nl);
-        s.push_str(&format!("Ultimo ajuste: {}", last_str));
-        s
-    }
 }
 
 #[cfg(test)]
@@ -361,29 +319,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn weekly_report_contains_metrics() {
-        let dir =
-            std::env::temp_dir().join(format!("tuning_rep_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).ok();
-        let g = Graph::open(&dir.join("tuning.rl").to_string_lossy()).unwrap();
-        let t = Tuner::new(&dir, &g);
-        let m = PeriodMetrics {
-            asks: 100,
-            retrieval_asks: 80,
-            retrieval_latency_ms: 40000, // 500ms avg
-            verdicts_approved: 60,
-            verdicts_rejected: 20,
-            verdicts_neutral: 0,
-        };
-        let r = t.weekly_report(&m);
-        assert!(r.contains("100"));
-        assert!(r.contains("80"));
-        assert!(r.contains("500ms"));
-        assert!(r.contains("60"));
-        assert!(r.contains("20"));
-        assert!(r.contains("75%"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+
 }

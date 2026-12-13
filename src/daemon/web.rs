@@ -401,6 +401,19 @@ function showPage(nome,query){
  if(!/^[A-Za-z0-9_-]{1,64}$/.test(nome)){return}
  if(!/^[A-Za-z0-9_.~%=&-]*$/.test(query||"")){query=""}
  showFrame("/v1/paginas/"+nome+"?"+(query?query+"&":""),nome);}
+// 5.40: the SVG in the canvas (the canvas_draw tool's pointer: the
+// sanitized SVG + the message, built by the daemon; the SVG is
+// inserted as-is — it was sanitized server-side by sanitize_svg)
+function showSvg(svg,msg){
+ if(typeof svg!=="string"||!svg){return}
+ var c=document.getElementById("canvas");
+ c.innerHTML="";
+ if(msg){var p=document.createElement("p");
+ p.textContent=msg;p.style.cssText="max-width:42ch;text-align:center;margin:8px 0";
+ c.appendChild(p)}
+ c.insertAdjacentHTML("beforeend",svg);
+ c.hidden=false;
+ c.scrollIntoView({behavior:"smooth"});}
 function showFrame(url,title){
  var c=document.getElementById("canvas");
  c.innerHTML="";
@@ -530,7 +543,10 @@ add("nous",L.relatorio+" "+mesPt(cv.mes));
 showReport(cv.mes)}
 else if(cv.tipo==="pagina"&&cv.pagina){
 add("nous",cv.pagina);
-showPage(cv.pagina,cv.query)}}
+showPage(cv.pagina,cv.query)}
+else if(cv.tipo==="svg"&&cv.svg){
+add("nous",cv.msg||"desenho");
+showSvg(cv.svg,cv.msg)}}
 else{var e=(d&&d.error)||L.sem_resp;
 dl.push({r:"err",t:e});save(dl);add("err",e)}}
 function answer(url,body,rm){return function(){

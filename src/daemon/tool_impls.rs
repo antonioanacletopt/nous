@@ -621,7 +621,11 @@ pub(super) fn tool_memoria(
 /// /v1/canvas, with the user's name from the identity record) and
 /// returns a short result: the model confirms in 1 sentence and doesn't
 /// repeat the HTML in the chat
-pub(super) fn tool_canvas(graph: &Graph, args: &J) -> ToolResult {
+pub(super) fn tool_canvas(
+    graph: &Graph,
+    args: &J,
+    env: Option<&ToolEnv>,
+) -> ToolResult {
     let svg = match args.get("svg").and_then(|s| s.as_str()) {
         Some(s) => s,
         None => return ToolResult::Error("error: missing 'svg' argument".to_string()),
@@ -635,6 +639,21 @@ pub(super) fn tool_canvas(graph: &Graph, args: &J) -> ToolResult {
         Ok(s) => s,
         Err(e) => return ToolResult::Error(format!("error: {e}")),
     };
+    // 5.40: the CANVAS — the pointer in the response's artifact (the
+    // web renders the SVG in the chat's window, the TUI keeps the
+    // browser). The SVG is small (a drawing, not a page) — it travels
+    // in the response's JSON, not a file on disk
+    if let Some(env) = env {
+        *env.artifact.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(json!({"tipo": "svg", "svg": svg, "msg": msg}));
+        return ToolResult::Material(
+            "The drawing is shown in the canvas below your answer. Respond in \
+1 sentence confirming what you showed; do not repeat the HTML/SVG in \
+the chat."
+                .to_string(),
+        );
+    }
+    // fallback (no env: the eval/debug path) — the old behavior
     let name = identity_display_name(graph);
     let path = std::env::temp_dir().join("nous-canvas.html");
     if let Err(e) = std::fs::write(&path, canvas_page(&name, &msg, &svg)) {
