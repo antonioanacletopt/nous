@@ -7058,11 +7058,27 @@ tools={tools_s})",
         // financeiro" answered from the conversation's context
         // (the wrong month, an invented url, fin_report never
         // called)
+        // 5.38: a request to CREATE or CHANGE a page must WRITE it
+        // (page_set / page_edit). MEASURED (2026-12-13, "cria uma
+        // pagina nova chamada teste_contas ..."): the model answered
+        // "the page is created and open" without a single tool call —
+        // no file existed. Reading alone does not count. It takes the
+        // place of the report's rule (a change to the report is an
+        // edit, not a render)
+        let q_now = last_user.as_deref().filter(|q| !q.trim().is_empty());
+        let page_change = from_chat && q_now.is_some_and(asks_for_page_change);
+        if page_change {
+            mandatory.push((
+                "paginas".to_string(),
+                vec!["page_edit".to_string(), "page_set".to_string()],
+            ));
+            self.log(&format!(
+                "{rid}: mandatory tools: the question asks to create or change a page (page_edit / page_set)"
+            ));
+        }
         if from_chat
-            && last_user
-                .as_deref()
-                .filter(|q| !q.trim().is_empty())
-                .is_some_and(asks_for_fin_report)
+            && !page_change
+            && q_now.is_some_and(asks_for_fin_report)
         {
             mandatory.push((
                 "financas".to_string(),
@@ -7076,7 +7092,7 @@ tools={tools_s})",
             for (name, _) in &mandatory {
                 // the 5.31 report's entry is not an MCP server (it
                 // has its own log line above)
-                if name == "financas" {
+                if name == "financas" || name == "paginas" {
                     continue;
                 }
                 self.log(&format!(
@@ -14038,7 +14054,7 @@ call fails, say the call failed; never guess.\n",
     );
     for (name, tools) in mentioned {
         s.push_str(&format!(
-            "- '{name}' (MCP server): example tools: {}\n",
+            "- '{name}': tools: {}\n",
             tools.iter()
                 .take(8)
                 .cloned()
@@ -14396,6 +14412,25 @@ fn asks_for_fin_report(q: &str) -> bool {
     let low = q.to_lowercase();
     (low.contains("relat") && low.contains("financ"))
         || low.contains("financial report")
+}
+
+/// 5.38: the question asks to CREATE or CHANGE a page (a page, a
+/// report, a template + a verb of change). Pure (testable); the
+/// signal is lexical, like asks_for_fin_report
+fn asks_for_page_change(q: &str) -> bool {
+    let low = crate::text::norm_pt(q);
+    let object = ["pagina", "page", "relatorio", "report", "template"]
+        .iter()
+        .any(|w| low.contains(w));
+    let change = [
+        "cria", "criar", "crie", "muda", "mudar", "altera", "alterar", "acrescenta",
+        "acrescentar", "adiciona", "adicionar", "remove", "remover", "tira", "tirar",
+        "coloca", "edita", "editar", "corrige", "corrigir", "troca",
+        "trocar", "create", "change", "add ", "edit", "rename", "fix ",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    object && change
 }
 
 /// the steps of the agent's transcript (shared by

@@ -2670,6 +2670,19 @@ fn asks_for_drawing_is_the_signal_of_the_canvas_swap() {
 // gate) — the MEASURED failure was "mostra-me o relatório
 // financeiro" answered from memory (wrong month, an invented
 // url, fin_report never called)
+// 5.38: a request to create or change a page must write it
+#[test]
+fn asks_for_page_change_needs_an_object_and_a_change() {
+    assert!(asks_for_page_change("Cria uma pagina nova chamada teste_contas"));
+    assert!(asks_for_page_change("muda a cor do titulo do relatório financeiro"));
+    assert!(asks_for_page_change("acrescenta uma coluna de saldo à página"));
+    assert!(asks_for_page_change("add a column to the report"));
+    assert!(!asks_for_page_change("mostra-me o relatório financeiro"), "a render, not a change");
+    assert!(!asks_for_page_change("cria uma tarefa para amanha"), "no page");
+    assert!(!asks_for_page_change("qual e o saldo da conta?"));
+    assert!(!asks_for_page_change("por favor mostra-me o relatorio"), "por favor is not a change");
+}
+
 #[test]
 fn asks_for_fin_report_is_the_signal_of_the_mandatory_tool() {
     // the user's actual phrasing (pt, with the accent)
