@@ -30,7 +30,7 @@ context_length = 8192
 # auto_model = false     # route by the declared capabilities,
 #                        # with fallback to the next healthy model
 # variants = { deep = { "chat_template_kwargs": { "enable_thinking": true } } }
-# capabilities = { vision = ["model-that-sees"], fast = ["small-model"], tools = ["model-with-tools"], review = ["copilot/auto"] }
+# capabilities = { vision = ["model-that-sees"], fast = ["small-model"], tools = ["model-with-tools"], review = ["copilot/auto"], plan = ["copilot/strong-model"], plan_min_chars = 120 }
 
 # The model PROVIDERS (multiprovider). Every provider is a row here,
 # never code. A model is "<provider>/<id>"; a bare id belongs to the
@@ -41,7 +41,9 @@ context_length = 8192
 # machine). `models` declares the catalog when the provider has no
 # listing. `monthly_token_limit` stops routing to a provider once
 # the observed usage reaches it (the Copilot plan's own quota is
-# read from GitHub and applied as well).
+# read from GitHub and applied as well). `paid = true` marks a plan
+# whose calls spend an allowance: the router prefers the free
+# providers and stops this one at `quota_reserve_pct` (docs/providers.md).
 # [[provider]]
 # name = "corp"
 # base_url = "https://api.example.com/v1"
@@ -54,7 +56,9 @@ context_length = 8192
 # [[provider]]
 # name = "copilot"
 # kind = "copilot"
-# models = ["auto"]
+# api_key_env = "YOUR_COPILOT_TOKEN"
+# paid = true
+# quota_reserve_pct = 5
 # monthly_token_limit = 5000000
 
 [policy]

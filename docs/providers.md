@@ -30,7 +30,10 @@ base_url = "http://localhost:11434/v1"
 [[provider]]
 name = "copilot"
 kind = "copilot"
-models = ["auto"]
+api_key_env = "NOUS_COPILOT_TOKEN"
+paid = true
+quota_reserve_pct = 5
+# models = ["auto"]
 # monthly_token_limit = 5000000
 ```
 
@@ -42,6 +45,8 @@ models = ["auto"]
 | `api_key_env` | the variable holding the key; empty = none (local server) or, for `copilot`, the GitHub account signed in on the machine |
 | `models` | the declared catalog, for providers without a listing |
 | `monthly_token_limit` | stop routing to the provider when the observed usage of the month reaches it |
+| `paid` | every call spends a paid allowance: the router prefers the free providers and stops this one when its allowance runs out |
+| `quota_reserve_pct` | a paid plan counts as exhausted when its reported premium allowance drops to this percentage |
 | `enabled` | `false` keeps the row without using it |
 
 A model reference is `<provider>/<id>`. A bare id belongs to the
@@ -51,9 +56,64 @@ ids that contain `/` stay intact. With no `[[provider]]` rows, the
 `[upstream]` itself is the only provider.
 
 Where the models are used is configuration too, in
-`[upstream.capabilities]`: `tools` (the chat with tools), `fast`,
-`vision`, and `review` (the review panel's models, tried first; the
-panel runs two reviewers in parallel).
+`[upstream.capabilities]`:
+
+| key | used for |
+| --- | --- |
+| `tools` | the chat with tools (the executor) |
+| `fast` | simple questions without tools |
+| `vision` | requests with images (plus the models measured to accept them) |
+| `review` | the review panel (two reviewers in parallel), tried first |
+| `plan` | the analysis stage of a complex chat request, in order |
+| `plan_min_chars` | the minimum size of a complex question to get a plan (default 120) |
+
+## Choosing the model of each task
+
+The router learns which model does each kind of work well. Every call
+is recorded per model and per task (`simple`, `complex`, `tools`,
+`vision`, `review`, `plan`, `summary`) in `data/model_metrics.json`:
+
+- a failed call (error, timeout, empty answer) counts against it;
+- an answer the house had to correct also counts: a mandatory tool
+  skipped, an invented claim id, a registration claimed without the
+  tool, a broken tool loop.
+
+The task's score is the share of good calls, smoothed
+(`(good + 1) / (calls + 2)`). The candidates of a task are ordered:
+
+1. a model with at least 5 calls and a score below 0.5 goes last;
+2. free providers first, then the cheaper paid models (Copilot reports
+   a price category per model: low, medium, high, very high);
+3. the higher score (scores within 0.1 count as equal; a model with
+   fewer than 5 calls gets 0.75, so a new one gets its chance);
+4. the declared order of the configuration.
+
+The plan and review panels keep the declared order (robustness and
+diversity matter more than price there); only a measured bad score
+moves a model down.
+
+Complex chat requests run in two stages: the first healthy `plan` model
+writes a short plan (it receives only the question and the last turns,
+never the memory), and the executor (the `tools` model) carries it out
+with the tools. With no `plan` model available the executor answers
+alone.
+
+The chat shows the model of each stage at the end of the answer
+(`[modelos: plano copilot/claude-sonnet-5.5; resposta qwen-3.8-27b]`)
+and, while working, in the status line.
+
+## When the allowance runs out
+
+- The Copilot responses carry the plan's quota snapshots. The `chat`
+  one stops the provider when exhausted without overage; the
+  `premium_interactions` one stops a `paid` provider at
+  `quota_reserve_pct`, overage or not (overage is billed apart).
+- A call that fails for lack of allowance (quota, billing, exceeded)
+  blocks the whole provider for one hour, persisted. A `402 gold_only`
+  (a model outside the plan) is a per-model fact and does not.
+- A blocked or exhausted provider is not healthy, so the very next
+  choice (including the fallback of the failed request) goes to the
+  free models. Nothing stops.
 
 ## Behavior
 
