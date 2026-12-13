@@ -1,0 +1,707 @@
+//! The web faces of the house: the chat page (the online TUI), the
+//! login page and the canvas pages. Moved out of daemon.rs unchanged.
+use super::*;
+
+/// trail B: HTML of the canvas — the on-demand visual surface of the
+/// agent (smile + greeting with the user's name). Pure (testable):
+/// the daemon only writes the file and opens the browser.
+/// 5.9: the smile of the default surface (the greeting; the /v1/
+/// canvas and the startup greeting keep it byte for byte)
+pub(super) const SMILEY_SVG: &str = "<svg width=\"160\" height=\"160\" viewBox=\"0 0 100 100\" role=\"img\" \
+aria-label=\"sorriso\">\
+<circle cx=\"50\" cy=\"50\" r=\"46\" fill=\"#ffd166\"/>\
+<circle cx=\"35\" cy=\"42\" r=\"5\" fill=\"#101418\"/>\
+<circle cx=\"65\" cy=\"42\" r=\"5\" fill=\"#101418\"/>\
+<path d=\"M30 62 Q50 78 70 62\" stroke=\"#101418\" stroke-width=\"5\" \
+fill=\"none\" stroke-linecap=\"round\"/>\
+</svg>";
+
+/// 5.9: the common page of the canvas (dark background, greeting with the
+/// user's name, the content = the svg). The smile is the default
+/// content; the canvas_draw tool uses the SAME page with the
+/// model's drawing (sanitize_svg before)
+pub fn canvas_page(name: &str, msg: &str, svg: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"pt\"><head><meta charset=\"utf-8\">\
+<title>Nous</title><style>\
+body{{font-family:system-ui,sans-serif;display:flex;flex-direction:\
+column;align-items:center;justify-content:center;height:100vh;\
+margin:0;background:#101418;color:#e8eef4;}}\
+h1{{font-weight:500;}} p{{max-width:42ch;text-align:center;}}\
+</style></head><body>\
+{}\
+<h1>Ola, {}!</h1>\
+<p>{}</p>\
+</body></html>",
+        svg,
+        html_escape(name),
+        html_escape(msg),
+    )
+}
+
+/// trail B: the default canvas (smile + greeting) — /v1/
+/// canvas is the greeting
+pub fn canvas_html(name: &str, msg: &str) -> String {
+    canvas_page(name, msg, SMILEY_SVG)
+}
+
+/// 5.17.4: the WEB CHAT — the house's door for the tablet (the user
+/// wants to talk to Nous from the phone/tablet like the CLI: "the
+/// root is completely useless"). The same rules as the canvas:
+/// ONE FILE, no external resource, inline everything (the tunnel
+/// serves it byte for byte; the page must work with nothing else).
+/// Dark, mobile-first (the device is a phone).
+/// 5.18d: the ONLINE TUI — the page speaks the config's language
+/// (the base is English; the strings come from the lang's TABLE,
+/// the same one of the TUI), and it gains:
+/// - the logo: the spiral (the thought unrolling; the same mark is
+///   the favicon, as a data URI)
+/// - the SIDEBAR: the TUI's panel, as lines — the SAME render
+///   (tui::info_lines_from_data) arriving from /v1/painel every 10s,
+///   DRAWN WITH THE TUI'S COLORS (5.19e): the label dim, the value
+///   in the state's color (the payload's linhas_stil, the shared
+///   decision tui::panel_row). Hidden by default on narrow screens;
+///   the header's button toggles it
+/// - /novo: restarts the GLOBAL session in the daemon (POST
+///   /v1/sessao/nova {cwd:"__global__"}) and clears the browser's
+///   history (the localStorage) and the canvas (5.19d: the old
+///   report is the old conversation)
+/// - the COMMANDS (5.19d, the TUI's door in the browser): a line
+///   starting with "/" is a command, not a question — /ajuda (the
+///   menu), /novo, /cancelar, /mcp (the states), /mcp on|off
+///   <name> (the runtime switch), /sessoes (the list), /sessao
+///   <n> (reopen a conversation, the browser restores it). The
+///   words are typed (EN and PT aliases); the help is the page's
+///   language
+/// - the CANVAS: when the ask's reply carries an artifact (the
+///   report's pointer {tipo:"relatorio", mes}), the report is
+///   rendered in a <section> through an <iframe> to the daemon's
+///   own route (/v1/financas/relatorio?mes=). It is the ONLY
+///   content that is not textContent: a code-generated artifact,
+///   never the model's text (the mes is sanitized before the src)
+///   What the page does (all code, no model in the loop):
+/// - the chat: POST /v1/ask-stream {pergunta, ctx:"web", snap:true,
+///   rid} — the TUI's door (the JSON lines). The events (the tools,
+///   the shell's authorization, the diff's review, the tool's
+///   approval) are shown as they arrive; the "f" event carries the
+///   final answer. The cookie (nous_token) rides with the fetch
+///   automatically (same origin)
+/// - the STOP (5.19b): the send button becomes "stop" while the ask
+///   runs (the Esc too): POST /v1/cancel {rid} + the client leaves
+///   (the daemon sees the dead connection and aborts as well)
+/// - one question at a time on the door (the button is the stop,
+///   not a second ask)
+/// - the history: localStorage, cap 60 messages (the oldest leave
+///   first; the storage is per browser, per device)
+/// - the status dot: GET /health every 10s (green = ok, red =
+///   degraded or no reply)
+/// - the alerts: GET /v1/tarefas every 10s — the pending alerts
+///   (the ending-proc warnings, the tasks) are the tablet's door
+///   to the house's announcements; "ok" marks them read (POST
+///   {"lido": true})
+/// - the door: /logout (the report's door is the canvas)
+///   The data never goes through innerHTML (textContent only — the
+///   answers are the model's and the page is the user's screen);
+///   the clears (innerHTML="") are the exception, like before
+pub fn web_html(idioma: crate::lang::Idioma) -> String {
+    let l = |k: &str| crate::lang::t(idioma, k).to_string();
+    WEB_TEMPLATE
+        .replace("__LANG__", match idioma {
+            crate::lang::Idioma::Pt => "pt",
+            _ => "en",
+        })
+        .replace("__SAIR__", &l("wb_sair"))
+        .replace("__NOVO__", &l("wb_novo"))
+        .replace("__PAINEL__", &l("wb_painel"))
+        .replace("__PH__", &l("wb_ph"))
+        .replace("__ENV__", &l("wb_env"))
+        .replace("__OK__", &l("wb_ok"))
+        .replace("__PENSAR__", &l("wb_pensar"))
+        .replace("__SEM_RESP__", &l("wb_sem_resp"))
+        .replace("__ERRO_LIG__", &l("wb_erro_lig"))
+        .replace("__SEM_LIG__", &l("wb_sem_lig"))
+        .replace("__IMG__", &l("wb_img"))
+        .replace("__IMG_ERR__", &l("wb_img_err"))
+        .replace("__FICHEIRO__", &l("wb_ficheiro"))
+        .replace("__ESTADO__", &l("wb_estado"))
+        .replace("__RELATORIO__", &l("wb_relatorio"))
+        .replace("__NOVO_OK__", &l("wb_novo_ok"))
+        .replace("__PARAR__", &l("wb_parar"))
+        .replace("__FERR__", &l("wb_ferramenta"))
+        .replace("__SUBAG__", &l("wb_subagente"))
+        .replace("__APROVAR__", &l("wb_aprovar"))
+        .replace("__RECUSAR__", &l("wb_recusar"))
+        .replace("__SIM__", &l("wb_sim"))
+        .replace("__NAO__", &l("wb_nao"))
+        .replace("__SEMPRE__", &l("wb_sempre"))
+        .replace("__SHELL__", &l("wb_shell"))
+        .replace("__REVISAO__", &l("wb_revisao"))
+        .replace("__APROVACAO__", &l("wb_aprovacao"))
+        .replace("__PARADO__", &l("wb_parado"))
+        .replace("__AJUDA__", &l("wb_ajuda"))
+        .replace("__CMD_NOVO__", &l("wb_cmd_novo"))
+        .replace("__CMD_CANCELAR__", &l("wb_cmd_cancelar"))
+        .replace("__CMD_MCP__", &l("wb_cmd_mcp"))
+        .replace("__CMD_SESSOES__", &l("wb_cmd_sessoes"))
+        .replace("__SESSOES_LISTA__", &l("wb_sessoes_lista"))
+        .replace("__SESSAO_ATUAL__", &l("wb_sessao_atual"))
+        .replace("__SESSAO_REABERTA__", &l("wb_sessao_reaberta"))
+        .replace("__CMD_ERRO__", &l("wb_cmd_erro"))
+        .replace("__MCP_PAUSADO__", &l("wb_mcp_pausado"))
+        .replace("__MCP_FORA__", &l("wb_mcp_fora"))
+}
+
+/// 5.18d: the WEB's page, template (EN/PT via the __KEY__ holes —
+/// web_html fills them with the config's language). The __*__
+/// tokens are the only double underscores in the template.
+/// r##" because the template carries "# (the logo's stroke)
+const WEB_TEMPLATE: &str = r##"<!doctype html>
+<html lang="__LANG__"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28' fill='none' stroke='%2379b8ff' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23e8eef4'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:#101418;color:#e8eef4;font-family:system-ui,sans-serif;
+display:flex;flex-direction:column;height:100dvh}
+header{display:flex;align-items:center;gap:.6rem;padding:.7rem 1rem;
+border-bottom:1px solid #232b33;background:#141a20;flex:none}
+.dot{width:.7rem;height:.7rem;border-radius:50%;background:#8b949e;flex:none}
+.dot.ok{background:#3fb950}
+.dot.bad{background:#f85149}
+header svg{flex:none}
+header h1{font-size:1rem;font-weight:600;margin:0}
+nav{flex:1;display:flex;justify-content:flex-end;align-items:center;gap:.5rem}
+nav button{background:#21262d;color:#e8eef4;border:1px solid #232b33;
+border-radius:8px;padding:.35rem .8rem;font-size:.8rem;cursor:pointer}
+nav a{color:#79b8ff;text-decoration:none;font-size:.85rem}
+#row{flex:1;display:flex;min-height:0}
+#side{flex:none;width:290px;border-right:1px solid #232b33;background:#0d1117;
+overflow-y:auto;padding:.8rem}
+#side[hidden]{display:none}
+#side{font-size:.78rem;line-height:1.55}
+#side .prow{white-space:pre-wrap}
+#side .plb{color:#5c7285}
+#side .pvl{color:#e8eef4}
+#side .t-dim .pvl{color:#5c7285;padding-left:1rem}
+#side .t-ok .pvl{color:#3fb950}
+#side .t-bad .pvl{color:#f85149}
+#side .t-warn .pvl{color:#d29922}
+#col{flex:1;display:flex;flex-direction:column;min-width:0}
+#alertas{flex:none}
+.alert{display:flex;align-items:center;gap:.6rem;padding:.5rem 1rem;
+background:#3a2d14;border-bottom:1px solid #57431f;font-size:.85rem}
+.alert span{flex:1}
+.alert button{background:#57431f;color:#e8eef4;border:0;border-radius:8px;
+padding:.3rem .8rem;font-size:.8rem;cursor:pointer}
+#msgs{flex:1;overflow-y:auto;padding:1rem;display:flex;
+flex-direction:column;gap:.7rem;-webkit-overflow-scrolling:touch}
+.msg{max-width:88%;padding:.55rem .8rem;border-radius:12px;white-space:pre-wrap;
+word-wrap:break-word;font-size:.95rem;line-height:1.45}
+.user{align-self:flex-end;background:rgba(31,111,235,.2);border:1px solid rgba(31,111,235,.4)}
+.nous{align-self:flex-start;background:#1c232b;border:1px solid #232b33}
+.err{align-self:flex-start;color:#f85149;font-size:.85rem}
+.sys{align-self:center;color:#8fa3b5;font-size:.8rem}
+.card{align-self:stretch;background:#161b22;border:1px solid #30363d;
+border-radius:12px;padding:.7rem}
+.card h4{margin:0 0 .4rem;font-size:.85rem;color:#8fa3b5}
+.card .txt{font-size:.85rem;white-space:pre-wrap;margin:0 0 .5rem}
+.card pre{white-space:pre-wrap;font-size:.75rem;background:#0d1117;
+padding:.5rem;border-radius:8px;max-height:240px;overflow-y:auto;margin:0 0 .5rem}
+.card .btns{display:flex;gap:.5rem;flex-wrap:wrap}
+.card button{background:#21262d;color:#e8eef4;border:1px solid #30363d;
+border-radius:8px;padding:.3rem .8rem;font-size:.8rem;cursor:pointer}
+#canvas{flex:none;border-top:1px solid #232b33;background:#101418}
+#canvas[hidden]{display:none}
+#canvas iframe{display:block;width:100%;height:440px;border:0}
+footer{display:flex;gap:.5rem;padding:.7rem;border-top:1px solid #232b33;
+background:#141a20;flex:none}
+textarea{flex:1;resize:none;background:#0d1117;color:#e8eef4;border:1px solid #232b33;
+border-radius:10px;padding:.6rem;font:inherit;line-height:1.35;max-height:128px}
+button#env{background:#238636;color:#fff;border:0;border-radius:10px;
+padding:0 1.1rem;font-size:1rem;cursor:pointer}
+button#env:disabled{opacity:.5}
+button#plus{flex:none;background:#21262d;color:#e8eef4;border:1px solid #30363d;
+border-radius:10px;padding:0 .9rem;font-size:1.25rem;line-height:1;cursor:pointer}
+button#plus:disabled{opacity:.5}
+#prev{display:flex;gap:.6rem;padding:0 .7rem .5rem;background:#141a20;flex:none}
+#prev[hidden]{display:none}
+#prev .item{position:relative;flex:none}
+#prev img{width:56px;height:56px;object-fit:cover;border-radius:8px;border:1px solid #30363d}
+#prev .x{position:absolute;top:-7px;right:-7px;width:18px;height:18px;border-radius:50%;
+background:#da3633;color:#fff;border:0;font-size:.7rem;line-height:18px;
+text-align:center;cursor:pointer;padding:0}
+.msg.user img.uimg{max-width:180px;max-height:180px;border-radius:8px;display:block;
+margin-bottom:.3rem}
+@media (max-width:860px){#side{width:240px}}
+</style></head><body>
+<header>
+<span class="dot" id="dot" title="__ESTADO__"></span>
+<svg width="22" height="22" viewBox="0 0 64 64" aria-hidden="true">
+<path d="M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28"
+fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
+<circle cx="32" cy="32" r="5" fill="#e8eef4"/>
+</svg>
+<h1>Nous</h1>
+<nav>
+<button id="novo" type="button">__NOVO__</button>
+<button id="sideb" type="button">__PAINEL__</button>
+<a href="/logout">__SAIR__</a>
+</nav>
+</header>
+<div id="row">
+<aside id="side" hidden><div id="panel"></div></aside>
+<div id="col">
+<div id="alertas"></div>
+<div id="msgs"></div>
+<section id="canvas" hidden></section>
+<div id="prev" hidden></div>
+<footer>
+<button id="plus" type="button" title="__FICHEIRO__">+</button>
+<textarea id="q" rows="1" placeholder="__PH__" enterkeyhint="send"></textarea>
+<button id="env" type="button">__ENV__</button>
+<input id="ficheiro" type="file" accept="image/*" hidden>
+</footer>
+</div>
+</div>
+<script>
+var L={pensar:"__PENSAR__",sem_resp:"__SEM_RESP__",erro_lig:"__ERRO_LIG__",
+sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__",
+parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",aprovar:"__APROVAR__",
+recusar:"__RECUSAR__",sim:"__SIM__",nao:"__NAO__",sempre:"__SEMPRE__",
+shell:"__SHELL__",revisao:"__REVISAO__",aprovacao:"__APROVACAO__",
+parado:"__PARADO__",env:"__ENV__",
+img:"__IMG__",img_err:"__IMG_ERR__",ficheiro:"__FICHEIRO__",
+ajuda:"__AJUDA__",cmd_novo:"__CMD_NOVO__",cmd_cancelar:"__CMD_CANCELAR__",
+cmd_mcp:"__CMD_MCP__",cmd_sessoes:"__CMD_SESSOES__",
+sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
+sessao_reaberta:"__SESSAO_REABERTA__",cmd_erro:"__CMD_ERRO__",
+mcp_pausado:"__MCP_PAUSADO__",mcp_fora:"__MCP_FORA__"};
+var K="nous-web-chat";
+function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
+return Array.isArray(a)?a:[]}catch(e){return[]}}
+function save(a){while(a.length>60){a.shift()}
+try{localStorage.setItem(K,JSON.stringify(a))}catch(e){}}
+var msgs=document.getElementById("msgs");
+function add(r,t){var d=document.createElement("div");
+d.className="msg "+r;d.textContent=t;msgs.appendChild(d);
+msgs.scrollTop=msgs.scrollHeight;return d}
+function render(){var a=load();msgs.innerHTML="";
+a.forEach(function(m){add(m.r,m.t)})}
+// 5.19b: the approval's card (the authorization, the review, the
+// choice — the daemon's stream events, answered in the same page)
+function card(titulo){var c=document.createElement("div");
+c.className="card";var h=document.createElement("h4");
+h.textContent=titulo;c.appendChild(h);msgs.appendChild(c);
+msgs.scrollTop=msgs.scrollHeight;return c}
+function btns(parent,items){var b=document.createElement("div");
+b.className="btns";items.forEach(function(it){
+var x=document.createElement("button");x.type="button";
+x.textContent=it[0];
+x.onclick=function(){x.disabled=true;it[1]()};b.appendChild(x)});
+parent.appendChild(b)}
+var q=document.getElementById("q"),env=document.getElementById("env");
+// 5.23: the image (the paste and the + door). One image at a time,
+// read as a data URL (base64) and sent with the ask. The preview is
+// a thumbnail with a remove button; the data never leaves the page
+// except through the ask's own POST
+var pend=null,IMG_MAX=8*1024*1024;
+var prev=document.getElementById("prev"),
+fi=document.getElementById("ficheiro"),
+plus=document.getElementById("plus");
+function renderPrev(){
+if(!pend){prev.hidden=true;prev.innerHTML="";return}
+prev.hidden=false;prev.innerHTML="";
+var it=document.createElement("div");it.className="item";
+var im=document.createElement("img");im.src=pend;it.appendChild(im);
+var x=document.createElement("button");x.className="x";x.type="button";
+x.textContent="x";x.onclick=function(){pend=null;renderPrev()};
+it.appendChild(x);prev.appendChild(it)}
+function setImg(url){
+if(!url||url.indexOf("data:image")!==0){add("err",L.img_err);return}
+pend=url;renderPrev()}
+function readFile(f){
+if(!f||f.size>IMG_MAX){add("err",L.img_err);return}
+var rd=new FileReader();
+rd.onload=function(){setImg(rd.result)};
+rd.onerror=function(){add("err",L.img_err)};
+rd.readAsDataURL(f)}
+plus.onclick=function(){fi.click()};
+fi.onchange=function(){var f=fi.files&&fi.files[0];
+if(f){readFile(f)}fi.value=""};
+q.addEventListener("paste",function(e){
+var items=(e.clipboardData&&e.clipboardData.items)||[];
+for(var i=0;i<items.length;i++){
+if(items[i].type&&items[i].type.indexOf("image")===0){
+var f=items[i].getAsFile();
+if(f){e.preventDefault();readFile(f)}
+break}}});
+// the user's message with its image (the thumbnail, then the text)
+function addUser(t,img){
+var d=document.createElement("div");d.className="msg user";
+if(img){var im=document.createElement("img");
+im.className="uimg";im.src=img;d.appendChild(im)}
+var sp=document.createElement("span");sp.textContent=t;
+d.appendChild(sp);msgs.appendChild(d);
+msgs.scrollTop=msgs.scrollHeight;return d}
+// the CANVAS: the ask's artifact (the report). The ONLY content
+// that is not textContent: a code-generated artifact, never the
+// model's text (the iframe points at the daemon's own route and
+// the mes is sanitized before the src). 5.29: the label's month is
+// the Portuguese one (mm-aaaa), the same as the page's titles
+function mesPt(m){return /^[0-9]{4}-[0-9]{2}$/.test(m)?m.slice(5)+"-"+m.slice(0,4):m}
+function showReport(mes){
+ if(!/^[0-9]{4}-[0-9]{2}$/.test(mes)){return}
+ showFrame("/v1/financas/relatorio?mes="+encodeURIComponent(mes),L.relatorio+" "+mesPt(mes));}
+// 5.38: ANY page in the canvas (the page_show tool's pointer: the
+// page's name + its query, built by the daemon; the name is checked
+// before the src)
+function showPage(nome,query){
+ if(!/^[A-Za-z0-9_-]{1,64}$/.test(nome)){return}
+ if(!/^[A-Za-z0-9_.~%=&-]*$/.test(query||"")){query=""}
+ showFrame("/v1/paginas/"+nome+"?"+(query?query+"&":""),nome);}
+function showFrame(url,title){
+ var c=document.getElementById("canvas");
+ c.innerHTML="";
+ var f=document.createElement("iframe");
+ // 5.30: the buster (a new URL on every load): the phone's browser
+ // held a STALE copy of the report's URL (an old page, the values
+ // missing). The no-store header only helps when the browser
+ // actually asks again — a new URL forces the fetch, always
+ // (server-side: the URL is built by the page the daemon serves)
+ f.src=url+(url.indexOf("?")<0?"?":"&")+"t="+Date.now()+"&r="+Math.random();
+ f.title=title;
+ c.appendChild(f);
+ c.hidden=false;
+ c.scrollIntoView({behavior:"smooth"});}
+// 5.19b: the streaming ask (the TUI's door: /v1/ask-stream). The
+// events (the tools, the authorizations, the approvals) are shown
+// as they arrive; the "f" event carries the final answer. The
+// STOP (the button or the Esc) = /v1/cancel + the client leaves
+// (the daemon sees the dead connection and aborts too)
+var curRid=null,curCtrl=null,curSt=null;
+function stop(){
+if(!curRid){return}
+var r=curRid;curRid=null;
+fetch("/v1/cancel",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({rid:r})}).catch(function(){});
+if(curCtrl){try{curCtrl.abort()}catch(e){}}}
+// 5.19d: the commands (the TUI's door, in the browser). The
+// words are TYPED, not translated (the EN and PT aliases both
+// work); the help's lines come from the TABLE (the page's
+// language)
+function ajuda(){
+add("sys",L.ajuda);
+add("sys",L.cmd_novo);
+add("sys",L.cmd_cancelar);
+add("sys",L.cmd_mcp);
+add("sys",L.cmd_sessoes)}
+function mcpLine(s){
+var st=s.pausado?L.mcp_pausado:(s.ativo?L.ok:L.mcp_fora);
+return s.nome+": "+st+" ("+s.ferramentas+" tools)"}
+function mcpList(){
+fetch("/v1/mcp").then(function(r){return r.json()}).then(function(d){
+(d.mcp||[]).forEach(function(s){add("sys",mcpLine(s))})
+if(!(d.mcp||[]).length){add("sys","mcp: -")}})
+.catch(function(){add("err",L.erro_lig)})}
+function mcpToggle(nome,ativo){
+fetch("/v1/mcp",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({nome:nome,ativo:ativo})})
+.then(function(r){return r.json()}).then(function(d){
+if(d&&d.ok){(d.mcp||[]).forEach(function(s){add("sys",mcpLine(s))})}
+else{add("err",((d&&d.error)||L.sem_resp))}})
+.catch(function(){add("err",L.erro_lig)})}
+function sessoesList(){
+fetch("/v1/sessoes").then(function(r){return r.json()}).then(function(d){
+add("sys",L.sessoes_lista);
+(d.sessoes||[]).forEach(function(s){
+add("sys","#"+s.idx+" "+(s.atual?L.sessao_atual:"   ")+
+s.n+" - "+s.primeira)})})
+.catch(function(){add("err",L.erro_lig)})}
+function sessaoRestore(n){
+fetch("/v1/sessao",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({idx:n})})
+.then(function(r){return r.json()}).then(function(d){
+if(d&&d.ok){
+try{localStorage.removeItem(K)}catch(e){}
+var a=[];
+(d.trocas||[]).forEach(function(tr){
+a.push({r:"u",t:tr.pergunta});a.push({r:"n",t:tr.resposta})});
+save(a);render();
+var msg=L.sessao_reaberta.replace("{}",String(n));
+a.push({r:"sys",t:msg});save(a);add("sys",msg)}
+else{add("err",((d&&d.error)||L.sem_resp))}})
+.catch(function(){add("err",L.erro_lig)})}
+function cmd(t){
+var p=t.split(/\s+/);
+var c=p[0].toLowerCase();
+if(c==="/ajuda"||c==="/help"){ajuda();return}
+if(c==="/novo"||c==="/new"){novo();return}
+if(c==="/cancelar"||c==="/cancel"){
+if(curRid){stop();add("sys",L.parado)}
+else{add("sys",L.sem_resp)}
+return}
+if(c==="/mcp"){
+if(p.length>=3&&(p[1]==="on"||p[1]==="off")){
+mcpToggle(p.slice(2).join(" "),p[1]==="on");return}
+if(p.length>1){add("sys",L.cmd_mcp);return}
+mcpList();return}
+if(c==="/sessoes"||c==="/sessions"){sessoesList();return}
+if(c==="/sessao"||c==="/session"){
+var n=parseInt(p[1],10);
+if(!n||n<1){add("sys",L.cmd_sessoes);return}
+sessaoRestore(n);return}
+add("sys",L.cmd_erro)}
+function ask(){
+var t=q.value.trim();
+if(!t&&!pend){return}
+if(t.charAt(0)==="/"){cmd(t);return}
+if(curRid){stop();return}
+q.value="";q.style.height="auto";
+var img=pend;pend=null;renderPrev();
+var a=load();a.push({r:"u",t:(img?L.img+" ":"")+t});save(a);
+addUser(t,img);
+curSt=add("nous",L.pensar);
+curRid="web"+Date.now()+""+Math.floor(Math.random()*1e4);
+var rid=curRid;
+curCtrl=new AbortController();
+env.textContent=L.parar;
+var closed=false;
+function settle(){
+if(closed){return}
+closed=true;
+if(curSt){curSt.remove();curSt=null}
+curRid=null;curCtrl=null;
+env.textContent=L.env;env.disabled=false;q.focus();}
+function finish(d){
+if(closed){return}
+settle();
+var dl=load();
+if(d&&d.resposta){dl.push({r:"n",t:d.resposta});save(dl);
+add("nous",d.resposta);
+var cv=d.canvas||{};
+if(cv.tipo==="relatorio"&&cv.mes){
+add("nous",L.relatorio+" "+mesPt(cv.mes));
+showReport(cv.mes)}
+else if(cv.tipo==="pagina"&&cv.pagina){
+add("nous",cv.pagina);
+showPage(cv.pagina,cv.query)}}
+else{var e=(d&&d.error)||L.sem_resp;
+dl.push({r:"err",t:e});save(dl);add("err",e)}}
+function answer(url,body,rm){return function(){
+fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify(body)}).then(function(){rm()}).catch(function(){rm()})}}
+function handle(line){
+var j;try{j=JSON.parse(line)}catch(e){return}
+if(j.t==="ping"){return}
+if(j.t==="tool"){
+if(curSt){curSt.textContent=L.ferr.replace("{}",j.name||"")}}
+else if(j.t==="subagente"){
+if(curSt){curSt.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
+else if(j.t==="auth"){authCard(j)}
+else if(j.t==="revisao"){revCard(j)}
+else if(j.t==="aprovacao"){aprCard(j)}
+else if(j.t==="f"){finish(j.payload||{})}}
+fetch("/v1/ask-stream",{method:"POST",signal:curCtrl.signal,
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({pergunta:t,imagens:img?[img]:[],ctx:"web",snap:true,rid:rid})})
+.then(function(r){
+if(!r.ok){
+return r.json().then(function(d){
+finish((d&&d.error)?{error:d.error}:{});
+return})}
+// 5.27 (MEASURED on the user's phone: "TypeError r.body.getReader
+// is not a function"): not every browser can stream. And the old
+// code was broken even on the browsers that can: it called .then()
+// on the reader itself (getReader() returns a reader, not a
+// promise) — the correct call is reader.read(). So the stream never
+// worked in any browser (the probes were Python, not this JS). Now:
+// reader.read() for the browsers that can stream (the live UX), and
+// r.text() for the ones that can't (the whole body comes back when
+// the ask ends; the answer is read from the final "f" event; the
+// daemon's pings keep the connection alive meanwhile)
+if(r.body&&typeof r.body.getReader==="function"){
+var reader=r.body.getReader();
+var dec=new TextDecoder("utf-8"),buf="";
+function pump(){
+return reader.read().then(function(res){
+if(res.done){if(buf){handle(buf);buf=""}return}
+buf+=dec.decode(res.value,{stream:true});
+var i;
+while((i=buf.indexOf("\n"))>=0){
+var line=buf.slice(0,i);buf=buf.slice(i+1);
+if(line){handle(line)}}
+return pump()})}
+return pump().then(function(){finish({})})}
+return r.text().then(function(txt){
+var lines=txt.split("\n"),fin=null;
+for(var i=lines.length-1;i>=0;i--){
+var s=lines[i].trim();
+if(!s){continue}
+try{var j=JSON.parse(s);
+if(j.t==="f"){fin=j.payload;break}}catch(e){}}
+finish(fin||{})})})
+.catch(function(e){
+if(e&&e.name==="AbortError"){
+settle();
+var dl=load();dl.push({r:"sys",t:L.parado});save(dl);
+add("sys",L.parado)}
+else{
+settle();
+// 5.26: the ACTUAL error (the generic message was hiding where the
+// path breaks — reset, refused, timeout, which client). Copy this
+// line to the report and the daemon.log's "stream:" line pins the
+// break to one side of the connection
+var m=L.erro_lig+" ("+((e&&e.name)||"erro")+" "+((e&&e.message)||"")+")";
+var dl=load();dl.push({r:"err",t:m});save(dl);add("err",m)}});}
+function authCard(j){
+var c=card(L.shell);
+var p=document.createElement("pre");p.textContent=j.cmd||"";
+c.appendChild(p);
+var rm=function(){c.remove()};
+btns(c,[[L.sim,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
+[L.sempre,answer("/v1/auth",{id:j.id,resposta:"sempre"},rm)],
+[L.nao,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]])}
+function revCard(j){
+var c=card(L.revisao+" - "+(j.ficheiro||""));
+var p=document.createElement("pre");p.textContent=j.diff||"";
+c.appendChild(p);
+var rm=function(){c.remove()};
+btns(c,[[L.aprovar,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
+[L.recusar,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]])}
+function aprCard(j){
+var c=card(j.titulo||L.aprovacao);
+if(j.mensagem){var m=document.createElement("div");m.className="txt";
+m.textContent=j.mensagem;c.appendChild(m)}
+var rm=function(){c.remove()};
+var items=[];
+(j.escolhas||[]).forEach(function(e,i){
+items.push([e.n||(""+(i+1)),answer("/v1/approval",{id:j.id,escolha:""+i},rm)])});
+items.push([L.recusar,answer("/v1/approval",{id:j.id,escolha:"-1"},rm)]);
+btns(c,items)}
+env.addEventListener("click",ask);
+q.addEventListener("keydown",function(e){
+if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();ask()}});
+// 5.34: the report's CLOSE (the user's "if I no longer need the
+// report, how do I close it? just ask, or is there a cross?"): the
+// iframe's button posts {tipo:'fechar_relatorio'} — the chat's page
+// hides the canvas (the report is gone, the chat remains)
+window.addEventListener("message",function(e){
+// 5.38: only the house's own pages (the canvas' iframe) may close it
+if(e.origin!==location.protocol+"//"+location.host){return}
+try{
+var d=JSON.parse(typeof e.data==="string"?e.data:"{}");
+if(d.tipo==="fechar_relatorio"){
+var cv=document.getElementById("canvas");
+cv.innerHTML="";cv.hidden=true;}
+}catch(x){}});
+// the Esc (the TUI's cancel): the stop, from anywhere on the page
+window.addEventListener("keydown",function(e){
+if(e.key==="Escape"){stop()}});
+q.addEventListener("input",function(){q.style.height="auto";
+q.style.height=Math.min(q.scrollHeight,128)+"px"});
+// /novo (the button and the command, one door): restart the
+// GLOBAL session in the daemon and clear the browser's history
+// (the client's door). 5.19d: the canvas comes with the
+// conversation (the old report is the old conversation)
+function novo(){
+fetch("/v1/sessao/nova",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({cwd:"__global__"})})
+.then(function(r){return r.json()})
+.then(function(d){try{localStorage.removeItem(K)}catch(e){}
+msgs.innerHTML="";
+var cv=document.getElementById("canvas");
+cv.innerHTML="";cv.hidden=true;
+add("sys",(d&&d.ok)?L.novo_ok:((d&&d.error)||L.sem_resp))})
+.catch(function(){add("err",L.erro_lig)});
+q.focus();}
+document.getElementById("novo").addEventListener("click",novo);
+// the SIDEBAR: the TUI's panel, as lines (the SAME render, via
+// /v1/painel). Hidden by default on narrow screens; the button
+// toggles it
+var side=document.getElementById("side"),panel=document.getElementById("panel");
+side.hidden=window.matchMedia("(max-width:860px)").matches;
+document.getElementById("sideb").addEventListener("click",function(){
+side.hidden=!side.hidden;});
+// 5.19e: the sidebar's rows with the TUI's colors (the label is
+// dim, the value in the state's color — the same decision the
+// daemon draws in the TUI, panel_row; "t" is the tone: dim, ok,
+// bad, warn, plain). No styled payload (an old daemon) = the
+// plain text, as before
+function pollPanel(){
+fetch("/v1/painel").then(function(r){return r.json()}).then(function(d){
+var rows=d.linhas_stil;
+if(!rows){panel.textContent=(d.linhas||[]).join("\n");return}
+panel.innerHTML="";
+rows.forEach(function(x){
+var row=document.createElement("div");
+row.className="prow t-"+x.t;
+if(x.l){var lb=document.createElement("span");
+lb.className="plb";lb.textContent=x.l+": ";row.appendChild(lb)}
+var vl=document.createElement("span");
+vl.className="pvl";vl.textContent=x.v;row.appendChild(vl);
+panel.appendChild(row)})}).catch(function(){});}
+var dot=document.getElementById("dot");
+function tick(){
+fetch("/health").then(function(r){return r.json()}).then(function(d){
+dot.className="dot "+((d.status==="ok")?"ok":"bad");
+dot.title=String(d.status)+": "+String(d.model||"")}).
+catch(function(){dot.className="dot bad";dot.title=L.sem_lig});
+var a=document.getElementById("alertas");
+fetch("/v1/tarefas").then(function(r){return r.json()}).then(function(d){
+a.innerHTML="";
+(d.alertas||[]).forEach(function(x){
+var row=document.createElement("div");row.className="alert";
+var tx=document.createElement("span");tx.textContent=x.texto;
+var b=document.createElement("button");b.textContent=L.ok;
+b.onclick=function(){fetch("/v1/tarefas",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({lido:true})}).then(function(){tick()})};
+row.appendChild(tx);row.appendChild(b);a.appendChild(row)})}).
+catch(function(){a.innerHTML=""});
+pollPanel();}
+tick();
+setInterval(tick,10000);
+render();
+q.focus();
+</script>
+</body></html>"##;
+
+/// 5.18d: the login's page (the same language as the chat's page)
+pub fn web_login_html(idioma: crate::lang::Idioma) -> String {
+    let l = |k: &str| crate::lang::t(idioma, k).to_string();
+    WEB_LOGIN_TEMPLATE
+        .replace("__LANG__", match idioma {
+            crate::lang::Idioma::Pt => "pt",
+            _ => "en",
+        })
+        .replace("__TITULO__", &l("wb_login_titulo"))
+        .replace("__P__", &l("wb_login_p"))
+        .replace("__TOKEN__", &l("wb_login_token"))
+        .replace("__ENTRAR__", &l("wb_entrar"))
+}
+
+const WEB_LOGIN_TEMPLATE: &str = r##"<!doctype html><html lang="__LANG__"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITULO__</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28' fill='none' stroke='%2379b8ff' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23e8eef4'/%3E%3C/svg%3E">
+</head>
+<body style="font-family:system-ui,sans-serif;max-width:420px;margin:4rem auto;padding:0 1rem;line-height:1.5">
+<h1 style="font-size:1.4rem;display:flex;align-items:center;gap:.5rem">
+<svg width="22" height="22" viewBox="0 0 64 64" aria-hidden="true">
+<path d="M32 32 m0 -3 a3 3 0 0 1 3 3 a6 6 0 0 1 -6 6 a10 10 0 0 1 -10 -10 a15 15 0 0 1 15 -15 a21 21 0 0 1 21 21 a28 28 0 0 1 -28 28"
+fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
+<circle cx="32" cy="32" r="5" fill="#e8eef4"/>
+</svg>Nous</h1>
+<p>__P__</p>
+<form method="post" action="/login">
+<input name="token" type="password" placeholder="__TOKEN__" autofocus
+ style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">
+<br><br>
+<button type="submit" style="padding:.6rem 1.4rem;font-size:1rem">__ENTRAR__</button>
+</form>
+</body></html>"##;
