@@ -35,6 +35,31 @@ fn euros(cents: i64) -> String {
     format!("{:.2}", cents as f64 / 100.0)
 }
 
+/// 5.38: "-12.34" -> -1234, exactly (no float). The inverse of euros
+pub fn cents_of(eur: &str) -> Option<i64> {
+    let v = eur.trim();
+    let (neg, v) = match v.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, v),
+    };
+    let (int, dec) = v.split_once('.').unwrap_or((v, "0"));
+    if int.is_empty() || dec.len() > 2 || !int.bytes().all(|c| c.is_ascii_digit())
+        || !dec.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let d: i64 = format!("{dec:0<2}").parse().ok()?;
+    let c = int.parse::<i64>().ok()?.checked_mul(100)?.checked_add(d)?;
+    Some(if neg { -c } else { c })
+}
+
+/// 5.38: the net of a list of movements (their montante_eur), in cents
+fn movs_total(movs: &[J]) -> i64 {
+    movs.iter()
+        .filter_map(|m| m["montante_eur"].as_str().and_then(cents_of))
+        .sum()
+}
+
 fn find_or_create_account(
     conn: &Connection,
     nome: &str,
@@ -965,23 +990,35 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
         let mut real: BTreeMap<String, i64> = BTreeMap::new();
         let mut real_tr: BTreeMap<String, i64> = BTreeMap::new();
         {
+            // 5.38: every category WITH movements in the month appears
+            // (an income category's movements were invisible: only the
+            // debits were counted). The real of an income category is
+            // what came in; of the others, what went out
             let mut ps = conn.prepare(
-                "SELECT t.categoria, COALESCE(SUM(-t.montante), 0)
+                "SELECT t.categoria,
+                        COALESCE(SUM(CASE WHEN t.montante < 0 THEN -t.montante ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN t.montante > 0 THEN t.montante ELSE 0 END), 0)
                   FROM fin_transaction t
-                  WHERE t.data LIKE ?1 AND t.montante < 0
+                  WHERE t.data LIKE ?1
                   GROUP BY t.categoria",
             )?;
             for r in ps
                 .query_map(params![like], |r| {
-                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
                 })?
                 .filter_map(|r| r.ok())
             {
-                let (k, v) = (r.0.unwrap_or_else(|| "(sem)".to_string()), r.1);
+                let (k, out, inn) = (r.0.unwrap_or_else(|| "(sem)".to_string()), r.1, r.2);
                 if k != "(sem)" && transito.contains(&k) {
-                    real_tr.insert(k, v);
+                    real_tr.insert(k, out);
+                } else if cat_tipo.get(&k).map(String::as_str) == Some("receita") {
+                    real.insert(k, inn);
                 } else {
-                    real.insert(k, v);
+                    real.insert(k, out);
                 }
             }
         }
@@ -1055,15 +1092,22 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
         for k in &cats {
             let p = plano.get(k).copied().unwrap_or(0);
             let r = real.get(k).copied().unwrap_or(0);
-            total_plano += p;
-            total_real += r;
+            // the budget's totals are the SPENDING (an income's plan
+            // and real are shown on its own row, never summed here)
+            if cat_tipo.get(k).map(String::as_str) != Some("receita") {
+                total_plano += p;
+                total_real += r;
+            }
+            let ms = movs(if k == "(sem)" { None } else { Some(k) });
             categorias.push(json!({
                 "categoria": nome_de(k),
                 "tipo": if k == "(sem)" { "sem".to_string() } else { cat_tipo.get(k).cloned().unwrap_or_else(|| "despesa".to_string()) },
                 "plano_eur": euros(p),
                 "real_eur": euros(r),
                 "resta_eur": euros(p - r),
-                "movimentos": movs(if k == "(sem)" { None } else { Some(k) }),
+                "total_eur": euros(movs_total(&ms)),
+                "n_movimentos": ms.len(),
+                "movimentos": ms,
             }));
         }
         // the transito's section (5.21): per category — in, out,
@@ -1107,6 +1151,7 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
         let mut creditos: Vec<J> = Vec::new();
         let mut saldo_cred = 0i64;
         let mut prest_mes = 0i64;
+        let mut prest_total = 0i64;
         {
             let mut ps = conn.prepare(
                 "SELECT instituicao, contrato, produto, saldo, prestacao, taxa,
@@ -1130,10 +1175,9 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
             {
                 let (inst, contrato, produto, saldo, prest, taxa, venc, fim) = r;
                 saldo_cred += saldo;
-                if let Some(v) = &venc {
-                    if v.starts_with(mes) {
-                        prest_mes += prest;
-                    }
+                prest_total += prest;
+                if installment_due(venc.as_deref(), fim.as_deref(), mes) {
+                    prest_mes += prest;
                 }
                 creditos.push(json!({
                     "instituicao": inst,
@@ -1211,8 +1255,91 @@ pub fn report(db: &Db, mes: &str) -> Result<J> {
             "creditos": creditos,
             "saldo_creditos_eur": euros(saldo_cred),
             "prestacoes_mes_eur": euros(prest_mes),
+            "prestacoes_total_eur": euros(prest_total),
         }))
     })
+}
+
+/// 5.38: the months WITH data (distinct, newest first, at most the 12
+/// most recent, only up to `now`)
+pub fn data_months(db: &Db, now: &str) -> Vec<String> {
+    db.with_conn(|c| {
+        let mut ps = c.prepare(
+            "SELECT DISTINCT substr(data, 1, 7) FROM fin_transaction
+             WHERE substr(data, 1, 7) <= ?1
+             ORDER BY 1 DESC LIMIT 12",
+        )?;
+        let v: Vec<String> = ps
+            .query_map([now], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    })
+    .unwrap_or_default()
+}
+
+/// 5.38: the sheet the page opens on — the requested month when it is
+/// the current one or has data; otherwise the current month
+pub fn default_month(mes: &str, now: &str, data: &[String]) -> String {
+    if mes == now || data.iter().any(|d| d == mes) {
+        mes.to_string()
+    } else {
+        now.to_string()
+    }
+}
+
+/// 5.38: every month from the oldest with data up to `now` (gaps
+/// included, newest first, at most 12); no data = just `now`
+pub fn month_range(db: &Db, now: &str) -> Vec<String> {
+    let data = data_months(db, now);
+    let Some(oldest) = data.last() else {
+        return vec![now.to_string()];
+    };
+    let ym = |s: &str| -> (i32, u32) {
+        s.split_once('-')
+            .and_then(|(y, m)| Some((y.parse().ok()?, m.parse().ok()?)))
+            .unwrap_or((0, 0))
+    };
+    let (mut y, mut m) = ym(oldest);
+    let (ny, nm) = ym(now);
+    let mut v = Vec::new();
+    while y < ny || (y == ny && m <= nm) {
+        v.push(format!("{y:04}-{m:02}"));
+        m += 1;
+        if m > 12 {
+            m = 1;
+            y += 1;
+        }
+    }
+    if v.len() > 12 {
+        v.drain(..v.len() - 12);
+    }
+    v.reverse();
+    v
+}
+
+/// 5.38: the financial report page's DATA — the template presents it
+/// and never computes money. `meses` = one report per month (newest
+/// first); `mes_aberto` = the sheet the page opens on; the credits are
+/// the contracts' current state (the same in every month)
+pub fn report_page(db: &Db, mes: &str, now: &str) -> Result<J> {
+    if !valid_mes(mes) {
+        return Err(anyhow!("mes invalido: {mes} (usa YYYY-MM)"));
+    }
+    let data = data_months(db, now);
+    let aberto = default_month(mes, now, &data);
+    let mut meses = Vec::new();
+    for m in month_range(db, now) {
+        meses.push(report(db, &m)?);
+    }
+    let first = meses.first().cloned().unwrap_or_else(|| json!({}));
+    Ok(json!({
+        "mes_pedido": mes,
+        "mes_aberto": aberto,
+        "meses": meses,
+        "creditos": first["creditos"],
+        "saldo_creditos_eur": first["saldo_creditos_eur"],
+        "prestacoes_total_eur": first["prestacoes_total_eur"],
+    }))
 }
 
 /// 5.17e: the SHORT summary (the TUI's `financas` door): the month's
@@ -1266,6 +1393,21 @@ pub fn summary(db: &Db, mes: Option<&str>) -> Result<J> {
         "linhas_mes": linhas,
         "contas_mes": contas,
     }))
+}
+
+/// 5.38: is a credit's installment due in `mes` (YYYY-MM)? A due
+/// that is a DAY of the month ("09") recurs every month while the
+/// contract is active (no end, or the end's month not before `mes`);
+/// a full date is due only in its own month
+fn installment_due(venc: Option<&str>, fim: Option<&str>, mes: &str) -> bool {
+    let Some(v) = venc.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if v.len() >= 7 {
+        return v.starts_with(mes);
+    }
+    let active = fim.map(|f| f.get(..7).unwrap_or(f) >= mes).unwrap_or(true);
+    v.bytes().all(|c| c.is_ascii_digit()) && active
 }
 
 fn valid_iso_date(s: &str) -> bool {
@@ -1498,6 +1640,28 @@ mod tests {
         assert_eq!(l["creditos"][0]["pago_ultimo_eur"], "153.81");
     }
 
+    #[test]
+    fn cents_of_is_exact_and_rejects_garbage() {
+        assert_eq!(cents_of("12.34"), Some(1234));
+        assert_eq!(cents_of("-0.05"), Some(-5));
+        assert_eq!(cents_of("7"), Some(700));
+        assert_eq!(cents_of("7.5"), Some(750));
+        assert_eq!(cents_of("1.234"), None);
+        assert_eq!(cents_of("x"), None);
+        assert_eq!(cents_of(""), None);
+    }
+
+    #[test]
+    fn a_due_day_recurs_until_the_contract_ends() {
+        assert!(installment_due(Some("09"), Some("2033-12-09"), "2026-12"));
+        assert!(installment_due(Some("31"), None, "2026-12"));
+        assert!(!installment_due(Some("31"), Some("2026-11-30"), "2026-12"), "ended");
+        assert!(installment_due(Some("2026-12-09"), None, "2026-12"));
+        assert!(!installment_due(Some("2026-11-09"), None, "2026-12"));
+        assert!(!installment_due(None, None, "2026-12"));
+        assert!(!installment_due(Some("-"), None, "2026-12"));
+    }
+
     // 5.17e: the budget (the plan) + the report (the CODE's plan vs
     // real: the categories are the union of plan and real; the
     // credits' month = the due date in the month)
@@ -1529,7 +1693,12 @@ mod tests {
         // the categories = the union (planned without real, real
         // without plan — the uncategorized one appears under its name)
         let cats = v["categorias"].as_array().unwrap();
-        assert_eq!(cats.len(), 3, "{cats:?}");
+        assert_eq!(cats.len(), 4, "{cats:?}");
+        // 5.38: the income category appears with what came in, and it
+        // never enters the spending totals
+        let sal = cats.iter().find(|c| c["categoria"] == "Salario").expect("salario");
+        assert_eq!(sal["real_eur"], "2500.00");
+        assert_eq!(sal["tipo"], "receita");
         let mercados = cats.iter().find(|c| c["categoria"] == "Mercados").expect("mercados");
         assert_eq!(mercados["plano_eur"], "500.00");
         assert_eq!(mercados["real_eur"], "45.20");

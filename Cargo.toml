@@ -41,6 +41,7 @@ pdf-extract = "0.12"
 # the async runtime it needs (one small runtime, owned by copilot.rs)
 copilot-sdk = "=2.0.13-preview.2"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "time"] }
+minijinja = { version = "3", features = ["serde"] }
 
 # 5.17: the upstream pdf-extract 0.12.1 PANICS on font encodings
 # outside MacRoman/MacExpert/WinAnsi — MEASURED on a real bank

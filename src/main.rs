@@ -43,6 +43,7 @@ mod mcp;
 mod mcpcat;
 mod modelrouter;
 mod neverlose;
+mod pages;
 mod providers;
 mod raw;
 mod retrieval;

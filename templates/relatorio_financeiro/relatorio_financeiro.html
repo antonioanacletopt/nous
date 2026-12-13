@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous — financas</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#101418;color:#e8eef4;
+margin:0;padding:1.5rem;max-width:900px;margin-inline:auto;}
+h1{font-weight:500;font-size:1.4rem;margin:0 0 .3rem}
+h2{font-weight:500;font-size:.95rem;margin:1.6rem 0 .5rem;color:#9fb4c8;
+text-transform:uppercase;letter-spacing:.04em}
+h3{font-weight:500;font-size:.85rem;margin:1.2rem 0 .4rem;color:#8fa3b5;
+text-transform:uppercase;letter-spacing:.04em}
+.sub{color:#8fa3b5;margin:0 0 1rem}
+table{width:100%;border-collapse:collapse}
+th,td{padding:.45rem .5rem;text-align:left;border-bottom:1px solid #24313d;font-size:.95rem}
+th{color:#8fa3b5;font-weight:500;font-size:.82rem}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.neg{color:#e07a7a} .pos{color:#7ac48f}
+.tot td{border-top:2px solid #24313d;border-bottom:none;font-weight:600}
+.cards{display:flex;gap:.8rem;flex-wrap:wrap}
+.card{background:#161d24;border:1px solid #24313d;border-radius:8px;
+padding:.8rem 1rem;min-width:150px;flex:1;}
+.card .l{color:#8fa3b5;font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}
+.card .v{font-size:1.25rem;font-weight:600;margin-top:.25rem;font-variant-numeric:tabular-nums}
+.bar{display:flex;gap:.5rem;align-items:center;margin:1rem 0;flex-wrap:wrap}
+.bar select{background:#161d24;color:#e8eef4;border:1px solid #24313d;
+border-radius:6px;padding:.45rem .6rem;font-size:.95rem}
+.bar button{background:#161d24;color:#e8eef4;border:1px solid #24313d;
+border-radius:6px;padding:.45rem .9rem;font-size:.9rem;cursor:pointer}
+.bar button.on{background:#24405a;border-color:#3a6a94}
+.bar .fechar{margin-left:auto}
+details.catrow{border:1px solid #24313d;border-radius:8px;margin-bottom:.5rem;
+background:#141b21}
+details.catrow summary{cursor:pointer;padding:.6rem .8rem;display:flex;
+gap:.8rem;align-items:baseline;list-style:none}
+details.catrow summary::-webkit-details-marker{display:none}
+details.catrow summary .catname{flex:1;font-weight:600}
+details.catrow summary .n{font-variant-numeric:tabular-nums;color:#c7d5e2;
+min-width:5.2rem;text-align:right}
+details.catrow table{margin:0 .4rem .4rem 0}
+table.movs td,table.movs th{padding:.3rem .5rem;font-size:.88rem}
+.mv-id{color:#5f7386;font-size:.78rem;font-variant-numeric:tabular-nums}
+.sem{border-color:#7a5a2a}
+.nw{white-space:nowrap}
+</style>
+</head>
+<body>
+{%- macro movs_table(movs, ids) %}
+<table class="movs"><tr>{% if ids %}<th>#</th>{% endif %}<th>data</th><th>descricao</th><th>conta</th><th class="num">credito</th><th class="num">debito</th></tr>
+{%- for mv in movs %}
+<tr>{% if ids %}<td class="mv-id">{{ mv.id }}</td>{% endif %}<td class="nw">{{ mv.data|data_pt }}</td><td>{{ mv.descricao }}</td><td>{{ mv.conta }}</td>
+{%- if mv.montante_eur is negative %}<td class="num pos"></td><td class="num neg">{{ mv.montante_eur|eur }}</td>
+{%- else %}<td class="num pos">{{ mv.montante_eur|eur }}</td><td class="num neg"></td>{% endif %}</tr>
+{%- else %}
+<tr><td colspan="{{ 6 if ids else 5 }}" class="sub">(sem movimentos)</td></tr>
+{%- endfor %}
+</table>
+{%- endmacro %}
+<h1>Financas</h1>
+<div class="bar">
+<select id="mespick">
+{%- for m in fin.meses %}<option value="{{ m.mes }}"{% if m.mes == fin.mes_aberto %} selected{% endif %}>{{ m.mes|mes_pt }}</option>{% endfor -%}
+</select>
+<button id="btn-meses" class="on" onclick="tabPg('meses')">mes</button>
+<button id="btn-creditos" onclick="tabPg('creditos')">creditos</button>
+<button class="fechar" onclick="fecharPg()">x fechar</button>
+</div>
+<div id="tab-meses">
+{%- for m in fin.meses %}
+<section class="mes" data-mes="{{ m.mes }}">
+<h2>{{ m.mes|mes_pt }}</h2>
+<div class="cards">
+<div class="card"><div class="l">receitas</div><div class="v pos">{{ m.receitas_eur|eur }}</div></div>
+<div class="card"><div class="l">despesas</div><div class="v neg">{{ m.despesas_eur|eur }}</div></div>
+<div class="card"><div class="l">orcamento: resta</div><div class="v{% if m.orcamento.resta_eur is negative %} neg{% endif %}">{{ m.orcamento.resta_eur|eur }}</div></div>
+<div class="card"><div class="l">prestacoes do mes</div><div class="v">{{ m.prestacoes_mes_eur|eur }}</div></div>
+</div>
+{%- if m.contas %}
+<h3>contas (saldos por conciliar)</h3>
+<table><tr><th>conta</th><th class="num">antes do mes</th><th class="num">fim do mes</th></tr>
+{%- for a in m.contas %}
+<tr><td>{{ a.nome }}</td><td class="num">{{ a.anterior_eur|eur if a.anterior_eur is not none else "indisponivel" }}</td><td class="num">{{ a.final_eur|eur if a.final_eur is not none else "indisponivel" }}</td></tr>
+{%- endfor %}
+</table>
+{%- endif %}
+<h2>orcamento do mes</h2>
+<p class="sub">categoria | plano | real | resta — expande para os movimentos</p>
+{%- set orc = m.categorias|rejectattr("tipo", "equalto", "sem")|list %}
+{%- for c in orc %}
+<details class="catrow"><summary><span class="catname">{{ c.categoria }}</span><span class="n">{{ c.plano_eur|eur }}</span><span class="n">{{ c.real_eur|eur }}</span><span class="n{% if c.resta_eur is negative %} neg{% endif %}">{{ c.resta_eur|eur }}</span></summary>
+{{ movs_table(c.movimentos, false) }}
+</details>
+{%- endfor %}
+{%- set sem = m.categorias|selectattr("tipo", "equalto", "sem")|list %}
+{%- if not orc and not sem %}
+<p class="sub">(sem orcamento nem despesas no mes)</p>
+{%- endif %}
+<table><tr class="tot"><td>total</td><td class="num">{{ m.orcamento.plano_eur|eur }}</td><td class="num">{{ m.orcamento.real_eur|eur }}</td><td class="num{% if m.orcamento.resta_eur is negative %} neg{% endif %}">{{ m.orcamento.resta_eur|eur }}</td></tr></table>
+{%- for c in sem %}
+<h3>sem categoria ({{ c.n_movimentos }} movimento(s), {{ c.total_eur|eur }} EUR) — diz o que e cada um</h3>
+<details class="catrow sem" open><summary><span class="catname">movimentos do mes</span></summary>
+{{ movs_table(c.movimentos, true) }}
+</details>
+{%- endfor %}
+{%- if m.transito %}
+<h3>transito (o principal se anula; fica a taxa)</h3>
+<p class="sub">entradas | saidas | net do mes — os detalhes expandem</p>
+{%- for t in m.transito %}
+<details class="catrow"><summary><span class="catname">{{ t.categoria }}</span><span class="n">{{ t.entradas_eur|eur }}</span><span class="n">{{ t.saidas_eur|eur }}</span><span class="n {% if t.net_eur is negative %}neg{% else %}pos{% endif %}">{{ t.net_eur|eur }}</span></summary>
+{{ movs_table(t.movimentos, false) }}
+</details>
+{%- endfor %}
+{%- endif %}
+</section>
+{%- endfor %}
+</div>
+<div id="tab-creditos" style="display:none">
+<h2>creditos</h2>
+<div class="cards">
+<div class="card"><div class="l">saldo total</div><div class="v neg">{{ fin.saldo_creditos_eur|eur }}</div></div>
+<div class="card"><div class="l">prestacoes por mes</div><div class="v">{{ fin.prestacoes_total_eur|eur }}</div></div>
+</div>
+<table>
+<tr><th>credito</th><th class="num">saldo</th><th class="num">prestacao</th><th>vencimento</th><th>fim contrato</th><th>taxa</th></tr>
+{%- for c in fin.creditos %}
+<tr><td>{{ c.instituicao }}{% if c.produto %} — {{ c.produto }}{% endif %}</td><td class="num">{{ c.saldo_eur|eur }}</td><td class="num">{{ c.prestacao_eur|eur }}</td><td class="nw">{{ (c.vencimento or "-")|dia }}</td><td class="nw">{{ (c.fim_contrato or "-")|data_pt }}</td><td>{{ c.taxa or "-" }}</td></tr>
+{%- else %}
+<tr><td colspan="6">(sem creditos registados)</td></tr>
+{%- endfor %}
+{%- if fin.creditos %}
+<tr class="tot"><td>total</td><td class="num">{{ fin.saldo_creditos_eur|eur }}</td><td class="num">{{ fin.prestacoes_total_eur|eur }}</td><td></td><td></td><td></td></tr>
+{%- endif %}
+</table>
+</div>
+<script>
+function pickMes(m){
+  var ss=document.querySelectorAll('section.mes');
+  for(var i=0;i<ss.length;i++){
+    ss[i].style.display=(ss[i].getAttribute('data-mes')===m)?'':'none';
+  }
+}
+function tabPg(t){
+  document.getElementById('tab-meses').style.display=(t==='meses')?'':'none';
+  document.getElementById('tab-creditos').style.display=(t==='creditos')?'':'none';
+  document.getElementById('btn-meses').className=(t==='meses')?'on':'';
+  document.getElementById('btn-creditos').className=(t==='creditos')?'on':'';
+}
+function fecharPg(){
+  try{
+    if(window.parent&&window.parent!==window){
+      window.parent.postMessage(JSON.stringify({tipo:'fechar_relatorio'}),'*');
+    }
+  }catch(e){}
+}
+document.getElementById('mespick').onchange=function(){pickMes(this.value);};
+pickMes('{{ fin.mes_aberto }}');
+</script>
+</body>
+</html>

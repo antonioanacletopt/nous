@@ -46,6 +46,24 @@ const GREP_SKIP_DIRS: &[&str] = &[
 /// Absolute passes through as-is; relative resolves against base. There is no
 /// sandbox (the machine is the user's; the shell already runs anything) —
 /// we just do not let an empty CWD turn into an error: empty = "."
+/// 5.38: write a state file ATOMICALLY — a temporary sibling, then a
+/// rename over the target. A reader sees the old content or the new
+/// one, never a half-written file; a crash mid-write leaves the old
+/// file intact (MEASURED: procs.json read empty during a save)
+pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 pub fn resolve_path(base: &Path, p: &str) -> PathBuf {
     let t = p.trim();
     let pb = Path::new(if t.is_empty() { "." } else { t });

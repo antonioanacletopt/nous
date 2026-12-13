@@ -1,0 +1,577 @@
+//! 5.38: the PAGE engine — any page is files, never code.
+//!
+//! A page "tipo" is a folder `data/templates/<tipo>/`:
+//! - `<tipo>.html` — the template (Jinja syntax, rendered by
+//!   minijinja): the layout, the loops, the conditions, the display.
+//!   Every value is HTML-escaped unless the template says otherwise
+//! - `<tipo>.md` — the instructions (what the page shows, for whom,
+//!   where the data comes from); the assistant reads them
+//! - `<tipo>.toml` — the page's data sources (optional):
+//!
+//!   ```toml
+//!   title = "Financas"
+//!   [[data]]
+//!   name = "fin"            # the template's variable
+//!   source = "fin.report"   # a named source of the house
+//!   [[data]]
+//!   name = "contas"
+//!   source = "sql"          # a READ-ONLY query on nous.db
+//!   sql = "SELECT id, nome FROM fin_account WHERE tipo = :tipo"
+//!   ```
+//!
+//! The template's context: the sources by name, `params` (the page's
+//! query parameters) and `now` (the current month, YYYY-MM).
+//! Display filters (generic, not page-specific): `eur` (pt money:
+//! 1.234,56), `data_pt` (dd-mm-aaaa), `mes_pt` (mm-aaaa), `dia` (the
+//! day of a date); test `negative`. The money is computed by the data
+//! layer (cents, exact): a template presents, it never sums money.
+//!
+//! A SQL source must be a single read-only statement (SQLite checks
+//! it: `Statement::readonly`); named parameters (`:mes`) are bound
+//! from the page's params.
+use anyhow::{anyhow, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value as J};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// the default pages shipped with the house (written to the data dir
+/// only when missing: a fresh install gets them; an edited one is
+/// never overwritten)
+const DEFAULTS: &[(&str, &str, &str)] = &[(
+    "relatorio_financeiro",
+    "html",
+    include_str!("../templates/relatorio_financeiro/relatorio_financeiro.html"),
+), (
+    "relatorio_financeiro",
+    "md",
+    include_str!("../templates/relatorio_financeiro/relatorio_financeiro.md"),
+), (
+    "relatorio_financeiro",
+    "toml",
+    include_str!("../templates/relatorio_financeiro/relatorio_financeiro.toml"),
+)];
+
+/// the files of a page
+pub const KINDS: &[&str] = &["html", "md", "toml"];
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PageDef {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub data: Vec<DataSource>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DataSource {
+    pub name: String,
+    pub source: String,
+    #[serde(default)]
+    pub sql: String,
+}
+
+/// A tipo is a plain name: letters, digits, '_' and '-'. Never a path
+pub fn valid_tipo(tipo: &str) -> bool {
+    !tipo.is_empty()
+        && tipo.len() <= 64
+        && tipo.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+pub fn file_path(data_dir: &Path, tipo: &str, kind: &str) -> Option<PathBuf> {
+    if !valid_tipo(tipo) || !KINDS.contains(&kind) {
+        return None;
+    }
+    Some(data_dir.join("templates").join(tipo).join(format!("{tipo}.{kind}")))
+}
+
+pub fn read_file(data_dir: &Path, tipo: &str, kind: &str) -> Option<String> {
+    file_path(data_dir, tipo, kind).and_then(|p| std::fs::read_to_string(p).ok())
+}
+
+/// the page tipos present in the data dir
+pub fn list(data_dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(data_dir.join("templates"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|t| valid_tipo(t) && read_file(data_dir, t, "html").is_some())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// write the shipped default pages that are missing (never overwrite)
+pub fn seed_defaults(data_dir: &Path) -> Result<usize> {
+    let mut n = 0;
+    for (tipo, kind, content) in DEFAULTS {
+        let p = file_path(data_dir, tipo, kind).ok_or_else(|| anyhow!("bad default"))?;
+        if p.exists() {
+            continue;
+        }
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&p, content)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn page_def(data_dir: &Path, tipo: &str) -> Result<PageDef> {
+    match read_file(data_dir, tipo, "toml") {
+        None => Ok(PageDef::default()),
+        Some(t) => toml::from_str(&t).with_context(|| format!("{tipo}.toml")),
+    }
+}
+
+/// a named source of the house (the domain data, computed by code)
+fn named_source(
+    source: &str,
+    db: Option<&crate::db::Db>,
+    params: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<J> {
+    let db = db.ok_or_else(|| anyhow!("the database is not available"))?;
+    match source {
+        "fin.report" => {
+            let mes = params.get("mes").map(String::as_str).filter(|m| !m.is_empty()).unwrap_or(now);
+            crate::fin::report_page(db, mes, now)
+        }
+        "fin.summary" => crate::fin::summary(db, params.get("mes").map(String::as_str)),
+        "fin.credits" => crate::fin::credit_list(db),
+        "fin.accounts" => crate::fin::accounts(db),
+        other => Err(anyhow!("unknown data source '{other}' (known: fin.report, fin.summary, fin.credits, fin.accounts, sql)")),
+    }
+}
+
+/// a read-only SQL source: rows as objects
+fn sql_source(db: Option<&crate::db::Db>, sql: &str, params: &BTreeMap<String, String>) -> Result<J> {
+    let db = db.ok_or_else(|| anyhow!("the database is not available"))?;
+    db.with_conn(|c| {
+        let mut ps = c.prepare(sql).context("sql")?;
+        if !ps.readonly() {
+            return Err(anyhow!("a page's sql must be read-only"));
+        }
+        let names: Vec<String> = ps.column_names().map(|s| s.to_string()).collect();
+        for i in 1..=ps.parameter_count() {
+            let name = ps.parameter_name(i).unwrap_or_default().trim_start_matches([':', '@', '$']).to_string();
+            let v = params.get(&name).cloned().unwrap_or_default();
+            ps.raw_bind_parameter(i, v)?;
+        }
+        let mut rows = ps.raw_query();
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let mut o = serde_json::Map::new();
+            for (i, n) in names.iter().enumerate() {
+                let v = match r.get_ref(i)? {
+                    rusqlite::types::ValueRef::Null => J::Null,
+                    rusqlite::types::ValueRef::Integer(x) => json!(x),
+                    rusqlite::types::ValueRef::Real(x) => json!(x),
+                    rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+                    rusqlite::types::ValueRef::Blob(_) => J::Null,
+                };
+                o.insert(n.clone(), v);
+            }
+            out.push(J::Object(o));
+            if out.len() >= 5000 {
+                break;
+            }
+        }
+        Ok(J::Array(out))
+    })
+}
+
+/// the page's data context (the sources + params + now)
+pub fn context(
+    data_dir: &Path,
+    db: Option<&crate::db::Db>,
+    tipo: &str,
+    params: &BTreeMap<String, String>,
+) -> Result<J> {
+    let def = page_def(data_dir, tipo)?;
+    let now = chrono::Local::now().format("%Y-%m").to_string();
+    let mut ctx = serde_json::Map::new();
+    for d in &def.data {
+        let v = if d.source == "sql" {
+            sql_source(db, &d.sql, params)
+        } else {
+            named_source(&d.source, db, params, &now)
+        }
+        .with_context(|| format!("data '{}'", d.name))?;
+        ctx.insert(d.name.clone(), v);
+    }
+    ctx.insert("params".into(), json!(params));
+    ctx.insert("now".into(), json!(now));
+    ctx.insert("title".into(), json!(def.title));
+    Ok(J::Object(ctx))
+}
+
+// ----- the display filters (generic) -----
+
+/// pt money: "12386.23" -> "12.386,23" (a non-decimal value passes)
+pub fn eur(v: &str) -> String {
+    let value = v.trim();
+    let (sign, unsigned) = match value.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", value),
+    };
+    let Some((int, dec)) = unsigned.split_once('.') else {
+        return v.to_string();
+    };
+    if int.is_empty() || dec.len() != 2 || !int.bytes().all(|c| c.is_ascii_digit())
+        || !dec.bytes().all(|c| c.is_ascii_digit())
+    {
+        return v.to_string();
+    }
+    let mut out = String::new();
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    format!("{sign}{out},{dec}")
+}
+
+/// "YYYY-MM-DD" -> "DD-MM-YYYY" (anything else passes)
+pub fn data_pt(d: &str) -> String {
+    let b: Vec<&str> = d.split('-').collect();
+    if b.len() == 3 && b[0].len() == 4 && b[1].len() == 2 && b[2].len() == 2 {
+        format!("{}-{}-{}", b[2], b[1], b[0])
+    } else {
+        d.to_string()
+    }
+}
+
+/// "YYYY-MM" -> "MM-YYYY" (anything else passes)
+pub fn mes_pt(m: &str) -> String {
+    let b: Vec<&str> = m.split('-').collect();
+    if b.len() == 2 && b[0].len() == 4 && b[1].len() == 2 {
+        format!("{}-{}", b[1], b[0])
+    } else {
+        m.to_string()
+    }
+}
+
+/// the day of a full date ("YYYY-MM-DD" -> "DD"); anything else passes
+pub fn dia(d: &str) -> String {
+    let b: Vec<&str> = d.split('-').collect();
+    if b.len() == 3 && b[0].len() == 4 && b[1].len() == 2 && b[2].len() == 2 {
+        b[2].to_string()
+    } else {
+        d.to_string()
+    }
+}
+
+fn text(v: &minijinja::Value) -> String {
+    if v.is_none() || v.is_undefined() {
+        String::new()
+    } else if let Some(s) = v.as_str() {
+        s.to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+fn environment() -> minijinja::Environment<'static> {
+    let mut env = minijinja::Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+    env.add_filter("eur", |v: minijinja::Value| eur(&text(&v)));
+    env.add_filter("data_pt", |v: minijinja::Value| data_pt(&text(&v)));
+    env.add_filter("mes_pt", |v: minijinja::Value| mes_pt(&text(&v)));
+    env.add_filter("dia", |v: minijinja::Value| dia(&text(&v)));
+    env.add_test("negative", |v: minijinja::Value| text(&v).trim_start().starts_with('-'));
+    env
+}
+
+/// render a template's source with a context
+pub fn render_source(source: &str, ctx: &J) -> Result<String> {
+    let env = environment();
+    let tpl = env
+        .template_from_named_str("page.html", source)
+        .map_err(|e| anyhow!("template: {e}"))?;
+    tpl.render(minijinja::value::Value::from(minijinja::value::Serde(ctx)))
+        .map_err(|e| anyhow!("render: {e:#}"))
+}
+
+/// the page: (html, context). Missing template = an error the door
+/// answers with a 404
+pub fn render(
+    data_dir: &Path,
+    db: Option<&crate::db::Db>,
+    tipo: &str,
+    params: &BTreeMap<String, String>,
+) -> Result<(String, J)> {
+    let src = read_file(data_dir, tipo, "html")
+        .ok_or_else(|| anyhow!("template not found: data/templates/{tipo}/{tipo}.html"))?;
+    let ctx = context(data_dir, db, tipo, params)?;
+    let html = render_source(&src, &ctx)?;
+    Ok((html, ctx))
+}
+
+/// validate then write one of a page's files (the assistant's door):
+/// a TOML must parse; an HTML must compile AND render with the page's
+/// current data. The previous version is kept as `<file>.bak`.
+/// Returns the written path
+pub fn write_file(
+    data_dir: &Path,
+    db: Option<&crate::db::Db>,
+    tipo: &str,
+    kind: &str,
+    content: &str,
+) -> Result<PathBuf> {
+    let p = file_path(data_dir, tipo, kind)
+        .ok_or_else(|| anyhow!("invalid page '{tipo}' or file '{kind}' (html, md, toml)"))?;
+    match kind {
+        "toml" => {
+            toml::from_str::<PageDef>(content).context("the toml does not parse")?;
+        }
+        "html" => {
+            let ctx = context(data_dir, db, tipo, &BTreeMap::new())
+                .unwrap_or_else(|_| json!({"params": {}}));
+            render_source(content, &ctx).context("the template does not render")?;
+        }
+        _ => {}
+    }
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if p.exists() {
+        let bak = p.with_extension(format!("{kind}.bak"));
+        std::fs::copy(&p, bak)?;
+    }
+    std::fs::write(&p, content)?;
+    Ok(p)
+}
+
+/// replace ONE exact occurrence in a page's file (validated like
+/// write_file). Zero or several occurrences = an error that says so
+pub fn edit_file(
+    data_dir: &Path,
+    db: Option<&crate::db::Db>,
+    tipo: &str,
+    kind: &str,
+    old: &str,
+    new: &str,
+) -> Result<PathBuf> {
+    let cur = read_file(data_dir, tipo, kind)
+        .ok_or_else(|| anyhow!("no file {tipo}.{kind} (create it with page_set)"))?;
+    if old.is_empty() {
+        return Err(anyhow!("'old' is empty"));
+    }
+    match cur.matches(old).count() {
+        0 => Err(anyhow!("'old' not found in {tipo}.{kind} (read it again with page_get)")),
+        1 => write_file(data_dir, db, tipo, kind, &cur.replacen(old, new, 1)),
+        n => Err(anyhow!("'old' occurs {n} times in {tipo}.{kind}: include more context")),
+    }
+}
+
+/// a chunk of a file (the tool results are capped): (text, parts)
+pub fn chunk(text: &str, part: usize, size: usize) -> (String, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let parts = chars.len().div_ceil(size).max(1);
+    let from = part.min(parts - 1) * size;
+    let to = (from + size).min(chars.len());
+    (chars[from..to].iter().collect(), parts)
+}
+
+/// parse a URL query ("a=1&b=x%20y") into params
+pub fn parse_query(q: &str) -> BTreeMap<String, String> {
+    q.split('&')
+        .filter_map(|kv| kv.split_once('=').or(Some((kv, ""))))
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, v)| (k.to_string(), url_decode(v)))
+        .collect()
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(x) => {
+                        out.push(x);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nous-pages-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_filters_format_and_pass_the_rest() {
+        assert_eq!(eur("12386.23"), "12.386,23");
+        assert_eq!(eur("-3.50"), "-3,50");
+        assert_eq!(eur("abc"), "abc");
+        assert_eq!(data_pt("2026-03-01"), "01-03-2026");
+        assert_eq!(mes_pt("2026-03"), "03-2026");
+        assert_eq!(dia("2026-03-09"), "09");
+        assert_eq!(dia("31"), "31");
+    }
+
+    #[test]
+    fn values_are_escaped_and_filters_work_in_templates() {
+        let html = render_source(
+            "<p>{{ x }} {{ v|eur }} {% if v is negative %}neg{% endif %}</p>",
+            &json!({"x": "<b>", "v": "-1234.50"}),
+        )
+        .unwrap();
+        assert_eq!(html, "<p>&lt;b&gt; -1.234,50 neg</p>");
+    }
+
+    #[test]
+    fn a_page_is_files_with_sql_sources_and_params() {
+        let d = dir("sql");
+        let db = crate::db::Db::open(&d).unwrap();
+        db.with_conn(|c| {
+            c.execute("INSERT INTO fin_account (id, nome, tipo) VALUES ('a','Conta A','conta'), ('b','Cartao B','cartao')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let p = file_path(&d, "contas", "toml").unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "title = \"T\"\n[[data]]\nname = \"rows\"\nsource = \"sql\"\nsql = \"SELECT nome FROM fin_account WHERE tipo = :tipo\"\n").unwrap();
+        std::fs::write(file_path(&d, "contas", "html").unwrap(), "{{ title }}:{% for r in rows %}[{{ r.nome }}]{% endfor %}").unwrap();
+        let mut params = BTreeMap::new();
+        params.insert("tipo".to_string(), "cartao".to_string());
+        let (html, _) = render(&d, Some(&db), "contas", &params).unwrap();
+        assert_eq!(html, "T:[Cartao B]");
+        assert_eq!(list(&d), vec!["contas"]);
+        // an edit applies at once (no restart)
+        std::fs::write(file_path(&d, "contas", "html").unwrap(), "{{ rows|length }}").unwrap();
+        assert_eq!(render(&d, Some(&db), "contas", &params).unwrap().0, "1");
+        drop(db);
+    }
+
+    #[test]
+    fn a_writing_sql_and_bad_files_are_refused() {
+        let d = dir("refuse");
+        let db = crate::db::Db::open(&d).unwrap();
+        let p = file_path(&d, "x", "toml").unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[[data]]\nname = \"r\"\nsource = \"sql\"\nsql = \"DELETE FROM fin_account\"\n").unwrap();
+        std::fs::write(file_path(&d, "x", "html").unwrap(), "ok").unwrap();
+        let e = render(&d, Some(&db), "x", &BTreeMap::new()).unwrap_err();
+        assert!(format!("{e:#}").contains("read-only"), "{e:#}");
+        assert!(write_file(&d, Some(&db), "x", "html", "{% for %}").is_err(), "broken template");
+        assert!(write_file(&d, Some(&db), "x", "toml", "data = 3").is_err(), "bad toml");
+        assert!(write_file(&d, Some(&db), "../x", "html", "ok").is_err(), "a path");
+        assert!(write_file(&d, Some(&db), "x", "exe", "ok").is_err(), "a file kind");
+        assert!(render(&d, Some(&db), "missing", &BTreeMap::new()).is_err());
+        drop(db);
+    }
+
+    #[test]
+    fn write_file_keeps_the_previous_version() {
+        let d = dir("bak");
+        std::fs::create_dir_all(d.join("templates").join("p")).unwrap();
+        write_file(&d, None, "p", "md", "v1").unwrap();
+        write_file(&d, None, "p", "md", "v2").unwrap();
+        assert_eq!(read_file(&d, "p", "md").unwrap(), "v2");
+        let bak = std::fs::read_to_string(d.join("templates").join("p").join("p.md.bak")).unwrap();
+        assert_eq!(bak, "v1");
+    }
+
+    #[test]
+    fn edit_replaces_one_exact_occurrence() {
+        let d = dir("edit");
+        write_file(&d, None, "p", "md", "a b a").unwrap();
+        assert!(edit_file(&d, None, "p", "md", "a", "x").is_err(), "twice");
+        assert!(edit_file(&d, None, "p", "md", "zz", "x").is_err(), "absent");
+        edit_file(&d, None, "p", "md", "b", "c").unwrap();
+        assert_eq!(read_file(&d, "p", "md").unwrap(), "a c a");
+        let (c, n) = chunk("abcdefg", 1, 3);
+        assert_eq!((c.as_str(), n), ("def", 3));
+        assert_eq!(chunk("", 0, 3), (String::new(), 1));
+    }
+
+    #[test]
+    fn the_query_is_decoded() {
+        let q = parse_query("mes=2026-12&t=1&n=a%20b+c&flag");
+        assert_eq!(q["mes"], "2026-12");
+        assert_eq!(q["n"], "a b c");
+        assert_eq!(q["flag"], "");
+    }
+
+    /// the SHIPPED financial template renders the real data layer:
+    /// the months, the pt formats, the credit/debit columns, the
+    /// uncategorized list with its ids and total, the transito, the
+    /// credits with their totals, and the escaping of user text
+    #[test]
+    fn the_financial_template_renders_the_data_layer() {
+        let d = dir("fin");
+        seed_defaults(&d).unwrap();
+        let db = crate::db::Db::open(&d).unwrap();
+        let now = chrono::Local::now().format("%Y-%m").to_string();
+        let day = |dd: &str| format!("{now}-{dd}");
+        crate::fin::add_row(&db, "Santander", "conta", &day("01"), "Salario <Acme>", 250000, Some("Salario")).unwrap();
+        crate::fin::add_row(&db, "Santander", "conta", &day("02"), "COMPRA CONTINENTE", -4520, Some("Mercados")).unwrap();
+        crate::fin::add_row(&db, "Santander", "conta", &day("03"), "Cafe", -350, None).unwrap();
+        crate::fin::add_row(&db, "Santander", "conta", &day("04"), "TRF de Joao", 1000, None).unwrap();
+        crate::fin::budget_set(&db, &now, "Mercados", 50000).unwrap();
+        crate::fin::credit_set(&db, "Credibom", Some("1"), Some("auto"), 992116, 15381, Some("TAN 8.3%"), Some("2026-03-09"), Some("2099-12-09"), None, None, None).unwrap();
+        crate::fin::credit_set(&db, "Santander", Some("2"), None, 47182, 6984, None, None, Some("2099-06-20"), None, None, None).unwrap();
+        db.with_conn(|c| {
+            c.execute("UPDATE fin_credit SET vencimento = '20' WHERE instituicao = 'Santander'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let (html, ctx) = render(&d, Some(&db), "relatorio_financeiro", &BTreeMap::new()).unwrap();
+        assert_eq!(ctx["fin"]["mes_aberto"], now.as_str());
+        let mes_pt_now = mes_pt(&now);
+        assert!(html.contains(&format!("<option value=\"{now}\" selected>{mes_pt_now}</option>")), "{html}");
+        assert!(html.contains("2.510,00"), "receitas (the salary + the transfer)");
+        assert!(html.contains("Salario &lt;Acme&gt;"), "escaped");
+        assert!(!html.contains("<Acme>"));
+        // credit/debit columns: the debit in the debit column
+        assert!(html.contains("<td class=\"num pos\"></td><td class=\"num neg\">-45,20</td>"), "{html}");
+        // the uncategorized: ids, the count and the exact net total
+        assert!(html.contains("sem categoria (2 movimento(s), 6,50 EUR)"), "{html}");
+        assert!(html.contains("class=\"mv-id\""));
+        // the credits: the due's day, the totals, the month's
+        // installment of a recurring day ("20" is due every month)
+        assert!(html.contains("<td class=\"nw\">09</td>"), "the due's day");
+        assert!(html.contains("<td class=\"nw\">20</td>"));
+        assert!(html.contains("10.392,98"), "the credits' balance total");
+        assert!(html.contains("223,65"), "the installments per month");
+        assert!(html.contains("<div class=\"l\">prestacoes do mes</div><div class=\"v\">69,84</div>"), "only the recurring one is due this month: {html}");
+        assert!(html.contains("pickMes('"), "the old-browser switch");
+        assert!(html.contains("getAttribute('data-mes')"));
+        assert!(!html.contains("forEach"));
+        assert!(html.contains("JSON.stringify({tipo:'fechar_relatorio'})"));
+        assert!(!html.contains("[["), "no unrendered token");
+        drop(db);
+    }
+
+    #[test]
+    fn the_defaults_are_seeded_once_and_never_overwrite() {
+        let d = dir("seed");
+        assert_eq!(seed_defaults(&d).unwrap(), DEFAULTS.len());
+        std::fs::write(file_path(&d, "relatorio_financeiro", "md").unwrap(), "mine").unwrap();
+        assert_eq!(seed_defaults(&d).unwrap(), 0);
+        assert_eq!(read_file(&d, "relatorio_financeiro", "md").unwrap(), "mine");
+    }
+}

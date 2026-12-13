@@ -336,9 +336,11 @@ impl Graph {
         format!("requisito-{}", out.trim_matches('-'))
     }
 
-    /// 5.22: store (idempotent) the requirement of a tipo — what the
-    /// page should contain. The knowledge lives in the graph (the user
-    /// edits the claim to change the requirement, zero rebuild)
+    /// 5.22: store (idempotent) the requirement of a tipo. 5.38: the
+    /// instructions live in the page's md file now; the graph's
+    /// requirement is only read as the older builds' fallback, so
+    /// storing one is a test helper
+    #[cfg(test)]
     pub fn requisito_set(&self, tipo: &str, texto: &str) -> Result<()> {
         let id = Self::requisito_id(tipo);
         if self.claim(&id)?.is_some() {

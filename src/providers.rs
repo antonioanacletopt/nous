@@ -327,7 +327,7 @@ impl Providers {
             );
         }
         if let Ok(t) = serde_json::to_string_pretty(&*f) {
-            let _ = std::fs::write(&self.usage_path, t);
+            let _ = crate::fstools::write_atomic(&self.usage_path, t);
         }
     }
 

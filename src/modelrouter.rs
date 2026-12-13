@@ -400,7 +400,7 @@ impl ModelRouter {
             let _ = std::fs::create_dir_all(
                 self.vision_path.parent().unwrap_or(std::path::Path::new(".")),
             );
-            let _ = std::fs::write(&self.vision_path, t);
+            let _ = crate::fstools::write_atomic(&self.vision_path, t);
         }
         *self.vision.lock().unwrap() = new_cache;
         (vision, true)
@@ -543,7 +543,7 @@ impl ModelRouter {
             }
         }
         if let Ok(t) = serde_json::to_string_pretty(&*m) {
-            let _ = std::fs::write(&self.metrics_path, t);
+            let _ = crate::fstools::write_atomic(&self.metrics_path, t);
         }
     }
 
@@ -571,7 +571,7 @@ impl ModelRouter {
             _ => stats.usage_missing = stats.usage_missing.saturating_add(1),
         }
         if let Ok(t) = serde_json::to_string_pretty(&*m) {
-            let _ = std::fs::write(&self.metrics_path, t);
+            let _ = crate::fstools::write_atomic(&self.metrics_path, t);
         }
     }
 

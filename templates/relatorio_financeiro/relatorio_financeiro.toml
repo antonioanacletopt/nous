@@ -1,0 +1,10 @@
+title = "Financas"
+
+# the page's data: one named source of the house (the financial
+# report: every month from the oldest with data up to now, the sheet
+# to open, the credits). The money is computed by the data layer, in
+# cents; this page only presents it. The page's query parameter
+# `mes` (YYYY-MM) chooses the month requested
+[[data]]
+name = "fin"
+source = "fin.report"

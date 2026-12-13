@@ -762,12 +762,71 @@ per call; call again for each distinct fact."
         ToolDef {
             name: "page_requirements".to_string(),
             read_only_hint: Some(true),
-            description: "Reads the REQUIREMENTS of a page's kind — what the page should contain, in what order, and what to highlight. The requirement is the house's own knowledge of the spec, stored in the graph (the user edits it to change the requirement; it is never hardcoded in the code). Call it BEFORE you build the page of that kind: with the financial report (tipo 'relatorio_financeiro') read it before you call fin_report, and let it guide your analysis. Returns the requirement's text, or a note that none is stored (then use your own intelligence and what the data shows)."
+            description: "Reads the INSTRUCTIONS of a page kind (its file data/templates/<tipo>/<tipo>.md): what the page shows, its data and its display rules. Call it BEFORE you build, change or summarize a page of that kind (with the financial report, tipo 'relatorio_financeiro', before fin_report)."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "tipo": { "type": "string", "description": "the page's kind (e.g. 'relatorio_financeiro')" }
+                },
+                "required": ["tipo"]
+            }),
+        },
+        // 5.38: the PAGES are files (data/templates/<tipo>/: the
+        // template, the data sources, the instructions). These tools
+        // let the assistant read, change, create and show them on the
+        // user's request — no code change, no restart
+        ToolDef {
+            name: "page_get".to_string(),
+            read_only_hint: Some(true),
+            description: "Lists the pages, or reads one file of a page. A page is a folder data/templates/<tipo>/ with <tipo>.html (the template: Jinja syntax; display filters |eur |data_pt |mes_pt |dia and the test 'is negative'), <tipo>.toml (its data sources: named sources such as fin.report, or read-only sql on the database) and <tipo>.md (its instructions). Without 'tipo': the list. Long files come in parts: pass 'part' (0-based) to read the next ones. Read a file BEFORE you change it.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tipo": { "type": "string", "description": "the page's name (e.g. 'relatorio_financeiro'); absent = list the pages" },
+                    "file": { "type": "string", "enum": ["html", "md", "toml"], "description": "which file (default md)" },
+                    "part": { "type": "integer", "description": "the part to read, 0-based (default 0)" }
+                }
+            }),
+        },
+        ToolDef {
+            name: "page_edit".to_string(),
+            read_only_hint: None,
+            description: "Changes a page's file by replacing ONE exact piece of text ('old', copied from page_get, with enough context to be unique) with 'new'. The result is validated before it is saved (a template must render with the page's data; a toml must parse) and the previous version is kept. Use for any change the user asks for in a page: layout, columns, formats, sections, texts, data sources. Never put computed money in a template: money comes from the data sources.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tipo": { "type": "string", "description": "the page's name" },
+                    "file": { "type": "string", "enum": ["html", "md", "toml"] },
+                    "old": { "type": "string", "description": "the exact text to replace (unique in the file)" },
+                    "new": { "type": "string", "description": "the replacement" }
+                },
+                "required": ["tipo", "file", "old", "new"]
+            }),
+        },
+        ToolDef {
+            name: "page_set".to_string(),
+            read_only_hint: None,
+            description: "Writes a page's whole file (creates a new page, or replaces a file). Validated before it is saved; the previous version is kept. For a NEW page write its toml (data sources) first, then its html, then its md (the instructions). For a small change prefer page_edit.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tipo": { "type": "string", "description": "the page's name (letters, digits, '_', '-')" },
+                    "file": { "type": "string", "enum": ["html", "md", "toml"] },
+                    "content": { "type": "string", "description": "the file's full content" }
+                },
+                "required": ["tipo", "file", "content"]
+            }),
+        },
+        ToolDef {
+            name: "page_show".to_string(),
+            read_only_hint: None,
+            description: "Renders a page and shows it to the user in the chat's canvas (never write its url or path). 'params' are the page's parameters (e.g. {\"mes\": \"2026-12\"}).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tipo": { "type": "string", "description": "the page's name" },
+                    "params": { "type": "object", "description": "the page's parameters (strings)" }
                 },
                 "required": ["tipo"]
             }),
@@ -1006,7 +1065,8 @@ mod tests {
         // 5.21: +1 (fin_recorrente_set — the contracted values)
         // 5.22: +1 (page_requirements — the generic page builder's
         // requirements' door, in the graph)
-        assert_eq!(defs.len(), 32);
+        // 5.38: +4 (page_get, page_edit, page_set, page_show)
+        assert_eq!(defs.len(), 36);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
