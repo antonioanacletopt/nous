@@ -40,6 +40,9 @@ pdf-extract = "0.12"
 # runs as a child process: a crash never takes the daemon down) and
 # the async runtime it needs (one small runtime, owned by copilot.rs)
 copilot-sdk = "=2.0.13-preview.2"
+# 5.39d: the Copilot adapter's tool handler (the SDK's ToolHandler
+# trait is #[async_trait])
+async-trait = "0.1"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "time"] }
 minijinja = { version = "3", features = ["serde"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

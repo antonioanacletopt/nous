@@ -213,6 +213,11 @@ pub struct ModelRouter {
 }
 
 impl ModelRouter {
+    /// the providers (the daemon installs the tool execution on the
+    /// "copilot" kind — 5.39d)
+    pub fn providers(&self) -> &Arc<crate::providers::Providers> {
+        &self.providers
+    }
     /// one endpoint (the tests; the pre-5.37 single upstream)
     #[cfg(test)]
     pub fn new(
@@ -526,8 +531,15 @@ impl ModelRouter {
     /// (vLLM) returns 400 to "auto" tool choice (without
     /// --enable-auto-tool-choice) — sending tools to a model that
     /// does not support them wastes the call and opens the fallback
-    /// on every greeting
+    /// on every greeting. 5.39d: the "copilot" kind knows tools too
+    /// (the SDK session services them through the daemon's
+    /// execution) — declared or not
     pub fn tools_capable(&self, model: &str) -> bool {
+        if let Some((p, _)) = self.providers.resolve(model) {
+            if p.kind == "copilot" {
+                return true;
+            }
+        }
         if self.caps.tools.is_empty() {
             return model == self.preferred;
         }

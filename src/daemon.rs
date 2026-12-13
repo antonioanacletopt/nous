@@ -1100,6 +1100,12 @@ pub struct Daemon {
     /// 5.10 (A3): the "always" exceptions (data/shell-always.json) —
     /// usage state, not configuration
     shell_always_path: PathBuf,
+    /// 5.10 (A3): the "always" exceptions LOADED (the file at the
+    /// daemon's start; the shell tool re-reads it per call, the
+    /// Copilot's tool execution uses this snapshot — fail-soft: an
+    /// "always" chosen after the start is read by the shell on the
+    /// next call, as always)
+    shell_always: Vec<String>,
     /// 5.13 (T2): the "session" authorizations (in memory; they die on
     /// daemon restart) — the user chose "only in this session"
     shell_session: Arc<Mutex<Vec<String>>>,
@@ -1464,6 +1470,7 @@ impl Daemon {
             // 5.10 (A3): the shell tool (allowlist + the exceptions)
             shell_allow: cfg.shell.allow.clone(),
             shell_always_path: data_dir.join("shell-always.json"),
+            shell_always: shell_always_load(&data_dir.join("shell-always.json")),
             shell_session: Arc::new(Mutex::new(Vec::new())),
             auth_pending: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
@@ -2132,7 +2139,96 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // and the log already receive writes from several threads). Ollama
         // is what limits parallel generation (num_parallel) — the
         // threads only wait on HTTP.
+        // 5.39d: the Copilot provider's tool execution (the SDK's
+        // session services the request's tools through the daemon's
+        // run_tool + the approval's resolution — the SAME body as the
+        // chat's loop, minus the stream: the TUI's events are not
+        // visible in the child process, so the authorization comes
+        // back as a refusal, fail-soft, as the path without a stream).
+        // The state is CLONED before the daemon moves into the Arc
+        // (self is consumed by the Arc::new below)
+        let copilot_install: Option<(
+            Vec<String>,
+            Vec<String>,
+            PathBuf,
+            Arc<Mutex<Vec<String>>>,
+            PathBuf,
+            Vec<crate::providers::Provider>,
+        )> = if let Some(models) = &self.models {
+            let providers = models.providers();
+            let copilot: Vec<crate::providers::Provider> = providers
+                .list()
+                .iter()
+                .filter(|p| p.kind == "copilot")
+                .cloned()
+                .collect();
+            if copilot.is_empty() {
+                None
+            } else {
+                Some((
+                    self.shell_allow.clone(),
+                    self.shell_always.clone(),
+                    self.shell_always_path.clone(),
+                    self.shell_session.clone(),
+                    self.data_dir.clone(),
+                    copilot,
+                ))
+            }
+        } else {
+            None
+        };
         let daemon = std::sync::Arc::new(self);
+        if let Some((shell_allow, shell_always, shell_always_path, shell_session, data_dir, copilot)) = copilot_install {
+            if let Some(models) = &daemon.models {
+                let providers = models.providers();
+                for p in &copilot {
+                    let d = std::sync::Arc::clone(&daemon);
+                    let allow = shell_allow.clone();
+                    let always = shell_always.clone();
+                    let always_path = shell_always_path.clone();
+                    let session = shell_session.clone();
+                    let dd = data_dir.clone();
+                    let exec: crate::providers::ToolExec = Arc::new(move |name: String, args: J| {
+                        // the daemon's state is re-borrowed through
+                        // the Arc (the closure is Send + 'static: it
+                        // outlives the ask that built it). The env
+                        // borrows the daemon (run_tool is synchronous:
+                        // the borrow ends before the closure returns)
+                        let env = ToolEnv {
+                            cwd: std::env::current_dir().unwrap_or_default(),
+                            allow: allow.clone(),
+                            always: always.clone(),
+                            always_path: Some(always_path.clone()),
+                            always_proj: Vec::new(),
+                            always_proj_path: None,
+                            session: session.clone(),
+                            auth: None, // the child has no stream: no card
+                            sink: None,
+                            snap_rid: None,
+                            cancel: None,
+                            procs: None,
+                            todos: None,
+                            todo_key: None,
+                            tasks: Some(&d.tasks),
+                            alerts: Some(&d.alerts),
+                            db: d.db.as_ref(),
+                            data_dir: Some(&dd),
+                            eb_guard: Some(&d.eb_guard),
+                            artifact: Arc::new(Mutex::new(None)),
+                            graph: Some(d.graph.as_ref()),
+                        };
+                        let rid = format!("c{}", d.req_seq.fetch_add(1, Ordering::SeqCst));
+                        match d.run_tool(&env, &name, &args, &rid) {
+                            ToolRun::Done(t) => t,
+                            ToolRun::Approval { server, request } => {
+                                d.resolve_approval(&rid, &server, &name, &args, &request, None)
+                            }
+                        }
+                    });
+                    providers.set_tool_exec(&p.name, exec);
+                }
+            }
+        }
         // 5.16t: the scheduler of the scheduled tasks — the daemon
         // stays alive (the sleep is a background run), so the tasks
         // fire even with no window open. A pure-code loop: every
@@ -8279,7 +8375,7 @@ has no tools; the route passes to {m} (coding agent)"
     /// The result goes to the model as any tool result (the denial
     /// arrives as the server's error text — the model sees it and
     /// stops)
-    fn resolve_approval(
+    pub fn resolve_approval(
         &self,
         rid: &str,
         server: &str,
@@ -9070,7 +9166,7 @@ proceder."
     /// shares it byte for byte). The Approval comes back UNRESOLVED:
     /// the user's card is shown by the MAIN thread (one card at a
     /// time, in the model's order — never two cards at once)
-    fn run_tool(&self, env: &ToolEnv, name: &str, args: &J, rid: &str) -> ToolRun {
+    pub fn run_tool(&self, env: &ToolEnv, name: &str, args: &J, rid: &str) -> ToolRun {
         let t0 = Instant::now();
         let res = exec_tool(
             Some(&self.mcp),
@@ -12821,7 +12917,7 @@ fn read_only_tool_names(mcp: &mcp::McpRegistry) -> std::collections::HashSet<Str
 /// 5.16r (3): the result of ONE tool call in the loop — the text,
 /// or the UNRESOLVED approval (the user's card is the main
 /// thread's; a worker only returns the request)
-enum ToolRun {
+pub enum ToolRun {
     Done(String),
     Approval {
         server: String,
@@ -13309,7 +13405,7 @@ fn todo_render(tasks: &[Task]) -> String {
 /// here) + the shell policy. `auth`/`emit` are Some only on the path that
 /// has a channel to ask (the TUI's stream); on the others, the shell tool
 /// only runs what the allowlist authorizes
-struct ToolEnv<'a> {
+pub struct ToolEnv<'a> {
     cwd: PathBuf,
     allow: Vec<String>,
     always: Vec<String>,
@@ -13395,7 +13491,7 @@ trait StreamSink: Send + Sync {
 /// sink sets it when the client dies). Who runs the ask uses the
 /// flag to stop early and to NOT save in the RAW (the user didn't
 /// receive the conversation)
-struct StreamCtx {
+pub struct StreamCtx {
     sink: Arc<dyn StreamSink>,
     cancel: Arc<AtomicBool>,
 }

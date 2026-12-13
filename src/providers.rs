@@ -73,7 +73,33 @@ fn default_kind() -> String {
     "openai".to_string()
 }
 
-#[derive(Debug, Clone)]
+/// The daemon's tool execution (copilot.rs's door): the tool's name +
+/// arguments -> the result text (the daemon's run_tool + the
+/// approval's resolution, as the chat's loop). The closure borrows
+/// nothing: the daemon re-borrows its own state through the Arc that
+/// captures it
+pub type ToolExec = std::sync::Arc<dyn Fn(String, serde_json::Value) -> String + Send + Sync>;
+
+/// the Provider's Debug (the tool_exec closure has no Debug): the
+/// presence of the execution is shown, never the closure
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("models", &self.models)
+            .field("api_key", &"<redacted>")
+            .field("monthly_token_limit", &self.monthly_token_limit)
+            .field("paid", &self.paid)
+            .field("quota_reserve_pct", &self.quota_reserve_pct)
+            .field("tool_exec", &self.tool_exec.is_some())
+            .finish()
+    }
+}
+
+/// the Provider (the tool_exec closure has no Debug: the manual Debug
+/// above shows its presence, never the closure)
 pub struct Provider {
     pub name: String,
     pub kind: String,
@@ -83,6 +109,31 @@ pub struct Provider {
     pub monthly_token_limit: Option<u64>,
     pub paid: bool,
     pub quota_reserve_pct: f64,
+    /// 5.39d: the door to the tool execution (the daemon's run_tool,
+    /// captured as a closure). Only the "copilot" kind has one (the
+    /// SDK session needs it to service the request's tools); the
+    /// OpenAI kinds execute the tools in the caller's own loop
+    pub tool_exec: Option<ToolExec>,
+}
+
+/// the Arc's clone: the tool execution (the daemon's run_tool) is
+/// shared by reference — the Provider is cloned all over the daemon
+/// (route_body's result, the catalog), and the closure is the door
+/// that must not be duplicated
+impl Clone for Provider {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            base_url: self.base_url.clone(),
+            models: self.models.clone(),
+            api_key: self.api_key.clone(),
+            monthly_token_limit: self.monthly_token_limit,
+            paid: self.paid,
+            quota_reserve_pct: self.quota_reserve_pct,
+            tool_exec: self.tool_exec.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -173,6 +224,10 @@ pub struct Providers {
     /// model reference -> price rank (paid providers, from their
     /// catalog; refreshed with it)
     prices: Mutex<BTreeMap<String, u8>>,
+    /// 5.39d: the daemon's tool execution per provider (the list is
+    /// immutable after from_config; the exec is installed at the
+    /// daemon's startup, one door)
+    exec_slots: Mutex<BTreeMap<String, ToolExec>>,
 }
 
 impl Providers {
@@ -228,6 +283,7 @@ impl Providers {
                 monthly_token_limit: c.monthly_token_limit,
                 paid: c.paid,
                 quota_reserve_pct: c.quota_reserve_pct,
+                tool_exec: None,
             });
         }
         let mut default = String::new();
@@ -246,6 +302,7 @@ impl Providers {
                             monthly_token_limit: None,
                             paid: false,
                             quota_reserve_pct: 0.0,
+                            tool_exec: None,
                         });
                         default = "upstream".to_string();
                     }
@@ -271,6 +328,7 @@ impl Providers {
                 usage: Mutex::new(usage),
                 usage_path,
                 prices: Mutex::new(BTreeMap::new()),
+                exec_slots: Mutex::new(BTreeMap::new()),
             },
             notes,
         )
@@ -289,12 +347,14 @@ impl Providers {
                 monthly_token_limit: None,
                 paid: false,
                 quota_reserve_pct: 0.0,
+                tool_exec: None,
             }],
             default: name.to_string(),
             data_dir: data_dir.to_path_buf(),
             usage: Mutex::new(UsageFile::default()),
             usage_path: data_dir.join("provider_usage.json"),
             prices: Mutex::new(BTreeMap::new()),
+            exec_slots: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -315,7 +375,11 @@ impl Providers {
         body: &serde_json::Value,
         timeout: std::time::Duration,
     ) -> Result<serde_json::Value> {
-        crate::copilot::chat(p, &self.data_dir, body, timeout)
+        let exec = p
+            .tool_exec
+            .clone()
+            .or_else(|| self.tool_exec(&p.name));
+        crate::copilot::chat(p, &self.data_dir, body, timeout, exec)
     }
 
     /// The catalog of a provider that has no HTTP listing ("copilot",
@@ -368,6 +432,31 @@ impl Providers {
         if let Ok(t) = serde_json::to_string_pretty(&*f) {
             let _ = crate::fstools::write_atomic(&self.usage_path, t);
         }
+    }
+
+    /// 5.39d: the daemon's tool execution for a provider (the "copilot"
+    /// kind's SDK session needs it to service the request's tools).
+    /// The closure borrows nothing: the daemon re-borrows its own
+    /// state through the Arc that captures it (the Daemon is behind
+    /// an Arc<>)
+    pub fn set_tool_exec(&self, name: &str, exec: ToolExec) {
+        // the list is immutable after from_config (the daemon is
+        // long-lived); the exec is installed through a Mutex on the
+        // Provider's own slot (interior mutability, one door)
+        self.exec_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), exec);
+    }
+
+    /// the tool execution installed for a provider (None = the
+    /// OpenAI kinds: the caller's loop executes the tools)
+    pub fn tool_exec(&self, name: &str) -> Option<ToolExec> {
+        self.exec_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 
     fn blocked_until(&self, provider: &str) -> Option<String> {
