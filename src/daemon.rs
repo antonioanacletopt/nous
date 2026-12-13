@@ -2543,6 +2543,17 @@ raw-archive.jsonl (buffer keeps only the pending)"
             self.handle_logout(request);
             return;
         }
+        // the public pages (data/public/<name>.html): the links of the
+        // Google OAuth consent screen, reached through the tunnel
+        if !is_post && path.starts_with("/public/") {
+            let name = &path["/public/".len()..];
+            let r = match crate::pages::public_page(&self.data_dir, name) {
+                Some(html) => Self::html_response(html, 200),
+                None => Self::html_response("not found".to_string(), 404),
+            };
+            request.respond(r).ok();
+            return;
+        }
         if is_post && url == "/v1/chat/completions" {
             // v8 (step 2): the context can come in a header before reading
             // the body (reading the body consumes the reader)

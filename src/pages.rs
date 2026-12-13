@@ -55,6 +55,26 @@ const DEFAULTS: &[(&str, &str, &str)] = &[(
 /// the files of a page
 pub const KINDS: &[&str] = &["html", "md", "toml"];
 
+/// the public pages (data/public/<name>.html): static files served
+/// WITHOUT the token at /public/<name> - the home, privacy and terms
+/// pages an OAuth consent screen links to. Shipped defaults, seeded
+/// only when missing
+const PUBLIC_DEFAULTS: &[(&str, &str)] = &[
+    ("home", include_str!("../public/home.html")),
+    ("privacy", include_str!("../public/privacy.html")),
+    ("terms", include_str!("../public/terms.html")),
+];
+
+pub fn public_path(data_dir: &Path, name: &str) -> Option<PathBuf> {
+    valid_tipo(name).then(|| data_dir.join("public").join(format!("{name}.html")))
+}
+
+/// the public page `name` (an optional ".html" suffix is accepted)
+pub fn public_page(data_dir: &Path, name: &str) -> Option<String> {
+    let name = name.strip_suffix(".html").unwrap_or(name);
+    public_path(data_dir, name).and_then(|p| std::fs::read_to_string(p).ok())
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageDef {
@@ -110,6 +130,17 @@ pub fn seed_defaults(data_dir: &Path) -> Result<usize> {
     let mut n = 0;
     for (tipo, kind, content) in DEFAULTS {
         let p = file_path(data_dir, tipo, kind).ok_or_else(|| anyhow!("bad default"))?;
+        if p.exists() {
+            continue;
+        }
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&p, content)?;
+        n += 1;
+    }
+    for (name, content) in PUBLIC_DEFAULTS {
+        let p = public_path(data_dir, name).ok_or_else(|| anyhow!("bad default"))?;
         if p.exists() {
             continue;
         }
@@ -726,9 +757,21 @@ mod tests {
     #[test]
     fn the_defaults_are_seeded_once_and_never_overwrite() {
         let d = dir("seed");
-        assert_eq!(seed_defaults(&d).unwrap(), DEFAULTS.len());
+        assert_eq!(seed_defaults(&d).unwrap(), DEFAULTS.len() + PUBLIC_DEFAULTS.len());
         std::fs::write(file_path(&d, "relatorio_financeiro", "md").unwrap(), "mine").unwrap();
         assert_eq!(seed_defaults(&d).unwrap(), 0);
         assert_eq!(read_file(&d, "relatorio_financeiro", "md").unwrap(), "mine");
+    }
+
+    #[test]
+    fn public_pages_are_plain_names_only() {
+        let d = dir("public");
+        seed_defaults(&d).unwrap();
+        assert!(public_page(&d, "privacy").unwrap().contains("Privacy policy"));
+        assert_eq!(public_page(&d, "terms.html"), public_page(&d, "terms"));
+        assert!(public_page(&d, "missing").is_none());
+        assert!(public_page(&d, "../config").is_none());
+        assert!(public_page(&d, "..%2Fconfig").is_none());
+        assert!(public_page(&d, "").is_none());
     }
 }
