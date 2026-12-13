@@ -1,0 +1,32 @@
+# How the house reads the user's reaction to an answer (verdict.rs).
+# The user's next message in the same conversation is the reaction.
+# Matching ignores case, accents and punctuation; a phrase matches whole
+# words. When nothing here decides, a free model judges the reaction.
+# Edit freely: the daemon reads this file
+# (data/router/signals.toml) on every judgment.
+
+# an approving phrase only counts in a reaction up to this size
+# (a long message is a new request that happens to say "obrigado")
+approve_max_chars = 120
+
+approve = [
+    "obrigado", "obrigada", "perfeito", "excelente", "funcionou",
+    "ja funciona", "esta bom", "esta otimo", "ficou bem", "ficou otimo",
+    "muito bem", "aprovado", "era isso", "e isso mesmo",
+    "exatamente", "spot on", "great", "thanks", "works",
+]
+
+# the whole reaction is one of these
+approve_exact = ["ok", "sim", "certo", "boa", "top", "fixe", "yes", "nice"]
+
+# these win over the approving ones ("obrigado mas nao funcionou").
+# Only phrases about the ANSWER: "falhou" alone is also "o pagamento
+# falhou, porque?" - those cases go to the judge model
+reject = [
+    "errado", "errada", "esta mal", "isso esta mal", "nao e isso",
+    "nao funcionou", "continua a falhar", "tenta outra vez",
+    "tenta de novo", "outra vez mal", "nao ficou bem", "enganaste",
+    "enganaste te", "incorreto", "incorreta", "nao percebeste",
+    "inventaste", "nao fizeste", "nao fez nada", "nada mudou",
+    "wrong", "didn t work", "try again",
+]

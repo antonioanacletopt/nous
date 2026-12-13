@@ -311,6 +311,23 @@ pub struct Capabilities {
     /// many characters (a short "porque ...?" is not worth a plan)
     #[serde(default = "default_plan_min_chars")]
     pub plan_min_chars: usize,
+    /// the quality/cost ratio of the ranking: value = score / (1 +
+    /// cost_weight x cost tier). 0 = price ignored; higher = the free
+    /// models win more often
+    #[serde(default = "default_cost_weight")]
+    pub cost_weight: f64,
+    /// how many automatic outcomes one verdict of the user is worth
+    /// (the reaction in the conversation: approved or corrected)
+    #[serde(default = "default_user_weight")]
+    pub user_weight: f64,
+}
+
+fn default_cost_weight() -> f64 {
+    0.25
+}
+
+fn default_user_weight() -> f64 {
+    3.0
 }
 
 fn default_plan_min_chars() -> usize {
@@ -326,6 +343,8 @@ impl Default for Capabilities {
             review: Vec::new(),
             plan: Vec::new(),
             plan_min_chars: default_plan_min_chars(),
+            cost_weight: default_cost_weight(),
+            user_weight: default_user_weight(),
         }
     }
 }

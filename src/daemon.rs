@@ -2039,6 +2039,12 @@ impl Daemon {
             Ok(false) => {}
             Err(e) => self.log(&format!("canaries: the defaults were not written ({e})")),
         }
+        // the signals of the user's reactions (data/router/signals.toml)
+        match crate::verdict::seed(&self.data_dir) {
+            Ok(true) => self.log("verdict: the default signals were written"),
+            Ok(false) => {}
+            Err(e) => self.log(&format!("verdict: the default signals were not written ({e})")),
+        }
         if self.graph.meta_value("last_sleep_ts")? == 0 {
             // "birth": never slept
             self.graph.set_meta("last_sleep_ts", now_ts())?;
@@ -4074,7 +4080,73 @@ degraded={degraded})"
         // tell you when it finishes" promise, kept in code)
         self.tick_proc_endings();
         self.tick_canaries();
+        self.tick_verdicts();
         self.deliver_alerts();
+    }
+
+    /// The user's verdicts (verdict.rs): the reactions waiting are
+    /// judged - the signals file first, then a free judge model when
+    /// the signals do not decide - and an approved or rejected answer
+    /// counts for every model of its stages. Bounded per tick
+    fn tick_verdicts(&self) {
+        const PER_TICK: usize = 5;
+        let Some(router) = self.models.as_ref() else {
+            return;
+        };
+        let pending = crate::verdict::pending(&self.data_dir, now_ts());
+        if pending.is_empty() {
+            return;
+        }
+        let signals = crate::verdict::load_signals(&self.data_dir).unwrap_or_default();
+        for t in pending.into_iter().take(PER_TICK) {
+            let reaction = t.reaction.clone().unwrap_or_default();
+            let (verdict, by) = match crate::verdict::lexical(&reaction, &signals) {
+                Some(v) => (v, "signals".to_string()),
+                None => match (self.upstream.as_ref(), router.select_judge()) {
+                    (Some(up), Some(judge)) => {
+                        let b = json!({
+                            "model": &judge,
+                            "stream": false,
+                            "max_tokens": 8,
+                            "messages": [
+                                {"role": "system", "content": crate::verdict::JUDGE_SYSTEM},
+                                {"role": "user", "content": crate::verdict::judge_prompt(&t)}
+                            ]
+                        });
+                        let t0 = Instant::now();
+                        match up.call(&b) {
+                            Ok(r) => {
+                                router.on_success(&judge, crate::modelrouter::TASK_JUDGE, t0.elapsed().as_millis() as u64);
+                                (crate::verdict::parse_judge(&final_answer_content(&r)), judge)
+                            }
+                            Err(e) => {
+                                router.on_failure(&judge, crate::modelrouter::TASK_JUDGE, &e.to_string());
+                                // judged later (the next tick)
+                                continue;
+                            }
+                        }
+                    }
+                    _ => (crate::verdict::Verdict::Neutral, "no judge".to_string()),
+                },
+            };
+            if verdict != crate::verdict::Verdict::Neutral {
+                let good = verdict == crate::verdict::Verdict::Approved;
+                for (m, task) in &t.models {
+                    router.user_verdict(m, task, good);
+                }
+            }
+            if let Err(e) = crate::verdict::set_verdict(&self.data_dir, &t.rid, verdict, &by) {
+                self.log(&format!("verdict: {} not stored ({e})", t.rid));
+                continue;
+            }
+            self.log(&format!(
+                "verdict: {} {:?} by {by} for {} (reaction: {})",
+                t.rid,
+                verdict,
+                t.models.iter().map(|(m, task)| format!("{m}/{task}")).collect::<Vec<_>>().join(", "),
+                truncate_chars(reaction.trim(), 60)
+            ));
+        }
     }
 
     /// The router's canaries (src/canary.rs): once a day, the review
@@ -7569,6 +7641,9 @@ has no tools; the route passes to {m} (coding agent)"
         // the stages of this answer and the model of each (the chat
         // shows them: the user follows who did what)
         let mut stages: Vec<(String, String)> = Vec::new();
+        // the same stages as (model, task): the user's verdict on this
+        // answer (verdict.rs) counts for each of them
+        let mut turn_models: Vec<(String, String)> = Vec::new();
         // the planning stage (capabilities.plan): a complex chat
         // request is first analyzed by a robust model, then carried
         // out by the executor (the tools model, usually a free one).
@@ -7610,7 +7685,8 @@ has no tools; the route passes to {m} (coding agent)"
                                             sys["content"] = json!(format!("{cur}\n\n{note}"));
                                         }
                                     }
-                                    stages.push((crate::lang::t(self.lang(), "etapa_plano").to_string(), pm));
+                                    stages.push((crate::lang::t(self.lang(), "etapa_plano").to_string(), pm.clone()));
+                                    turn_models.push((pm, crate::modelrouter::TASK_PLAN.to_string()));
                                 }
                             }
                             Err(e) => {
@@ -7870,7 +7946,28 @@ has no tools; the route passes to {m} (coding agent)"
         } else {
             crate::lang::t(self.lang(), "etapa_resposta")
         };
-        stages.push((answer_stage.to_string(), answer_by));
+        stages.push((answer_stage.to_string(), answer_by.clone()));
+        // the turn for the user's verdict (verdict.rs): the next
+        // message of this conversation will be its reaction (and this
+        // question is the previous turn's). A cache hit has no model
+        // to judge, but it still is a reaction
+        if !chat_cached {
+            turn_models.push((answer_by, task.to_string()));
+        }
+        if let (Some(q), Some(a)) = (last_user.as_deref(), content_raw.as_deref()) {
+            let turn = crate::verdict::Turn {
+                ts: now_ts(),
+                rid: rid.to_string(),
+                ctx: ctx.label.clone(),
+                question: q.to_string(),
+                answer: a.to_string(),
+                models: turn_models,
+                ..Default::default()
+            };
+            if let Err(e) = crate::verdict::record_turn(&self.data_dir, turn) {
+                self.log(&format!("{rid}: verdict: turn not recorded ({e})"));
+            }
+        }
         if from_chat {
             let line = stages
                 .iter()

@@ -60,6 +60,7 @@ mod tunnel;
 mod text;
 mod tools;
 mod tui;
+mod verdict;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

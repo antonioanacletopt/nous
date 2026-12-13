@@ -120,6 +120,14 @@ struct TaskStats {
     bad: u64,
     /// latency of the successful calls
     total_ms: u64,
+    /// the USER's verdicts on the answers this model took part in
+    /// (the reaction in the conversation: approved, or rejected /
+    /// corrected) - the strongest evidence, weighted by
+    /// capabilities.user_weight
+    #[serde(default)]
+    user_good: u64,
+    #[serde(default)]
+    user_bad: u64,
 }
 
 /// the task types the router learns per model
@@ -128,6 +136,8 @@ pub const TASK_COMPLEX: &str = "complex";
 pub const TASK_TOOLS: &str = "tools";
 pub const TASK_VISION: &str = "vision";
 pub const TASK_REVIEW: &str = "review";
+/// judging the user's reaction to an answer (verdict.rs)
+pub const TASK_JUDGE: &str = "judge";
 pub const TASK_PLAN: &str = "plan";
 pub const TASK_SUMMARY: &str = "summary";
 
@@ -142,10 +152,20 @@ const DEMOTE_BELOW: f64 = 0.5;
 const SCORE_BUCKET: f64 = 0.1;
 
 impl TaskStats {
-    /// Laplace-smoothed share of good calls
-    fn score(&self) -> f64 {
-        let good = self.n.saturating_sub(self.failures).saturating_sub(self.bad);
-        (good as f64 + 1.0) / (self.n as f64 + 2.0)
+    /// Laplace-smoothed share of good outcomes. The calls give the
+    /// automatic evidence (errors, guards, contracts, canaries); each
+    /// user verdict counts `user_weight` times (the user saw the real
+    /// result)
+    fn score(&self, user_weight: f64) -> f64 {
+        let good = self.n.saturating_sub(self.failures).saturating_sub(self.bad) as f64
+            + user_weight * self.user_good as f64;
+        let total = self.n as f64 + user_weight * (self.user_good + self.user_bad) as f64;
+        (good + 1.0) / (total + 2.0)
+    }
+
+    /// enough evidence to trust the score over the declared order
+    fn trusted(&self) -> bool {
+        self.n + self.user_good + self.user_bad >= MIN_SAMPLES
     }
 }
 
@@ -515,13 +535,18 @@ impl ModelRouter {
     }
 
     /// The healthy candidates for a task, best first. Learned, not
-    /// fixed: a model whose measured score on THIS task fell below
-    /// DEMOTE_BELOW goes to the end; with `cheap_first` the free
-    /// providers come before the paid ones (and the cheaper paid
-    /// before the dearer); then the measured score (models with few
-    /// calls get PRIOR_SCORE); ties keep the declared order (the
-    /// user's choice)
-    pub fn rank(&self, task: &str, cands: &[String], cheap_first: bool) -> Vec<String> {
+    /// fixed:
+    /// 1. a model whose measured score on THIS task fell below
+    ///    DEMOTE_BELOW, or that is outside the provider's plan, goes
+    ///    to the end;
+    /// 2. the VALUE: quality / cost = score / (1 + cost_weight x the
+    ///    cost tier) when `by_cost` (free = tier 0, so a free model's
+    ///    value is its score; a much better paid model can still beat
+    ///    a poor free one). Models with little evidence get
+    ///    PRIOR_SCORE;
+    /// 3. values within SCORE_BUCKET tie: the declared order (the
+    ///    user's choice) decides
+    pub fn rank(&self, task: &str, cands: &[String], by_cost: bool) -> Vec<String> {
         let mut seen: Vec<String> = Vec::new();
         for c in cands {
             if !seen.contains(c) && self.healthy(c) {
@@ -529,27 +554,28 @@ impl ModelRouter {
             }
         }
         let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        let mut keyed: Vec<(bool, u8, i64, usize, String)> = seen
+        let mut keyed: Vec<(bool, i64, usize, String)> = seen
             .into_iter()
             .enumerate()
             .map(|(i, id)| {
                 let ms = m.models.get(&id);
                 let st = ms.and_then(|s| s.tasks.get(task)).copied().unwrap_or_default();
-                let (score, trusted) = if st.n >= MIN_SAMPLES {
-                    (st.score(), true)
+                let (score, trusted) = if st.trusted() {
+                    (st.score(self.caps.user_weight), true)
                 } else {
                     (PRIOR_SCORE, false)
                 };
                 // a measured bad score, or a model outside the
                 // provider's plan (402 gold_only: it never answers)
                 let demoted = (trusted && score < DEMOTE_BELOW) || ms.is_some_and(|s| s.plan_402 > 0);
-                let cost = if cheap_first { self.providers.cost_tier(&id) } else { 0 };
-                let bucket = -((score / SCORE_BUCKET).floor() as i64);
-                (demoted, cost, bucket, i, id)
+                let cost = if by_cost { self.providers.cost_tier(&id) as f64 } else { 0.0 };
+                let value = score / (1.0 + self.caps.cost_weight * cost);
+                let bucket = -((value / SCORE_BUCKET).floor() as i64);
+                (demoted, bucket, i, id)
             })
             .collect();
         keyed.sort();
-        keyed.into_iter().map(|(_, _, _, _, id)| id).collect()
+        keyed.into_iter().map(|(_, _, _, id)| id).collect()
     }
 
     /// the minimum size of a complex question to get a plan
@@ -570,6 +596,18 @@ impl ModelRouter {
             .into_iter()
             .filter(|m| self.providers.cost_tier(m) == 0)
             .collect()
+    }
+
+    /// The model that judges the user's reaction to an answer: a FREE
+    /// one (a short classification never spends a paid allowance) -
+    /// the review panel's free models and the preferred, ranked on
+    /// the judge task. None = only the lexical signals judge
+    pub fn select_judge(&self) -> Option<String> {
+        let mut cands = self.caps.review.clone();
+        cands.push(self.preferred.clone());
+        self.rank(TASK_JUDGE, &cands, true)
+            .into_iter()
+            .find(|m| self.providers.cost_tier(m) == 0)
     }
 
     /// build 5.8: the first HEALTHY model with the "tools"
@@ -696,6 +734,23 @@ impl ModelRouter {
         self.record(model, task, true, latency_ms, false);
     }
 
+    /// The USER's verdict on an answer the model took part in (the
+    /// reaction in the conversation, judged by verdict.rs): the
+    /// strongest evidence of the task's score
+    pub fn user_verdict(&self, model: &str, task: &str, good: bool) {
+        let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        let s = m.models.entry(model.to_string()).or_default();
+        let t = s.tasks.entry(task.to_string()).or_default();
+        if good {
+            t.user_good += 1;
+        } else {
+            t.user_bad += 1;
+        }
+        if let Ok(t) = serde_json::to_string_pretty(&*m) {
+            let _ = crate::fstools::write_atomic(&self.metrics_path, t);
+        }
+    }
+
     /// The answer's quality on a task, judged by the house AFTER a
     /// successful call (a guard had to bounce it = bad). Only the
     /// task's score moves; the breaker is about the transport
@@ -805,13 +860,18 @@ impl ModelRouter {
                     .tasks
                     .iter()
                     .map(|(t, st)| {
+                        let score = st.score(self.caps.user_weight);
+                        let cost = self.providers.cost_tier(id) as f64;
                         (
                             t.clone(),
                             serde_json::json!({
                                 "n": st.n,
                                 "falhas": st.failures,
                                 "intervencoes": st.bad,
-                                "score": (st.score() * 100.0).round() / 100.0,
+                                "aprovadas_utilizador": st.user_good,
+                                "rejeitadas_utilizador": st.user_bad,
+                                "score": (score * 100.0).round() / 100.0,
+                                "valor": (score / (1.0 + self.caps.cost_weight * cost) * 100.0).round() / 100.0,
                                 "media_ms": st.total_ms / st.n.saturating_sub(st.failures).max(1),
                             }),
                         )
@@ -1022,6 +1082,64 @@ mod tests {
         r.on_failure("gold", TASK_REVIEW, "HTTP 402: Model gold requires the gold tier (gold_only)");
         r.breaker.on_success(&ModelRouter::key("gold"));
         assert_eq!(r.select_reviewers("x", 1), vec!["free-rev"]);
+    }
+
+    #[test]
+    fn the_users_verdicts_weigh_more_than_the_automatic_signals() {
+        let caps = Capabilities { tools: vec!["t-a".into(), "t-b".into()], ..Default::default() };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "t-a", "t-b"]);
+        for _ in 0..6 {
+            r.on_success("t-a", TASK_TOOLS, 100);
+        }
+        assert_eq!(r.first_tools_healthy().as_deref(), Some("t-a"), "clean calls");
+        // the user rejected three of its answers: (6 + 1) / (6 + 3x3 + 2)
+        for _ in 0..3 {
+            r.user_verdict("t-a", TASK_TOOLS, false);
+        }
+        assert_eq!(r.first_tools_healthy().as_deref(), Some("t-b"));
+        let j = r.json();
+        assert_eq!(j["metricas"]["t-a"]["tarefas"]["tools"]["rejeitadas_utilizador"], 3);
+    }
+
+    #[test]
+    fn the_ranking_is_quality_over_cost() {
+        let caps = Capabilities { fast: vec!["free-meh".into(), "copilot/great".into()], ..Default::default() };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "free-meh", "copilot/great"]);
+        // free: 7 good of 10 -> 0.67; paid (tier 2): 20 of 20 -> 0.95,
+        // value 0.95 / (1 + 0.25 x 2) = 0.64 - a tie: the free one
+        for i in 0..10 {
+            r.on_success("free-meh", TASK_SIMPLE, 100);
+            if i < 3 {
+                r.quality("free-meh", TASK_SIMPLE, false);
+            }
+        }
+        for _ in 0..20 {
+            r.on_success("copilot/great", TASK_SIMPLE, 100);
+        }
+        assert_eq!(r.rank(TASK_SIMPLE, &r.caps.fast, true)[0], "free-meh", "same value bucket: the free one");
+        // the free one gets worse (6 bad of 10 -> 0.42 < 0.5): demoted
+        for _ in 0..3 {
+            r.quality("free-meh", TASK_SIMPLE, false);
+        }
+        assert_eq!(r.rank(TASK_SIMPLE, &r.caps.fast, true)[0], "copilot/great");
+        // without the cost, the paid one wins on quality alone
+        let caps = Capabilities {
+            fast: vec!["free-ok".into(), "copilot/great".into()],
+            cost_weight: 0.0,
+            ..Default::default()
+        };
+        let r2 = mixed_router(caps);
+        fill(&r2, &["preferred", "free-ok", "copilot/great"]);
+        for i in 0..10 {
+            r2.on_success("free-ok", TASK_SIMPLE, 100);
+            if i < 2 {
+                r2.quality("free-ok", TASK_SIMPLE, false);
+            }
+            r2.on_success("copilot/great", TASK_SIMPLE, 100);
+        }
+        assert_eq!(r2.rank(TASK_SIMPLE, &r2.caps.fast, true)[0], "copilot/great");
     }
 
     #[test]
