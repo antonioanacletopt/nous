@@ -224,11 +224,22 @@ impl Graph {
         Ok(rows.first().and_then(|r| r[0].as_int()).unwrap_or(0))
     }
 
+    /// Set a meta counter, creating it when missing. Before: only an
+    /// existing key was updated (MATCH ... SET), so every key other
+    /// than the two created at open() was silently dropped
+    /// (last_sleep_ts, kernel_check_ts, router_canary_ts: MEASURED
+    /// 2026-12-13, the daily canaries ran on every 30s tick)
     pub fn set_meta(&self, key: &str, value: i64) -> Result<()> {
-        self.run(
-            "MATCH (m:Meta {key: $k}) SET m.value = $v",
+        let rows = self.run(
+            "MATCH (m:Meta {key: $k}) SET m.value = $v RETURN m.key AS k",
             &[("k", str_val(key)), ("v", int_val(value))],
         )?;
+        if rows.is_empty() {
+            self.run(
+                "CREATE (m:Meta {key: $k, value: $v})",
+                &[("k", str_val(key)), ("v", int_val(value))],
+            )?;
+        }
         Ok(())
     }
 
@@ -759,6 +770,24 @@ mod tests {
         let p = d.join("g.rl");
         let g = Graph::open(p.to_str().unwrap()).expect("open");
         (d, g)
+    }
+
+    // a meta key that open() does not create is created by set_meta
+    // (before, the update matched nothing and the value was lost),
+    // updated in place afterwards, and survives a reopen
+    #[test]
+    fn set_meta_creates_a_new_key_and_updates_it() {
+        let (d, g) = temp_graph();
+        assert_eq!(g.meta_value("router_canary_ts").unwrap(), 0);
+        g.set_meta("router_canary_ts", 42).unwrap();
+        assert_eq!(g.meta_value("router_canary_ts").unwrap(), 42);
+        g.set_meta("router_canary_ts", 43).unwrap();
+        assert_eq!(g.meta_value("router_canary_ts").unwrap(), 43);
+        let n = g.run("MATCH (m:Meta {key: 'router_canary_ts'}) RETURN m.value AS v", &[]).unwrap().len();
+        assert_eq!(n, 1, "one node, never a duplicate");
+        drop(g);
+        let g2 = Graph::open(d.join("g.rl").to_str().unwrap()).expect("reopen");
+        assert_eq!(g2.meta_value("router_canary_ts").unwrap(), 43);
     }
 
     // 5.22: the page's REQUIREMENT (the house's knowledge of the

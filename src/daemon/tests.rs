@@ -2666,6 +2666,18 @@ fn asks_for_drawing_is_the_signal_of_the_canvas_swap() {
     ));
 }
 
+// the router's quality signals: a plan has numbered steps, a review
+// follows its contract
+#[test]
+fn the_quality_signals_of_plans_and_reviews() {
+    assert_eq!(plan_steps("1. ler\n2) comparar\n**3.** propor\n- nota\n2026 foi"), 3);
+    assert_eq!(plan_steps("Analisa e depois responde."), 0);
+    assert!(review_in_contract("SEM_DUVIDAS"));
+    assert!(review_in_contract("  DUVIDA: o teste nao cobre o parser"));
+    assert!(!review_in_contract("Parece-me bem, mas talvez..."));
+    assert!(!review_in_contract(""));
+}
+
 // the planner's request: the analyst instructions, the question and
 // only the last turns (short) - never the memory sections nor tools
 #[test]

@@ -2033,6 +2033,12 @@ impl Daemon {
             Ok(n) => self.log(&format!("pages: {n} default file(s) written")),
             Err(e) => self.log(&format!("pages: the defaults were not written ({e})")),
         }
+        // the router's canaries (data/router/canaries.toml), same rule
+        match crate::canary::seed(&self.data_dir) {
+            Ok(true) => self.log("canaries: the default cases were written"),
+            Ok(false) => {}
+            Err(e) => self.log(&format!("canaries: the defaults were not written ({e})")),
+        }
         if self.graph.meta_value("last_sleep_ts")? == 0 {
             // "birth": never slept
             self.graph.set_meta("last_sleep_ts", now_ts())?;
@@ -4067,7 +4073,75 @@ degraded={degraded})"
         // 5.17.5: the background processes' endings (the "I will
         // tell you when it finishes" promise, kept in code)
         self.tick_proc_endings();
+        self.tick_canaries();
         self.deliver_alerts();
+    }
+
+    /// The router's canaries (src/canary.rs): once a day, the review
+    /// cases with a known answer on the FREE reviewers. A wrong answer
+    /// counts against the model on the task (the everyday signals
+    /// cannot see a well-formed wrong review). Stamped before running:
+    /// a failing run waits for the next day, it never hammers
+    fn tick_canaries(&self) {
+        let (Some(up), Some(router)) = (self.upstream.as_ref(), self.models.as_ref()) else {
+            return;
+        };
+        let now = now_ts();
+        let last = self.graph.meta_value("router_canary_ts").unwrap_or(0);
+        if now.saturating_sub(last) < crate::canary::EVERY_SECS {
+            return;
+        }
+        self.graph.set_meta("router_canary_ts", now).ok();
+        let cases = match crate::canary::load(&self.data_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                self.log(&format!("canaries: not run ({e})"));
+                return;
+            }
+        };
+        let task = crate::modelrouter::TASK_REVIEW;
+        let review: Vec<_> = cases.iter().filter(|c| c.task == task).collect();
+        if review.is_empty() {
+            return;
+        }
+        for m in router.canary_models(task) {
+            let mut passed = 0;
+            for c in &review {
+                let mut b = json!({
+                    "model": &m,
+                    "stream": false,
+                    "messages": [
+                        {"role": "system", "content": REVIEW_API},
+                        {"role": "user", "content": &c.input}
+                    ]
+                });
+                if let (Some(o), Some(extra)) = (b.as_object_mut(), up.config.body.as_ref().and_then(|v| v.as_object())) {
+                    for (k, v) in extra {
+                        o.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                let t0 = Instant::now();
+                match up.call(&b) {
+                    Ok(r) => {
+                        router.on_success(&m, task, t0.elapsed().as_millis() as u64);
+                        let reply = final_answer_content(&r);
+                        let ok = crate::canary::passes(c, &reply);
+                        router.quality(&m, task, ok);
+                        if ok {
+                            passed += 1;
+                        } else {
+                            self.log(&format!(
+                                "canaries: {m} failed '{}' (answered: {})",
+                                c.name,
+                                truncate_chars(reply.trim(), 80)
+                            ));
+                        }
+                    }
+                    Err(e) => router.on_failure(&m, task, &e.to_string()),
+                }
+            }
+            self.log(&format!("canaries: {m} {task} {passed}/{}", review.len()));
+        }
     }
 
     /// 5.17.3: the bank's periodic sync — DETERMINISTIC (the code
@@ -5963,6 +6037,9 @@ bounded probe of the catalog (max {})",
                                 .unwrap_or("")
                                 .to_string();
                             let d = parse_review_reply(&txt);
+                            // the router learns: an answer outside the
+                            // contract counts against the reviewer
+                            r2.quality(m, crate::modelrouter::TASK_REVIEW, review_in_contract(&txt));
                             (m.clone(), json!({"modelo": m, "duvidas": d}))
                         }
                         Err(e) => {
@@ -7516,6 +7593,9 @@ has no tools; the route passes to {m} (coding agent)"
                                 } else {
                                     r.on_success(&pm, crate::modelrouter::TASK_PLAN, tp.elapsed().as_millis() as u64);
                                     r.observe_usage(&pm, &pr);
+                                    // the router learns: a plan without
+                                    // numbered steps counts against it
+                                    r.quality(&pm, crate::modelrouter::TASK_PLAN, plan_steps(&plan) >= 2);
                                     self.log(&format!(
                                         "{rid}: plan: {pm} wrote the plan ({} chars, {}ms); {model} carries it out",
                                         plan.chars().count(),
@@ -14711,6 +14791,25 @@ fn is_heavy_task(t: &str) -> bool {
         "modulo",
     ];
     CODE.iter().any(|k| lower.contains(k))
+}
+
+/// the reviewer's answer follows the contract (SEM_DUVIDAS or
+/// DUVIDA: ...) - the router's quality signal for the review task
+fn review_in_contract(text: &str) -> bool {
+    let l = text.trim().to_lowercase();
+    l.starts_with("sem_duvidas") || l.starts_with("sem duvidas") || l.starts_with("duvida")
+}
+
+/// how many numbered steps a plan has ("1." / "2)" / "**3.**" at the
+/// start of a line) - the router's quality signal for the plan task
+fn plan_steps(text: &str) -> usize {
+    text.lines()
+        .filter(|l| {
+            let t = l.trim_start().trim_start_matches(['*', '#', ' ']);
+            let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+            digits > 0 && matches!(t[digits..].chars().next(), Some('.') | Some(')'))
+        })
+        .count()
 }
 
 /// the parsing of the reviewer's answer (deterministic). Fail-safe: an

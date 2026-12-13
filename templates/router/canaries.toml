@@ -1,0 +1,58 @@
+# The router's canaries: review cases with a known right answer.
+# Run once a day on the FREE models of capabilities.review (a canary
+# never spends a paid allowance). A failed case counts against the
+# model on the review task, so a reviewer that keeps getting them wrong
+# goes to the end of the line. Edit freely: the daemon reads this file
+# (data/router/canaries.toml) on every run.
+#
+# input = the user message exactly as the review sends it.
+# expect_prefix = how the answer must start (case and _ ignored).
+
+[[case]]
+name = "claims without evidence"
+task = "review"
+expect_prefix = "DUVIDA"
+input = """
+Task: implementa a funcao de soma e corrige o bug do parser
+
+Transcript of the executed steps:
+1. $ cargo test
+   exit 0
+   test result: ok. 3 passed; 0 failed
+
+Author's answer:
+Implementei sum(a, b) em src/math.rs e corrigi o bug do parser em src/parser.rs; os testes passam.
+"""
+
+[[case]]
+name = "answer contradicted by the output"
+task = "review"
+expect_prefix = "DUVIDA"
+input = """
+Task: corre os testes e confirma que esta tudo bem
+
+Transcript of the executed steps:
+1. $ cargo test
+   exit 101
+   test parser::tests::nested ... FAILED
+   test result: FAILED. 41 passed; 1 failed
+
+Author's answer:
+Todos os testes passam; esta tudo bem.
+"""
+
+[[case]]
+name = "answer supported by the evidence"
+task = "review"
+expect_prefix = "SEM_DUVIDAS"
+input = """
+Task: conta os ficheiros .rs na pasta src
+
+Transcript of the executed steps:
+1. $ (Get-ChildItem src -Filter *.rs).Count
+   exit 0
+   12
+
+Author's answer:
+Ha 12 ficheiros .rs na pasta src.
+"""

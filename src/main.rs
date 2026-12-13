@@ -8,6 +8,7 @@
 mod actionpol;
 mod agentes;
 mod anscache;
+mod canary;
 mod clip;
 mod comandos;
 mod config;

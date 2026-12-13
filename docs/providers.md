@@ -88,9 +88,31 @@ The task's score is the share of good calls, smoothed
    fewer than 5 calls gets 0.75, so a new one gets its chance);
 4. the declared order of the configuration.
 
-The plan and review panels keep the declared order (robustness and
-diversity matter more than price there); only a measured bad score
-moves a model down.
+The plan and review panels follow the same rule: the free models of
+the list first; a model that measures badly goes to the end, so a paid
+one is only used when the free ones fail. A model outside the
+provider's plan (`402`, "requires the gold tier") goes to the end at
+once.
+
+The everyday signals of each task:
+
+| task | counts against the model |
+| --- | --- |
+| every task | an error, a timeout, an empty answer |
+| `tools` | an answer the guards had to bounce (mandatory tool skipped, invented id, claimed registration), a broken loop |
+| `review` | an answer outside the contract (`SEM_DUVIDAS` / `DUVIDA: ...`) |
+| `plan` | a plan without at least two numbered steps |
+
+### Canaries
+
+A well-formed wrong answer passes those signals (measured: two free
+reviewers answered `SEM_DUVIDAS` to an answer that claims edits no step
+shows). So once a day the daemon runs cases with a known right answer
+on the FREE models of `capabilities.review` (a canary never spends a
+paid allowance); a wrong answer counts against the model on the task.
+The cases are a file, `data/router/canaries.toml` (seeded from
+`templates/router/canaries.toml` when missing; edit freely). The log
+shows each run: `canaries: gpt-oss-120b review 2/3`.
 
 Complex chat requests run in two stages: the first healthy `plan` model
 writes a short plan (it receives only the question and the last turns,

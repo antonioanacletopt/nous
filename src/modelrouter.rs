@@ -533,13 +533,16 @@ impl ModelRouter {
             .into_iter()
             .enumerate()
             .map(|(i, id)| {
-                let st = m.models.get(&id).and_then(|s| s.tasks.get(task)).copied().unwrap_or_default();
+                let ms = m.models.get(&id);
+                let st = ms.and_then(|s| s.tasks.get(task)).copied().unwrap_or_default();
                 let (score, trusted) = if st.n >= MIN_SAMPLES {
                     (st.score(), true)
                 } else {
                     (PRIOR_SCORE, false)
                 };
-                let demoted = trusted && score < DEMOTE_BELOW;
+                // a measured bad score, or a model outside the
+                // provider's plan (402 gold_only: it never answers)
+                let demoted = (trusted && score < DEMOTE_BELOW) || ms.is_some_and(|s| s.plan_402 > 0);
                 let cost = if cheap_first { self.providers.cost_tier(&id) } else { 0 };
                 let bucket = -((score / SCORE_BUCKET).floor() as i64);
                 (demoted, cost, bucket, i, id)
@@ -552,6 +555,21 @@ impl ModelRouter {
     /// the minimum size of a complex question to get a plan
     pub fn plan_min_chars(&self) -> usize {
         self.caps.plan_min_chars
+    }
+
+    /// the FREE healthy models a task may use (the canaries test only
+    /// these: a canary never spends a paid allowance)
+    pub fn canary_models(&self, task: &str) -> Vec<String> {
+        let declared = match task {
+            TASK_REVIEW => &self.caps.review,
+            TASK_PLAN => &self.caps.plan,
+            _ => return Vec::new(),
+        };
+        self.maybe_refresh();
+        self.rank(task, declared, true)
+            .into_iter()
+            .filter(|m| self.providers.cost_tier(m) == 0)
+            .collect()
     }
 
     /// build 5.8: the first HEALTHY model with the "tools"
@@ -570,15 +588,17 @@ impl ModelRouter {
         }
     }
 
-    /// The analysis model of a complex request (`capabilities.plan`,
-    /// the robust ones, in the declared order unless one measured
-    /// badly), never the executor itself. None = no planning stage
+    /// The analysis model of a complex request (`capabilities.plan`),
+    /// never the executor itself. The same rule as every task: the
+    /// free ones first; a model that measures badly on plans goes to
+    /// the end, so a paid one is only used when the free ones fail.
+    /// None = no planning stage
     pub fn select_planner(&self, executor: &str) -> Option<String> {
         if self.caps.plan.is_empty() {
             return None;
         }
         self.maybe_refresh();
-        self.rank(TASK_PLAN, &self.caps.plan, false)
+        self.rank(TASK_PLAN, &self.caps.plan, true)
             .into_iter()
             .find(|m| m != executor)
     }
@@ -627,9 +647,9 @@ impl ModelRouter {
     /// that of the slowest, not the sum.
     pub fn select_reviewers(&self, author: &str, n: usize) -> Vec<String> {
         self.maybe_refresh();
-        // 5.37: the declared review panel first (config), in its
-        // order unless a reviewer measured badly
-        let mut cands: Vec<String> = self.rank(TASK_REVIEW, &self.caps.review, false);
+        // 5.37: the declared review panel first (config): free ones
+        // first, a reviewer that measures badly goes to the end
+        let mut cands: Vec<String> = self.rank(TASK_REVIEW, &self.caps.review, true);
         cands.push(self.preferred.clone());
         cands.extend(self.caps.fast.iter().cloned());
         cands.extend(self.caps.vision.iter().cloned());
@@ -721,10 +741,15 @@ impl ModelRouter {
     /// next choice already skips it: the free ones take over)
     pub fn on_failure(&self, model: &str, task: &str, reason: &str) {
         self.breaker.on_failure(&Self::key(model));
-        if crate::providers::is_quota_error(reason) {
+        let quota = crate::providers::is_quota_error(reason);
+        if quota {
             self.providers.mark_exhausted(model);
         }
-        self.record(model, task, false, 0, reason.contains("402") || reason.contains("gold_only"));
+        // out of the plan = a 402 that is not an allowance running out
+        // (Siemens: "requires the gold tier", gold_only)
+        let low = reason.to_lowercase();
+        let out_of_plan = !quota && (low.contains("402") || low.contains("gold"));
+        self.record(model, task, false, 0, out_of_plan);
     }
 
     /// build 3: the STABLE summary of the plan state (for the claim
@@ -958,28 +983,45 @@ mod tests {
         fill(&r, &["preferred", "copilot/strong"]);
         assert!(r.select_planner("preferred").is_none(), "no plan list = no planning stage");
         let caps = Capabilities {
-            plan: vec!["copilot/strong".into(), "preferred".into()],
+            plan: vec!["copilot/strong".into(), "free-strong".into()],
             ..Default::default()
         };
         let r = mixed_router(caps);
-        fill(&r, &["preferred", "copilot/strong"]);
-        assert_eq!(r.select_planner("preferred").as_deref(), Some("copilot/strong"), "robust first, paid or not");
-        assert_eq!(r.select_planner("copilot/strong").as_deref(), Some("preferred"));
+        fill(&r, &["preferred", "copilot/strong", "free-strong"]);
+        assert_eq!(r.select_planner("preferred").as_deref(), Some("free-strong"), "the free one first");
+        assert_eq!(r.select_planner("free-strong").as_deref(), Some("copilot/strong"), "never the executor");
+        // the free planner keeps writing bad plans: the paid one takes over
+        for _ in 0..6 {
+            r.on_success("free-strong", TASK_PLAN, 100);
+            r.quality("free-strong", TASK_PLAN, false);
+        }
+        assert_eq!(r.select_planner("preferred").as_deref(), Some("copilot/strong"));
     }
 
     #[test]
     fn a_quota_error_moves_the_work_to_the_free_models_at_once() {
         let caps = Capabilities {
-            plan: vec!["copilot/strong".into(), "free-strong".into()],
+            plan: vec!["copilot/strong".into(), "copilot/other".into()],
             review: vec!["copilot/rev".into()],
             ..Default::default()
         };
         let r = mixed_router(caps);
-        fill(&r, &["preferred", "copilot/strong", "copilot/rev", "free-strong"]);
+        fill(&r, &["preferred", "copilot/strong", "copilot/other", "copilot/rev"]);
         assert_eq!(r.select_planner("preferred").as_deref(), Some("copilot/strong"));
         r.on_failure("copilot/strong", TASK_PLAN, "HTTP 402: quota exceeded for premium requests");
-        assert_eq!(r.select_planner("preferred").as_deref(), Some("free-strong"));
+        assert_eq!(r.select_planner("preferred"), None, "the whole paid provider is out");
         assert_eq!(r.select_reviewers("x", 1), vec!["preferred"], "every model of the provider is skipped");
+    }
+
+    #[test]
+    fn a_model_outside_the_plan_goes_to_the_end_at_once() {
+        let caps = Capabilities { review: vec!["gold".into(), "free-rev".into()], ..Default::default() };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "gold", "free-rev"]);
+        assert_eq!(r.select_reviewers("x", 1), vec!["gold"]);
+        r.on_failure("gold", TASK_REVIEW, "HTTP 402: Model gold requires the gold tier (gold_only)");
+        r.breaker.on_success(&ModelRouter::key("gold"));
+        assert_eq!(r.select_reviewers("x", 1), vec!["free-rev"]);
     }
 
     #[test]
