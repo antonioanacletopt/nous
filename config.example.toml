@@ -30,7 +30,32 @@ context_length = 8192
 # auto_model = false     # route by the declared capabilities,
 #                        # with fallback to the next healthy model
 # variants = { deep = { "chat_template_kwargs": { "enable_thinking": true } } }
-# capabilities = { vision = ["model-that-sees"], fast = ["small-model"], tools = ["model-with-tools"] }
+# capabilities = { vision = ["model-that-sees"], fast = ["small-model"], tools = ["model-with-tools"], review = ["copilot/auto"] }
+
+# The model PROVIDERS (multiprovider). Every provider is a row here,
+# never code. A model is "<provider>/<id>"; a bare id belongs to the
+# provider serving [upstream]. kind = "openai" (default: any server
+# with the OpenAI-compatible API, e.g. Ollama, a corporate gateway)
+# or "copilot" (the GitHub Copilot plan, through the official SDK;
+# without api_key_env it uses the GitHub account signed in on the
+# machine). `models` declares the catalog when the provider has no
+# listing. `monthly_token_limit` stops routing to a provider once
+# the observed usage reaches it (the Copilot plan's own quota is
+# read from GitHub and applied as well).
+# [[provider]]
+# name = "corp"
+# base_url = "https://api.example.com/v1"
+# api_key_env = "YOUR_PROVIDER_API_KEY"
+#
+# [[provider]]
+# name = "ollama"
+# base_url = "http://localhost:11434/v1"
+#
+# [[provider]]
+# name = "copilot"
+# kind = "copilot"
+# models = ["auto"]
+# monthly_token_limit = 5000000
 
 [policy]
 # score (0..1) from which a claim becomes "verified"

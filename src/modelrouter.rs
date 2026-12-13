@@ -108,8 +108,8 @@ struct MetricsFile {
 
 pub struct ModelRouter {
     client: reqwest::blocking::Client,
-    base_url: String,
-    api_key: String,
+    /// 5.37: every provider of the config (the catalog is their union)
+    providers: Arc<crate::providers::Providers>,
     preferred: String,
     caps: Capabilities,
     catalog: Arc<Mutex<Vec<String>>>,
@@ -131,10 +131,26 @@ pub struct ModelRouter {
 }
 
 impl ModelRouter {
+    /// one endpoint (the tests; the pre-5.37 single upstream)
+    #[cfg(test)]
     pub fn new(
         base_url: &str,
         preferred: &str,
         api_key: &str,
+        caps: &Capabilities,
+        data_dir: &std::path::Path,
+        guard: &GuardrailsConfig,
+    ) -> Self {
+        let providers = Arc::new(crate::providers::Providers::single(
+            "upstream", base_url, api_key, data_dir,
+        ));
+        Self::with_providers(providers, preferred, caps, data_dir, guard)
+    }
+
+    /// 5.37: the router across every configured provider
+    pub fn with_providers(
+        providers: Arc<crate::providers::Providers>,
+        preferred: &str,
         caps: &Capabilities,
         data_dir: &std::path::Path,
         guard: &GuardrailsConfig,
@@ -148,8 +164,7 @@ impl ModelRouter {
             .expect("client http estatico valido");
         Self {
             client,
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.to_string(),
+            providers,
             preferred: preferred.to_string(),
             caps: caps.clone(),
             catalog: Arc::new(Mutex::new(Vec::new())),
@@ -201,25 +216,58 @@ impl ModelRouter {
         }
     }
 
-    /// refresh the catalog (GET /models). Failure is not fatal: the
-    /// old catalog (or empty) keeps holding and the preferred keeps
-    /// being the last resort.
+    /// refresh the catalog (GET /models of EVERY provider; 5.37: the
+    /// ids are model references — bare for the default provider,
+    /// "<provider>/<id>" for the others). A provider that fails keeps
+    /// its previous entries; failure of all is an error (the old
+    /// catalog holds and the preferred keeps being the last resort)
     pub fn refresh(&self) -> Result<usize> {
-        let v: serde_json::Value = self
-            .client
-            .get(format!("{}/models", self.base_url))
-            .bearer_auth(&self.api_key)
-            .send()?
-            .error_for_status()?
-            .json()?;
-        let ids: Vec<String> = v["data"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let old = self.catalog();
+        let mut ids: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for p in self.providers.list() {
+            // a declared catalog (or the Copilot SDK's) wins over
+            // the HTTP listing
+            let got: Result<Vec<String>> = if p.kind == "copilot" || !p.models.is_empty() {
+                self.providers.declared_or_sdk_models(p)
+            } else {
+                self.client
+                    .get(format!("{}/models", p.base_url))
+                    .bearer_auth(&p.api_key)
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                    .and_then(|r| r.json::<serde_json::Value>())
+                    .map(|v| {
+                        v["data"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            };
+            match got {
+                Ok(list) => {
+                    for id in list {
+                        ids.push(self.providers.model_ref(&p.name, &id));
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", p.name));
+                    ids.extend(
+                        old.iter()
+                            .filter(|m| self.providers.provider_of(m).as_deref() == Some(p.name.as_str()))
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        if !errors.is_empty() && errors.len() == self.providers.list().len() {
+            anyhow::bail!("catalog: {}", errors.join("; "));
+        }
         let n = ids.len();
         *self.catalog.lock().unwrap() = ids;
         Ok(n)
@@ -243,11 +291,15 @@ impl ModelRouter {
     }
 
     fn call(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let (p, b) = self.providers.route_body(body)?;
+        if p.kind == "copilot" {
+            anyhow::bail!("copilot provider: images are not supported by this adapter");
+        }
         let resp = self
             .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
-            .json(body)
+            .post(format!("{}/chat/completions", p.base_url))
+            .bearer_auth(&p.api_key)
+            .json(&b)
             .send()?;
         let status = resp.status();
         let text = resp.text()?;
@@ -363,7 +415,9 @@ impl ModelRouter {
     /// probing)
     fn healthy(&self, m: &str) -> bool {
         let cat = self.catalog.lock().unwrap();
-        cat.iter().any(|c| c == m) && !self.breaker.is_open(&Self::key(m))
+        cat.iter().any(|c| c == m)
+            && !self.breaker.is_open(&Self::key(m))
+            && !self.providers.over_limit(m)
     }
 
     /// build 5.4: who understands images — the ones declared in the
@@ -459,7 +513,9 @@ impl ModelRouter {
     /// that of the slowest, not the sum.
     pub fn select_reviewers(&self, author: &str, n: usize) -> Vec<String> {
         self.maybe_refresh();
-        let mut cands: Vec<String> = vec![self.preferred.clone()];
+        // 5.37: the declared review panel first (config)
+        let mut cands: Vec<String> = self.caps.review.clone();
+        cands.push(self.preferred.clone());
         cands.extend(self.caps.fast.iter().cloned());
         cands.extend(self.caps.vision.iter().cloned());
         let mut out: Vec<String> = Vec::new();
@@ -499,6 +555,7 @@ impl ModelRouter {
     /// Record reported usage separately from health. This is not a
     /// billing ledger: some model calls and providers omit usage.
     pub fn observe_usage(&self, model: &str, response: &serde_json::Value) {
+        self.providers.record_usage(model, response);
         let usage = response.get("usage");
         let input = usage.and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_u64());
         let output = usage.and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64());
@@ -605,6 +662,7 @@ impl ModelRouter {
                 "rapido": self.caps.fast,
             },
             "metricas": models,
+            "providers": self.providers.json(),
         })
     }
 }
@@ -641,6 +699,7 @@ mod tests {
             vision: vec!["visao-a".into()],
             fast: vec!["rapido-a".into(), "rapido-b".into()],
             tools: vec![],
+            review: vec![],
         };
         let r = ModelRouter::new(
             "http://127.0.0.1:1/v1",
@@ -659,6 +718,22 @@ mod tests {
 
     fn fill(r: &ModelRouter, ids: &[&str]) {
         *r.catalog.lock().unwrap() = ids.iter().map(|s| s.to_string()).collect();
+    }
+
+    #[test]
+    fn the_declared_review_panel_comes_first() {
+        let d = tempfile_dir();
+        let caps = Capabilities {
+            vision: vec![],
+            fast: vec!["rapido-a".into()],
+            tools: vec![],
+            review: vec!["rev-1".into(), "rev-2".into()],
+        };
+        let r = ModelRouter::new("http://127.0.0.1:1/v1", "preferred", "k", &caps, &d, &GuardrailsConfig::default());
+        fill(&r, &["preferred", "rapido-a", "rev-1", "rev-2"]);
+        assert_eq!(r.select_reviewers("8b-local", 2), vec!["rev-1", "rev-2"]);
+        fill(&r, &["preferred", "rapido-a", "rev-2"]);
+        assert_eq!(r.select_reviewers("8b-local", 2), vec!["rev-2", "preferred"], "an unhealthy one is skipped");
     }
 
     #[test]

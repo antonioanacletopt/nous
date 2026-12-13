@@ -239,11 +239,13 @@ fn kernel_check_until(
 /// circuit (the fallback needs it alive)
 struct Upstream {
     client: reqwest::blocking::Client,
-    base_url: String,
     model: String,
-    api_key: String,
+    /// 5.37: every call goes to the provider of its body's model
+    providers: Arc<crate::providers::Providers>,
     /// 8: original config (to read body, variants and auto_variant)
     config: crate::config::UpstreamConfig,
+    /// one breaker key per provider ("proxy:<name>"): a provider in
+    /// cooldown never blocks the others
     breaker: Arc<crate::guardrails::CircuitBreaker>,
 }
 
@@ -251,22 +253,25 @@ impl Upstream {
     fn new(
         cfg: &crate::config::UpstreamConfig,
         guard: &crate::config::GuardrailsConfig,
+        providers: Arc<crate::providers::Providers>,
         // build 5.15 (phase 4): the UI's language (this startup error
         // is the only user-visible message outside the Daemon's methods)
         lang: crate::lang::Idioma,
     ) -> Result<Self> {
-        let api_key = std::env::var(&cfg.api_key_env).map_err(|_| {
-            anyhow!("{}", crate::lang::tf1(lang, "up_env_nao_def", &cfg.api_key_env))
-        })?;
+        if providers.resolve(&cfg.model).is_none() {
+            return Err(anyhow!(
+                "{}",
+                crate::lang::tf1(lang, "up_env_nao_def", &cfg.api_key_env)
+            ));
+        }
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(cfg.timeout_secs.max(10)))
             .build()?;
         Ok(Self {
             client,
-            base_url: cfg.base_url.trim_end_matches('/').to_string(),
             model: cfg.model.clone(),
-            api_key,
+            providers,
             config: cfg.clone(),
             breaker: Arc::new(crate::guardrails::CircuitBreaker::new(
                 guard.breaker_threshold,
@@ -279,12 +284,14 @@ impl Upstream {
     /// messages + the client's tools) and the raw response comes back.
     /// 5.10 (C3): transient failure = 1 retry (see with_retry)
     fn call(&self, body: &J) -> Result<J> {
-        if !self.breaker.allow("proxy") {
+        let (p, b) = self.providers.route_body(body)?;
+        let key = format!("proxy:{}", p.name);
+        if !self.breaker.allow(&key) {
             return Err(anyhow!(
-                "circuit breaker aberto (proxy): o upstream esta em cooldown"
+                "circuit breaker aberto ({key}): o provider esta em cooldown"
             ));
         }
-        self.with_retry(|| self.call_1(body))
+        self.with_retry(&key, || self.call_1(&p, &b))
     }
 
     /// 5.10 (C3): the retry shared by the buffered path and the stream.
@@ -292,7 +299,7 @@ impl Upstream {
     /// with the Retry-After wait when present (capped at 10s). The
     /// breaker counts only the FINAL result (the hidden retry does not
     /// penalize; the final failure is what opens it)
-    fn with_retry<F>(&self, mut attempt: F) -> Result<J>
+    fn with_retry<F>(&self, key: &str, mut attempt: F) -> Result<J>
     where
         F: FnMut() -> Result<J, UpFail>,
     {
@@ -301,7 +308,7 @@ impl Upstream {
             n += 1;
             match attempt() {
                 Ok(j) => {
-                    self.breaker.on_success("proxy");
+                    self.breaker.on_success(key);
                     return Ok(j);
                 }
                 Err(f) => {
@@ -311,7 +318,7 @@ impl Upstream {
                         }
                         continue;
                     }
-                    self.breaker.on_failure("proxy");
+                    self.breaker.on_failure(key);
                     return Err(anyhow!("{}", f.msg));
                 }
             }
@@ -330,17 +337,29 @@ impl Upstream {
     /// (the thread finishes on its own and exits — bounded, the reqwest
     /// inner timeout still caps it) and a transient timeout error is
     /// returned so C3/oracle can take over.
-    fn call_1(&self, body: &J) -> Result<J, UpFail> {
+    fn call_1(&self, p: &crate::providers::Provider, body: &J) -> Result<J, UpFail> {
         let secs = self.config.timeout_secs.max(10);
         let client = self.client.clone();
-        let base = self.base_url.clone();
-        let key = self.api_key.clone();
+        let provs = self.providers.clone();
+        let pc = p.clone();
         let b = body.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("nous-upstream".into())
             .spawn(move || {
-                let _ = tx.send(Self::http_chat(&client, &base, &key, &b));
+                // 5.37: the provider's kind decides the transport
+                let r = if pc.kind == "copilot" {
+                    provs
+                        .copilot_chat(&pc, &b, Duration::from_secs(secs))
+                        .map_err(|e| UpFail {
+                            msg: e.to_string(),
+                            retry: false,
+                            wait: None,
+                        })
+                } else {
+                    Self::http_chat(&client, &pc.base_url, &pc.api_key, &b)
+                };
+                let _ = tx.send(r);
             })
             .ok();
         match rx.recv_timeout(Duration::from_secs(secs)) {
@@ -432,18 +451,37 @@ impl Upstream {
         body: &J,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<J> {
-        if !self.breaker.allow("proxy") {
+        let (p, b) = self.providers.route_body(body)?;
+        let key = format!("proxy:{}", p.name);
+        if !self.breaker.allow(&key) {
             return Err(anyhow!(
-                "circuit breaker aberto (proxy): o upstream esta em cooldown"
+                "circuit breaker aberto ({key}): o provider esta em cooldown"
             ));
         }
-        self.with_retry(|| self.call_stream_1(body, on_delta))
+        // 5.37: Copilot answers whole (no SSE): the text is one delta
+        if p.kind == "copilot" {
+            return self.with_retry(&key, || {
+                let r = self.call_1(&p, &b)?;
+                if let Some(t) = r.pointer("/choices/0/message/content").and_then(|t| t.as_str()) {
+                    if !t.is_empty() && !on_delta(t) {
+                        return Err(UpFail {
+                            msg: "stream: o client saiu (cancelado)".to_string(),
+                            retry: false,
+                            wait: None,
+                        });
+                    }
+                }
+                Ok(r)
+            });
+        }
+        self.with_retry(&key, || self.call_stream_1(&p, &b, on_delta))
     }
 
     /// one attempt (stream): SSE read to the end; the failure triage
     /// (C3) retries only BEFORE the first delta is emitted
     fn call_stream_1(
         &self,
+        p: &crate::providers::Provider,
         body: &J,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<J, UpFail> {
@@ -454,8 +492,8 @@ impl Upstream {
         }
         let mut resp = match self
             .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
+            .post(format!("{}/chat/completions", p.base_url))
+            .bearer_auth(&p.api_key)
             .json(&b)
             .send()
         {
@@ -1311,11 +1349,43 @@ impl Daemon {
         let ops = Arc::new(OpTracker::new());
         let mut llm = llm;
         llm.attach_telemetry(call_log.clone(), ops.clone());
+        // 5.37: the model providers (config [[provider]]); the
+        // [upstream] alone is the implicit default provider. The
+        // skipped ones (no key, bad name) are logged — fail-soft
+        let (providers, notes) = crate::providers::Providers::from_config(
+            &cfg.providers,
+            cfg.upstream
+                .as_ref()
+                .map(|u| (u.base_url.as_str(), u.api_key_env.as_str())),
+            data_dir,
+        );
+        for n in &notes {
+            append_log(&data_dir.join("daemon.log"), n);
+        }
+        append_log(
+            &data_dir.join("daemon.log"),
+            &format!(
+                "providers: {} (default: {})",
+                providers
+                    .list()
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                providers.default_name()
+            ),
+        );
+        let providers = Arc::new(providers);
         // 8: upstream is optional (without it the daemon stays with
         // only the local oracle). A config/environment failure does not kill
         // the daemon: the proxy stays out and the rest works.
         let upstream = match cfg.upstream.as_ref() {
-            Some(u) => match Upstream::new(u, &cfg.guardrails, crate::lang::Idioma::parse(&cfg.linguagem.lingua)) {
+            Some(u) => match Upstream::new(
+                u,
+                &cfg.guardrails,
+                providers.clone(),
+                crate::lang::Idioma::parse(&cfg.linguagem.lingua),
+            ) {
                 Ok(x) => Some(Arc::new(x)),
                 Err(e) => {
                     append_log(
@@ -1341,15 +1411,13 @@ impl Daemon {
         let mcp = crate::mcp::McpRegistry::start(&cfg.mcp.servers, accept_language, &|m| {
             append_log(&data_dir.join("daemon.log"), m)
         });
-        // build 3: the router is born with the upstream (same optionality;
-        // missing key = no router, the preferred one rules)
+        // build 3: the router is born with the upstream (same
+        // optionality). 5.37: it routes across ALL the providers
         let models = upstream.as_ref().and_then(|_| {
             let uc = cfg.upstream.as_ref()?;
-            let key = std::env::var(&uc.api_key_env).ok()?;
-            Some(Arc::new(crate::modelrouter::ModelRouter::new(
-                &uc.base_url,
+            Some(Arc::new(crate::modelrouter::ModelRouter::with_providers(
+                providers.clone(),
                 &uc.model,
-                &key,
                 &uc.capabilities,
                 data_dir,
                 &cfg.guardrails,
@@ -20770,6 +20838,7 @@ considera que e mais confiavel.";
             vision: vec![],
             fast: vec!["rapido-a".into()],
             tools: vec![],
+            review: vec![],
         };
         let r = crate::modelrouter::ModelRouter::new(
             "http://127.0.0.1:1/v1",
@@ -21459,7 +21528,12 @@ content-length: {}\r\nconnection: close\r\n\r\n",
             auto_model: false,
             capabilities: Default::default(),
         };
-        let up = Upstream::new(&cfg, &Default::default(), crate::lang::Idioma::Pt).unwrap();
+        let (provs, _) = crate::providers::Providers::from_config(
+            &[],
+            Some((cfg.base_url.as_str(), cfg.api_key_env.as_str())),
+            &std::env::temp_dir(),
+        );
+        let up = Upstream::new(&cfg, &Default::default(), Arc::new(provs), crate::lang::Idioma::Pt).unwrap();
         let mut deltas: Vec<String> = Vec::new();
         let out = up
             .call_stream(

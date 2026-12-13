@@ -26,6 +26,12 @@ pub struct Config {
     /// the daemon stays with only the local oracle
     #[serde(default)]
     pub upstream: Option<UpstreamConfig>,
+    /// 5.37: the model providers ([[provider]]: name, base_url,
+    /// api_key_env, monthly_token_limit). A model is "<name>/<id>";
+    /// a bare id belongs to the provider serving [upstream]. Empty =
+    /// the [upstream] alone (the pre-5.37 behavior)
+    #[serde(default, rename = "provider")]
+    pub providers: Vec<crate::providers::ProviderConfig>,
     /// build 5.7: MCP servers (stdio transport: the daemon starts
     /// the processes and exposes the tools to the kernel). Empty = no
     /// MCP (the daemon continues with only the builtin tools)
@@ -289,6 +295,12 @@ pub struct Capabilities {
     /// tools to one that does not support it wastes the call and opens the fallback
     #[serde(default)]
     pub tools: Vec<String>,
+    /// 5.37: the review panel's models (the heavy tasks' reviewers,
+    /// in parallel): tried FIRST, before the preferred/fast/vision
+    /// ones. A model of another provider is "<provider>/<id>"
+    /// (e.g. "copilot/auto")
+    #[serde(default)]
+    pub review: Vec<String>,
 }
 
 fn default_upstream_timeout() -> u64 {
