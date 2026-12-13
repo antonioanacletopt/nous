@@ -193,36 +193,33 @@ resultados deterministas; e testes end-to-end de um segundo relatorio
 sem acrescentar um caso particular ao daemon. A migracao deve preservar
 e comparar o template existente antes de trocar a fonte de verdade.
 
-## Copilot e selecao de modelos
+## Copilot e selecao de modelos (atualizado na 5.37)
 
-O OpenCode lista modelos GitHub Copilot nesta sessao. O Nous tem um
-modelo local e um upstream configuravel, mas o seu `ModelRouter` usa
-um unico endpoint upstream, nao uma carteira de providers independentes.
-Ja ha revisoes paralelas limitadas, mas nao um scheduler de multiplos
-providers com limites de consumo.
+Implementado: os providers sao config (`[[provider]]`), ver
+`docs/providers.md`. Em producao estao o Siemens (o default), o
+Ollama local e o GitHub Copilot, este pelo SDK oficial em Rust, com o
+runtime num processo filho, sem ferramentas e com todas as permissoes
+negadas. Cada chamada passa por uma unica porta (`Upstream`), com um
+circuit breaker por provider e o consumo mensal por provider. A quota
+real do plano Copilot (percentagem restante e data de renovacao) e lida
+de cada resposta e um plano esgotado deixa de ser escolhido ate a
+renovacao. O painel de revisao usa `copilot/auto` e o Siemens em
+paralelo (medido: 9 a 14 segundos).
 
-O SDK oficial documenta autenticacao por utilizador ou OAuth e um SDK
-Rust. O SDK atual requer Rust 1.94; foi instalado o toolchain 1.94 em
-paralelo, sem alterar o toolchain por defeito. Isso nao autentica nem
-liga o Nous. O SDK opera como runtime de agentes, pelo que a ponte tem
-de definir explicitamente permissoes, ferramentas, eventos, cancelamento
-e limites; nao se deve assumir que e uma API de chat identica ao upstream.
+Ainda por fazer:
 
-Prioridades de integracao:
-
-1. Adapter proprio para o SDK oficial, autenticacao independente e
-   armazenamento apropriado, sem copiar credenciais do OpenCode.
-2. Interfaces unificadas de provider/modelo para streaming, ferramentas,
-   cancelamento e erros; manter o Siemens e Ollama independentes.
-3. Roteamento por capacidades e tarefa, com fallback e paralelismo
-   limitado; nao repetir efeitos de ferramentas apos falha parcial.
-4. Contagem por provider/modelo, com entrada, saida e cache quando
-   fornecidos, latencia, falhas e qualidade. Uso desconhecido e
-   desconhecido, nao zero. Historico local nao equivale a faturacao.
-5. Orcamento mensal e alertas configuraveis, limites atomicos para
-   pedidos em paralelo e controlo da eventual despesa no proprio GitHub.
-6. Politica explicita para dados bancarios e privados antes de os
-   enviar a qualquer provider externo.
+1. Ferramentas e imagens no adaptador Copilot (hoje recusadas com erro
+   claro; o fallback responde). Sem isso, o chat com ferramentas
+   continua no modelo `tools` do Siemens.
+2. A conta: a conta GitHub autenticada nesta maquina (via `gh`) tem o
+   plano gratuito (200 pedidos de chat por mes, 0 premium) e so o
+   `auto` responde; os modelos explicitos dizem "not available". A
+   conta da licenca tem de ser autenticada pelo utilizador.
+3. Encaminhamento por tarefa alem das listas atuais (`tools`, `fast`,
+   `vision`, `review`) e um agendador com limites para tarefas em
+   paralelo entre providers.
+4. Politica explicita sobre que dados (por exemplo, bancarios) podem
+   ir para cada provider externo.
 
 Referencias: [SDK e autenticacao](https://docs.github.com/en/copilot/how-tos/copilot-sdk/auth/authenticate),
 [SDK Rust](https://github.com/microsoft/copilot-sdk/tree/main/rust),
