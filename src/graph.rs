@@ -185,6 +185,9 @@ const CLAIM_PROJ: &str = "RETURN cl.id AS id, cl.text AS t, cl.status AS st, \
      cl.domain AS d, cl.kind AS k, cl.sens AS se, cl.attrs AS a, \
      cl.event_time AS et";
 
+/// (id, ts, passed, total, pass_rate, avg_overall)
+type EvalRunRow = (String, i64, i64, i64, f64, f64);
+
 impl Graph {
     pub fn open(path: &str) -> Result<Self> {
         let db = Database::open(path).map_err(|e| anyhow!("graph: {e}"))?;
@@ -622,7 +625,7 @@ impl Graph {
                 })
             })
             .collect();
-        out.sort_by(|a, b| b.ts.cmp(&a.ts));
+        out.sort_by_key(|a| std::cmp::Reverse(a.ts));
         out.truncate(limit);
         Ok(out)
     }
@@ -765,13 +768,13 @@ impl Graph {
 
     /// Most recent runs first: (id, ts, passed, total,
     /// pass_rate, avg_overall)
-    pub fn list_eval_runs(&self, limit: usize) -> Result<Vec<(String, i64, i64, i64, f64, f64)>> {
+    pub fn list_eval_runs(&self, limit: usize) -> Result<Vec<EvalRunRow>> {
         let rows = self.run(
             "MATCH (e:EvalRun) RETURN e.id AS i, e.ts AS t, e.passed AS p, \
              e.total AS to, e.pass_rate AS pr, e.avg_overall AS ao",
             &[],
         )?;
-        let mut runs: Vec<(String, i64, i64, i64, f64, f64)> = rows
+        let mut runs: Vec<EvalRunRow> = rows
             .into_iter()
             .filter_map(|r| {
                 Some((
@@ -784,7 +787,7 @@ impl Graph {
                 ))
             })
             .collect();
-        runs.sort_by(|a, b| b.1.cmp(&a.1));
+        runs.sort_by_key(|a| std::cmp::Reverse(a.1));
         runs.truncate(limit);
         Ok(runs)
     }

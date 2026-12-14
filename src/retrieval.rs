@@ -699,11 +699,14 @@ fn budgeted(ranked: &[Scored]) -> Vec<Scored> {
 /// the other relations stay anchored on the first MAX_ANCHORS (less
 /// relevant). `relations` returns the edges of an id (both
 /// directions).
+/// The relations' return (5.40c: the alias breaks the "very complex type")
+pub type RelationTriple = (String, String, String);
+
 fn expand(
     question_claims: &[Claim],
     primary: &[Scored],
     selected: &HashSet<String>,
-    relations: &dyn Fn(&str) -> Vec<(String, String, String)>,
+    relations: &dyn Fn(&str) -> Vec<RelationTriple>,
     // 9: the graph (for the multi-hop expansion)
     graph: &crate::graph::Graph,
 ) -> Vec<Scored> {
@@ -833,7 +836,7 @@ pub fn alive(claims: &[Claim]) -> Vec<Claim> {
 pub fn select(
     question: &str,
     claims: &[Claim],
-    relations: &dyn Fn(&str) -> Vec<(String, String, String)>,
+    relations: &dyn Fn(&str) -> Vec<RelationTriple>,
     ents: &[Entity],
     // 6.6: the hybrid data (embeds of the question + of the claims).
     // None = pure lexical retrieval (the path the golden set

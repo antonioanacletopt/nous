@@ -152,78 +152,77 @@ pub fn run(g: &Graph) -> Result<LintReport> {
         claims.iter().map(|c| (c.id.as_str(), c)).collect();
     let mut open: Vec<String> = Vec::new();
     for (a, b) in &contra {
-        match (by_id.get(a.as_str()), by_id.get(b.as_str())) {
-            (Some(x), Some(y)) => {
-                let dead = ["false", "superseded", "deprecated"]
-                    .contains(&x.status.as_str())
-                    || ["false", "superseded", "deprecated"].contains(&y.status.as_str());
-                if dead {
-                    add_issue(
-                        &mut issues,
-                        "stale_conflict",
-                        "info",
-                        &format!("{a}~{b}"),
-                    );
+        let (x, y) = match (by_id.get(a.as_str()), by_id.get(b.as_str())) {
+            (Some(x), Some(y)) => (x, y),
+            // one end outside the read limit: don't judge
+            _ => continue,
+        };
+        let dead = ["false", "superseded", "deprecated"]
+            .contains(&x.status.as_str())
+            || ["false", "superseded", "deprecated"].contains(&y.status.as_str());
+        if dead {
+            add_issue(
+                &mut issues,
+                "stale_conflict",
+                "info",
+                &format!("{a}~{b}"),
+            );
+        } else {
+            // 5.40: auto-arbitration — if one claim is
+            // CLEARLY stronger (score gap >= 0.30) or clearly
+            // more recent (>= 30 days newer) AND the weaker
+            // is "doxa" (unverified), mark the weaker one
+            // "disputed". This is NOT a user verdict: the
+            // claim is not marked "false" (that is the
+            // user's only path). The stronger claim keeps
+            // its status. The report records the decision.
+            let score_gap = (x.score - y.score).abs();
+            let x_older = y.event_time > x.event_time;
+            let days_diff = if x.event_time > 0 && y.event_time > 0 {
+                (y.event_time - x.event_time).abs() / 86400
+            } else {
+                0
+            };
+            let weak_is_doxa = |c: &crate::graph::Claim| c.status == "doxa";
+            let (weaker, stronger, reason) = if score_gap >= 0.30 {
+                if x.score < y.score {
+                    (x, y, format!("score gap {:.2}", score_gap))
                 } else {
-                    // 5.40: auto-arbitration — if one claim is
-                    // CLEARLY stronger (score gap >= 0.30) or clearly
-                    // more recent (>= 30 days newer) AND the weaker
-                    // is "doxa" (unverified), mark the weaker one
-                    // "disputed". This is NOT a user verdict: the
-                    // claim is not marked "false" (that is the
-                    // user's only path). The stronger claim keeps
-                    // its status. The report records the decision.
-                    let score_gap = (x.score - y.score).abs();
-                    let x_older = y.event_time > x.event_time;
-                    let days_diff = if x.event_time > 0 && y.event_time > 0 {
-                        (y.event_time - x.event_time).abs() / 86400
-                    } else {
-                        0
-                    };
-                    let weak_is_doxa = |c: &crate::graph::Claim| c.status == "doxa";
-                    let (weaker, stronger, reason) = if score_gap >= 0.30 {
-                        if x.score < y.score {
-                            (x, y, format!("score gap {:.2}", score_gap))
-                        } else {
-                            (y, x, format!("score gap {:.2}", score_gap))
-                        }
-                    } else if days_diff >= 30 {
-                        if x_older {
-                            (x, y, format!("{} dias mais antiga", days_diff))
-                        } else {
-                            (y, x, format!("{} dias mais antiga", days_diff))
-                        }
-                    } else {
-                        (x, y, String::new()) // no auto-arbitration
-                    };
-                    if !reason.is_empty() && weak_is_doxa(weaker) {
-                        // demote the weaker doxa claim to "disputed"
-                        if let Err(e) = g.update_claim(
-                            &weaker.id,
-                            Some("disputed"),
-                            None,
-                        ) {
-                            eprintln!("arbitration: failed on {}: {e}", weaker.id);
-                        } else {
-                            auto_arbitrated.push(format!(
-                                "{} -> disputed ({}; vencedora: {})",
-                                weaker.id, reason, stronger.id
-                            ));
-                            // update the by_id reference (the claim
-                            // changed status; the open list below
-                            // uses the old reference)
-                            continue;
-                        }
-                    }
-                    open.push(format!(
-                        "«{}» contradiz «{}»",
-                        short(&x.text, 60),
-                        short(&y.text, 60)
+                    (y, x, format!("score gap {:.2}", score_gap))
+                }
+            } else if days_diff >= 30 {
+                if x_older {
+                    (x, y, format!("{} dias mais antiga", days_diff))
+                } else {
+                    (y, x, format!("{} dias mais antiga", days_diff))
+                }
+            } else {
+                (x, y, String::new()) // no auto-arbitration
+            };
+            if !reason.is_empty() && weak_is_doxa(weaker) {
+                // demote the weaker doxa claim to "disputed"
+                if let Err(e) = g.update_claim(
+                    &weaker.id,
+                    Some("disputed"),
+                    None,
+                ) {
+                    eprintln!("arbitration: failed on {}: {e}", weaker.id);
+                } else {
+                    auto_arbitrated.push(format!(
+                        "{} -> disputed ({}; vencedora: {})",
+                        weaker.id, reason, stronger.id
                     ));
+                    // update the by_id reference (the claim
+                    // changed status; the open list below
+                    // uses the old reference)
+                    continue;
                 }
             }
-            // one end outside the read limit: don't judge
-            _ => {}
+            open.push(format!(
+                "«{}» contradiz «{}»",
+                short(&x.text, 60),
+                short(&y.text, 60)
+            ));
         }
     }
 

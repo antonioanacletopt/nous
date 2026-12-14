@@ -108,6 +108,19 @@ pub struct Llm {
     ops: Option<Arc<OpTracker>>,
 }
 
+/// The record's parameters (5.40c: the struct replaces the 10 args)
+pub struct RecordParams {
+    pub stage: String,
+    pub request_id: String,
+    pub hash: String,
+    pub user_chars: u64,
+    pub latency_ms: u64,
+    pub success: bool,
+    pub pt: u64,
+    pub ct: u64,
+    pub error: Option<String>,
+}
+
 impl Llm {
     pub fn new(
         base_url: &str,
@@ -291,11 +304,7 @@ em cooldown (5.1); a resposta degrada para o grafo"
                 Err(e) => {
                     let cls = error_class(&e);
                     if !cls.starts_with("timeout") && !cls.starts_with("connect") {
-                        self.record(
-                            stage, request_id, &hash8(system), user.len() as u64, 0,
-                            false, 0, 0,
-                            Some(format!("nativo indisponivel -> openai: {cls}")),
-                        );
+                        self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash8(system).to_string(), user_chars: user.len() as u64, latency_ms: 0, success: false, pt: 0, ct: 0, error: Some(format!("nativo indisponivel -> openai: {cls}")) });
                         return self.chat_openai(stage, request_id, system, user);
                     }
                     return Err(e);
@@ -355,27 +364,18 @@ em cooldown (5.1); a resposta degrada para o grafo"
                             prompt_tokens: v["prompt_eval_count"].as_u64().unwrap_or(0),
                             completion_tokens: v["eval_count"].as_u64().unwrap_or(0),
                         };
-                        self.record(
-                            stage, request_id, &hash, user.len() as u64, latency_ms,
-                            true, out.prompt_tokens, out.completion_tokens, None,
-                        );
+                        self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: user.len() as u64, latency_ms, success: true, pt: out.prompt_tokens, ct: out.completion_tokens, error: None });
                         Ok(out)
                     }
                     None => {
-                        self.record(
-                            stage, request_id, &hash, user.len() as u64, latency_ms,
-                            false, 0, 0, Some("nativo: sem conteudo na resposta (200)".to_string()),
-                        );
+                        self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: user.len() as u64, latency_ms, success: false, pt: 0, ct: 0, error: Some("nativo: sem conteudo na resposta (200)".to_string()) });
                         Err(anyhow!("LLM: sem conteudo na resposta (nativo)"))
                     }
                 }
             }
             Err(e) => {
                 let cls = error_class(&e);
-                self.record(
-                    stage, request_id, &hash, user.len() as u64, latency_ms,
-                    false, 0, 0, Some(format!("nativo: {cls}")),
-                );
+                self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: user.len() as u64, latency_ms, success: false, pt: 0, ct: 0, error: Some(format!("nativo: {cls}")) });
                 Err(e)
             }
         }
@@ -434,27 +434,18 @@ em cooldown (5.1); a resposta degrada para o grafo"
                             prompt_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
                             completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
                         };
-                        self.record(
-                            stage, request_id, &hash, user.len() as u64, latency_ms,
-                            true, out.prompt_tokens, out.completion_tokens, None,
-                        );
+                        self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: user.len() as u64, latency_ms, success: true, pt: out.prompt_tokens, ct: out.completion_tokens, error: None });
                         Ok(out)
                     }
                     None => {
-                        self.record(
-                            stage, request_id, &hash, user.len() as u64, latency_ms,
-                            false, 0, 0, Some("sem conteudo na resposta (200)".to_string()),
-                        );
+                        self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: user.len() as u64, latency_ms, success: false, pt: 0, ct: 0, error: Some("sem conteudo na resposta (200)".to_string()) });
                         Err(anyhow!("LLM: sem conteudo na resposta"))
                     }
                 }
             }
             Err(e) => {
                 let cls = error_class(&e);
-                self.record(
-                    stage, request_id, &hash, user.len() as u64, latency_ms,
-                    false, 0, 0, Some(cls),
-                );
+                self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: user.len() as u64, latency_ms, success: false, pt: 0, ct: 0, error: Some(cls) });
                 Err(e)
             }
         }
@@ -571,7 +562,7 @@ em cooldown (5.1); a resposta degrada para o grafo"
                     .unwrap_or_default();
                 let tool_calls = parse_tool_calls(msg);
                 if tool_calls.is_empty() && text.trim().is_empty() {
-                    self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some("nativo tools: vazio".to_string()));
+                    self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: chars, latency_ms, success: false, pt: 0, ct: 0, error: Some("nativo tools: vazio".to_string()) });
                     Err(anyhow!("LLM tools: resposta vazia (nativo)"))
                 } else {
                     let out = ChatOutTools {
@@ -580,13 +571,13 @@ em cooldown (5.1); a resposta degrada para o grafo"
                         text,
                         tool_calls,
                     };
-                    self.record(stage, request_id, &hash, chars, latency_ms, true, out.prompt_tokens, out.completion_tokens, None);
+                    self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: chars, latency_ms, success: true, pt: out.prompt_tokens, ct: out.completion_tokens, error: None });
                     Ok(out)
                 }
             }
             Err(e) => {
                 let cls = error_class(&e);
-                self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some(format!("nativo tools: {cls}")));
+                self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: chars, latency_ms, success: false, pt: 0, ct: 0, error: Some(format!("nativo tools: {cls}")) });
                 Err(e)
             }
         }
@@ -633,7 +624,7 @@ em cooldown (5.1); a resposta degrada para o grafo"
                     .unwrap_or_default();
                 let tool_calls = parse_tool_calls(msg);
                 if tool_calls.is_empty() && text.trim().is_empty() {
-                    self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some("openai tools: vazio".to_string()));
+                    self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: chars, latency_ms, success: false, pt: 0, ct: 0, error: Some("openai tools: vazio".to_string()) });
                     Err(anyhow!("LLM tools: resposta vazia (openai)"))
                 } else {
                     let out = ChatOutTools {
@@ -642,13 +633,13 @@ em cooldown (5.1); a resposta degrada para o grafo"
                         text,
                         tool_calls,
                     };
-                    self.record(stage, request_id, &hash, chars, latency_ms, true, out.prompt_tokens, out.completion_tokens, None);
+                    self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: chars, latency_ms, success: true, pt: out.prompt_tokens, ct: out.completion_tokens, error: None });
                     Ok(out)
                 }
             }
             Err(e) => {
                 let cls = error_class(&e);
-                self.record(stage, request_id, &hash, chars, latency_ms, false, 0, 0, Some(format!("openai tools: {cls}")));
+                self.record(&RecordParams { stage: stage.to_string(), request_id: request_id.to_string(), hash: hash.to_string(), user_chars: chars, latency_ms, success: false, pt: 0, ct: 0, error: Some(format!("openai tools: {cls}")) });
                 Err(e)
             }
         }
@@ -689,32 +680,21 @@ em cooldown (5.1); a resposta degrada para o grafo"
         }
     }
 
-    fn record(
-        &self,
-        stage: &str,
-        request_id: &str,
-        hash: &str,
-        user_chars: u64,
-        latency_ms: u64,
-        success: bool,
-        pt: u64,
-        ct: u64,
-        error: Option<String>,
-    ) {
+    fn record(&self, p: &RecordParams) {
         if let (Some(log), Some(ops)) = (&self.log, &self.ops) {
             log.record(&CallRecord {
                 ts: now_ms(),
-                request_id: request_id.to_string(),
-                stage: stage.to_string(),
-                prompt_hash: hash.to_string(),
-                user_chars,
-                latency_ms,
-                success,
-                prompt_tokens: pt,
-                completion_tokens: ct,
-                error,
+                request_id: p.request_id.clone(),
+                stage: p.stage.clone(),
+                prompt_hash: p.hash.clone(),
+                user_chars: p.user_chars,
+                latency_ms: p.latency_ms,
+                success: p.success,
+                prompt_tokens: p.pt,
+                completion_tokens: p.ct,
+                error: p.error.clone(),
             });
-            ops.record(stage, success, latency_ms);
+            ops.record(&p.stage, p.success, p.latency_ms);
         }
     }
 }

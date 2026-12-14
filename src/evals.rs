@@ -149,8 +149,11 @@ fn round3(x: f64) -> f64 {
 /// the prompt). The eval does NOT capture into RAW (it is not user
 /// conversation) and does NOT count in the ask metrics — it is
 /// measurement, not interaction.
+/// The answer's return (5.40c: the alias breaks the "very complex type")
+pub type AnswerResult = (String, bool, Vec<String>);
+
 pub fn run(
-    answer: &dyn Fn(&str) -> (String, bool, Vec<String>),
+    answer: &dyn Fn(&str) -> AnswerResult,
     samples: &[Sample],
     top_k: usize,
     vault: &SecretStore,

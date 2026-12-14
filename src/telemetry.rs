@@ -136,9 +136,11 @@ const WINDOW_SECS: i64 = 600;
 const MIN_SAMPLES: u64 = 5;
 const UNHEALTHY_RATE: f64 = 0.5;
 
+type OpSample = (i64, bool, u64);
+
 #[derive(Clone)]
 pub struct OpTracker {
-    inner: Arc<Mutex<HashMap<String, VecDeque<(i64, bool, u64)>>>>,
+    inner: Arc<Mutex<HashMap<String, VecDeque<OpSample>>>>,
 }
 
 impl Default for OpTracker {
@@ -222,9 +224,16 @@ fn compute<'a>(
         s.avg_ms += ms;
         s.max_ms = s.max_ms.max(ms);
     }
-    if s.n > 0 {
-        s.avg_ms /= s.n;
-        s.error_rate = s.err as f64 / s.n as f64;
+    match s.avg_ms.checked_div(s.n) {
+        Some(avg) => {
+            s.avg_ms = avg;
+            s.error_rate = s.err as f64 / s.n as f64;
+        }
+        None => {
+            // n == 0: no samples in the window
+            s.avg_ms = 0;
+            s.error_rate = 0.0;
+        }
     }
     s.unhealthy = s.n >= MIN_SAMPLES && s.error_rate >= UNHEALTHY_RATE;
     s

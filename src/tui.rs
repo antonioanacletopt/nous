@@ -1211,8 +1211,9 @@ fn inline(s: &str) -> Vec<Span<'static>> {
 /// is cut by characters. Pure function: testable without a
 /// terminal (the messages scroll and the input box rely on the
 /// mapping that this return guarantees).
-fn wrap(ch: &[(char, Style)], w: usize) -> Vec<(Vec<(char, Style)>, usize, usize)> {
-    let mut out: Vec<(Vec<(char, Style)>, usize, usize)> = Vec::new();
+type WrapLine = (Vec<(char, Style)>, usize, usize);
+fn wrap(ch: &[(char, Style)], w: usize) -> Vec<WrapLine> {
+    let mut out: Vec<WrapLine> = Vec::new();
     if ch.is_empty() {
         return out;
     }
@@ -1385,11 +1386,12 @@ fn screen_layout(
 /// per drawn line of the window, (logical line, initial char on
 /// that line, hidden leading spaces) — the inverse mapping the
 /// mouse click uses to position the cursor.
+type InputBoxResult = (Vec<String>, usize, usize, Vec<(usize, usize, usize)>);
 fn input_box(
     tui: &Tui,
     w: usize,
     max_lines: usize,
-) -> (Vec<String>, usize, usize, Vec<(usize, usize, usize)>) {
+) -> InputBoxResult {
     let w = w.saturating_sub(3).max(1);
     let mut disp: Vec<String> = Vec::new();
     let mut mapping: Vec<(usize, usize, usize)> = Vec::new();
@@ -1517,8 +1519,7 @@ fn selection_text(lines: &[Vec<char>], ra: usize, ca: usize, rb: usize, cb: usiz
     let last = lines.len() - 1;
     let hi_row = hi.0.min(last);
     let mut out = String::new();
-    for i in lo.0..=hi_row {
-        let line = &lines[i];
+    for (i, line) in lines.iter().enumerate().take(hi_row + 1).skip(lo.0) {
         let start = if i == lo.0 { lo.1 } else { 0 };
         let end = if i == hi_row {
             if hi.0 > last {

@@ -1786,16 +1786,22 @@ fn ask_stream(
     }
 }
 
-fn repl_ask(
-    base: &str,
-    face: &mut dyn face::Face,
-    ctx: &str,
-    line: &str,
-    images: &[String],
-    cwd: &std::path::Path,
-    rid: &str,
-    agent: Option<&str>,
-) -> Result<()> {
+/// The REPL ask's parameters (5.40c: the struct replaces the 8 args)
+struct ReplAskParams<'a> {
+    base: &'a str,
+    face: &'a mut dyn face::Face,
+    ctx: &'a str,
+    line: &'a str,
+    images: &'a [String],
+    cwd: &'a std::path::Path,
+    rid: &'a str,
+    agent: Option<&'a str>,
+}
+
+fn repl_ask(p: ReplAskParams) -> Result<()> {
+    let ReplAskParams {
+        base, face, ctx, line, images, cwd, rid, agent,
+    } = p;
     face.thinking(ct("a_pensar"));
     // 5.16s: the answer's wall time (the diagnostic line under the
     // reply, like opencode: the user sees at a glance whether the
@@ -2288,16 +2294,12 @@ fn conversation(
                             face.line(face::Tone::Meta, &cf2("comando_exp", name, path.display().to_string()));
                             let rid = new_rid();
                             last_rid = Some(rid.clone());
-                            repl_ask(
-                                base,
-                                face,
-                                ctx,
-                                &expanded,
-                                &[],
-                                cwd,
-                                &rid,
-                                current_agent.as_deref(),
-                            )?;
+                            repl_ask(ReplAskParams {
+                                base, face, ctx,
+                                line: &expanded, images: &[],
+                                cwd, rid: &rid,
+                                agent: current_agent.as_deref(),
+                            })?;
                         }
                         None => {
                             let (proj, home) = comandos::dirs(cwd);
@@ -2332,7 +2334,7 @@ fn conversation(
             );
             let rid = new_rid();
             last_rid = Some(rid.clone());
-            repl_ask(base, face, ctx, &question, &imgs, cwd, &rid, current_agent.as_deref())?;
+            repl_ask(ReplAskParams { base, face, ctx, line: &question, images: &imgs, cwd, rid: &rid, agent: current_agent.as_deref() })?;
             continue;
         }
         // greeting: the acceptance scenario ("ola" -> canvas with
@@ -2342,7 +2344,7 @@ fn conversation(
         if intent::classify(&line) == intent::Intent::Greeting {
             let rid = new_rid();
             last_rid = Some(rid.clone());
-            repl_ask(base, face, ctx, &line, &[], cwd, &rid, current_agent.as_deref())?;
+            repl_ask(ReplAskParams { base, face, ctx, line: &line, images: &[], cwd, rid: &rid, agent: current_agent.as_deref() })?;
             let n = crate::text::norm_pt(&line);
             let farewell = n.contains("tchau") || n.contains("adeus");
             let thanks = n.contains("obrigado") || n.contains("obrigada") || n.contains("valeu");
@@ -2353,7 +2355,7 @@ fn conversation(
         }
         let rid = new_rid();
         last_rid = Some(rid.clone());
-        repl_ask(base, face, ctx, &line, &[], cwd, &rid, current_agent.as_deref())?;
+        repl_ask(ReplAskParams { base, face, ctx, line: &line, images: &[], cwd, rid: &rid, agent: current_agent.as_deref() })?;
     }
     face.line(face::Tone::Meta, ct("ate_proxima"));
     Ok(())
@@ -2715,19 +2717,13 @@ fn main() -> Result<()> {
             // 5.40: the CLI's sleep does not have the daemon's traces
             // (empty ring: the tuner sees only the verdicts)
             let traces = telemetry::TraceRing::new();
-            let rep = sleep::run(
-                &cfg,
-                g,
-                &raw,
-                &llm,
-                &mut m,
-                None,
-                &vault,
-                &gates,
-                &ops,
-                &data.join("lint.jsonl"),
-                &traces,
-            )?;
+            let lint_path = data.join("lint.jsonl");
+            let rep = sleep::run(&mut sleep::SleepParams {
+                cfg: &cfg, g, raw: &raw, llm: &llm,
+                m: &mut m, max_entries: None,
+                secrets: &vault, gates: &gates, ops: &ops,
+                lint_path: &lint_path, traces: &traces,
+            })?;
             m.raw_entries = raw.total()?;
             m.save(&mpath)?;
             let args: Vec<String> = vec![

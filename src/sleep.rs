@@ -163,25 +163,31 @@ fn is_marker_junk(text: &str) -> bool {
         || text.contains("[Contexto do chamador")
 }
 
-pub fn run(
-    cfg: &Config,
-    g: &Graph,
-    raw: &RawLog,
-    llm: &Llm,
-    m: &mut Metrics,
-    max_entries: Option<usize>,
-    secrets: &SecretStore,
-    gates: &Gates,
-    ops: &crate::telemetry::OpTracker,
-    lint_path: &Path,
-    // 5.40: the traces ring (the latency of the asks, in memory) —
-    // the retrieval tuner reads the window from here
-    traces: &crate::telemetry::TraceRing,
-) -> Result<Report> {
+/// The sleep's parameters (5.40c: the struct replaces the 11 args)
+pub struct SleepParams<'a> {
+    pub cfg: &'a Config,
+    pub g: &'a Graph,
+    pub raw: &'a RawLog,
+    pub llm: &'a Llm,
+    pub m: &'a mut Metrics,
+    pub max_entries: Option<usize>,
+    pub secrets: &'a SecretStore,
+    pub gates: &'a Gates,
+    pub ops: &'a crate::telemetry::OpTracker,
+    pub lint_path: &'a Path,
+    /// 5.40: the traces ring (the latency of the asks, in memory) —
+    /// the retrieval tuner reads the window from here
+    pub traces: &'a crate::telemetry::TraceRing,
+}
+
+pub fn run(p: &mut SleepParams) -> Result<Report> {
+    let SleepParams {
+        cfg, g, raw, llm, m, max_entries, secrets, gates, ops, lint_path, traces,
+    } = p;
     let cursor = g.meta_value("raw_cursor")? as u64;
     let mut entries = raw.pending(cursor)?;
     if let Some(max) = max_entries {
-        entries.truncate(max);
+        entries.truncate(*max);
     }
     let mut rep = Report {
         entries: entries.len() as u64,
@@ -486,20 +492,12 @@ If there are no claims in the text, respond [].";
             }
             // 3.2: the verdict goes through sanity (and the strict
             // re-ask may spend 1 extra call — counted)
-            let v = classify(
-                g,
-                &existing,
-                llm,
-                gates,
-                secrets,
-                claim,
-                &entries[i].source,
-                sleep_ts,
-                &mut llm_calls,
-                max_calls,
-                &mut pace,
-                &err_log,
-            )?;
+            let v = classify(&mut ClassifyParams {
+                g, existing: &existing, llm, gates, secrets,
+                new: claim, new_source: &entries[i].source,
+                sleep_ts, llm_calls: &mut llm_calls, max_calls,
+                pace: &mut pace, err_log: &err_log,
+            })?;
             // caps: merges (duplicates with a valid target) and
             // invalidations (supersedes / contradicts)
             let ref_ok = v.ref_id.as_deref().and_then(|r| g.claim(r).ok().flatten()).is_some();
@@ -517,7 +515,11 @@ If there are no claims in the text, respond [].";
             if (v.action == "supersedes" || v.action == "contradicts") && ref_ok {
                 invalidations += 1;
             }
-            apply(cfg, g, &v, claim, &entries[i].source, secrets, m, &mut rep)?;
+            apply(&mut ApplyParams {
+                cfg, g, v: &v, claim,
+                source: &entries[i].source, secrets,
+                m, rep: &mut rep,
+            })?;
         }
         entry_done[i] = true;
     }
@@ -525,14 +527,7 @@ If there are no claims in the text, respond [].";
     // ===== PHASE D: watermark — the cursor only advances over the
     // ===== prefix of FULLY processed entries (3.7). The rest stays
     // pending for the next sleep.
-    let mut advanced = 0usize;
-    for i in 0..n {
-        if entry_done[i] {
-            advanced = i + 1;
-        } else {
-            break;
-        }
-    }
+    let advanced = entry_done.iter().take(n).take_while(|&&d| d).count();
     if advanced == 0 {
         eprintln!(
             "sleep deferred: caps hit before processing any \
@@ -846,20 +841,27 @@ fn rank_chunks(existing: &[Claim], new_text: &str) -> Vec<usize> {
 /// If several chunks find links, the one with priority wins:
 /// contradicts > supersedes > duplicate > supports > related.
 /// At the end: 3.2 sanity checks (and the strict re-ask, if needed).
-fn classify(
-    g: &Graph,
-    existing: &[Claim],
-    llm: &Llm,
-    gates: &Gates,
-    secrets: &SecretStore,
-    new: &Extracted,
-    new_source: &str,
+/// The classification's parameters (5.40c: the struct replaces the 12 args)
+struct ClassifyParams<'a> {
+    g: &'a Graph,
+    existing: &'a [Claim],
+    llm: &'a Llm,
+    gates: &'a Gates,
+    secrets: &'a SecretStore,
+    new: &'a Extracted,
+    new_source: &'a str,
     sleep_ts: i64,
-    llm_calls: &mut u64,
+    llm_calls: &'a mut u64,
     max_calls: u64,
-    pace: &mut Pace,
-    err_log: &feedback::ErrorLog,
-) -> Result<Verdict> {
+    pace: &'a mut Pace,
+    err_log: &'a feedback::ErrorLog,
+}
+
+fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
+    let ClassifyParams {
+        g, existing, llm, gates, secrets, new, new_source,
+        sleep_ts, llm_calls, max_calls, pace, err_log,
+    } = p;
     let mut best: Option<Verdict> = None;
     let mut best_chunk: &[Claim] = &[];
     // only the ranked chunks; the cap holds WITHIN the sweep too
@@ -899,13 +901,10 @@ fn classify(
         }
         // 5.4: minimum pace between calls
         pace.wait();
-        *llm_calls += 1;
+        **llm_calls += 1;
         let v = classify_one(gates, secrets, llm, chunk, &new.text, new_source, &rid)?;
         if v.action != "new" {
-            let better = match &best {
-                Some(b) if rank(&b.action) <= rank(&v.action) => false,
-                _ => true,
-            };
+            let better = !matches!(&best, Some(b) if rank(&b.action) <= rank(&v.action));
             if better {
                 best = Some(v);
                 best_chunk = chunk;
@@ -913,22 +912,32 @@ fn classify(
         }
     }
     let v = best.unwrap_or_default();
-    sanity(g, llm, gates, secrets, best_chunk, new, &v, llm_calls)
+    sanity(&mut SanityParams {
+        g, llm, gates, secrets,
+        chunk: best_chunk, new, v: &v,
+        llm_calls,
+    })
 }
 
 /// 3.2: sanity checks on the 8B verdict (zero LLM, only the strict
 /// re-ask spends one call). The classifier is the weak link in the
 /// chain: these rules stop it from doing what it cannot.
-fn sanity(
-    g: &Graph,
-    llm: &Llm,
-    gates: &Gates,
-    secrets: &SecretStore,
-    chunk: &[Claim],
-    new: &Extracted,
-    v: &Verdict,
-    llm_calls: &mut u64,
-) -> Result<Verdict> {
+/// The sanity check's parameters (5.40c: the struct replaces the 8 args)
+struct SanityParams<'a> {
+    g: &'a Graph,
+    llm: &'a Llm,
+    gates: &'a Gates,
+    secrets: &'a SecretStore,
+    chunk: &'a [Claim],
+    new: &'a Extracted,
+    v: &'a Verdict,
+    llm_calls: &'a mut u64,
+}
+
+fn sanity(p: &mut SanityParams) -> Result<Verdict> {
+    let SanityParams {
+        g, llm, gates, secrets, chunk, new, v, llm_calls,
+    } = p;
     let mut out = v.clone();
     if out.action == "new" {
         return Ok(out);
@@ -1031,7 +1040,7 @@ fn sanity(
     // ONCE with a different strict prompt. Disagreement ->
     // disputed, no guessing (3.2).
     if out.action != "new" && out.ref_id.is_some() && out.reason.trim().len() < 4 {
-        *llm_calls += 1;
+        **llm_calls += 1;
         let strict = match classify_one_strict(gates, secrets, llm, chunk, &new.text, v, "reask") {
             Ok(s) => s,
             Err(e) => {
@@ -1234,16 +1243,22 @@ fn parse_verdict(
     })
 }
 
-fn apply(
-    cfg: &Config,
-    g: &Graph,
-    v: &Verdict,
-    claim: &Extracted,
-    source: &str,
-    secrets: &SecretStore,
-    m: &mut Metrics,
-    rep: &mut Report,
-) -> Result<()> {
+/// The apply's parameters (5.40c: the struct replaces the 8 args)
+struct ApplyParams<'a> {
+    cfg: &'a Config,
+    g: &'a Graph,
+    v: &'a Verdict,
+    claim: &'a Extracted,
+    source: &'a str,
+    secrets: &'a SecretStore,
+    m: &'a mut Metrics,
+    rep: &'a mut Report,
+}
+
+fn apply(p: &mut ApplyParams) -> Result<()> {
+    let ApplyParams {
+        cfg, g, v, claim, source, secrets, m, rep,
+    } = p;
     let threshold = cfg.policy.verify_threshold;
     let reliability = g.source_reliability(source).unwrap_or(0.5);
 
@@ -1302,7 +1317,9 @@ fn apply(
                             reason: "novo valor substitui o segredo anterior".to_string(),
                             conflict: false,
                         };
-                        return apply(cfg, g, &v2, claim, source, secrets, m, rep);
+                        return apply(&mut ApplyParams {
+                            cfg, g, v: &v2, claim, source, secrets, m, rep,
+                        });
                     }
                 }
             }

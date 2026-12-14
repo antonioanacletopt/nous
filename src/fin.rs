@@ -544,20 +544,29 @@ pub fn categories(db: &Db) -> Result<J> {
 /// the last statement (fin_credit, the upsert), and each statement
 /// date adds a snapshot (fin_credit_stmt) — the amortization curve is
 /// the real history. Amounts in CENTS
-pub fn credit_set(
-    db: &Db,
-    instituicao: &str,
-    contrato: Option<&str>,
-    produto: Option<&str>,
-    saldo_cents: i64,
-    prestacao_cents: i64,
-    taxa: Option<&str>,
-    vencimento: Option<&str>,
-    fim_contrato: Option<&str>,
-    data_extrato: Option<&str>,
-    pago_cents: Option<i64>,
-    amortizado_cents: Option<i64>,
-) -> Result<J> {
+/// The credit set's parameters (5.40c: the struct replaces the 12 args)
+pub struct CreditSetParams<'a> {
+    pub db: &'a Db,
+    pub instituicao: &'a str,
+    pub contrato: Option<&'a str>,
+    pub produto: Option<&'a str>,
+    pub saldo_cents: i64,
+    pub prestacao_cents: i64,
+    pub taxa: Option<&'a str>,
+    pub vencimento: Option<&'a str>,
+    pub fim_contrato: Option<&'a str>,
+    pub data_extrato: Option<&'a str>,
+    pub pago_cents: Option<i64>,
+    pub amortizado_cents: Option<i64>,
+}
+
+pub fn credit_set(p: &CreditSetParams) -> Result<J> {
+    let CreditSetParams {
+        db, instituicao, contrato, produto,
+        saldo_cents, prestacao_cents, taxa,
+        vencimento, fim_contrato, data_extrato,
+        pago_cents, amortizado_cents,
+    } = p;
     let instituicao = instituicao.trim();
     if instituicao.is_empty() {
         return Err(anyhow!("instituicao vazia (o banco, ex. 'Credibom')"));
@@ -684,7 +693,7 @@ pub fn credit_set(
         })?;
         let mut j = json!({
             "data": d,
-            "saldo_eur": euros(saldo_cents),
+            "saldo_eur": euros(*saldo_cents),
             "pago_eur": pago_cents.map(euros),
             "amortizado_eur": amortizado_cents.map(euros),
         });
@@ -702,8 +711,8 @@ pub fn credit_set(
         "credit": id,
         "instituicao": instituicao,
         "criado": criado,
-        "saldo_eur": euros(saldo_cents),
-        "prestacao_eur": euros(prestacao_cents),
+        "saldo_eur": euros(*saldo_cents),
+        "prestacao_eur": euros(*prestacao_cents),
         "extrato": extrato,
     }))
 }
@@ -1636,33 +1645,21 @@ mod tests {
     fn the_credit_set_stores_updates_and_snapshots() {
         let (_dir, db) = tmp_db("credit");
         // first statement: the contract is created + the snapshot
-        let v = credit_set(
-            &db, "Credibom", Some("20261009123"), Some("auto"),
-            992116, 15381, Some("8.3% TAN"), Some("2026-12-09"), Some("2033-12-09"),
-            Some("2026-10-09"), Some(15381), Some(112),
-        )
+        let v = credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("20261009123"), produto: Some("auto"), saldo_cents: 992116, prestacao_cents: 15381, taxa: Some("8.3% TAN"), vencimento: Some("2026-12-09"), fim_contrato: Some("2033-12-09"), data_extrato: Some("2026-10-09"), pago_cents: Some(15381), amortizado_cents: Some(112), })
         .expect("credit 1");
         assert_eq!(v["criado"], true);
         assert_eq!(v["saldo_eur"], "9921.16");
         assert_eq!(v["extrato"]["comparacao"].is_null(), true, "sem anterior: {v}");
         // the next statement: the SAME contract (updated, not a 2nd
         // one) + the comparison with the previous snapshot
-        let v = credit_set(
-            &db, "Credibom", Some("20261009123"), Some("auto"),
-            976623, 15381, Some("8.3% TAN"), Some("2026-11-09"), Some("2033-12-09"),
-            Some("2026-11-09"), Some(15381), Some(154),
-        )
+        let v = credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("20261009123"), produto: Some("auto"), saldo_cents: 976623, prestacao_cents: 15381, taxa: Some("8.3% TAN"), vencimento: Some("2026-11-09"), fim_contrato: Some("2033-12-09"), data_extrato: Some("2026-11-09"), pago_cents: Some(15381), amortizado_cents: Some(154), })
         .expect("credit 2");
         assert_eq!(v["criado"], false, "o contrato ja existia: {v}");
         assert_eq!(v["extrato"]["comparacao"]["var_saldo_eur"], "154.93");
         assert_eq!(v["extrato"]["comparacao"]["saldo_anterior_eur"], "9921.16");
         // re-running the same statement (the model reads the pdf
         // again): the snapshot is an upsert (no duplicate)
-        let _ = credit_set(
-            &db, "Credibom", Some("20261009123"), None,
-            976623, 15381, None, Some("2026-11-09"), None,
-            Some("2026-11-09"), Some(15381), Some(154),
-        )
+        let _ = credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("20261009123"), produto: None, saldo_cents: 976623, prestacao_cents: 15381, taxa: None, vencimento: Some("2026-11-09"), fim_contrato: None, data_extrato: Some("2026-11-09"), pago_cents: Some(15381), amortizado_cents: Some(154), })
         .expect("re-snapshot");
         let l = credit_list(&db).expect("list");
         assert_eq!(l["creditos"].as_array().unwrap().len(), 1, "{l}");
@@ -1737,8 +1734,8 @@ mod tests {
         budget_set(&db, "2026-03", "Mercados", 50000).expect("orc 1");
         budget_set(&db, "2026-03", "Energia", 10000).expect("orc 2");
         // the credits (one due in the month, one due after)
-        credit_set(&db, "Credibom", Some("1"), None, 992116, 15381, None, Some("2026-03-09"), None, None, None, None).expect("cred");
-        credit_set(&db, "Santander", Some("2"), None, 500000, 25000, None, Some("2026-04-15"), None, None, None, None).expect("cred2");
+        credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("1"), produto: None, saldo_cents: 992116, prestacao_cents: 15381, taxa: None, vencimento: Some("2026-03-09"), fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("cred");
+        credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("2"), produto: None, saldo_cents: 500000, prestacao_cents: 25000, taxa: None, vencimento: Some("2026-04-15"), fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("cred2");
         let v = report(&db, "2026-03").expect("report");
         assert_eq!(v["mes"], "2026-03");
         assert_eq!(v["contas"].as_array().unwrap().len(), 1);
@@ -1801,19 +1798,17 @@ mod tests {
     fn the_credit_set_validates_and_disambiguates() {
         let (_dir, db) = tmp_db("credit2");
         // bad dates are errors (the model fixes the call)
-        assert!(credit_set(
-            &db, "X", None, None, 100, 100, None, Some("09/12/2026"), None, None, None, None
-        )
+        assert!(credit_set(&CreditSetParams { db: &db, instituicao: "X", contrato: None, produto: None, saldo_cents: 100, prestacao_cents: 100, taxa: None, vencimento: Some("09/12/2026"), fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, })
         .is_err());
         // several credits of the same bank = the contract disambiguates
-        credit_set(&db, "Santander", Some("A"), None, 1000, 100, None, None, None, None, None, None).expect("c a");
-        credit_set(&db, "Santander", Some("B"), None, 2000, 200, None, None, None, None, None, None).expect("c b");
-        let e = credit_set(&db, "Santander", None, None, 100, 100, None, None, None, None, None, None)
+        credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("A"), produto: None, saldo_cents: 1000, prestacao_cents: 100, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("c a");
+        credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("B"), produto: None, saldo_cents: 2000, prestacao_cents: 200, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("c b");
+        let e = credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: None, produto: None, saldo_cents: 100, prestacao_cents: 100, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, })
             .expect_err("ambiguo");
         assert!(e.to_string().contains("contrato"), "{e}");
         // with the contract, the right one is updated (the saldo
         // moves; the other stays)
-        let v = credit_set(&db, "Santander", Some("B"), None, 1900, 200, None, None, None, None, None, None)
+        let v = credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("B"), produto: None, saldo_cents: 1900, prestacao_cents: 200, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, })
             .expect("update b");
         assert_eq!(v["saldo_eur"], "19.00");
         let l = credit_list(&db).expect("list");

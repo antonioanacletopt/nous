@@ -163,9 +163,9 @@ pub fn list(cwd: &Path) -> Vec<AgentDef> {
 /// the agent's tools over the full set (pure, testable): empty
 /// subset = all; names that don't exist are ignored (fail-soft: a
 /// typo on a tool doesn't kill the agent, it just doesn't have it)
-pub fn filter_tools(subset: &[String], defs: &Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+pub fn filter_tools(subset: &[String], defs: &[serde_json::Value]) -> Vec<serde_json::Value> {
     if subset.is_empty() {
-        return defs.clone();
+        return defs.to_vec();
     }
     defs.iter()
         .filter(|d| {

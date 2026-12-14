@@ -225,13 +225,15 @@ pub fn eur_to_cents(s: &str) -> Option<i64> {
     }
     let frac: i64 = match frac_part {
         None => 0,
-        Some(f) if f.is_empty() => 0,
         Some(f) => {
-            if !f.bytes().all(|b| b.is_ascii_digit()) {
+            if f.is_empty() {
+                0
+            } else if !f.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
+            } else {
+                let padded = if f.len() == 1 { format!("{f}0") } else { f.to_string() };
+                padded.parse().ok()?
             }
-            let padded = if f.len() == 1 { format!("{f}0") } else { f.to_string() };
-            padded.parse().ok()?
         }
     };
     let v = int_digits.parse::<i64>().ok()? * 100 + frac;

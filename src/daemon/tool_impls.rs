@@ -18,23 +18,27 @@ use super::*;
 /// conversation is the context, not a text block in the system) + the
 /// current question. The short follow-up is the next message of that
 /// conversation, without a special pipeline.
-pub(super) fn tool_loop(
-    llm: &Llm,
-    secrets: &SecretStore,
-    graph: &Graph,
-    entities: &crate::entities::EntityTable,
-    embed: Option<&crate::embed::EmbedClient>,
-    embed_cache: &crate::embed::EmbedCacheStore,
-    mcp: Option<&mcp::McpRegistry>,
-    // 5.10: the context of the new tools (files + shell). None =
-    // no context (eval/debug/fallback — paths with tools=[] that
-    // never reach the new tools; the guard is fail-soft)
-    tool_env: Option<&ToolEnv>,
-    rid: &str,
-    messages: &[J],
-    tools_defs: &[J],
-    log: &dyn Fn(&str),
-) -> Result<(String, bool), String> {
+/// The tool loop's parameters (5.40c: the struct replaces the 12 args)
+pub(super) struct ToolLoopParams<'a> {
+    pub llm: &'a Llm,
+    pub secrets: &'a SecretStore,
+    pub graph: &'a Graph,
+    pub entities: &'a crate::entities::EntityTable,
+    pub embed: Option<&'a crate::embed::EmbedClient>,
+    pub embed_cache: &'a crate::embed::EmbedCacheStore,
+    pub mcp: Option<&'a mcp::McpRegistry>,
+    /// 5.10: the context of the new tools (files + shell). None =
+    /// no context (eval/debug/fallback — paths with tools=[] that
+    /// never reach the new tools; the guard is fail-soft)
+    pub tool_env: Option<&'a ToolEnv<'a>>,
+    pub rid: &'a str,
+    pub messages: &'a [J],
+    pub tools_defs: &'a [J],
+    pub log: &'a dyn Fn(&str),
+}
+
+pub(super) fn tool_loop(p: ToolLoopParams<'_>) -> Result<(String, bool), String> {
+    let ToolLoopParams { llm, secrets, graph, entities, embed, embed_cache, mcp, tool_env, rid, messages, tools_defs, log } = p;
     let mut messages: Vec<J> = messages.to_vec();
     let mut used = 0usize;
     // build 5.7 (MEASURED): the call of the previous round (name +
@@ -110,17 +114,10 @@ force final answer with the material already obtained",
         }));
         for tc in &out.tool_calls {
             let t0 = Instant::now();
-            let res = exec_tool(
-                mcp,
-                graph,
-                entities,
-                embed,
-                embed_cache,
-                tool_env,
-                &tc.name,
-                &tc.arguments,
-                log,
-            );
+            let res = exec_tool(ExecToolParams {
+                mcp, graph, entities, embed, embed_cache, env: tool_env,
+                name: &tc.name, args: &tc.arguments, log,
+            });
             let ms = t0.elapsed().as_millis();
             log(&format!(
                 "{rid}: tool {}: {}ms, {} chars",
@@ -1132,20 +1129,20 @@ pub(super) fn tool_fin_credit_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(
             "error: missing 'instituicao', 'saldo' or 'prestacao' (the amounts, in cents)".to_string(),
         );
     }
-    let v = crate::fin::credit_set(
+    let v = crate::fin::credit_set(&crate::fin::CreditSetParams {
         db,
         instituicao,
-        opt_s("contrato").as_deref(),
-        opt_s("produto").as_deref(),
-        saldo.unwrap(),
-        prestacao.unwrap(),
-        opt_s("taxa").as_deref(),
-        opt_s("vencimento").as_deref(),
-        opt_s("fim_contrato").as_deref(),
-        opt_s("data_extrato").as_deref(),
-        args.get("pago").and_then(|p| p.as_i64()),
-        args.get("amortizado").and_then(|p| p.as_i64()),
-    );
+        contrato: opt_s("contrato").as_deref(),
+        produto: opt_s("produto").as_deref(),
+        saldo_cents: saldo.unwrap(),
+        prestacao_cents: prestacao.unwrap(),
+        taxa: opt_s("taxa").as_deref(),
+        vencimento: opt_s("vencimento").as_deref(),
+        fim_contrato: opt_s("fim_contrato").as_deref(),
+        data_extrato: opt_s("data_extrato").as_deref(),
+        pago_cents: args.get("pago").and_then(|p| p.as_i64()),
+        amortizado_cents: args.get("amortizado").and_then(|p| p.as_i64()),
+    });
     match v {
         Ok(j) => {
             log(&format!(

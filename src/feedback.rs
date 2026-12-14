@@ -313,7 +313,7 @@ pub fn key_terms(text: &str, cap: usize) -> Vec<String> {
             words.push(t);
         }
     }
-    words.sort_by(|a, b| b.len().cmp(&a.len()));
+    words.sort_by_key(|a| std::cmp::Reverse(a.len()));
     let mut res: Vec<String> = out;
     for w in words {
         res.push(w.clone());

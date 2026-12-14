@@ -1151,6 +1151,57 @@ impl Drop for AskGuard {
     }
 }
 
+/// The route record's parameters (5.40c: the struct replaces the 8 args)
+struct RouteRecord<'a> {
+    rid: &'a str, q: &'a str,
+    exposed: &'a [(String, Vec<String>)],
+    tools: &'a [String],
+    model: &'a str, deep: bool, ms: u128,
+}
+
+/// The tool loop's parameters (5.40c: the struct replaces the 9 args)
+struct ToolLoopParams<'a, 'b> {
+    up: &'a Upstream,
+    b2: &'a mut J,
+    resp: &'a mut J,
+    rid: &'a str,
+    stream: Option<&'a StreamCtx>,
+    sub: Option<&'a SubCtx<'b>>,
+    mandatory: &'a [(String, Vec<String>)],
+    canvas: Arc<Mutex<Option<J>>>,
+}
+
+/// The tool call finish's parameters (5.40c: the struct replaces the 9 args)
+struct FinishToolParams<'a> {
+    rid: &'a str, name: &'a str,
+    args: &'a J,
+    stream: Option<&'a StreamCtx>,
+    run: ToolRun,
+    authorized: &'a mut std::collections::HashSet<String>,
+    results: &'a mut [Option<String>],
+    idx: usize,
+}
+
+/// The subagents launch's parameters (5.40c: the struct replaces the 9 args)
+struct SubagentsLaunchParams<'a> {
+    up: &'a Upstream,
+    parsed: &'a [(String, String, J, u32)],
+    sub_idx: &'a [usize],
+    results: &'a mut [Option<String>],
+    model: &'a str, cwd: &'a str, rid: &'a str,
+    stream: Option<&'a StreamCtx>,
+}
+
+/// The subagent loop's parameters (5.40c: the struct replaces the 8 args)
+struct SubagentLoopParams<'a> {
+    up: &'a Upstream,
+    model: &'a str, cwd: &'a str,
+    kind: SubTipo,
+    request: &'a str, rid: &'a str,
+    stream: Option<&'a StreamCtx>,
+}
+
+
 impl Daemon {
     /// 5.18d: the /v1/stats payload, extracted to a method so the
     /// web's /v1/painel reuses the SAME construction (one payload,
@@ -1624,19 +1675,12 @@ impl Daemon {
             // being single-thread, entirely with it). Work on a copy and
             // do the final commit with a millisecond lock.
             let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match sleep::run(
-                &cfg,
-                &graph,
-                &raw,
-                &llm,
-                &mut m,
-                Some(max_entries),
-                &secrets,
-                &gates,
-                &ops,
-                &lint_path,
-                &traces,
-            ) {
+            match sleep::run(&mut sleep::SleepParams {
+                cfg: &cfg, g: &graph, raw: &raw, llm: &llm,
+                m: &mut m, max_entries: Some(max_entries),
+                secrets: &secrets, gates: &gates, ops: &ops,
+                lint_path: &lint_path, traces: &traces,
+            }) {
                 Ok(rep) => {
                     m.raw_entries = raw.total().unwrap_or(0);
                     m.save(&mpath).ok();
@@ -1676,11 +1720,11 @@ impl Daemon {
                     last_activity.store(now_ts(), Ordering::Relaxed);
                     // phase 1.3: eval at the end of sleep (config [eval])
                     if eval_on_sleep {
-                        spawn_eval_from_parts(
+                        spawn_eval_from_parts(EvalParams {
                             graph, llm, secrets, gates, ops, traces,
-                            golden, top_k, eval_running, last_eval, log_path,
-                            embed,
-                        );
+                            golden, top_k, running: eval_running,
+                            last: last_eval, log_path, embed,
+                        });
                     }
                 }
                 Err(e) => {
@@ -1885,24 +1929,19 @@ impl Daemon {
     /// the score). The cost is that of a normal ask (~15-25s).
     fn debug_ask(&self, question: &str, ctx: &str) -> J {
         let rid = format!("dbg{}", now_ts());
-        let (ans, _raw, ok, ids, _pc, status, error) = ask_once(
-            &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
-            &self.core, &self.entities, None,
-            self.embed.as_deref(), &self.embed_cache, &rid,
-            None, question, ctx, &[],
-            None,
-            // build 5.7: debug = pure measurement (no tools, like the eval)
-            &[],
-            None,
-            // 5.10: debug without the context of new tools
-            None,
-            // build 5.7: no long conversation (debug is one-shot)
-            None,
-            self.lang(),
-            &|msg| append_log(&self.log_path, msg),
-            // 5.40: the tuning's params (the real system)
-            self.nav_params(),
-        );
+        let (ans, _raw, ok, ids, _pc, status, error) = ask_once(AskParams {
+            graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
+            gates: &self.gates, ops: &self.ops, core: &self.core,
+            entities: &self.entities, cache: None,
+            embed: self.embed.as_deref(), embed_cache: &self.embed_cache,
+            rid: &rid, client_system: None,
+            user_text: question, ctx_label: ctx, errors: &[],
+            session: None, tools_defs: &[], mcp: None, tool_env: None,
+            conv_summary: None,
+            lang: self.lang(),
+            log: &|msg| append_log(&self.log_path, msg),
+            nav_params: self.nav_params(),
+        });
         json!({
             "ok": ok,
             "status": status,
@@ -2160,14 +2199,15 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // back as a refusal, fail-soft, as the path without a stream).
         // The state is CLONED before the daemon moves into the Arc
         // (self is consumed by the Arc::new below)
-        let copilot_install: Option<(
+        type CopilotInstall = Option<(
             Vec<String>,
             Vec<String>,
             PathBuf,
             Arc<Mutex<Vec<String>>>,
             PathBuf,
             Vec<crate::providers::Provider>,
-        )> = if let Some(models) = &self.models {
+        )>;
+        let copilot_install: CopilotInstall = if let Some(models) = &self.models {
             let providers = models.providers();
             let copilot: Vec<crate::providers::Provider> = providers
                 .list()
@@ -4039,28 +4079,21 @@ degraded={degraded})"
                         // 5.22: the knowledge graph (the page's requirements)
                         graph: Some(self.graph.as_ref()),
                     };
-                    let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(
-                        &self.graph, &self.llm, &self.secrets, &self.gates, &self.ops,
-                        &self.core, &self.entities, Some(&self.cache),
-                        self.embed.as_deref(), &self.embed_cache, rid,
-                        None, &q, &ctx, &[],
-                        Some(&session_entries),
-                        // build 5.7: the user's door has the
-                        // tools (web_fetch, memory_search,
-                        // canvas_draw, MCP)
-                        &self.tool_defs(),
-                        Some(&self.mcp),
-                        // 5.10: context of the new tools
-                        Some(&env),
-                        // build 5.7 (compaction): the rolling summary
-                        // of the conversation that aged beyond the
-                        // verbatim window (None = no long conversation)
-                        conv_summary.as_deref(),
-                        self.lang(),
-                        &|msg| append_log(&self.log_path, msg),
-                        // 5.40: the tuning's params
-                        self.nav_params(),
-                    );
+                    let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(AskParams {
+                        graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
+                        gates: &self.gates, ops: &self.ops, core: &self.core,
+                        entities: &self.entities, cache: Some(&self.cache),
+                        embed: self.embed.as_deref(), embed_cache: &self.embed_cache,
+                        rid, client_system: None,
+                        user_text: &q, ctx_label: &ctx, errors: &[],
+                        session: Some(&session_entries),
+                        tools_defs: &self.tool_defs(), mcp: Some(&self.mcp),
+                        tool_env: Some(&env),
+                        conv_summary: conv_summary.as_deref(),
+                        lang: self.lang(),
+                        log: &|msg| append_log(&self.log_path, msg),
+                        nav_params: self.nav_params(),
+                    });
                     // build 5.7: the continuity is STRUCTURAL (the
                     // opencode concept): the session enters the ask
                     // as real messages (user/assistant) inside
@@ -5127,7 +5160,8 @@ degraded={degraded})"
         // (previous summary, pairs, included) — built under the
         // lock; the LLM call no longer is (it would run up to 10s and block
         // the other TUIs, 5.6.2)
-        let work: Option<(Option<String>, Vec<(String, String)>, Vec<usize>)> = {
+        type CompactWork = Option<(Option<String>, Vec<(String, String)>, Vec<usize>)>;
+        let work: CompactWork = {
             let mut st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
             // end/start of conversation: the tail fits in the
             // verbatim window (the sleep consolidated it or the conversation restarted)
@@ -5196,9 +5230,7 @@ skipped (previous state kept)");
                 included,
             ))
         };
-        let Some((previous, pairs, included)) = work else {
-            return None;
-        };
+        let (previous, pairs, included) = work?;
         // build 5.8: the update runs in the background — the ask goes on
         // NOW with the current summary (what was 1 batch behind: the
         // recent window is verbatim; recoverable via
@@ -5464,16 +5496,13 @@ new exchanges, {} covered, {} chars) via {}",
         let t0 = Instant::now();
         let mut last_err: String = String::new();
         let mut attempt = |m: &str| -> Option<String> {
-            match try_vision(
-                &up,
-                self.models.as_deref(),
-                q,
-                &imgs_b64,
-                m,
-                &t0,
-                &sess_msgs,
-                &|msg| self.log(msg),
-            ) {
+            match try_vision(VisionParams {
+                up: &up,
+                router: self.models.as_deref(),
+                q, imgs: &imgs_b64, m,
+                t0: &t0, sess: &sess_msgs,
+                log: &|msg| self.log(msg),
+            }) {
                 Ok(txt) => {
                     // build 5.5: the same guard as the kernel
                     let (t, was) = cut_repetition(&txt);
@@ -6995,16 +7024,8 @@ bounded probe of the catalog (max {})",
     /// caller's: only the OK answer of the PRIMARY is recorded
     /// (a degraded answer never poisons the next consult — the
     /// same rule as the chat's cache)
-    fn record_route(
-        &self,
-        rid: &str,
-        q: &str,
-        exposed: &[(String, Vec<String>)],
-        tools: &[String],
-        model: &str,
-        deep: bool,
-        ms: u128,
-    ) -> Result<()> {
+    fn record_route(&self, p: &RouteRecord) -> Result<()> {
+        let RouteRecord { rid, q, exposed, tools, model, deep, ms } = p;
         let attrs = json!({
             "servers": exposed.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
             "tools": tools,
@@ -7896,39 +7917,21 @@ has no tools; the route passes to {m} (coding agent)"
                 let user_text = last_user
                     .clone()
                     .unwrap_or_else(|| "answer".to_string());
-                let (raw, _resolved, ok, _ids, _pc, _status, err) = ask_once(
-                    &self.graph,
-                    &self.llm,
-                    &self.secrets,
-                    &self.gates,
-                    &self.ops,
-                    &self.core,
-                    &self.entities,
-                    None,
-                    self.embed.as_deref(),
-                    &self.embed_cache,
-                    rid.as_str(),
-                    client_system,
-                    &user_text,
-                    &ctx.label,
-                    &self.error_log.recent(feedback::ERRORS_RECENT),
-                    // step 2: the fallback sees the same session as
-                    // the oracle (the conversation in progress)
-                    Some(&session_entries),
-                    // build 5.7: the fallback is measurement/degradation —
-                    // without tools (the interactive user has them in handle_ask)
-                    &[],
-                    None,
-                    // 5.10: fallback without the new tools context
-                    None,
-                    // build 5.7: without tools there is no rolling summary
-                    // (the block only exists in the tools path)
-                    None,
-                    self.lang(),
-                    &|s| self.log(s),
-                    // 5.40: the tuning's params
-                    self.nav_params(),
-                );
+                let (raw, _resolved, ok, _ids, _pc, _status, err) = ask_once(AskParams {
+                    graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
+                    gates: &self.gates, ops: &self.ops, core: &self.core,
+                    entities: &self.entities, cache: None,
+                    embed: self.embed.as_deref(), embed_cache: &self.embed_cache,
+                    rid: rid.as_str(), client_system,
+                    user_text: &user_text, ctx_label: &ctx.label,
+                    errors: &self.error_log.recent(feedback::ERRORS_RECENT),
+                    session: Some(&session_entries),
+                    tools_defs: &[], mcp: None, tool_env: None,
+                    conv_summary: None,
+                    lang: self.lang(),
+                    log: &|s| self.log(s),
+                    nav_params: self.nav_params(),
+                });
                 if !ok {
                     let msg = format!(
                         "upstream and local oracle failed: {e} / {err:?}"
@@ -7966,18 +7969,12 @@ has no tools; the route passes to {m} (coding agent)"
         // 5.16r (1): the loop returns the tools that RAN in the ask
         // (the route's record of what the question needed)
         let tools_called: Vec<String> = if from_chat && !chat_cached {
-            self.chat_tool_loop(
-                &up,
-                &mut b2,
-                &mut resp,
-                &rid,
-                stream,
-                None,
-                &mandatory,
-                // 5.18d: the ask's canvas (the tools stash the
-                // report's pointer; the response reads it)
+            self.chat_tool_loop(ToolLoopParams {
+                up: &up, b2: &mut b2, resp: &mut resp,
+                rid: &rid, stream, sub: None,
+                mandatory: &mandatory,
                 canvas,
-            )
+            })
         } else {
             Vec::new()
         };
@@ -8198,15 +8195,14 @@ has no tools; the route passes to {m} (coding agent)"
         {
             if let Some(q) = &last_user {
                 if !q.trim().is_empty() {
-                    if let Err(e) = self.record_route(
-                        &rid,
-                        q,
-                        &exposed,
-                        &tools_called,
-                        &used_model,
-                        effective_variant == Some("deep"),
-                        t0.elapsed().as_millis(),
-                    ) {
+                    if let Err(e) = self.record_route(&RouteRecord {
+                        rid: &rid, q,
+                        exposed: &exposed,
+                        tools: &tools_called,
+                        model: &used_model,
+                        deep: effective_variant == Some("deep"),
+                        ms: t0.elapsed().as_millis(),
+                    }) {
                         self.log(&format!("{rid}: route 16r: store failed: {e}"));
                     }
                 }
@@ -8312,9 +8308,7 @@ has no tools; the route passes to {m} (coding agent)"
         req: &crate::mcp::McpApproval,
         sink: Option<&dyn StreamSink>,
     ) -> Option<usize> {
-        let Some(sink) = sink else {
-            return None;
-        };
+        let sink = sink?;
         let id = format!("apr{rid}",);
         let slot = Arc::new(AuthSlot::new());
         self.auth_pending
@@ -8449,20 +8443,8 @@ request.".to_string()
     /// cap per type, isolated plan, parent's Esc) — the guards
     /// are the same. from_chat only: the chat's client is the TUI, which
     /// doesn't execute tools
-    fn chat_tool_loop(
-        &self,
-        up: &Upstream,
-        b2: &mut J,
-        resp: &mut J,
-        rid: &str,
-        stream: Option<&StreamCtx>,
-        sub: Option<&SubCtx>,
-        mandatory: &[(String, Vec<String>)],
-        // 5.18d: the ask's canvas (the report's pointer lands here
-        // when a tool renders one; the sub-agent's loops pass a
-        // fresh one - their output never enters the ask's response)
-        canvas: Arc<Mutex<Option<J>>>,
-    ) -> Vec<String> {
+    fn chat_tool_loop(&self, p: ToolLoopParams<'_, '_>) -> Vec<String> {
+        let ToolLoopParams { up, b2, resp, rid, stream, sub, mandatory, canvas } = p;
         // 5.12 (P1.3): how many times each exact call has been asked for
         // (key = tool + args); the round cap is configurable
         // ([chat].rodadas, clamped) — or fixed per type in the
@@ -8908,16 +8890,11 @@ retry failed ({e})"
                     .and_then(|c| c.as_str())
                     .unwrap_or("")
                     .to_string();
-                self.subagents_launch(
-                    up,
-                    &parsed,
-                    &sub_idx,
-                    &mut results,
-                    &model,
-                    &cwd_s,
-                    rid,
-                    stream,
-                );
+                self.subagents_launch(SubagentsLaunchParams {
+                    up, parsed: &parsed, sub_idx: &sub_idx,
+                    results: &mut results, model: &model,
+                    cwd: &cwd_s, rid, stream,
+                });
                 called.push("task".to_string());
             }
             // 5.16r (3): the round's read-only calls (declared in the
@@ -8971,8 +8948,7 @@ retry failed ({e})"
                     // order), then the parallel execution, then the
                     // results in the same order (the OpenAI protocol)
                     let mut aborted = false;
-                    for k in i..run_end {
-                        let (_idk, namek, argsk, _nk) = &parsed[k];
+                    for (_idk, namek, argsk, _nk) in parsed.iter().take(run_end).skip(i) {
                         if let Some(sc) = stream {
                             if !sc.sink.event(json!({
                                 "t": "tool",
@@ -9011,16 +8987,14 @@ retry failed ({e})"
                                         "error: the tool thread failed".to_string(),
                                     )
                                 });
-                            self.finish_tool_call(
-                                rid,
-                                &parsed[k].1,
-                                &parsed[k].2,
-                                stream,
-                                res,
-                                &mut authorized,
-                                &mut results,
-                                k,
-                            );
+                            self.finish_tool_call(FinishToolParams {
+                                rid, name: &parsed[k].1,
+                                args: &parsed[k].2, stream,
+                                run: res,
+                                authorized: &mut authorized,
+                                results: &mut results,
+                                idx: k,
+                            });
                             called.push(parsed[k].1.clone());
                         }
                     });
@@ -9094,16 +9068,13 @@ proceder."
                     }
                 }
                 let res = self.run_tool(&env, name, args, rid);
-                self.finish_tool_call(
-                    rid,
-                    name,
-                    args,
-                    stream,
-                    res,
-                    &mut authorized,
-                    &mut results,
-                    i,
-                );
+                self.finish_tool_call(FinishToolParams {
+                    rid, name, args, stream,
+                    run: res,
+                    authorized: &mut authorized,
+                    results: &mut results,
+                    idx: i,
+                });
                 called.push(name.clone());
                 i += 1;
             }
@@ -9186,17 +9157,16 @@ proceder."
     /// time, in the model's order — never two cards at once)
     pub fn run_tool(&self, env: &ToolEnv, name: &str, args: &J, rid: &str) -> ToolRun {
         let t0 = Instant::now();
-        let res = exec_tool(
-            Some(&self.mcp),
-            &self.graph,
-            &self.entities,
-            self.embed.as_deref(),
-            &self.embed_cache,
-            Some(env),
-            name,
-            args,
-            &|m| self.log(m),
-        );
+        let res = exec_tool(ExecToolParams {
+            mcp: Some(&self.mcp),
+            graph: &self.graph,
+            entities: &self.entities,
+            embed: self.embed.as_deref(),
+            embed_cache: &self.embed_cache,
+            env: Some(env),
+            name, args,
+            log: &|m| self.log(m),
+        });
         match res {
             ToolResult::Approval { server, request } => {
                 ToolRun::Approval { server, request }
@@ -9224,17 +9194,8 @@ proceder."
     /// resolved HERE (the main thread), the truncated text is
     /// authorized (the answer may quote what the tool really said —
     /// 5.16n) and stored at the call's index (the OpenAI protocol)
-    fn finish_tool_call(
-        &self,
-        rid: &str,
-        name: &str,
-        args: &J,
-        stream: Option<&StreamCtx>,
-        run: ToolRun,
-        authorized: &mut std::collections::HashSet<String>,
-        results: &mut Vec<Option<String>>,
-        idx: usize,
-    ) {
+    fn finish_tool_call(&self, p: FinishToolParams<'_>) {
+        let FinishToolParams { rid, name, args, stream, run, authorized, results, idx } = p;
         let txt = match run {
             ToolRun::Done(t) => t,
             ToolRun::Approval { server, request } => {
@@ -9254,17 +9215,8 @@ proceder."
     /// runs as a sub-agent in batches of 2 in parallel (the 3rd waits
     /// — the parallelism cap). The results go into `results`
     /// at the call's index (the order is the OpenAI protocol)
-    fn subagents_launch(
-        &self,
-        up: &Upstream,
-        parsed: &[(String, String, J, u32)],
-        sub_idx: &[usize],
-        results: &mut [Option<String>],
-        model: &str,
-        cwd: &str,
-        rid: &str,
-        stream: Option<&StreamCtx>,
-    ) {
+    fn subagents_launch(&self, p: SubagentsLaunchParams<'_>) {
+        let SubagentsLaunchParams { up, parsed, sub_idx, results, model, cwd, rid, stream } = p;
         let mut fresh: Vec<usize> = Vec::new();
         for i in sub_idx {
             if parsed[*i].3 == 2 {
@@ -9375,7 +9327,10 @@ proceder."
             }));
         }
         let t0 = Instant::now();
-        let summary = self.subagent_loop(up, model, cwd, kind, &request, rid, stream);
+        let summary = self.subagent_loop(SubagentLoopParams {
+            up, model, cwd, kind,
+            request: &request, rid, stream,
+        });
         self.log(&format!(
             "{rid}: sub-agent {tag}: {}ms, {} chars in the summary",
             t0.elapsed().as_millis(),
@@ -9395,16 +9350,8 @@ proceder."
     /// the parent's, with its own context (short system + the request; no
     /// session, no parent's plan, no auth — bounded and
     /// isolated work; parent's Esc active) and the type's toolset
-    fn subagent_loop(
-        &self,
-        up: &Upstream,
-        model: &str,
-        cwd: &str,
-        kind: SubTipo,
-        request: &str,
-        rid: &str,
-        stream: Option<&StreamCtx>,
-    ) -> String {
+    fn subagent_loop(&self, p: SubagentLoopParams<'_>) -> String {
+        let SubagentLoopParams { up, model, cwd, kind, request, rid, stream } = p;
         // 5.12 (P2.5): with review ON, the sub-agent does NOT write —
         // the diff/review only exists at the user's door (the
         // main conversation): the write tools leave the toolset and the sub
@@ -9459,20 +9406,12 @@ proceder."
                 return format!("error: the sub-agent could not reach the model ({e})");
             }
         };
-        self.chat_tool_loop(
-            up,
-            &mut b2,
-            &mut resp,
-            &format!("{rid}-sub"),
-            None,
-            Some(&sub),
-            // 5.16j: the mandatory rule is the USER's question —
-            // the sub-agent gets its own bounded work (no rule)
-            &[],
-            // 5.18d: a fresh canvas (the sub-agent's output never
-            // enters the ask's response)
-            Arc::new(Mutex::new(None)),
-        );
+        self.chat_tool_loop(ToolLoopParams {
+            up, b2: &mut b2, resp: &mut resp,
+            rid: &format!("{rid}-sub"), stream: None,
+            sub: Some(&sub), mandatory: &[],
+            canvas: Arc::new(Mutex::new(None)),
+        });
         let txt = resp
             .get("choices")
             .and_then(|c| c.get(0))
@@ -9523,41 +9462,22 @@ proceder."
         } else {
             None
         };
-        let (answer, raw, ok, claim_ids, prompt_chars, status, error) = ask_once(
-            &self.graph,
-            &self.llm,
-            &self.secrets,
-            &self.gates,
-            &self.ops,
-            &self.core,
-            &self.entities,
-            if user {
-                Some(&self.cache)
-            } else {
-                None
-            },
-            self.embed.as_deref(),
-            &self.embed_cache,
-            &rid,
-            client_system,
-            user_text,
-            ctx_label,
-            &errors,
-            session_entries.as_deref(),
-            // build 5.7: the proxy's oracle is the memory for the
-            // upstream agent (which has its own tools) — without
-            // tools in the local kernel (the golden set's invariant)
-            &[],
-            None,
-            // 5.10: no new tools context
-            None,
-            // build 5.7: without tools there is no rolling summary
-            None,
-            self.lang(),
-            &|msg| self.log(msg),
-            // 5.40: the tuning's params
-            self.nav_params(),
-        );
+        let (answer, raw, ok, claim_ids, prompt_chars, status, error) = ask_once(AskParams {
+            graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
+            gates: &self.gates, ops: &self.ops, core: &self.core,
+            entities: &self.entities,
+            cache: if user { Some(&self.cache) } else { None },
+            embed: self.embed.as_deref(), embed_cache: &self.embed_cache,
+            rid: &rid, client_system,
+            user_text, ctx_label,
+            errors: &errors,
+            session: session_entries.as_deref(),
+            tools_defs: &[], mcp: None, tool_env: None,
+            conv_summary: None,
+            lang: self.lang(),
+            log: &|msg| self.log(msg),
+            nav_params: self.nav_params(),
+        });
         let total_ms = t0.elapsed().as_millis() as u64;
         if ok {
             if user {
@@ -9639,20 +9559,20 @@ proceder."
     /// sleep). Returns false if an eval is already running (the POST responds
     /// with 409).
     fn spawn_eval(&self) -> bool {
-        spawn_eval_from_parts(
-            self.graph.clone(),
-            self.llm.clone(),
-            self.secrets.clone(),
-            self.gates.clone(),
-            self.ops.clone(),
-            self.traces.clone(),
-            self.golden.clone(),
-            self.cfg.eval.top_k,
-            self.eval_running.clone(),
-            self.last_eval.clone(),
-            self.log_path.clone(),
-            self.embed.clone(),
-        )
+        spawn_eval_from_parts(EvalParams {
+            graph: self.graph.clone(),
+            llm: self.llm.clone(),
+            secrets: self.secrets.clone(),
+            gates: self.gates.clone(),
+            ops: self.ops.clone(),
+            traces: self.traces.clone(),
+            golden: self.golden.clone(),
+            top_k: self.cfg.eval.top_k,
+            running: self.eval_running.clone(),
+            last: self.last_eval.clone(),
+            log_path: self.log_path.clone(),
+            embed: self.embed.clone(),
+        })
     }
 }
 
@@ -9662,7 +9582,8 @@ proceder."
 /// /v1/evals/stats and the result persists in the graph (in the EvalRun node,
 /// the 20 most recent are kept). Returns false if an eval is
 /// already running.
-fn spawn_eval_from_parts(
+/// The eval's parameters (5.40c: the struct replaces the 12 args)
+struct EvalParams {
     graph: Arc<Graph>,
     llm: Llm,
     secrets: Arc<SecretStore>,
@@ -9675,7 +9596,10 @@ fn spawn_eval_from_parts(
     last: Arc<Mutex<Option<J>>>,
     log_path: PathBuf,
     embed: Option<Arc<crate::embed::EmbedClient>>,
-) -> bool {
+}
+
+fn spawn_eval_from_parts(p: EvalParams) -> bool {
+    let EvalParams { graph, llm, secrets, gates, ops, traces, golden, top_k, running, last, log_path, embed } = p;
     let mut r = running.lock().unwrap_or_else(|e| e.into_inner());
     if *r {
         return false;
@@ -9686,7 +9610,10 @@ fn spawn_eval_from_parts(
     let ok = std::thread::Builder::new()
         .name("nous-eval".into())
         .spawn(move || {
-            eval_thread(graph, llm, secrets, gates, ops, traces, golden, top_k, running_t, last, log_path, embed)
+            eval_thread(EvalParams {
+                graph, llm, secrets, gates, ops, traces,
+                golden, top_k, running: running_t, last, log_path, embed,
+            })
         })
         .is_ok();
     if !ok {
@@ -9698,20 +9625,8 @@ fn spawn_eval_from_parts(
 
 /// The eval's body (phase 1.3): runs in the "nous-eval" thread. Shared
 /// by the POST /v1/evals/run and by the sleep ([eval] on_sleep).
-fn eval_thread(
-    graph: Arc<Graph>,
-    llm: Llm,
-    secrets: Arc<SecretStore>,
-    gates: Gates,
-    ops: Arc<OpTracker>,
-    traces: Arc<TraceRing>,
-    golden: PathBuf,
-    top_k: usize,
-    running: Arc<Mutex<bool>>,
-    last: Arc<Mutex<Option<J>>>,
-    log_path: PathBuf,
-    embed: Option<Arc<crate::embed::EmbedClient>>,
-) {
+fn eval_thread(p: EvalParams) {
+    let EvalParams { graph, llm, secrets, gates, ops, traces, golden, top_k, running, last, log_path, embed } = p;
     let t0 = now_ts();
     let samples = evals::load_golden(&golden);
     if samples.is_empty() {
@@ -9752,35 +9667,25 @@ fn eval_thread(
         let t_start = Instant::now();
         // errors: &[] — the eval is pure measurement; the 4.2 injection
         // only applies to real asks (and with the log empty the prompt is equal)
-        let (ans, _raw, _ok, ids, prompt_chars, status, error) = ask_once(
-            // 6.4: None — the eval BYPASSES the cache (it measures the
-            // real system; the cache is measured in real asks). 6.6: the
-            // eval uses the SAME semantic path as real asks.
-            &graph, &llm, &secrets, &gates, &ops, &core, &entities, None,
-            embed.as_deref(), &embed_cache, &rid,
-            None, q, "eval (golden set)", &[],
-            // trail B (h): None — the eval measures the system without the
-            // conversation in progress (pure measurement, like the cache)
-            None,
-            // build 5.7: the eval measures the system without tools (the same
-            // prompt as the tool-less asks — the golden invariant)
-            &[],
-            None,
-            // 5.10: the eval without the new tools context
-            None,
-            // build 5.7: the eval is one-shot (no long conversation)
-            None,
-            crate::lang::Idioma::Pt,
-            &|msg| append_log(&log_path, msg),
-            // 5.40: the eval measures the system as configured
-            // (the tuner's params apply here too)
-            Some(
+        let (ans, _raw, _ok, ids, prompt_chars, status, error) = ask_once(AskParams {
+            graph: &graph, llm: &llm, secrets: &secrets,
+            gates: &gates, ops: &ops, core: &core,
+            entities: &entities, cache: None,
+            embed: embed.as_deref(), embed_cache: &embed_cache,
+            rid: &rid, client_system: None,
+            user_text: q, ctx_label: "eval (golden set)", errors: &[],
+            session: None,
+            tools_defs: &[], mcp: None, tool_env: None,
+            conv_summary: None,
+            lang: crate::lang::Idioma::Pt,
+            log: &|msg| append_log(&log_path, msg),
+            nav_params: Some(
                 crate::retrieval_tuning::TuningStore::open(
                     golden.parent().unwrap_or_else(|| std::path::Path::new("data")),
                 )
                 .load(),
             ),
-        );
+        });
         // 7 (calibration): the answer in daemon.log, like in real
         // asks — without this a sample's "0 keywords" cannot be
         // diagnosed (the eval only stores the score)
@@ -12153,6 +12058,33 @@ fn empty_policy(attempt: u8, text: &str) -> &'static str {
     }
 }
 
+/// The ask's parameters (5.40c: the struct replaces the 23 args)
+struct AskParams<'a> {
+    graph: &'a Graph,
+    llm: &'a Llm,
+    secrets: &'a SecretStore,
+    gates: &'a Gates,
+    ops: &'a OpTracker,
+    core: &'a crate::coremem::CoreStore,
+    entities: &'a crate::entities::EntityTable,
+    cache: Option<&'a crate::anscache::CacheStore>,
+    embed: Option<&'a crate::embed::EmbedClient>,
+    embed_cache: &'a crate::embed::EmbedCacheStore,
+    rid: &'a str,
+    client_system: Option<&'a str>,
+    user_text: &'a str,
+    ctx_label: &'a str,
+    errors: &'a [feedback::ErrorEntry],
+    session: Option<&'a [crate::raw::RawEntry]>,
+    tools_defs: &'a [J],
+    mcp: Option<&'a mcp::McpRegistry>,
+    tool_env: Option<&'a ToolEnv<'a>>,
+    conv_summary: Option<&'a str>,
+    lang: crate::lang::Idioma,
+    log: &'a dyn Fn(&str),
+    nav_params: Option<crate::retrieval_tuning::TuningParams>,
+}
+
 /// The answer path WITHOUT the daemon's state (phase 1): the HTTP door and
 /// the eval share this. Does: read claims, build the epistemic prompt,
 /// level 1 gates (redaction + tripwire), verification of the kernel's health,
@@ -12161,58 +12093,13 @@ fn empty_policy(attempt: u8, text: &str) -> &'static str {
 ///
 /// Returns (answer, answer_with_token, ok, claim_ids, prompt_chars,
 /// status, error).
-fn ask_once(
-    graph: &Graph,
-    llm: &Llm,
-    secrets: &SecretStore,
-    gates: &Gates,
-    ops: &OpTracker,
-    core: &crate::coremem::CoreStore,
-    entities: &crate::entities::EntityTable,
-    // 6.4: the answer cache — Some only on the real asks; the eval
-    // passes None (bypass: it measures the system for real, never the shortcut)
-    cache: Option<&crate::anscache::CacheStore>,
-    // 6.6: the semantic path (the eval also uses it: it measures the
-    // real system). None or failure in the build = pure lexical retrieval.
-    embed: Option<&crate::embed::EmbedClient>,
-    embed_cache: &crate::embed::EmbedCacheStore,
-    rid: &str,
-    client_system: Option<&str>,
-    user_text: &str,
-    ctx_label: &str,
-    errors: &[feedback::ErrorEntry],
-    // trail B (h): the conversation in progress (unprocessed tail of the RAW) —
-    // Some only on the real asks; eval/debug pass None (bypass: they measure
-    // the system for real, without the conversation influencing)
-    session: Option<&[crate::raw::RawEntry]>,
-    // build 5.7: the kernel's tools (Ollama format). Empty =
-    // no tools: the answer path is byte for byte the one from before
-    // (the eval/debug/proxy fallback pass empty — the golden
-    // invariant of the set doesn't change)
-    tools_defs: &[J],
-    // build 5.7: the MCP registry (run the tools of the
-    // servers); None = only the builtins
-    mcp: Option<&mcp::McpRegistry>,
-    // 5.10: the context of the new tools (files + shell) — the CWD
-    // of the caller + the shell policy. None = no context (the
-    // local path of the chat passes Some; eval/debug/fallback pass
-    // None — those pass tools=[] and never reach the new tools)
-    tool_env: Option<&ToolEnv>,
-    // build 5.7: the ROLLING SUMMARY of the conversation (compaction, the
-    // concept from opencode) — the part that aged beyond the
-    // verbatim window. None = no summary (no long session). It enters
-    // the system only on the tools path with a session; the other paths
-    // pass None (byte for byte the one from before)
-    conv_summary: Option<&str>,
-    // build 5.15 (phase 4): the UI's language (the prompt's
-    // language directive: pt = the exact bytes from before; en = the
-    // variant)
-    lang: crate::lang::Idioma,
-    log: &dyn Fn(&str),
-    // 5.40: the retrieval tuning's parameters (the tuner's output,
-    // loaded at startup; None = the STRUCT_* defaults)
-    nav_params: Option<crate::retrieval_tuning::TuningParams>,
-) -> (String, String, bool, Vec<String>, u64, String, Option<String>) {
+fn ask_once(p: AskParams) -> (String, String, bool, Vec<String>, u64, String, Option<String>) {
+    let AskParams {
+        graph, llm, secrets, gates, ops, core, entities,
+        cache, embed, embed_cache, rid, client_system,
+        user_text, ctx_label, errors, session, tools_defs,
+        mcp, tool_env, conv_summary, lang, log, nav_params,
+    } = p;
     // 6.5: intent → prompt layers. Greeting = minimal layer:
     // deterministic answer, no claims, no LLM (greeting doesn't spend
     // the kernel nor the memory).
@@ -12659,10 +12546,10 @@ messages):\n",
         let mut msgs: Vec<J> = vec![json!({"role": "system", "content": system_r})];
         msgs.extend(session_msgs.iter().cloned());
         msgs.push(json!({"role": "user", "content": user_r}));
-        tool_loop(
+        tool_loop(crate::daemon::tool_impls::ToolLoopParams {
             llm, secrets, graph, entities, embed, embed_cache, mcp,
-            tool_env, rid, &msgs, tools_defs, log,
-        )
+            tool_env, rid, messages: &msgs, tools_defs, log,
+        })
     };
     match answer_res {
         // tools_ok: the loop got material from a tool (the
@@ -13657,7 +13544,7 @@ fn snap_cleanup(cwd: &Path) {
     if dirs.len() <= 20 {
         return;
     }
-    dirs.sort_by(|a, b| b.1.cmp(&a.1));
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (p, _) in dirs.iter().skip(20) {
         let _ = std::fs::remove_dir_all(p);
     }
@@ -13815,19 +13702,23 @@ fn shell_always_add(path: &Path, prog: &str, log: &dyn Fn(&str)) {
 /// bank PDF with the legacy "StandardEncoding" made pdf-extract panic
 /// inside fin_ingest — the request thread died and the client got an
 /// orphan empty 500
-fn exec_tool(
-    mcp: Option<&mcp::McpRegistry>,
-    graph: &Graph,
-    entities: &crate::entities::EntityTable,
-    embed: Option<&crate::embed::EmbedClient>,
-    embed_cache: &crate::embed::EmbedCacheStore,
-    env: Option<&ToolEnv>,
-    name: &str,
-    args: &J,
-    log: &dyn Fn(&str),
-) -> ToolResult {
+/// The exec tool's parameters (5.40c: the struct replaces the 9 args)
+struct ExecToolParams<'a> {
+    mcp: Option<&'a mcp::McpRegistry>,
+    graph: &'a Graph,
+    entities: &'a crate::entities::EntityTable,
+    embed: Option<&'a crate::embed::EmbedClient>,
+    embed_cache: &'a crate::embed::EmbedCacheStore,
+    env: Option<&'a ToolEnv<'a>>,
+    name: &'a str,
+    args: &'a J,
+    log: &'a dyn Fn(&str),
+}
+
+fn exec_tool(p: ExecToolParams<'_>) -> ToolResult {
+    let name = p.name;
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        exec_tool_1(mcp, graph, entities, embed, embed_cache, env, name, args, log)
+        exec_tool_1(p)
     })) {
         Ok(r) => r,
         Err(_) => ToolResult::Error(format!(
@@ -13837,17 +13728,8 @@ the daemon log); try again or report it"
     }
 }
 
-fn exec_tool_1(
-    mcp: Option<&mcp::McpRegistry>,
-    graph: &Graph,
-    entities: &crate::entities::EntityTable,
-    embed: Option<&crate::embed::EmbedClient>,
-    embed_cache: &crate::embed::EmbedCacheStore,
-    env: Option<&ToolEnv>,
-    name: &str,
-    args: &J,
-    log: &dyn Fn(&str),
-) -> ToolResult {
+fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
+    let ExecToolParams { mcp, graph, entities, embed, embed_cache, env, name, args, log } = p;
     match name {
         "web_fetch" => match args
             .get("url")
@@ -14328,19 +14210,12 @@ impl SleepWatcher {
         // as in the sleep on demand: work on a copy and a final
         // short commit (the lock cannot hold the API during the sleep)
         let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match sleep::run(
-            &self.cfg,
-            &self.graph,
-            &self.raw,
-            &llm,
-            &mut m,
-            Some(max_entries),
-            &self.secrets,
-            &self.gates,
-            &self.ops,
-            &self.lint_path,
-            &self.traces,
-        ) {
+        match sleep::run(&mut sleep::SleepParams {
+            cfg: &self.cfg, g: &self.graph, raw: &self.raw, llm: &llm,
+            m: &mut m, max_entries: Some(max_entries),
+            secrets: &self.secrets, gates: &self.gates, ops: &self.ops,
+            lint_path: &self.lint_path, traces: &self.traces,
+        }) {
             Ok(rep) => {
                 m.raw_entries = self.raw.total().unwrap_or(0);
                 m.save(&self.mpath).ok();
@@ -14383,20 +14258,20 @@ impl SleepWatcher {
                 self.last_activity.store(now_ts(), Ordering::Relaxed);
                 // phase 1.3: eval at the end of the sleep (config [eval])
                 if self.cfg.eval.on_sleep {
-                    spawn_eval_from_parts(
-                        self.graph.clone(),
+                    spawn_eval_from_parts(EvalParams {
+                        graph: self.graph.clone(),
                         llm,
-                        self.secrets.clone(),
-                        self.gates.clone(),
-                        self.ops.clone(),
-                        self.traces.clone(),
-                        self.golden.clone(),
-                        self.cfg.eval.top_k,
-                        self.eval_running.clone(),
-                        self.last_eval.clone(),
-                        self.log_path.clone(),
-                        self.embed.clone(),
-                    );
+                        secrets: self.secrets.clone(),
+                        gates: self.gates.clone(),
+                        ops: self.ops.clone(),
+                        traces: self.traces.clone(),
+                        golden: self.golden.clone(),
+                        top_k: self.cfg.eval.top_k,
+                        running: self.eval_running.clone(),
+                        last: self.last_eval.clone(),
+                        log_path: self.log_path.clone(),
+                        embed: self.embed.clone(),
+                    });
                 }
             }
             Err(e) => {
@@ -15190,16 +15065,20 @@ fn vision_content(r: &serde_json::Value) -> String {
 /// one vision attempt: builds the body (with the config's extras,
 /// like the proxy) and calls the upstream. Per-model telemetry —
 /// the same as the proxy's normal calls
-fn try_vision(
-    up: &Upstream,
-    router: Option<&crate::modelrouter::ModelRouter>,
-    q: &str,
-    imgs: &[(String, String)],
-    m: &str,
-    t0: &Instant,
-    sess: &[serde_json::Value],
-    log: &dyn Fn(&str),
-) -> Result<String> {
+/// The vision's parameters (5.40c: the struct replaces the 8 args)
+struct VisionParams<'a> {
+    up: &'a Upstream,
+    router: Option<&'a crate::modelrouter::ModelRouter>,
+    q: &'a str,
+    imgs: &'a [(String, String)],
+    m: &'a str,
+    t0: &'a Instant,
+    sess: &'a [serde_json::Value],
+    log: &'a dyn Fn(&str),
+}
+
+fn try_vision(p: VisionParams<'_>) -> Result<String> {
+    let VisionParams { up, router, q, imgs, m, t0, sess, log } = p;
     let mut b = vision_body(q, imgs, sess);
     b["model"] = serde_json::json!(m);
     b["stream"] = serde_json::json!(false);

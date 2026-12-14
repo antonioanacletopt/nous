@@ -720,8 +720,8 @@ mod tests {
         crate::fin::add_row(&db, "Santander", "conta", &day("03"), "Cafe", -350, None).unwrap();
         crate::fin::add_row(&db, "Santander", "conta", &day("04"), "TRF de Joao", 1000, None).unwrap();
         crate::fin::budget_set(&db, &now, "Mercados", 50000).unwrap();
-        crate::fin::credit_set(&db, "Credibom", Some("1"), Some("auto"), 992116, 15381, Some("TAN 8.3%"), Some("2026-03-09"), Some("2099-12-09"), None, None, None).unwrap();
-        crate::fin::credit_set(&db, "Santander", Some("2"), None, 47182, 6984, None, None, Some("2099-06-20"), None, None, None).unwrap();
+        crate::fin::credit_set(&crate::fin::CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("1"), produto: Some("auto"), saldo_cents: 992116, prestacao_cents: 15381, taxa: Some("TAN 8.3%"), vencimento: Some("2026-03-09"), fim_contrato: Some("2099-12-09"), data_extrato: None, pago_cents: None, amortizado_cents: None }).unwrap();
+        crate::fin::credit_set(&crate::fin::CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("2"), produto: None, saldo_cents: 47182, prestacao_cents: 6984, taxa: None, vencimento: None, fim_contrato: Some("2099-06-20"), data_extrato: None, pago_cents: None, amortizado_cents: None }).unwrap();
         db.with_conn(|c| {
             c.execute("UPDATE fin_credit SET vencimento = '20' WHERE instituicao = 'Santander'", [])?;
             Ok(())
