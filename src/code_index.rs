@@ -147,7 +147,7 @@ pub fn parse_functions(
                         .trim_start_matches("pub ")
                         .trim_start_matches("fn ");
                     let name = rest
-                        .split(|c: char| c == '(' || c == ' ' || c == '<')
+                        .split(['(', ' ', '<'])
                         .next()
                         .unwrap_or("")
                         .to_string();
@@ -156,8 +156,8 @@ pub fn parse_functions(
                         let mut depth = 0i32;
                         let mut end = i;
                         let mut found_open = false;
-                        for j in i..lines.len() {
-                            for c in lines[j].chars() {
+                        for (offset, line) in lines.iter().enumerate().skip(i) {
+                            for c in line.chars() {
                                 if c == '{' {
                                     depth += 1;
                                     found_open = true;
@@ -166,7 +166,7 @@ pub fn parse_functions(
                                 }
                             }
                             if found_open && depth <= 0 {
-                                end = j;
+                                end = offset;
                                 break;
                             }
                         }
@@ -189,7 +189,7 @@ pub fn parse_functions(
                             }
                         }
                         // calls: identifiers in the body that look like function calls
-                        let body = lines[i..=end.min(i + 200 as usize)]
+                        let body = lines[i..=end.min(i + 200)]
                             .join("\n");
                         let calls = extract_calls(&body, &name);
                         Some((name, i as u32, end as u32 + 1, trimmed.to_string(), doc, calls))
@@ -206,7 +206,7 @@ pub fn parse_functions(
                         .trim_start_matches("async ")
                         .trim_start_matches("def ");
                     let name = rest
-                        .split(|c: char| c == '(' || c == ' ')
+                        .split(['(', ' '])
                         .next()
                         .unwrap_or("")
                         .to_string();
@@ -214,12 +214,11 @@ pub fn parse_functions(
                         // find the end: dedent to column 0 or less than def's indent
                         let def_indent = line.len() - line.trim_start().len();
                         let mut end = i;
-                        for j in (i + 1)..lines.len() {
-                            let l = lines[j];
+                        for (offset, l) in lines.iter().enumerate().skip(i + 1) {
                             if !l.trim().is_empty() {
                                 let ind = l.len() - l.trim_start().len();
                                 if ind <= def_indent {
-                                    end = j;
+                                    end = offset;
                                     break;
                                 }
                             }
@@ -235,14 +234,16 @@ pub fn parse_functions(
                                 let q = if next.starts_with("\"\"\"") { "\"\"\"" } else { "'''" };
                                 let rest_line = &next[q.len()..];
                                 if rest_line.ends_with(q) && rest_line.len() > q.len() {
-                                    doc = rest_line[..rest_line.len() - q.len()].trim().to_string();
+                                    let stripped = rest_line.strip_suffix(q).unwrap_or(rest_line);
+                                    doc = stripped.trim().to_string();
                                 } else {
                                     // multi-line doc
                                     let mut d = rest_line.trim().to_string();
-                                    for j in (i + 2)..lines.len() {
-                                        let l = lines[j].trim();
+                                    for raw in lines.iter().skip(i + 2) {
+                                        let l = raw.trim();
                                         if l.ends_with(q) {
-                                            d.push_str(&format!("\n{}", &l[..l.len() - q.len()]));
+                                            let stripped = l.strip_suffix(q).unwrap_or(l);
+                                            d.push_str(&format!("\n{stripped}"));
                                             break;
                                         }
                                         d.push_str(&format!("\n{l}"));
@@ -288,7 +289,7 @@ pub fn parse_functions(
                             .trim_start_matches("export default ")
                             .trim_start_matches("export ")
                             .trim_start_matches("function ");
-                        rest.split(|c: char| c == '(' || c == ' ' || c == '{')
+                        rest.split(['(', ' ', '{'])
                             .next()
                             .unwrap_or("")
                             .to_string()
@@ -298,8 +299,8 @@ pub fn parse_functions(
                         let mut depth = 0i32;
                         let mut end = i;
                         let mut found_open = false;
-                        for j in i..lines.len() {
-                            for c in lines[j].chars() {
+                        for (offset, line) in lines.iter().enumerate().skip(i) {
+                            for c in line.chars() {
                                 if c == '{' {
                                     depth += 1;
                                     found_open = true;
@@ -308,11 +309,11 @@ pub fn parse_functions(
                                 }
                             }
                             if found_open && depth <= 0 {
-                                end = j;
+                                end = offset;
                                 break;
                             }
                         }
-                        let body = lines[i..=end.min(i + 200 as usize)]
+                        let body = lines[i..=end.min(i + 200)]
                             .join("\n");
                         let calls = extract_calls(&body, &name);
                         Some((name, i as u32, end as u32 + 1, trimmed.to_string(), String::new(), calls))
@@ -354,8 +355,8 @@ pub fn parse_functions(
                         let mut depth = 0i32;
                         let mut end = i;
                         let mut found_open = false;
-                        for j in i..lines.len() {
-                            for c in lines[j].chars() {
+                        for (offset, line) in lines.iter().enumerate().skip(i) {
+                            for c in line.chars() {
                                 if c == '{' {
                                     depth += 1;
                                     found_open = true;
@@ -364,11 +365,11 @@ pub fn parse_functions(
                                 }
                             }
                             if found_open && depth <= 0 {
-                                end = j;
+                                end = offset;
                                 break;
                             }
                         }
-                        let body = lines[i..=end.min(i + 200 as usize)]
+                        let body = lines[i..=end.min(i + 200)]
                             .join("\n");
                         let calls = extract_calls(&body, &name);
                         Some((name, i as u32, end as u32 + 1, trimmed.to_string(), String::new(), calls))
@@ -567,17 +568,12 @@ pub fn run(
                 res.edges_created += 1;
             }
             // CALLS edges: func -> func (resolved within the known
-            // functions of the same file first, then global by name)
+            // functions of the same file)
             for call in &func.calls {
-                // try to resolve: same file first
                 let target = funcs
                     .iter()
                     .find(|f| &f.name == call)
-                    .map(|f| format!("code-func-{}-{}", slug(&path_str), slug(&f.name)))
-                    .or_else(|| {
-                        // global: the newest code_func with this name
-                        None
-                    });
+                    .map(|f| format!("code-func-{}-{}", slug(&path_str), slug(&f.name)));
                 if let Some(t) = target {
                     if g
                         .add_edge(&func_id, &t, "CALLS", "calls the function")

@@ -7431,6 +7431,22 @@ tools={tools_s})",
                 "{rid}: mandatory tools: the question asks for the financial report (fin_report)"
             ));
         }
+        // 5.42: the question asks for a REAL IMAGE (a photo, a
+        // picture) — the builtin canvas_image joins the MANDATORY
+        // set. MEASURED (2026-12-14, "mostra-me uma imagem de
+        // cabo verde"): the model answered "a foto está no canvas"
+        // without a single tool call — the user saw nothing. The
+        // mandatory discipline (system section + loop bounce +
+        // deep variant) forces the actual tool call.
+        if from_chat && q_now.is_some_and(asks_for_real_image) {
+            mandatory.push((
+                "imagens".to_string(),
+                vec!["canvas_image".to_string()],
+            ));
+            self.log(&format!(
+                "{rid}: mandatory tools: the question asks for a real image (canvas_image)"
+            ));
+        }
         if !mandatory.is_empty() {
             for (name, _) in &mandatory {
                 // the 5.31 report's entry is not an MCP server (it
@@ -15011,6 +15027,38 @@ fn asks_for_fin_report(q: &str) -> bool {
     let low = q.to_lowercase();
     (low.contains("relat") && low.contains("financ"))
         || low.contains("financial report")
+}
+
+/// 5.42: the question asks for a REAL IMAGE (a photo, a picture —
+/// not a drawing). The signal is lexical: the object is an image
+/// word AND the verb is "show/give me" (not "draw/desenha"). A
+/// drawing request ("desenha uma flor") goes to canvas_draw, not
+/// canvas_image. Pure (testable); the same pattern as
+/// asks_for_fin_report.
+fn asks_for_real_image(q: &str) -> bool {
+    let low = q.to_lowercase();
+    let image_word = [
+        "foto", "fotografia", "imagem real", "picture", "photo",
+        "imagem de", "photo of", "picture of", "imagem da",
+        "imagem do", "imagem de cabo", "imagem de portugal",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    // "mostra uma imagem" / "show me a photo" / "dá-me uma foto"
+    let show_verb = [
+        "mostra", "mostrar", "dá", "dar", "dai", "diz", "show",
+        "give", "put a", "put", "quero ver", "show me",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    // NOT a drawing request: "desenha" / "draw" / "ilustra"
+    let is_drawing = [
+        "desenha", "desenhar", "desenho", "draw", "ilustra",
+        "ilustração", "ilustracao", "sketch",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    image_word && show_verb && !is_drawing
 }
 
 /// 5.38: the question asks to CREATE or CHANGE a page (a page, a

@@ -154,7 +154,11 @@ or a local file (png, jpg, gif, webp, bmp, svg). Use when the \
 user asks to SEE a photo or a real image — NOT a drawing. \
 Provide EITHER 'url' (the image's web address) OR 'file' (a \
 local path; relative paths resolve against the user's project). \
-NEVER fabricate an image: it must come from a real source. \
+NEVER fabricate an image: it must come from a real source. If \
+the URL fetch fails (404, timeout, 'too busy'), RETRY with a \
+DIFFERENT URL or use the 'file' parameter with a local path. \
+If ALL attempts fail, tell the user plainly that the image \
+could not be fetched — do NOT claim it is in the canvas. \
 NEVER put the image data in the text response: the image \
 appears in the canvas below your answer, and your response \
 is just 1 confirming sentence.".to_string(),
