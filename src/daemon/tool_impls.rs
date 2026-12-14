@@ -611,6 +611,201 @@ pub(super) fn tool_memoria(
     }
 }
 
+/// 5.42: the canvas image tool — the model shows a REAL image
+/// (a photo, a screenshot, a picture) in the chat's canvas.
+/// Two paths: `url` (the daemon fetches it, validates the
+/// content-type) or `file` (the daemon reads a local file,
+/// validates the extension). The image travels as a data URL
+/// (base64) in the response's artifact; the web renders it
+/// inline in the DOM. The model CANNOT fabricate an image —
+/// it must come from a real source.
+pub(super) fn tool_canvas_image(
+    graph: &Graph,
+    args: &J,
+    env: Option<&ToolEnv>,
+    log: &dyn Fn(&str),
+) -> ToolResult {
+    let msg = args
+        .get("msg")
+        .and_then(|m| m.as_str())
+        .unwrap_or("Aqui esta o que pediste.")
+        .to_string();
+    let url = args
+        .get("url")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file = args
+        .get("file")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if url.is_some() && file.is_some() {
+        return ToolResult::Error(
+            "error: use either 'url' or 'file', not both".to_string(),
+        );
+    }
+    if url.is_none() && file.is_none() {
+        return ToolResult::Error(
+            "error: provide either 'url' (http/https) or 'file' (local path)".to_string(),
+        );
+    }
+    // the image bytes: fetch or read
+    let (bytes, mime): (Vec<u8>, &'static str) = if let Some(u) = url {
+        if !u.starts_with("http://") && !u.starts_with("https://") {
+            return ToolResult::Error("error: url must be http or https".to_string());
+        }
+        log(&format!("canvas_image: fetching {u}"));
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent("Mozilla/5.0 (compatible; nous; memoria pessoal)")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return ToolResult::Error(format!("error: http client: {e}")),
+        };
+        let resp = match client.get(u).send() {
+            Ok(r) => r,
+            Err(e) => return ToolResult::Error(format!("error: fetch failed: {e}")),
+        };
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if !ct.starts_with("image/") {
+            return ToolResult::Error(format!("not an image (content-type: {ct})"));
+        }
+        match resp.bytes() {
+            Ok(b) => {
+                if b.len() > 8 * 1024 * 1024 {
+                    return ToolResult::Error(
+                        "error: image over 8 MB".to_string(),
+                    );
+                }
+                let mime = if ct.contains("png") {
+                    "image/png"
+                } else if ct.contains("gif") {
+                    "image/gif"
+                } else if ct.contains("webp") {
+                    "image/webp"
+                } else if ct.contains("bmp") {
+                    "image/bmp"
+                } else {
+                    "image/jpeg"
+                };
+                (b.to_vec(), mime)
+            }
+            Err(e) => return ToolResult::Error(format!("error: read failed: {e}")),
+        }
+    } else {
+        let Some(f) = file else {
+            return ToolResult::Error("error: no source".to_string());
+        };
+        let p = if std::path::Path::new(f).is_absolute() {
+            std::path::PathBuf::from(f)
+        } else if let Some(env) = env {
+            env.cwd.join(f)
+        } else {
+            std::path::PathBuf::from(f)
+        };
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            "svg" => "image/svg+xml",
+            _ => {
+                return ToolResult::Error(format!(
+                    "error: unsupported image extension '.{ext}'"
+                ))
+            }
+        };
+        log(&format!("canvas_image: reading {}", p.display()));
+        match std::fs::read(&p) {
+            Ok(b) => {
+                if b.len() > 8 * 1024 * 1024 {
+                    return ToolResult::Error(
+                        "error: image over 8 MB".to_string(),
+                    );
+                }
+                (b, mime)
+            }
+            Err(e) => {
+                return ToolResult::Error(format!(
+                    "error: could not read file: {e}"
+                ))
+            }
+        }
+    };
+    // base64 encode (the data URL travels in the response's JSON)
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(B64[(n >> 18) as usize & 63] as char);
+        b64.push(B64[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            b64.push(B64[(n >> 6) as usize & 63] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(B64[n as usize & 63] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+    let data_url = format!("data:{mime};base64,{b64}");
+    // the CANVAS — the pointer in the response's artifact
+    if let Some(env) = env {
+        *env.artifact.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(json!({"tipo": "imagem", "src": data_url, "msg": msg}));
+        return ToolResult::Material(
+            "The image is shown in the canvas below your answer. Respond in \
+1 sentence confirming what you showed; do not repeat the image data in \
+the chat."
+                .to_string(),
+        );
+    }
+    // fallback (no env: the eval/debug path)
+    let name = identity_display_name(graph);
+    let path = std::env::temp_dir().join("nous-canvas-image.html");
+    let html = format!(
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>{name}</title>\
+         <style>body{{display:flex;flex-direction:column;align-items:center;\
+         gap:1rem;padding:2rem;font-family:sans-serif;background:#101418;\
+         color:#e8eef4}}img{{max-width:90vw;max-height:70vh;border-radius:12px}}\
+         p{{color:#8b949e;max-width:42ch;text-align:center}}</style></head>\
+         <body><p>{msg}</p><img src='{data_url}' alt='{name}'>\
+         </body></html>"
+    );
+    if let Err(e) = std::fs::write(&path, html) {
+        return ToolResult::Error(format!(
+            "error: could not write the canvas: {e}"
+        ));
+    }
+    if let Err(e) = open_in_browser(&path.to_string_lossy()) {
+        return ToolResult::Error(format!("error: {e}"));
+    }
+    ToolResult::Material(
+        "Canvas opened in the user's browser with the image. Respond in \
+1 sentence confirming what you showed; do not repeat the image data in \
+the chat."
+            .to_string(),
+    )
+}
+
 /// 5.9: the canvas tool — the model has ACTION for the visual
 /// surface (MEASURED: without the tool, the 27b pasted the HTML into the chat when the
 /// user asked "mostra-me uma flor desenhada"). The daemon sanitizes the

@@ -8182,6 +8182,12 @@ has no tools; the route passes to {m} (coding agent)"
             // the plain file). Extra field in the payload: OpenAI clients
             // ignore fields they don't know
             "nous_content_raw": content_raw.clone().unwrap_or_default(),
+            // 5.42: the chat's Markdown as sanitized HTML (the web
+            // shows this; the TUI keeps the text). Without it the
+            // phone falls to plain text (the \n stay visible)
+            "resposta_html": crate::markdown::to_html(
+                message.get("content").and_then(|c| c.as_str()).unwrap_or("")
+            ),
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": usage,
         });
@@ -9228,19 +9234,42 @@ proceder."
                 "{rid}: chat tools: {round} rounds, {total}ms total, {llm_ms}ms LLM"
             ));
         }
-        // 5.41: post-hoc verification — the final answer mentions a
-        // tool that was never called in this loop. The model
-        // fabricated the invocation (MEASURED: "a flor esta aberta
-        // no canvas" with canvas=None). The deterministic signal:
-        // the tool's name appears in the answer but not in `called`.
-        // The house never hides: the answer gets a transparency note.
+        // 5.41: post-hoc verification — the final answer CLAIMS to
+        // have called a tool that was never called in this loop.
+        // The deterministic signal: the tool's name appears in
+        // the answer in an ACTION context (past tense verb nearby:
+        // "chamei", "usei", "executei", "registei", "criei", "busquei",
+        // "chamada", "usada", "executada") but not in `called`.
+        // Mentioning the tool's name in an EXPLANATORY context
+        // ("podes usar a tool X para...") does NOT trigger the
+        // note (the model is describing, not claiming).
         let final_text = final_answer_content(resp);
+        let lower = final_text.to_lowercase();
+        let action_verbs = [
+            "chamei", "chamou", "chamada", "usei", "usou", "usada",
+            "executei", "executou", "executada", "registei", "registou",
+            "registo", "criei", "criou", "busquei", "buscou",
+            "enviei", "enviou", "salvei", "salvou", "abri", "abriu",
+            "adicion", "removi", "remov", "enviar", "guard",
+        ];
         for tool_name in tools::builtin_defs().iter().map(|d| d.name.as_str()) {
-            if !called.iter().any(|c| c == tool_name)
-                && final_text.contains(tool_name)
-            {
+            if called.iter().any(|c| c == tool_name) {
+                continue; // the tool was actually called
+            }
+            // find the tool's name in the answer (word-boundary-ish:
+            // the name must not be part of a longer word)
+            let name_lower = tool_name.to_lowercase();
+            let Some(pos) = lower.find(&name_lower) else {
+                continue;
+            };
+            // check the 40 chars BEFORE the name for an action verb
+            // (the model says "chamei a tool X" / "a tool X foi usada")
+            let start = pos.saturating_sub(40);
+            let window = &lower[start..pos];
+            let has_action = action_verbs.iter().any(|v| window.contains(v));
+            if has_action {
                 self.log(&format!(
-                    "{rid}: verification: the answer mentions '{tool_name}' but the tool was never called — adding transparency note"
+                    "{rid}: verification: the answer claims to have called '{tool_name}' but the tool was never called — adding transparency note"
                 ));
                 if let Some(content) = resp
                     .get_mut("choices")
@@ -13877,6 +13906,7 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
             None => ToolResult::Error("error: missing 'query' argument".to_string()),
         },
         "canvas_draw" => tool_canvas(graph, args, env),
+        "canvas_image" => tool_canvas_image(graph, args, env, log),
         // 5.10 (A2/A3): the coding agent — files and shell
         "file_read" => tool_file_read(env, args),
         "file_write" => tool_file_write(env, args),

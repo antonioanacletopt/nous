@@ -2531,9 +2531,10 @@ fn web_html_has_the_commands_and_the_clearing_novo() {
     assert!(h.contains("/v1/sessoes"), "the conversations' list");
     assert!(h.contains("charAt(0)===\"/\""), "the slash's dispatch");
     assert!(h.contains("comando desconhecido"), "the pt's unknown (from the TABLE)");
-    // the /novo clears the canvas (the old report is the old
-    // conversation)
-    assert!(h.contains("cv.hidden=true"), "the canvas leaves with /novo");
+    // 5.42: the canvas is INLINE in the DOM (not a fixed section);
+    // /novo clears the whole messages area (the canvases come
+    // with the conversation)
+    assert!(h.contains("msgs.innerHTML=\"\""), "/novo clears the messages (including canvases)");
     // 5.19e: the sidebar's rows with the TUI's colors
     assert!(h.contains("linhas_stil"), "the styled rows' payload");
     assert!(h.contains("t-ok"), "the state's color (the ok tone)");

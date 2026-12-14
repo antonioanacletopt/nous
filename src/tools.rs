@@ -121,14 +121,15 @@ when the claims in the prompt are not enough and the question touches memory."
         ToolDef {
             name: "canvas_draw".to_string(),
             read_only_hint: None,
-            description: "Opens the Nous canvas in the user's browser with an \
-SVG drawing (the agent's visual surface). Use when the user \
-asks to SEE something: a drawing, an image, a figure, a flower, \
-a diagram. Write the complete <svg> element in the 'svg' parameter \
+            description: "Shows an SVG DRAWING in the chat's canvas. Use when \
+the user asks to SEE a drawing, a figure, a diagram, a sketch. \
+Write the complete <svg> element in the 'svg' parameter \
 (shapes only: circle, rect, line, path, polygon, polyline, \
 text; no scripts, no fonts, no external links). NEVER put \
-HTML or SVG in the text response: the browser opens via this \
-tool, and your response is just 1 confirming sentence.".to_string(),
+HTML or SVG in the text response: the drawing appears in the \
+canvas below your answer, and your response is just 1 \
+confirming sentence. For PHOTOS or REAL IMAGES, use \
+canvas_image instead.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -142,6 +143,37 @@ tool, and your response is just 1 confirming sentence.".to_string(),
                     }
                 },
                 "required": ["svg"]
+            }),
+        },
+        ToolDef {
+            name: "canvas_image".to_string(),
+            read_only_hint: None,
+            description: "Shows a REAL IMAGE (a photo, a screenshot, a picture) \
+in the chat's canvas. The image comes from a URL (http/https) \
+or a local file (png, jpg, gif, webp, bmp, svg). Use when the \
+user asks to SEE a photo or a real image — NOT a drawing. \
+Provide EITHER 'url' (the image's web address) OR 'file' (a \
+local path; relative paths resolve against the user's project). \
+NEVER fabricate an image: it must come from a real source. \
+NEVER put the image data in the text response: the image \
+appears in the canvas below your answer, and your response \
+is just 1 confirming sentence.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "the image's http/https URL (fetches it)"
+                    },
+                    "file": {
+                        "type": "string",
+                        "description": "a local image file path (png, jpg, gif, webp, bmp, svg)"
+                    },
+                    "msg": {
+                        "type": "string",
+                        "description": "a short caption under the image (optional)"
+                    }
+                }
             }),
         },
         // 5.10 (A2): the coding agent — the user works in code and
@@ -1081,7 +1113,8 @@ mod tests {
         // requirements' door, in the graph)
         // 5.38: +4 (page_get, page_edit, page_set, page_show)
         // + 1 (fin_category_set — a category's month rule)
-        assert_eq!(defs.len(), 37);
+        // 5.42: +1 (canvas_image — the real image's door)
+        assert_eq!(defs.len(), 38);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1119,6 +1152,7 @@ mod tests {
             "fin_sync",
             "page_requirements",
             "mail_download",
+            "canvas_image",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

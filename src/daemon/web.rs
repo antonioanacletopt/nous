@@ -237,9 +237,12 @@ padding:.5rem;border-radius:8px;max-height:240px;overflow-y:auto;margin:0 0 .5re
 .card .btns{display:flex;gap:.5rem;flex-wrap:wrap}
 .card button{background:#21262d;color:#e8eef4;border:1px solid #30363d;
 border-radius:8px;padding:.3rem .8rem;font-size:.8rem;cursor:pointer}
-#canvas{flex:none;border-top:1px solid #232b33;background:#101418}
-#canvas[hidden]{display:none}
-#canvas iframe{display:block;width:100%;height:440px;border:0}
+.msg.canvas{background:#101418;border:1px solid #232b33;border-radius:10px;
+padding:.75rem;margin:.5rem 0}
+.msg.canvas iframe{display:block;width:100%;height:440px;border:0}
+.msg.canvas .cv-close{float:right;background:none;border:0;color:#8b949e;
+font-size:1.1rem;cursor:pointer;padding:0 .25rem}
+.msg.canvas .cv-close:hover{color:#e8eef4}
 footer{display:flex;gap:.5rem;padding:.7rem;border-top:1px solid #232b33;
 background:#141a20;flex:none}
 textarea{flex:1;resize:none;background:#0d1117;color:#e8eef4;border:1px solid #232b33;
@@ -280,7 +283,6 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 <div id="col">
 <div id="alertas"></div>
 <div id="msgs"></div>
-<section id="canvas" hidden></section>
 <div id="prev" hidden></div>
 <footer>
 <button id="plus" type="button" title="__FICHEIRO__">+</button>
@@ -385,12 +387,23 @@ im.className="uimg";im.src=img;d.appendChild(im)}
 var sp=document.createElement("span");sp.textContent=t;
 d.appendChild(sp);msgs.appendChild(d);
 msgs.scrollTop=msgs.scrollHeight;return d}
-// the CANVAS: the ask's artifact (the report). The ONLY content
+// the CANVAS: the ask's artifact (the report, the page, the SVG).
+// 5.42: INLINE in the DOM, right after the last message (not a
+// fixed section that squeezes the chat). The user can close it
+// with the x; it scrolls with the conversation. The ONLY content
 // that is not textContent: a code-generated artifact, never the
 // model's text (the iframe points at the daemon's own route and
-// the mes is sanitized before the src). 5.29: the label's month is
-// the Portuguese one (mm-aaaa), the same as the page's titles
+// the mes is sanitized before the src)
 function mesPt(m){return /^[0-9]{4}-[0-9]{2}$/.test(m)?m.slice(5)+"-"+m.slice(0,4):m}
+function newCanvas(){
+ var c=document.createElement("div");
+ c.className="msg canvas nous";
+ var x=document.createElement("button");
+ x.type="button";x.className="cv-close";x.textContent="x";
+ x.onclick=function(){c.remove();msgs.scrollTop=msgs.scrollHeight};
+ c.appendChild(x);
+ msgs.appendChild(c);
+ return c}
 function showReport(mes){
  if(!/^[0-9]{4}-[0-9]{2}$/.test(mes)){return}
  showFrame("/v1/financas/relatorio?mes="+encodeURIComponent(mes),L.relatorio+" "+mesPt(mes));}
@@ -406,27 +419,36 @@ function showPage(nome,query){
 // inserted as-is — it was sanitized server-side by sanitize_svg)
 function showSvg(svg,msg){
  if(typeof svg!=="string"||!svg){return}
- var c=document.getElementById("canvas");
- c.innerHTML="";
+ var c=newCanvas();
  if(msg){var p=document.createElement("p");
  p.textContent=msg;p.style.cssText="max-width:42ch;text-align:center;margin:8px 0";
  c.appendChild(p)}
  c.insertAdjacentHTML("beforeend",svg);
- c.hidden=false;
  c.scrollIntoView({behavior:"smooth"});}
 function showFrame(url,title){
- var c=document.getElementById("canvas");
- c.innerHTML="";
+ var c=newCanvas();
  var f=document.createElement("iframe");
  // 5.30: the buster (a new URL on every load): the phone's browser
  // held a STALE copy of the report's URL (an old page, the values
  // missing). The no-store header only helps when the browser
  // actually asks again — a new URL forces the fetch, always
- // (server-side: the URL is built by the page the daemon serves)
  f.src=url+(url.indexOf("?")<0?"?":"&")+"t="+Date.now()+"&r="+Math.random();
  f.title=title;
  c.appendChild(f);
- c.hidden=false;
+ c.scrollIntoView({behavior:"smooth"});}
+// 5.42: the IMAGE in the canvas (the canvas_image tool's pointer:
+// a data URL built by the daemon; the image is inserted as-is —
+// it was validated server-side (content-type / extension))
+function showImage(src,msg){
+ if(typeof src!=="string"||src.indexOf("data:image")!==0){return}
+ var c=newCanvas();
+ if(msg){var p=document.createElement("p");
+ p.textContent=msg;p.style.cssText="max-width:42ch;text-align:center;margin:8px 0";
+ c.appendChild(p)}
+ var im=document.createElement("img");
+ im.src=src;im.alt="imagem";
+ im.style.cssText="max-width:100%;max-height:480px;border-radius:10px;display:block;margin:0 auto";
+ c.appendChild(im);
  c.scrollIntoView({behavior:"smooth"});}
 // 5.19b: the streaming ask (the TUI's door: /v1/ask-stream). The
 // events (the tools, the authorizations, the approvals) are shown
@@ -546,7 +568,10 @@ add("nous",cv.pagina);
 showPage(cv.pagina,cv.query)}
 else if(cv.tipo==="svg"&&cv.svg){
 add("nous",cv.msg||"desenho");
-showSvg(cv.svg,cv.msg)}}
+showSvg(cv.svg,cv.msg)}
+else if(cv.tipo==="imagem"&&cv.src){
+add("nous",cv.msg||"imagem");
+showImage(cv.src,cv.msg)}}
 else{var e=(d&&d.error)||L.sem_resp;
 dl.push({r:"err",t:e});save(dl);add("err",e)}}
 function answer(url,body,rm){return function(){
@@ -655,8 +680,10 @@ if(e.origin!==location.protocol+"//"+location.host){return}
 try{
 var d=JSON.parse(typeof e.data==="string"?e.data:"{}");
 if(d.tipo==="fechar_relatorio"){
-var cv=document.getElementById("canvas");
-cv.innerHTML="";cv.hidden=true;}
+// 5.42: the canvas is inline in the DOM; find the LAST canvas
+// and remove it (the report is gone, the chat remains)
+var cvs=msgs.querySelectorAll(".msg.canvas");
+if(cvs.length){cvs[cvs.length-1].remove();msgs.scrollTop=msgs.scrollHeight}}
 }catch(x){}});
 // the Esc (the TUI's cancel): the stop, from anywhere on the page
 window.addEventListener("keydown",function(e){
@@ -674,8 +701,6 @@ body:JSON.stringify({cwd:"__global__"})})
 .then(function(r){return r.json()})
 .then(function(d){try{localStorage.removeItem(K)}catch(e){}
 msgs.innerHTML="";
-var cv=document.getElementById("canvas");
-cv.innerHTML="";cv.hidden=true;
 add("sys",(d&&d.ok)?L.novo_ok:((d&&d.error)||L.sem_resp))})
 .catch(function(){add("err",L.erro_lig)});
 q.focus();}

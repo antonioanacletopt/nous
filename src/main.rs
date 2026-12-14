@@ -2037,8 +2037,8 @@ fn repl(base: &str, cfg_file: &str) -> Result<()> {
     conversation(base, &mut face, &ctx, &cwd, cfg_file)
 }
 
-const HELP_PT: &str = "comandos:\n  (em ingles tambem: /new, open, memory, /agent, kill, processes, tasks, task stop)\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tarefas      as tarefas agendadas (a lista + os alertas\n                 pendentes; ler aqui marca-os lidos); a criacao\n                 e minha: pede no chat (ex.: 'fica atento ao X a\n                 cada 15 min e avisa-me'); eu corro-as mesmo sem\n                 a janela aberta\n  tarefa parar <id>   para uma tarefa agendada\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  mcps           os servidores MCP ligados (estado + motivo se\n                 caido) + o catalogo de servidores uteis; mcps add\n                 <chave> [client_id] liga um novo (backup do\n                 config; reinicia o daemon; o google pede o\n                 client_id)\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
-const HELP_EN: &str = "commands:\n  <question>     ask the memory (via graph)\n  <question> + path to an image (png/jpg/...)\n                 vision: the daemon reads the file and sends it to\n                 the vision model (e.g.: analyze C:\\a\\b\\error.png);\n                 drag the file or paste the path (Ctrl+V);\n                 screenshot in the clipboard: F8 or Ctrl+V (attaches\n                 [img]; esc removes it; without text I ask what to\n                 do with it)\n  ! <cmd>        run in the shell (asks for authorization)\n  @ <task>       agent loop: Nous decides the commands and asks for\n                 each one (by default everything asks; 'always' creates\n                 the exception in the graph)\n  /name [args]   custom command: the body of the .md becomes the\n                 request ($ARGUMENTOS = what comes after /name).\n                 Files in .nous\\commands (project) and\n                 %LOCALAPPDATA%\\Nous\\commands (house); the project\n                 wins\n  /agent [name]  switch the conversation agent (instructions + model +\n                 tools in .md, in the same places); /agent = the\n                 list; /agent none = back to the default\n  /new           new session in this project: the conversation\n                 starts from zero (the old context leaves); the\n                 graph's memory is not touched\n  canvas [msg]   open the canvas (visual surface)\n  open <url>     open in the browser\n  web <url>      fetch the page and store it in memory (then I\n                 answer about it - the internet access is this one)\n  tasks          the scheduled tasks (the list + the pending\n                 alerts; reading here marks them read); the\n                 creation is mine: ask in the chat (e.g. 'watch X\n                 every 15 min and alert me'); I run them even with\n                 the window closed\n  task stop <id> stop a scheduled task\n  memory [file]  the local .md file in memory:\n                 memory <file .md> ingests (re-running updates;\n                 same hash = no changes); memory with no args =\n                 the list (deleted from disk = warning)\n  tools          the tools I have (builtin + MCP) and the state of\n                 the MCP servers\n  mcps           the connected MCP servers (state + the reason\n                 when down) + the catalog of useful ones; mcps add\n                 <key> [client_id] connects a new one (config\n                 backup; daemon restart; google needs the\n                 client_id)\n  diff           what the last ask changed (file by file)\n  revert         undo the last ask's changes\n  processes      the commands in the background (Nous starts long\n                 builds this way; kill <id> for one)\n  help           this help\n  exit           close (sair works too)";
+const HELP_PT: &str = "comandos:\n  (em ingles tambem: /new, open, memory, /agent, kill, processes, tasks, task stop)\n  <pergunta>     pergunta a memoria (via grafo)\n  <pergunta> + caminho de imagem (png/jpg/...)\n                 visao: o daemon le o ficheiro e manda ao\n                 modelo de visao (ex.: analisa C:\\a\\b\\erro.png);\n                 arrasta o ficheiro ou cola o caminho (Ctrl+V);\n                 screenshot no clipboard: F8 ou Ctrl+V (anexa\n                 [img]; esc remove; sem texto eu pergunto o que\n                 fazer com ela)\n  ! <cmd>        executa no shell (pede autorizacao)\n  @ <tarefa>     loop de agente: o Nous decide os comandos e pede cada um (por defeito tudo pede; 'sempre' cria a excecao no grafo)\n  /nome [args]   comando personalizado: o corpo do .md vira o\n                 pedido ($ARGUMENTOS = o que vai depois do /nome).\n                 Ficheiros em .nous\\commands (projeto) e\n                 %LOCALAPPDATA%\\Nous\\commands (casa); o projeto\n                 vence\n  /agente [nome] troca o agente da conversa (instrucoes + modelo +\n                 tools em .md, nos mesmos sitios); /agente = a\n                 lista; /agente none = volta ao padrao\n  /novo          nova sessao neste projeto: a conversa recomeca do\n                 zero (o contexto velho sai); a memoria do grafo\n                 nao e tocada\n  /sessoes       lista as conversas (os segmentos globais)\n  /sessao <n>    reabre a conversa n (o contexto volta a esse\n                 ponto; a conversa actual fica guardada)\n  canvas [msg]   abre o canvas (superficie visual)\n  abrir <url>    abre no browser\n  web <url>      busca a pagina e guarda na memoria (depois eu\n                 respondo sobre ela — o acesso a internet e este)\n  tarefas      as tarefas agendadas (a lista + os alertas\n                 pendentes; ler aqui marca-os lidos); a criacao\n                 e minha: pede no chat (ex.: 'fica atento ao X a\n                 cada 15 min e avisa-me'); eu corro-as mesmo sem\n                 a janela aberta\n  tarefa parar <id>   para uma tarefa agendada\n  memoria [fich] o ficheiro .md local na memoria:\n                 memoria <ficheiro .md> ingere (re-executar\n                 atualiza; hash igual = sem mudancas); memoria sem\n                 args = a lista (apagado do disco = aviso)\n  tools          as ferramentas que eu tenho (builtin + MCP) e o\n                 estado dos servidores MCP\n  mcps           os servidores MCP ligados (estado + motivo se\n                 caido) + o catalogo de servidores uteis; mcps add\n                 <chave> [client_id] liga um novo (backup do\n                 config; reinicia o daemon; o google pede o\n                 client_id)\n  diff           o que o ultimo ask mudou (ficheiro a ficheiro)\n  revert         desfaz as mudancas do ultimo ask\n  processos      os comandos em segundo plano (o Nous lanca builds\n                 longos assim; matar <id> para um)\n  ajuda          esta ajuda\n  sair           encerra";
+const HELP_EN: &str = "commands:\n  <question>     ask the memory (via graph)\n  <question> + path to an image (png/jpg/...)\n                 vision: the daemon reads the file and sends it to\n                 the vision model (e.g.: analyze C:\\a\\b\\error.png);\n                 drag the file or paste the path (Ctrl+V);\n                 screenshot in the clipboard: F8 or Ctrl+V (attaches\n                 [img]; esc removes it; without text I ask what to\n                 do with it)\n  ! <cmd>        run in the shell (asks for authorization)\n  @ <task>       agent loop: Nous decides the commands and asks for\n                 each one (by default everything asks; 'always' creates\n                 the exception in the graph)\n  /name [args]   custom command: the body of the .md becomes the\n                 request ($ARGUMENTOS = what comes after /name).\n                 Files in .nous\\commands (project) and\n                 %LOCALAPPDATA%\\Nous\\commands (house); the project\n                 wins\n  /agent [name]  switch the conversation agent (instructions + model +\n                 tools in .md, in the same places); /agent = the\n                 list; /agent none = back to the default\n  /new           new session in this project: the conversation\n                 starts from zero (the old context leaves); the\n                 graph's memory is not touched\n  /sessions      list the conversations (the global segments)\n  /session <n>   reopen conversation n (the context returns\n                 to that point; the current conversation is saved)\n  canvas [msg]   open the canvas (visual surface)\n  open <url>     open in the browser\n  web <url>      fetch the page and store it in memory (then I\n                 answer about it - the internet access is this one)\n  tasks          the scheduled tasks (the list + the pending\n                 alerts; reading here marks them read); the\n                 creation is mine: ask in the chat (e.g. 'watch X\n                 every 15 min and alert me'); I run them even with\n                 the window closed\n  task stop <id> stop a scheduled task\n  memory [file]  the local .md file in memory:\n                 memory <file .md> ingests (re-running updates;\n                 same hash = no changes); memory with no args =\n                 the list (deleted from disk = warning)\n  tools          the tools I have (builtin + MCP) and the state of\n                 the MCP servers\n  mcps           the connected MCP servers (state + the reason\n                 when down) + the catalog of useful ones; mcps add\n                 <key> [client_id] connects a new one (config\n                 backup; daemon restart; google needs the\n                 client_id)\n  diff           what the last ask changed (file by file)\n  revert         undo the last ask's changes\n  processes      the commands in the background (Nous starts long\n                 builds this way; kill <id> for one)\n  help           this help\n  exit           close (sair works too)";
 
 /// the REPL's help in the UI's language. The commands are
 /// bilingual (EN base, PT alias — the original commands already
@@ -2237,6 +2237,16 @@ fn conversation(
         // EN base)
         if line == "/new" || line == "/novo" {
             new_session_action(base, face, cwd);
+            continue;
+        }
+        // 5.42: /sessoes — list the conversations; /sessao <n>
+        // reopens conversation n (the global session's segments)
+        if let Some(rest) = cmd_bil(&line, "/sessions", "/sessoes") {
+            sessoes_action(base, face, &rest);
+            continue;
+        }
+        if let Some(rest) = cmd_bil(&line, "/session", "/sessao") {
+            sessoes_action(base, face, &rest);
             continue;
         }
         // 5.16t: the scheduled tasks (the daemon runs them even
@@ -2469,6 +2479,57 @@ fn new_session_action(base: &str, face: &mut dyn face::Face, cwd: &Path) {
             face.line(face::Tone::Ok, ct("nova_sessao_ok"));
         }
         Err(e) => face.line(face::Tone::Error, &cf1("nova_sessao_falha", e.to_string())),
+    }
+}
+
+/// 5.42: /sessoes — list the conversations (the global session's
+/// segments between the saved markers). /sessao <n> reopens
+/// conversation n (the marker moves to the segment's start)
+fn sessoes_action(base: &str, face: &mut dyn face::Face, arg: &str) {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        match get_json(base, "/v1/sessoes") {
+            Ok(v) => {
+                face.line(face::Tone::Meta, ct("wb_sessoes_lista"));
+                if let Some(list) = v.get("sessoes").and_then(|s| s.as_array()) {
+                    for s in list {
+                        let idx = s.get("idx").and_then(|x| x.as_i64()).unwrap_or(0);
+                        let n = s.get("n").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let atual = s.get("atual").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let primeira = s.get("primeira").and_then(|x| x.as_str()).unwrap_or("");
+                        let mark = if atual { " *" } else { "" };
+                        face.line(
+                            face::Tone::Body,
+                            &format!("  {idx}. ({n}) {primeira}{mark}"),
+                        );
+                    }
+                } else {
+                    face.line(face::Tone::Meta, "  (nenhuma)");
+                }
+                face.line(face::Tone::Meta, "  * = atual | /sessao <n> reabre");
+            }
+            Err(e) => face.line(face::Tone::Error, &cf1("nova_sessao_falha", e.to_string())),
+        }
+    } else if let Ok(n) = arg.parse::<i64>() {
+        match post_json(
+            base,
+            "/v1/sessao",
+            &serde_json::json!({"idx": n}),
+        ) {
+            Ok(v) => {
+                if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                    face.line(
+                        face::Tone::Ok,
+                        &cf1("wb_sessao_reaberta", n.to_string()),
+                    );
+                } else if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
+                    face.line(face::Tone::Error, e);
+                }
+            }
+            Err(e) => face.line(face::Tone::Error, &cf1("nova_sessao_falha", e.to_string())),
+        }
+    } else {
+        face.line(face::Tone::Meta, ct("wb_cmd_sessoes"));
     }
 }
 
