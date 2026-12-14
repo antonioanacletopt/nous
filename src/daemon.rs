@@ -1169,6 +1169,9 @@ struct ToolLoopParams<'a, 'b> {
     sub: Option<&'a SubCtx<'b>>,
     mandatory: &'a [(String, Vec<String>)],
     canvas: Arc<Mutex<Option<J>>>,
+    /// 5.41: the loop's measurement (rounds + LLM time); the caller
+    /// reads it after the loop returns
+    metrics: &'a mut (u32, u64),
 }
 
 /// The tool call finish's parameters (5.40c: the struct replaces the 9 args)
@@ -7975,12 +7978,14 @@ has no tools; the route passes to {m} (coding agent)"
         // carries tool_calls) — the loop would only waste an LLM round
         // 5.16r (1): the loop returns the tools that RAN in the ask
         // (the route's record of what the question needed)
+        let mut loop_metrics: (u32, u64) = (0, 0);
         let tools_called: Vec<String> = if from_chat && !chat_cached {
             self.chat_tool_loop(ToolLoopParams {
                 up: &up, b2: &mut b2, resp: &mut resp,
                 rid: &rid, stream, sub: None,
                 mandatory: &mandatory,
                 canvas,
+                metrics: &mut loop_metrics,
             })
         } else {
             Vec::new()
@@ -8215,6 +8220,20 @@ has no tools; the route passes to {m} (coding agent)"
                 }
             }
         }
+        // 5.41: the trace with the tool loop's measurement
+        self.traces.push(RequestTrace {
+            id: rid.clone(),
+            kind: "ask".to_string(),
+            ts: now_ts(),
+            total_ms: t0.elapsed().as_millis() as u64,
+            status: "ok".to_string(),
+            claim_ids: Vec::new(),
+            prompt_chars: 0,
+            user_chars: 0,
+            tool_rounds: loop_metrics.0,
+            tool_llm_ms: loop_metrics.1,
+            error: None,
+        });
         if body.get("stream").and_then(|s| s.as_bool()) == Some(true) {
             (
                 sse_message(&rid, &message, &finish, &usage),
@@ -8451,7 +8470,9 @@ request.".to_string()
     /// are the same. from_chat only: the chat's client is the TUI, which
     /// doesn't execute tools
     fn chat_tool_loop(&self, p: ToolLoopParams<'_, '_>) -> Vec<String> {
-        let ToolLoopParams { up, b2, resp, rid, stream, sub, mandatory, canvas } = p;
+        let ToolLoopParams { up, b2, resp, rid, stream, sub, mandatory, canvas, metrics } = p;
+        let loop_t0 = Instant::now();
+        let mut llm_ms: u64 = 0;
         // 5.12 (P1.3): how many times each exact call has been asked for
         // (key = tool + args); the round cap is configurable
         // ([chat].rodadas, clamped) — or fixed per type in the
@@ -8601,17 +8622,22 @@ request.".to_string()
                             "{rid}: chat tools: empty response from \
 upstream - retry 1x"
                         ));
-                        match upstream_call(
-                            up,
-                            b2,
-                            stream.map(|sc| sc.sink.as_ref()),
-                        ) {
-                            Ok(r) => *resp = r,
-                            Err(e) => {
-                                self.log(&format!(
-                                    "{rid}: chat tools: the empty \
+                        {
+                            let _t = Instant::now();
+                            let _r = upstream_call(
+                                up,
+                                b2,
+                                stream.map(|sc| sc.sink.as_ref()),
+                            );
+                            llm_ms += _t.elapsed().as_millis() as u64;
+                            match _r {
+                                Ok(r) => *resp = r,
+                                Err(e) => {
+                                    self.log(&format!(
+                                        "{rid}: chat tools: the empty \
 retry failed ({e})"
-                                ))
+                                    ))
+                                }
                             }
                         }
                         // the retry may have asked for tools (re-read)
@@ -8649,17 +8675,22 @@ retry failed ({e})"
                                     "content": gate_nudge_text()
                                 }));
                             }
-                            match upstream_call(
-                                up,
-                                b2,
-                                stream.map(|sc| sc.sink.as_ref()),
-                            ) {
-                                Ok(r) => *resp = r,
-                                Err(e) => {
-                                    self.log(&format!(
-                                        "{rid}: gate registo: the nudge call failed ({e})"
-                                    ));
-                                    break;
+                            {
+                                let _t = Instant::now();
+                                let _r = upstream_call(
+                                    up,
+                                    b2,
+                                    stream.map(|sc| sc.sink.as_ref()),
+                                );
+                                llm_ms += _t.elapsed().as_millis() as u64;
+                                match _r {
+                                    Ok(r) => *resp = r,
+                                    Err(e) => {
+                                        self.log(&format!(
+                                            "{rid}: gate registo: the nudge call failed ({e})"
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                             continue;
@@ -8708,17 +8739,22 @@ retry failed ({e})"
                                     "content": fabricated_ids_nudge_text(&fabricated)
                                 }));
                             }
-                            match upstream_call(
-                                up,
-                                b2,
-                                stream.map(|sc| sc.sink.as_ref()),
-                            ) {
-                                Ok(r) => *resp = r,
-                                Err(e) => {
-                                    self.log(&format!(
-                                        "{rid}: ids inventados: the nudge call failed ({e})"
-                                    ));
-                                    break;
+                            {
+                                let _t = Instant::now();
+                                let _r = upstream_call(
+                                    up,
+                                    b2,
+                                    stream.map(|sc| sc.sink.as_ref()),
+                                );
+                                llm_ms += _t.elapsed().as_millis() as u64;
+                                match _r {
+                                    Ok(r) => *resp = r,
+                                    Err(e) => {
+                                        self.log(&format!(
+                                            "{rid}: ids inventados: the nudge call failed ({e})"
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                             continue;
@@ -8761,17 +8797,22 @@ retry failed ({e})"
                                     "content": mandatory_nudge_text(mandatory)
                                 }));
                             }
-                            match upstream_call(
-                                up,
-                                b2,
-                                stream.map(|sc| sc.sink.as_ref()),
-                            ) {
-                                Ok(r) => *resp = r,
-                                Err(e) => {
-                                    self.log(&format!(
-                                        "{rid}: mandatory tools: the nudge call failed ({e})"
-                                    ));
-                                    break;
+                            {
+                                let _t = Instant::now();
+                                let _r = upstream_call(
+                                    up,
+                                    b2,
+                                    stream.map(|sc| sc.sink.as_ref()),
+                                );
+                                llm_ms += _t.elapsed().as_millis() as u64;
+                                match _r {
+                                    Ok(r) => *resp = r,
+                                    Err(e) => {
+                                        self.log(&format!(
+                                            "{rid}: mandatory tools: the nudge call failed ({e})"
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                             continue;
@@ -8869,10 +8910,15 @@ retry failed ({e})"
                         "content": "MAXIMUM NUMBER OF TOOL ROUNDS REACHED. Answer the user now in plain text, without calling more tools: what you already did and what is missing, if anything."
                     }));
                 }
-                match upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref())) {
-                    Ok(r) => *resp = r,
-                    Err(e) => {
-                        self.log(&format!("{rid}: chat tools: the final call failed ({e})"))
+                {
+                    let _t = Instant::now();
+                    let _r = upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref()));
+                    llm_ms += _t.elapsed().as_millis() as u64;
+                    match _r {
+                        Ok(r) => *resp = r,
+                        Err(e) => {
+                            self.log(&format!("{rid}: chat tools: the final call failed ({e})"))
+                        }
                     }
                 }
                 break;
@@ -9127,12 +9173,17 @@ proceder."
                     }));
                 }
             }
-            match upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref())) {
-                Ok(r) => *resp = r,
-                Err(e) => {
-                    self.log(&format!("{rid}: chat tools: re-call failed ({e}) — loop closed"));
-                    recall_failed = true;
-                    break;
+            {
+                let _t = Instant::now();
+                let _r = upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref()));
+                llm_ms += _t.elapsed().as_millis() as u64;
+                match _r {
+                    Ok(r) => *resp = r,
+                    Err(e) => {
+                        self.log(&format!("{rid}: chat tools: re-call failed ({e}) — loop closed"));
+                        recall_failed = true;
+                        break;
+                    }
                 }
             }
         }
@@ -9145,6 +9196,15 @@ proceder."
             if !clean {
                 self.log(&format!("{rid}: router: {m} needed the house's guards on the tool loop (counted against it)"));
             }
+        }
+        // 5.41: the loop's measurement (rounds + total time); the
+        // caller reads it for the trace
+        let total = loop_t0.elapsed().as_millis() as u64;
+        *metrics = (round as u32, llm_ms);
+        if round > 0 {
+            self.log(&format!(
+                "{rid}: chat tools: {round} rounds, {total}ms total, {llm_ms}ms LLM"
+            ));
         }
         // 5.16r (1): the deduplicated list (the order of the first
         // call) — the route's record
@@ -9413,11 +9473,13 @@ proceder."
                 return format!("error: the sub-agent could not reach the model ({e})");
             }
         };
+        let mut sub_loop_metrics: (u32, u64) = (0, 0);
         self.chat_tool_loop(ToolLoopParams {
             up, b2: &mut b2, resp: &mut resp,
             rid: &format!("{rid}-sub"), stream: None,
             sub: Some(&sub), mandatory: &[],
             canvas: Arc::new(Mutex::new(None)),
+            metrics: &mut sub_loop_metrics,
         });
         let txt = resp
             .get("choices")
@@ -9539,6 +9601,8 @@ proceder."
             claim_ids: claim_ids.clone(),
             prompt_chars,
             user_chars: user_text.len() as u64,
+            tool_rounds: 0,
+            tool_llm_ms: 0,
             error,
         });
         (answer, ok, claim_ids, rid, status)
@@ -9714,6 +9778,8 @@ fn eval_thread(p: EvalParams) {
             claim_ids: ids.clone(),
             prompt_chars,
             user_chars: q.len() as u64,
+            tool_rounds: 0,
+            tool_llm_ms: 0,
             error,
         });
         (ans, true, ids)

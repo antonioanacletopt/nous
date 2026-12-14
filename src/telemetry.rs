@@ -254,6 +254,14 @@ pub struct RequestTrace {
     pub claim_ids: Vec<String>,
     pub prompt_chars: u64,
     pub user_chars: u64,
+    /// 5.41: the tool loop's rounds (0 = no tools; the breakdown
+    /// shows where the latency is)
+    #[serde(default)]
+    pub tool_rounds: u32,
+    /// 5.41: the LLM's share of the total (the tool execution is
+    /// the remainder)
+    #[serde(default)]
+    pub tool_llm_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -404,6 +412,8 @@ mod tests {
                 claim_ids: vec![],
                 prompt_chars: 0,
                 user_chars: 0,
+                tool_rounds: 0,
+                tool_llm_ms: 0,
                 error: None,
             });
         }
