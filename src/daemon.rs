@@ -1397,7 +1397,14 @@ impl Daemon {
                 "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { crate::lang::t(self.lang(), "modo_aleatorio_v") },
                 "bloqueado": self.secrets.is_locked(),
                 "sessao_expira_em": self.secrets.session_expires_in()
-            }
+            },
+            // 5.41: the providers (quota, usage, reset) — the panel
+            // shows the cost visibility the user needs
+            "providers": self
+                .upstream
+                .as_ref()
+                .map(|u| u.providers.json())
+                .unwrap_or(serde_json::Value::Null)
         });
         payload
     }
