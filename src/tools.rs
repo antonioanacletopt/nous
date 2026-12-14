@@ -176,6 +176,30 @@ is just 1 confirming sentence.".to_string(),
                 }
             }),
         },
+        // 5.42: the deep code index — the model indexes the
+        // project's code as structured nodes in the graph
+        // (functions, files, calls). The user asks to "index
+        // the code" or "what does this function call"
+        ToolDef {
+            name: "code_index".to_string(),
+            read_only_hint: None,
+            description: "Indexes the project's source code (Rust, Python, \
+TypeScript, C#) as structured nodes in the knowledge graph: \
+functions, files, call relationships. Use when the user asks \
+to index the code, to know what a function calls, or to \
+navigate the code structure. The index is incremental (only \
+changed files are re-parsed). The result shows how many files \
+and functions were indexed.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "the project root (optional; defaults to the user's CWD)"
+                    }
+                }
+            }),
+        },
         // 5.10 (A2): the coding agent — the user works in code and
         // the agent must see and change their files. Relative
         // paths resolve against the user's CWD (the daemon knows it)
@@ -1113,8 +1137,9 @@ mod tests {
         // requirements' door, in the graph)
         // 5.38: +4 (page_get, page_edit, page_set, page_show)
         // + 1 (fin_category_set — a category's month rule)
-        // 5.42: +1 (canvas_image — the real image's door)
-        assert_eq!(defs.len(), 38);
+        // 5.42: +2 (canvas_image — the real image's door;
+        // code_index — the deep code index's door)
+        assert_eq!(defs.len(), 39);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1153,6 +1178,7 @@ mod tests {
             "page_requirements",
             "mail_download",
             "canvas_image",
+            "code_index",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

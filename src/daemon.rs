@@ -9194,10 +9194,25 @@ proceder."
             if let Some(arr) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
                 arr.push(assistant_msg);
                 for (id, txt) in &tool_results {
+                    // 5.42: cap the tool result the model sees (the
+                    // full result is in the log; the model only needs
+                    // enough to answer). A web_fetch can return 10k+
+                    // chars; truncating at 4000 saves prefill tokens
+                    // on every subsequent round of the loop
+                    let capped: String = if txt.len() > 4000 {
+                        let cut = txt
+                            .char_indices()
+                            .take_while(|&(i, _)| i < 4000)
+                            .map(|(_, c)| c)
+                            .collect::<String>();
+                        format!("{cut}\n[... truncated, {} chars total]", txt.len())
+                    } else {
+                        txt.clone()
+                    };
                     arr.push(json!({
                         "role": "tool",
                         "tool_call_id": id,
-                        "content": txt
+                        "content": capped
                     }));
                 }
             }
@@ -13907,6 +13922,7 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         },
         "canvas_draw" => tool_canvas(graph, args, env),
         "canvas_image" => tool_canvas_image(graph, args, env, log),
+        "code_index" => tool_code_index(graph, env, args, log),
         // 5.10 (A2/A3): the coding agent — files and shell
         "file_read" => tool_file_read(env, args),
         "file_write" => tool_file_write(env, args),

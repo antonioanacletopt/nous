@@ -10,6 +10,7 @@ mod agentes;
 mod anscache;
 mod canary;
 mod clip;
+mod code_index;
 mod comandos;
 mod config;
 mod copilot;

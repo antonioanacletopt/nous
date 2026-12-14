@@ -1980,3 +1980,53 @@ every round — they are real, CALL them):\n",
     }
     s
 }
+
+/// 5.42: the deep code index tool — the model indexes the
+/// project's source code as structured nodes in the graph.
+/// The index is incremental (only changed files are re-parsed).
+pub(super) fn tool_code_index(
+    graph: &Graph,
+    env: Option<&ToolEnv>,
+    args: &J,
+    log: &dyn Fn(&str),
+) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Error(
+            "error: the code index needs the daemon's context (the CWD + the data dir)".to_string(),
+        );
+    };
+    let project_root = args
+        .get("path")
+        .and_then(|p| p.as_str())
+        .map(|s| {
+            let p = std::path::PathBuf::from(s);
+            if p.is_absolute() {
+                p
+            } else {
+                env.cwd.join(p)
+            }
+        })
+        .unwrap_or_else(|| env.cwd.clone());
+    let Some(data_dir) = env.data_dir else {
+        return ToolResult::Error(
+            "error: the data dir is not available (the tool runs only in the daemon's ask)".to_string(),
+        );
+    };
+    let index_path = data_dir.join("code_index.json");
+    log(&format!("code_index: indexing {}", project_root.display()));
+    match crate::code_index::run(graph, &project_root, &index_path, 500) {
+        Ok(r) => {
+            log(&format!(
+                "code_index: {} files ({} changed), {} funcs, {} edges",
+                r.files_indexed, r.files_changed, r.funcs_indexed, r.edges_created
+            ));
+            ToolResult::Material(format!(
+                "Code index complete: {} file(s) indexed ({} changed), {} function(s), {} edge(s). \
+The functions are now navigable in the knowledge graph (kind=code_func, edges CALLS/CONTAINS). \
+Respond in 1 sentence confirming the index.",
+                r.files_indexed, r.files_changed, r.funcs_indexed, r.edges_created
+            ))
+        }
+        Err(e) => ToolResult::Error(format!("error: code index failed: {e}")),
+    }
+}
