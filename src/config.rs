@@ -64,6 +64,26 @@ pub struct Config {
     /// code, the logs and the data never change with it
     #[serde(default)]
     pub linguagem: LinguagemConfig,
+    /// 5.41: the notification channel — a webhook the daemon calls
+    /// when something important happens (tuning, quota, errors).
+    /// Absent / empty url = no channel (the panel's alerts carry
+    /// the message; the log keeps it)
+    #[serde(default)]
+    pub notify: Option<NotifyConfig>,
+}
+
+/// 5.41: [notify] — the webhook the daemon calls for important
+/// events. `url` = the endpoint (Telegram Bot API, WhatsApp
+/// webhook, or any HTTP). `header_name` + `header_value` = an
+/// optional auth header (e.g. "Authorization" + "Bearer <token>").
+/// Empty url = no channel (fail-soft: the message stays in the
+/// log + the panel's alerts)
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct NotifyConfig {
+    pub url: String,
+    pub header_name: String,
+    pub header_value: String,
 }
 
 /// build 5.15 (phase 4): [linguagem] lingua = "pt" | "en" (default

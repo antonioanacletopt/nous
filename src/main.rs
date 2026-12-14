@@ -45,6 +45,7 @@ mod mcp;
 mod mcpcat;
 mod modelrouter;
 mod neverlose;
+mod notify_channel;
 mod pages;
 mod providers;
 mod raw;

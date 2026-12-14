@@ -78,6 +78,11 @@ pub struct Report {
     /// 5.3: calls aborted by the doom loop (same identical call
     /// 3x in a window of 5)
     pub doom_loops: u64,
+    // ----- 5.41: auto-improvement -----
+    /// 5.41: the tuning's summary (empty = no adjustment; the
+    /// daemon enqueues an alert when non-empty so the user
+    /// sees what the system changed)
+    pub tuning_summary: String,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -693,7 +698,7 @@ the rest stays pending",
     // and adjusts the navigation's parameters (the change is
     // recorded in the graph, kind="decisao"). Zero LLM.
     let data_dir = lint_path.parent().unwrap_or_else(|| Path::new("data"));
-    tune_retrieval(g, data_dir, traces, now_ts());
+    rep.tuning_summary = tune_retrieval(g, data_dir, traces, now_ts());
 
     Ok(rep)
 }
@@ -710,7 +715,7 @@ fn tune_retrieval(
     data_dir: &Path,
     traces: &crate::telemetry::TraceRing,
     now: i64,
-) {
+) -> String {
     use crate::retrieval_tuning::{PeriodMetrics, Tuner};
     let since = now.saturating_sub(7 * 86400);
     // the latency: the traces of the window (the ring keeps the
@@ -722,6 +727,10 @@ fn tune_retrieval(
         asks: window.len() as u64,
         retrieval_asks: window.len() as u64,
         retrieval_latency_ms: window.iter().map(|t| t.total_ms).sum(),
+        // 5.41: the tool loop's metrics from the traces
+        tool_asks: window.iter().filter(|t| t.tool_rounds > 0).count() as u64,
+        tool_llm_ms: window.iter().map(|t| t.tool_llm_ms).sum(),
+        tool_rounds: window.iter().map(|t| t.tool_rounds as u64).sum(),
         ..Default::default()
     };
     // the verdicts: the turns of the window (every turn is an ask;
@@ -744,19 +753,26 @@ fn tune_retrieval(
     // punish itself for the silence: the rule 1/2/3 needs verdicts
     // or a clear latency)
     if m.verdicts_approved + m.verdicts_rejected == 0 && m.retrieval_asks < 10 {
-        return;
+        return String::new();
     }
     let tuner = Tuner::new(data_dir, g);
     match tuner.adjust(&m) {
         Ok(n) if n > 0 => {
-            eprintln!(
-                "retrieval tuning: {n} adjustment(s) (latency {:.0}ms, approval {:.0}%)",
+            let summary = format!(
+                "tuning: {n} ajuste(s) (latencia {:.0}ms, aprovacao {:.0}%, tool loop: {:.0}ms LLM, {:.1} rounds)",
                 m.avg_latency_ms(),
-                m.approval_rate() * 100.0
+                m.approval_rate() * 100.0,
+                m.avg_tool_llm_ms(),
+                m.avg_tool_rounds(),
             );
+            eprintln!("retrieval tuning: {summary}");
+            summary
         }
-        Err(e) => eprintln!("retrieval tuning: adjust failed (continues): {e}"),
-        _ => {}
+        Err(e) => {
+            eprintln!("retrieval tuning: adjust failed (continues): {e}");
+            String::new()
+        }
+        _ => String::new(),
     }
 }
 

@@ -1670,6 +1670,7 @@ impl Daemon {
         let last_eval = self.last_eval.clone();
         let lint_path = self.lint_path.clone();
         let embed = self.embed.clone();
+        let alerts = self.alerts.clone();
         // MutexGuard is not Send: holding it only serves for the POST to
         // know that there is room; the thread re-acquires its own guard
         drop(guard);
@@ -1725,7 +1726,27 @@ impl Daemon {
                         "demoted": rep.demoted,
                         // phase 5 (RAG plan): guardrails
                         "doom_loops": rep.doom_loops,
+                        // 5.41: the tuning's summary
+                        "tuning": rep.tuning_summary,
                     }));
+                    // 5.41: the user must SEE what the system changed —
+                    // the alert goes to the panel (web) AND to the
+                    // notification channel (Telegram/WhatsApp/webhook)
+                    if !rep.tuning_summary.is_empty() {
+                        let msg = format!("auto-melhoramento: {}", rep.tuning_summary);
+                        alerts.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(crate::tasks::Alert {
+                                ts: now_ts(),
+                                texto: msg.clone(),
+                            });
+                        crate::notify_channel::send(
+                            cfg.notify.as_ref(),
+                            "tuning",
+                            &msg,
+                            &|s| append_log(&log_path, s),
+                        );
+                    }
                     // 5.17.2: the heartbeat (the sleep just ended)
                     last_activity.store(now_ts(), Ordering::Relaxed);
                     // phase 1.3: eval at the end of sleep (config [eval])
@@ -2179,6 +2200,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
             lint_path: self.lint_path.clone(),
             embed: self.embed.clone(),
             models: self.models.clone(),
+            alerts: self.alerts.clone(),
         };
         let _watcher = std::thread::Builder::new()
             .name("nous-sleep".into())
@@ -14150,6 +14172,9 @@ struct SleepWatcher {
     /// build 3: the model router (the automatic telemetry sync
     /// to the graph uses this + the graph above; None = no upstream)
     models: Option<Arc<crate::modelrouter::ModelRouter>>,
+    /// 5.41: the alerts' queue (the tuning's summary reaches the
+    /// user's panel; the same Arc as the daemon)
+    alerts: Arc<Mutex<Vec<crate::tasks::Alert>>>,
 }
 
 impl SleepWatcher {
@@ -14352,7 +14377,28 @@ impl SleepWatcher {
                     "demoted": rep.demoted,
                     // phase 5 (RAG plan): guardrails
                     "doom_loops": rep.doom_loops,
+                    // 5.41: the tuning's summary
+                    "tuning": rep.tuning_summary,
                 }));
+                // 5.41: the user must SEE what the system changed —
+                // the alert goes to the panel AND to the notification
+                // channel (Telegram/WhatsApp/webhook, if configured)
+                if !rep.tuning_summary.is_empty() {
+                    let msg = format!("auto-melhoramento: {}", rep.tuning_summary);
+                    self.alerts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(crate::tasks::Alert {
+                            ts: now_ts(),
+                            texto: msg.clone(),
+                        });
+                    crate::notify_channel::send(
+                        self.cfg.notify.as_ref(),
+                        "tuning",
+                        &msg,
+                        &|s| append_log(&self.log_path, s),
+                    );
+                }
                 // 5.17.2: the heartbeat (the sleep just ended)
                 self.last_activity.store(now_ts(), Ordering::Relaxed);
                 // phase 1.3: eval at the end of the sleep (config [eval])

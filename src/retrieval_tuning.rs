@@ -88,6 +88,12 @@ pub struct PeriodMetrics {
     pub retrieval_asks: u64,
     /// the total retrieval latency (ms)
     pub retrieval_latency_ms: u64,
+    /// 5.41: the asks that went through the tool loop
+    pub tool_asks: u64,
+    /// 5.41: the total tool loop LLM latency (ms)
+    pub tool_llm_ms: u64,
+    /// 5.41: the total tool loop rounds
+    pub tool_rounds: u64,
     /// the user verdicts: approved
     pub verdicts_approved: u64,
     /// the user verdicts: rejected
@@ -115,6 +121,24 @@ impl PeriodMetrics {
             self.verdicts_approved as f64 / total as f64
         } else {
             1.0
+        }
+    }
+    /// 5.41: the average LLM latency per tool ask (ms); 0 when
+    /// there is no tool loop data.
+    pub fn avg_tool_llm_ms(&self) -> f64 {
+        if self.tool_asks > 0 {
+            self.tool_llm_ms as f64 / self.tool_asks as f64
+        } else {
+            0.0
+        }
+    }
+    /// 5.41: the average rounds per tool ask; 0 when there is no
+    /// tool loop data.
+    pub fn avg_tool_rounds(&self) -> f64 {
+        if self.tool_asks > 0 {
+            self.tool_rounds as f64 / self.tool_asks as f64
+        } else {
+            0.0
         }
     }
 }
@@ -191,6 +215,49 @@ impl<'a> Tuner<'a> {
         }
         if avg_latency > 500.0 && approval_rate > 0.8 && new_p.nav_max_claims < 20 {
             new_p.nav_max_claims += 2;
+            adjustments += 1;
+        }
+        // 5.41 rule 4: the tool loop's LLM latency is high and the
+        // approval is low — the model is spending too many rounds
+        // without a good answer. The tuner cannot change the model
+        // or the prompt (those are config), but it CAN log the
+        // measurement so the user sees the cost. The adjustment is
+        // a no-op on the params (the params are for retrieval, not
+        // for the tool loop) but the claim is registered with the
+        // tool loop's metrics (the auto-improvement loop sees it).
+        let tool_latency = m.avg_tool_llm_ms();
+        let tool_rounds = m.avg_tool_rounds();
+        if tool_latency > 800.0 && approval_rate < 0.5 && m.tool_asks >= 3 {
+            // register the measurement as a claim (kind="decisao")
+            // — the auto-improvement loop reads these claims and
+            // can act on them (reduce max rounds, switch model,
+            // etc.)
+            let id = self.graph.next_claim_id()?;
+            let reason = format!(
+                "tool loop tuning: avg LLM {:.0}ms, avg rounds {:.1}, tool asks {} (approval {:.0}%) — the loop is slow and the user is not satisfied",
+                tool_latency,
+                tool_rounds,
+                m.tool_asks,
+                approval_rate * 100.0
+            );
+            let draft = crate::graph::ClaimDraft {
+                text: reason,
+                status: "verified".to_string(),
+                score: 1.0,
+                source: "daemon".to_string(),
+                domain: "tool_loop".to_string(),
+                kind: "decisao".to_string(),
+                sensitivity: "public".to_string(),
+                attrs: format!(
+                    "{{\"tool_asks\": {}, \"tool_llm_ms\": {}, \"tool_rounds\": {}, \"approval\": {}}}",
+                    m.tool_asks,
+                    m.tool_llm_ms,
+                    m.tool_rounds,
+                    approval_rate
+                ),
+                event_time: crate::raw::now_ts(),
+            };
+            self.graph.create_claim(&id, &draft)?;
             adjustments += 1;
         }
 
@@ -279,15 +346,22 @@ mod tests {
             asks: 10,
             retrieval_asks: 4,
             retrieval_latency_ms: 800,
+            tool_asks: 2,
+            tool_llm_ms: 2000,
+            tool_rounds: 6,
             verdicts_approved: 3,
             verdicts_rejected: 1,
             verdicts_neutral: 0,
         };
         assert!((m.avg_latency_ms() - 200.0).abs() < 0.01);
         assert!((m.approval_rate() - 0.75).abs() < 0.01);
+        assert!((m.avg_tool_llm_ms() - 1000.0).abs() < 0.01);
+        assert!((m.avg_tool_rounds() - 3.0).abs() < 0.01);
         let empty = PeriodMetrics::default();
         assert_eq!(empty.avg_latency_ms(), 0.0);
         assert_eq!(empty.approval_rate(), 1.0);
+        assert_eq!(empty.avg_tool_llm_ms(), 0.0);
+        assert_eq!(empty.avg_tool_rounds(), 0.0);
     }
 
     #[test]
@@ -303,6 +377,9 @@ mod tests {
             asks: 100,
             retrieval_asks: 80,
             retrieval_latency_ms: 50000, // 625ms avg
+            tool_asks: 0,
+            tool_llm_ms: 0,
+            tool_rounds: 0,
             verdicts_approved: 10,
             verdicts_rejected: 30,
             verdicts_neutral: 0,
