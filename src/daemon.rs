@@ -46,6 +46,9 @@ mod tool_impls;
 use tool_impls::*;
 mod web;
 pub use web::{canvas_html, canvas_page, web_html, web_login_html};
+#[path = "daemon/prompt.rs"]
+mod prompt;
+pub use prompt::{asks_for_fin_report, asks_for_page_change, asks_for_real_image, ctx_with_cwd, cwd_from_context, cwd_norm};
 use web::SMILEY_SVG;
 
 /// Epistemic prompt v4 in text form (the API returns text, not JSON)
@@ -10246,42 +10249,8 @@ fn shared_tail_sections(
     s
 }
 
-/// 5.12 (P2.1): the CWD embedded in the RAW's context. The TUI/REPL writes
-/// "TUI interativa. CWD: <caminho>..."; the external agent (the proxy)
-/// writes "projeto 'X' (directoria <caminho>)". Pure, testable.
-/// There is no single format (the context is free text of the caller), so
-/// the parser only recognizes the two markers that Nous
-/// itself produces; any other = None (outside the filtered session).
-fn cwd_from_context(ctx: &str) -> Option<String> {
-    if let Some(i) = ctx.find("CWD: ") {
-        let rest = &ctx[i + "CWD: ".len()..];
-        // the path goes until the project marker (the path may
-        // contain spaces and dots; the ". Projeto atual:" is the end)
-        let end = rest.find(". Projeto atual:").unwrap_or(rest.len());
-        let c = rest[..end].trim();
-        if !c.is_empty() {
-            return Some(c.to_string());
-        }
-    }
-    if let Some(i) = ctx.find("(directoria ") {
-        let rest = &ctx[i + "(directoria ".len()..];
-        let end = rest.find(')').unwrap_or(rest.len());
-        let c = rest[..end].trim();
-        if !c.is_empty() {
-            return Some(c.to_string());
-        }
-    }
-    None
-}
-
-/// 5.12 (P2.1): normalization to compare CWDs (case-insensitive,
-/// without trailing separators) — the same folder written in
-/// slightly different forms is the same project
-fn cwd_norm(c: &str) -> String {
-    c.trim()
-        .trim_end_matches(['/', '\\'])
-        .to_lowercase()
-}
+// 5.42: cwd_from_context, cwd_norm, ctx_with_cwd are now in
+// daemon/prompt.rs (re-exported at the top of this file)
 
 /// 5.18d: the WEB's /novo — the web has no project (the global
 /// session: the ask carries no cwd). The web sends this sentinel as
@@ -10289,20 +10258,6 @@ fn cwd_norm(c: &str) -> String {
 /// (sessao_inicio_global) and the session's reads (cwd None) honor
 /// it
 const SESSION_GLOBAL: &str = "__global__";
-
-/// 5.12 (P2.1): the CWD in the RAW's context — the session per project
-/// filters by it. The client's context already with the "CWD: " marker
-/// (TUI/REPL) stays as-is; the ask has a CWD but the context doesn't have
-/// the marker = appended (the free client stays filtravel); no CWD = as
-/// is (byte for byte). Pure, testable.
-fn ctx_with_cwd(ctx: &str, cwd: Option<&str>) -> String {
-    match cwd {
-        Some(c) if !c.trim().is_empty() && !ctx.contains("CWD: ") => {
-            format!("{ctx}. CWD: {c}")
-        }
-        _ => ctx.to_string(),
-    }
-}
 
 /// 5.12 (P2.1): does the turn belong to this project conversation?
 /// `cwd` None/empty = no filter (the oracle, the eval and the external
@@ -15015,70 +14970,9 @@ fn asks_for_drawing(q: &str) -> bool {
     low.contains("canvas") || low.contains("desenh")
 }
 
-/// 5.31: the question asks for the FINANCIAL REPORT (the builtin
-/// fin_report). The same criterion as asks_for_drawing: the signal
-/// is unambiguous (zero LLM). MEASURED (2026-12-12, "mostra-me o
-/// relatório financeiro"): without the mandatory discipline the
-/// model answered from the conversation's context (the wrong month,
-/// an INVENTED url — localhost:8087 does not exist — and fin_report
-/// was never called). "relat* + financ*" (pt, with or without the
-/// accent) or the English "financial report". Pure (testable)
-fn asks_for_fin_report(q: &str) -> bool {
-    let low = q.to_lowercase();
-    (low.contains("relat") && low.contains("financ"))
-        || low.contains("financial report")
-}
-
-/// 5.42: the question asks for a REAL IMAGE (a photo, a picture —
-/// not a drawing). The signal is lexical: the object is an image
-/// word AND the verb is "show/give me" (not "draw/desenha"). A
-/// drawing request ("desenha uma flor") goes to canvas_draw, not
-/// canvas_image. Pure (testable); the same pattern as
-/// asks_for_fin_report.
-fn asks_for_real_image(q: &str) -> bool {
-    let low = q.to_lowercase();
-    let image_word = [
-        "foto", "fotografia", "imagem real", "picture", "photo",
-        "imagem de", "photo of", "picture of", "imagem da",
-        "imagem do", "imagem de cabo", "imagem de portugal",
-    ]
-    .iter()
-    .any(|w| low.contains(w));
-    // "mostra uma imagem" / "show me a photo" / "dá-me uma foto"
-    let show_verb = [
-        "mostra", "mostrar", "dá", "dar", "dai", "diz", "show",
-        "give", "put a", "put", "quero ver", "show me",
-    ]
-    .iter()
-    .any(|w| low.contains(w));
-    // NOT a drawing request: "desenha" / "draw" / "ilustra"
-    let is_drawing = [
-        "desenha", "desenhar", "desenho", "draw", "ilustra",
-        "ilustração", "ilustracao", "sketch",
-    ]
-    .iter()
-    .any(|w| low.contains(w));
-    image_word && show_verb && !is_drawing
-}
-
-/// 5.38: the question asks to CREATE or CHANGE a page (a page, a
-/// report, a template + a verb of change). Pure (testable); the
-/// signal is lexical, like asks_for_fin_report
-fn asks_for_page_change(q: &str) -> bool {
-    let low = crate::text::norm_pt(q);
-    let object = ["pagina", "page", "relatorio", "report", "template"]
-        .iter()
-        .any(|w| low.contains(w));
-    let change = [
-        "cria", "criar", "crie", "muda", "mudar", "altera", "alterar", "acrescenta",
-        "acrescentar", "adiciona", "adicionar", "remove", "remover", "tira", "tirar",
-        "coloca", "edita", "editar", "corrige", "corrigir", "troca",
-        "trocar", "create", "change", "add ", "edit", "rename", "fix ",
-    ]
-    .iter()
-    .any(|w| low.contains(w));
-    object && change
-}
+// 5.42: asks_for_fin_report, asks_for_real_image, asks_for_page_change,
+// ctx_with_cwd, cwd_from_context, cwd_norm are now in daemon/prompt.rs
+// (re-exported at the top of this file)
 
 /// the steps of the agent's transcript (shared by
 /// /v1/agent/step and /v1/agent/review)
