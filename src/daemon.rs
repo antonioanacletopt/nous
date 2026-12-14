@@ -9206,6 +9206,32 @@ proceder."
                 "{rid}: chat tools: {round} rounds, {total}ms total, {llm_ms}ms LLM"
             ));
         }
+        // 5.41: post-hoc verification — the final answer mentions a
+        // tool that was never called in this loop. The model
+        // fabricated the invocation (MEASURED: "a flor esta aberta
+        // no canvas" with canvas=None). The deterministic signal:
+        // the tool's name appears in the answer but not in `called`.
+        // The house never hides: the answer gets a transparency note.
+        let final_text = final_answer_content(resp);
+        for tool_name in tools::builtin_defs().iter().map(|d| d.name.as_str()) {
+            if !called.iter().any(|c| c == tool_name)
+                && final_text.contains(tool_name)
+            {
+                self.log(&format!(
+                    "{rid}: verification: the answer mentions '{tool_name}' but the tool was never called — adding transparency note"
+                ));
+                if let Some(content) = resp
+                    .get_mut("choices")
+                    .and_then(|c| c.get_mut(0))
+                    .and_then(|c| c.get_mut("message"))
+                    .and_then(|m| m.get_mut("content"))
+                {
+                    let note = crate::lang::t(self.lang(), "tool_nao_chamada");
+                    *content = json!(format!("{content}\n\n{note} ({tool_name})"));
+                }
+                break; // one note is enough; the user sees the pattern
+            }
+        }
         // 5.16r (1): the deduplicated list (the order of the first
         // call) — the route's record
         let mut out: Vec<String> = Vec::new();
