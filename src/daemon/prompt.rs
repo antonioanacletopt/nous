@@ -113,6 +113,112 @@ pub fn cwd_norm(c: &str) -> String {
         .to_lowercase()
 }
 
+/// 5.15 (phase 4): the plain-text language few-shot (the local
+/// oracle and the external agents keep the plain-text section; the
+/// golden set protects the PT's exact bytes). The web chat uses the
+/// rich variant (language_rich, still in daemon.rs)
+pub const LANGUAGE_FEW_SHOT_PT: &str = "\nLINGUAGEM: a tua resposta e em \
+portugues de Portugal (pt-PT), nunca em pt-BR; texto simples, sem \
+emoji, sem negrito, sem italico, sem titulos, sem listas markdown. \
+Nunca uses gerundio; a regra vale na resposta TODA, inclusive nas \
+longas com terminos tecnicos. Vocabulario: 'utilizador' (nao \
+'usuario'), 'ficheiro' (nao 'arquivo'), 'ecra' (nao 'tela'). \
+Exemplo do que NAO: 'estao **trabalhando**' (pt-BR com negrito). \
+Exemplo do que FAZES: 'estao a trabalhar' (pt-PT, simples). \
+Exemplo do que NAO com gerundio: 'garantindo a persistencia dos \
+dados'. Exemplo do que FAZES: 'garante a persistencia dos dados'. \
+Exemplo do que NAO em frase tecnica: '### Componentes: **o daemon** \
+garante o estado, garantindo a persistencia.' Exemplo do que \
+FAZES: 'Os componentes sao o daemon e o grafo; o daemon garante o \
+estado e a persistencia.'\n";
+
+const LANGUAGE_FEW_SHOT_EN: &str = "\nLANGUAGE: your answer is in \
+English; plain text, no emoji, no bold, no italics, no titles, no \
+markdown lists. Never use the -ing form to describe what something \
+does; the rule holds for the answer WHOLE, including the long ones \
+with technical terms. Example of what NOT: 'they are **working**' \
+(bold + -ing). Example of what you DO: 'they work' (simple). \
+Example of what NOT with -ing: 'ensuring the persistence of the \
+data'. Example of what you DO: 'ensures the persistence of the \
+data'. Example of what NOT in a technical sentence: '### \
+Components: **the daemon** guarantees the state, ensuring \
+persistence.' Example of what you DO: 'The components are the \
+daemon and the graph; the daemon guarantees the state and the \
+persistence.'\n";
+
+/// build 5.15 (phase 4): the language few-shot by language (PT
+/// keeps the exact bytes from before - the golden set protects
+/// it; EN = the variant with the same structure)
+pub fn language_few_shot(lang: crate::lang::Idioma) -> &'static str {
+    match lang {
+        crate::lang::Idioma::Pt => LANGUAGE_FEW_SHOT_PT,
+        crate::lang::Idioma::En => LANGUAGE_FEW_SHOT_EN,
+    }
+}
+
+/// 5.42: is the question a DIRECT CONTENT question? The user asks
+/// to CREATE a content object (a table, a list, code, a script, a
+/// function, a program) and does NOT ask about the memory, the
+/// project or Nous itself. For these the prompt stays minimal
+/// (core + ctx, no RAG/gates/idioms/errors): MEASURED (2026-12-14,
+/// "faz uma tabela com 20 linhas") the full 31k-char prompt left
+/// ~1k tokens for the answer and the model returned a degenerate
+/// "|". The same question with a short prompt works perfectly.
+/// Three signals, all required (a bare verb is not enough:
+/// "faz favor de dizer-me a password" is a memory question):
+/// a verb of creation + a content object + no memory word.
+/// Pure (testable); lexical, like asks_for_fin_report.
+pub fn is_direct_content(q: &str) -> bool {
+    let low = q.to_lowercase();
+    let is_create = [
+        "faz", "cria", "escreve", "gera", "monta", "prepara",
+        "make a", "create a", "write a", "generate a", "build a",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    // the PT objects by substring (they are distinctive); the EN
+    // ones by WHOLE WORD ("code" must not match "encoder")
+    let has_object = [
+        "tabela", "lista", "codigo", "script", "funcao", "programa",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+        || ["table", "list", "code", "function", "program"]
+            .iter()
+            .any(|w| low.split(|c: char| !c.is_alphabetic()).any(|t| t == *w));
+    let not_memory = ![
+        "memoria", "recordas", "lembras", "projeto", "project",
+        "nous", "grafo", "claim", "sessao", "sessão", "ontem",
+        "antes", "quando", "quem", "que projeto", "em que",
+        "qual e", "mostra-me o", "mostra o", "mostra a",
+        "diz-me", "sabe", "sabes", "regra", "regras",
+        "gato", "gates", "idiom", "erro", "erros",
+        "quantas", "quantos", "que dia", "que hora",
+        "quem foi", "que modelo", "que cerebro",
+        "relatorio", "financas", "financeiro", "financeira",
+        "acordado", "acordo", "decisao", "decisão",
+        "decidi", "reuniao", "reunião", "email",
+        "emails", "mail", "mensagem", "tarefa", "tarefas",
+        "task", "agenda", "calendario",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    is_create && has_object && not_memory
+}
+
+/// 6.4 (hardening): the ask prompt's template (the static parts
+/// that change only with the code). Enters the cache's fingerprint along
+/// with the claims: changing the prompt is changing memory — invalidates the same.
+pub fn prompt_template(lang: crate::lang::Idioma) -> String {
+    format!(
+        "{}{}{}{}",
+        super::epistemic_api(lang),
+        language_few_shot(lang),
+        super::sessions::SESSION_HEADER,
+        super::sessions::TAIL_INTERNET
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +260,35 @@ mod tests {
     fn cwd_norm_is_deterministic() {
         assert_eq!(cwd_norm("C:\\a\\b\\"), cwd_norm("C:\\a\\b"));
         assert_eq!(cwd_norm("  C:\\a  "), cwd_norm("C:\\a"));
+    }
+
+    #[test]
+    fn direct_content_is_detected() {
+        // the MEASURED case (2026-12-14): a table request
+        assert!(is_direct_content("faz uma tabela com 20 linhas e 4 colunas"));
+        assert!(is_direct_content("cria uma lista de 10 itens"));
+        assert!(is_direct_content("escreve uma funcao em rust que soma dois numeros"));
+        assert!(is_direct_content("make a table with 5 rows"));
+        assert!(is_direct_content("gera um script python"));
+    }
+
+    #[test]
+    fn direct_content_english_and_word_boundaries() {
+        assert!(is_direct_content("make a list with 5 items"));
+        assert!(is_direct_content("write a function in python"));
+        // "code" must not match "encoder" (whole word, not substring)
+        assert!(!is_direct_content("faz um encoder para o ficheiro"));
+    }
+
+    #[test]
+    fn direct_content_rejects_memory_questions() {
+        // a bare verb is not enough (the password is in the memory)
+        assert!(!is_direct_content("faz favor de dizer-me a password"));
+        // a memory word blocks the minimal prompt
+        assert!(!is_direct_content("faz uma lista do que foi acordado no projeto"));
+        assert!(!is_direct_content("cria uma lista com as tarefas de ontem"));
+        assert!(!is_direct_content("mostra o codigo do projeto"));
+        // no object = not direct content
+        assert!(!is_direct_content("escreve algo sobre o sistema"));
     }
 }

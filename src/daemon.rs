@@ -48,7 +48,14 @@ mod web;
 pub use web::{canvas_html, canvas_page, web_html, web_login_html};
 #[path = "daemon/prompt.rs"]
 mod prompt;
-pub use prompt::{asks_for_fin_report, asks_for_page_change, asks_for_real_image, ctx_with_cwd, cwd_from_context, cwd_norm};
+pub use prompt::{asks_for_fin_report, asks_for_page_change, asks_for_real_image, ctx_with_cwd, cwd_norm, language_few_shot, prompt_template};
+#[path = "daemon/sessions.rs"]
+mod sessions;
+pub use sessions::{session_active, session_messages, sessoes_listar, shared_tail_sections, SESSION_GLOBAL, SESSION_RECENT_LIMIT, TAIL_INTERNET};
+#[cfg(test)]
+use sessions::{session_matches, session_recent_block, SESSION_HEADER};
+#[cfg(test)]
+use prompt::{cwd_from_context, LANGUAGE_FEW_SHOT_PT};
 use web::SMILEY_SVG;
 
 /// Epistemic prompt v4 in text form (the API returns text, not JSON)
@@ -6756,9 +6763,12 @@ bounded probe of the catalog (max {})",
         // 5.19c: the global /novo SAVES the marker it ends (the
         // web's /sessoes lists the conversations; the project's
         // markers are untouched — the TUI keeps its one-marker life)
-        if cwd == SESSION_GLOBAL {
-            self.sessao_guardar_marcador_que_termina();
-        }
+        // 5.42: the TUI's /novo (with a CWD) ALSO saves the global
+        // marker — the user's mental model is "a new conversation"
+        // regardless of the door (TUI, web, phone, tablet). Without
+        // this the /sessoes list in the web shows only the global
+        // /novo's, and the TUI's /novo's are invisible there.
+        self.sessao_guardar_marcador_que_termina();
         match self.graph.set_meta(&key, start) {
             Ok(()) => {
                 self.log(&format!("new session (/novo): {key} from now on"));
@@ -7097,8 +7107,19 @@ bounded probe of the catalog (max {})",
     fn agent_sections(&self, ctx_label: &str, question: Option<&str>) -> Result<String> {
         let claims = self.graph.list_claims(100_000)?;
         let ents = self.entities.load().unwrap_or_default();
+        // 5.42: the DIRECT CONTENT question — the user asks to CREATE
+        // something (a table, a list, code, text) and does NOT ask
+        // about memory, the project, or Nous itself. MEASURED
+        // (2026-12-14, "faz uma tabela com 20 linhas"): the full
+        // prompt (31k chars of claims + gates + idioms + errors)
+        // left only ~1k tokens for the answer; the model exhausted
+        // its context and returned a degenerate "|" (1 char). The
+        // same question in OpenCode (short prompt) works perfectly.
+        // For direct content, the prompt stays minimal: core text
+        // + ctx only (no RAG, no gates, no idioms, no errors).
+        let direct_content = question.is_some_and(prompt::is_direct_content);
         let (primary, expanded) = match question {
-            Some(q) if !q.trim().is_empty() => {
+            Some(q) if !q.trim().is_empty() && !direct_content => {
                 // the same pipeline as the oracle (6.6/7): alive +
                 // hybrid + budgets — the memory enters through
                 // the same door that the golden set validates
@@ -7131,27 +7152,42 @@ bounded probe of the catalog (max {})",
             _ => (Vec::new(), Vec::new()),
         };
         // the approved behavior rules (level 2 gates) —
-        // verified and alive; cap so the prompt doesn't explode
-        let gates: Vec<crate::graph::Claim> = claims
-            .iter()
-            .filter(|c| c.kind == "gate" && c.status == "verified")
-            .take(12)
-            .cloned()
-            .collect();
+        // verified and alive; cap so the prompt doesn't explode.
+        // 5.42: direct content = no gates (the prompt stays minimal)
+        let gates: Vec<crate::graph::Claim> = if direct_content {
+            Vec::new()
+        } else {
+            claims
+                .iter()
+                .filter(|c| c.kind == "gate" && c.status == "verified")
+                .take(12)
+                .cloned()
+                .collect()
+        };
         // 5.16o: the learned idioms — how THIS user says things.
         // Always injected (NOT RAG): the user's phrasing varies, so
         // relevance retrieval would miss them; the point is the model
         // sees them on every ask and understands the user's words.
-        // Auto-accepted (doxa or verified), alive only
-        let idioms: Vec<crate::graph::Claim> = claims
-            .iter()
-            .filter(|c| {
-                c.kind == "idiom" && (c.status == "doxa" || c.status == "verified")
-            })
-            .take(20)
-            .cloned()
-            .collect();
-        let errors = self.error_log.recent(feedback::ERRORS_RECENT);
+        // Auto-accepted (doxa or verified), alive only.
+        // 5.42: direct content = no idioms (the prompt stays minimal)
+        let idioms: Vec<crate::graph::Claim> = if direct_content {
+            Vec::new()
+        } else {
+            claims
+                .iter()
+                .filter(|c| {
+                    c.kind == "idiom" && (c.status == "doxa" || c.status == "verified")
+                })
+                .take(20)
+                .cloned()
+                .collect()
+        };
+        // 5.42: direct content = no recent errors (the prompt stays minimal)
+        let errors = if direct_content {
+            Vec::new()
+        } else {
+            self.error_log.recent(feedback::ERRORS_RECENT)
+        };
         let core_text = self
             .core
             .load()
@@ -8067,6 +8103,29 @@ has no tools; the route passes to {m} (coding agent)"
             .get("content")
             .and_then(|c| c.as_str())
             .map(str::to_string);
+        // 5.42: the DEGENERATE response guard — the external model
+        // (Copilot, Ollama) can return an empty or near-empty answer
+        // with finish="stop" (a silent rate-limit, a stream that
+        // ended early). MEASURED (2026-12-14, "faz uma tabela com
+        // 20 linhas"): the model returned "|" (a single pipe) with
+        // finish=stop; the user saw a broken table. The guard does
+        // NOT retry (the retry would double the cost and the root
+        // cause is the upstream, not our code): it LOGS the event
+        // with the model name and the char count so the tuner can
+        // see the pattern and the router can demote the model. The
+        // user receives the short answer (better than nothing) and
+        // the transparency note tells them who answered.
+        if !degraded {
+            let cr = content_raw.as_deref().unwrap_or("");
+            let non_ws: Vec<char> = cr.chars().filter(|c| !c.is_whitespace()).collect();
+            if non_ws.len() < 15 {
+                self.log(&format!(
+                    "{rid}: proxy: DEGENERATE response from {used_model} ({} non-ws chars, finish={finish}): {:?} — the upstream returned too little; the router should demote this model",
+                    non_ws.len(),
+                    cr.chars().take(40).collect::<String>()
+                ));
+            }
+        }
         // hard guard in code: if the model wrote the secret's
         // token, the resolution is LOCAL (the value never goes to the
         // upstream — only the token was in the prompt)
@@ -10071,59 +10130,8 @@ fn now_tail_block(graph: &Graph, ctx_label: &str, user_text: &str) -> String {
     out
 }
 
-/// 6.4 (hardening): the STATIC parts of the ask prompt's
-/// template, extracted to const to enter the cache's fingerprint
-/// (prompt_template). MEASURED: with the strings inline, the cache didn't see
-/// the prompt changes and served obsolete answers until the claims
-/// changed (the [AGORA] bridge, the session's header).
-/// MEASURED (44th, long technical answers of 1.8-3.2k chars): the
-/// 2-sentence few-shot only holds the short answers — the long ones
-/// go back to Markdown (###, **, lists) and to gerunds (resultando,
-/// causando, garantindo, mantendo), the base model's prior
-/// (trained on markdown). The injected claims are CLEAN (0 of
-/// 16 with markdown) — the anchor is the model itself, not the input.
-/// Fix in two layers: (1) example in TECHNICAL SENTENCE (lexical
-/// level, like g07 — never answer structure) with the pattern
-/// measured in the NAO and the FAZES; (2) hard plainify guard on the output
-/// (the plain-text contract is rule 7 — the code guarantees it).
-const LANGUAGE_FEW_SHOT_PT: &str = "\nLINGUAGEM: a tua resposta e em \
-portugues de Portugal (pt-PT), nunca em pt-BR; texto simples, sem \
-emoji, sem negrito, sem italico, sem titulos, sem listas markdown. \
-Nunca uses gerundio; a regra vale na resposta TODA, inclusive nas \
-longas com terminos tecnicos. Vocabulario: 'utilizador' (nao \
-'usuario'), 'ficheiro' (nao 'arquivo'), 'ecra' (nao 'tela'). \
-Exemplo do que NAO: 'estao **trabalhando**' (pt-BR com negrito). \
-Exemplo do que FAZES: 'estao a trabalhar' (pt-PT, simples). \
-Exemplo do que NAO com gerundio: 'garantindo a persistencia dos \
-dados'. Exemplo do que FAZES: 'garante a persistencia dos dados'. \
-Exemplo do que NAO em frase tecnica: '### Componentes: **o daemon** \
-garante o estado, garantindo a persistencia.' Exemplo do que \
-FAZES: 'Os componentes sao o daemon e o grafo; o daemon garante o \
-estado e a persistencia.'\n";
-
-const LANGUAGE_FEW_SHOT_EN: &str = "\nLANGUAGE: your answer is in \
-English; plain text, no emoji, no bold, no italics, no titles, no \
-markdown lists. Never use the -ing form to describe what something \
-does; the rule holds for the answer WHOLE, including the long ones \
-with technical terms. Example of what NOT: 'they are **working**' \
-(bold + -ing). Example of what you DO: 'they work' (simple). \
-Example of what NOT with -ing: 'ensuring the persistence of the \
-data'. Example of what you DO: 'ensures the persistence of the \
-data'. Example of what NOT in a technical sentence: '### \
-Components: **the daemon** guarantees the state, ensuring \
-persistence.' Example of what you DO: 'The components are the \
-daemon and the graph; the daemon guarantees the state and the \
-persistence.'\n";
-
-/// build 5.15 (phase 4): the language few-shot by language (PT
-/// keeps the exact bytes from before - the golden set protects
-/// it; EN = the variant with the same structure)
-fn language_few_shot(lang: crate::lang::Idioma) -> &'static str {
-    match lang {
-        crate::lang::Idioma::Pt => LANGUAGE_FEW_SHOT_PT,
-        crate::lang::Idioma::En => LANGUAGE_FEW_SHOT_EN,
-    }
-}
+// 5.42: LANGUAGE_FEW_SHOT_PT/EN + language_few_shot are now in
+// daemon/prompt.rs (re-exported at the top of this file)
 
 /// The chat's language section: the same pt-PT rules, but the web
 /// chat RENDERS Markdown (sanitized HTML, server side), so the answer
@@ -10158,241 +10166,11 @@ fn language_rich(lang: crate::lang::Idioma) -> &'static str {
     }
 }
 
-// build 5.7: the header holds for BOTH paths — on the no-tools path
-// the turns go on in the CURRENT SESSION block (below); on the tools path
-// they are REAL MESSAGES of the conversation (the loop). So the
-// reference is the "conversa" in general, not "these turns".
-const SESSION_HEADER: &str = "\nCURRENT SESSION (the ongoing conversation, not yet consolidated by sleep). What was said in the conversation is a fact ABOUT THE CONVERSATION: if the question is about what was said or asked in this session, or a short answer to a question you asked, the conversation is your material — do not abstain because of low memory coverage.\n";
-
-/// build 5.6.1: the capability bridge — the system HAS access to
-/// the internet (the daemon fetches pages; the kernel answers from memory).
-/// MEASURED: the 8B's trained prior said "nao tenho acesso a
-/// internet" even with rule 14 in the middle of the prompt; and what
-/// triggers the denial ("mostra um poema") does NOT touch the internet
-/// lexicon, so the bridge is unconditional and goes at the END of the
-/// prompt (the end is what the 8B follows — the lesson of the identity
-/// bridges). Static (changes only with the code): so it enters
-/// prompt_template() and the 6.4 cache's fingerprint (without this the
-/// cache served the obsolete answer to a prompt that already had the bridge).
-const TAIL_INTERNET: &str = "\nThe system you are in HAS internet access: you have the web_fetch tool (fetches the content of a web page) and the TUI's web <url> command saves the content to memory. NEVER say you have no internet access — that access exists and you can use it.\n";
-
-/// 6.4 (hardening): the ask prompt's template (the static parts
-/// that change only with the code). Enters the cache's fingerprint along
-/// with the claims: changing the prompt is changing memory — invalidates the same.
-fn prompt_template(lang: crate::lang::Idioma) -> String {
-    format!(
-        "{}{}{}{}",
-        epistemic_api(lang),
-        language_few_shot(lang),
-        SESSION_HEADER,
-        TAIL_INTERNET
-    )
-}
-
-/// trail B (h): how many recent turns of the session enter the
-/// prompt (cap: the prompt cannot grow without limit).
-pub const SESSION_RECENT_LIMIT: usize = 8;
-
-/// trail B (h): the conversation in progress for the prompt — the NOT
-/// processed tail of the RAW (what the sleep hasn't consolidated yet; when the
-/// sleep moves the cursor, these pairs leave the block and stay only in
-/// the claims they generated). Pure (testable). Only entries WITH an answer
-/// (turns); the parts truncate (400 chars) for the block to have
-/// bounded size. The system's secret blocking applies after
-/// (the drafting runs on top of the whole system).
-fn session_recent_block(entries: &[crate::raw::RawEntry], limit: usize) -> String {
-    let mut with_answer: Vec<&crate::raw::RawEntry> =
-        entries.iter().filter(|e| e.answer.is_some()).collect();
-    if with_answer.len() > limit {
-        with_answer.drain(0..with_answer.len() - limit);
-    }
-    if with_answer.is_empty() {
-        return String::new();
-    }
-    // MEASURED: without declaring the epistemic status, the 8B abstained on
-    // the meta-question even with the conversation in the prompt (the EPISTEMIC_API
-    // rule "the only things you know are in the claims"
-    // wins: the session has to say that it IS the material of this kind of
-    // question). And the transcript is plain text: the bold/emoji of
-    // old answers echoes in the 8B's style (measured on Q1 of a
-    // run — it imitated the formatting of the previous pair).
-    let mut out = String::from(SESSION_HEADER);
-    for e in &with_answer {
-        out.push_str(&format!(
-            "- [{} {}] user: {}\n  nous: {}\n",
-            e.source,
-            crate::raw::fmt_ts(e.ts),
-            plain_truncate(&e.text, 400),
-            plain_truncate(e.answer.as_deref().unwrap_or(""), 400)
-        ));
-    }
-    out
-}
-
-/// step 2: the sections shared between oracle and proxy — the
-/// conversation in progress (session block) + the language (pt-PT). The
-/// two doors generate from the SAME builder: one rule, two doors
-/// (the oracle answers the questions; the proxy carries memory and
-/// language to the upstream's coding). The order is the same as the
-/// ask prompt's: session, then language at the END (measured on the 8B,
-/// the instruction only at the top is ignored; the few-shot in sentences — never
-/// answer structures — is the mechanism that holds the pt-PT).
-fn shared_tail_sections(
-    lang: crate::lang::Idioma,
-    session: Option<&[crate::raw::RawEntry]>,
-) -> String {
-    let mut s = String::new();
-    if let Some(es) = session {
-        s.push_str(&session_recent_block(es, SESSION_RECENT_LIMIT));
-    }
-    s.push_str(language_few_shot(lang));
-    s
-}
-
-// 5.42: cwd_from_context, cwd_norm, ctx_with_cwd are now in
-// daemon/prompt.rs (re-exported at the top of this file)
-
-/// 5.18d: the WEB's /novo — the web has no project (the global
-/// session: the ask carries no cwd). The web sends this sentinel as
-/// the cwd; the daemon stores the marker under its own key
-/// (sessao_inicio_global) and the session's reads (cwd None) honor
-/// it
-const SESSION_GLOBAL: &str = "__global__";
-
-/// 5.12 (P2.1): does the turn belong to this project conversation?
-/// `cwd` None/empty = no filter (the oracle, the eval and the external
-/// agents keep the global tail, byte for byte). Turn without context
-/// (or context without a recognized CWD) = OUTSIDE the filtered session
-/// (the agreement: old turns without context don't pollute the new
-/// project). Pure, testable.
-fn session_matches(cwd: Option<&str>, e: &crate::raw::RawEntry) -> bool {
-    let Some(c) = cwd.filter(|s| !s.trim().is_empty()) else {
-        return true;
-    };
-    e.context
-        .as_deref()
-        .and_then(cwd_from_context)
-        .map(|c2| cwd_norm(&c2) == cwd_norm(c))
-        .unwrap_or(false)
-}
-
-/// 5.13 (new session): does the turn belong to the ACTIVE session? The CWD
-/// (session_matches) AND after the session's start marker — the
-/// /novo (the user's command) marks in the graph the ts of the restart and the
-/// previous turns stop entering the model's context nor the
-/// TUI's restore. Marker 0 = no /novo (everything passes). Pure,
-/// testable. The memory (the claims) is NOT a session: /novo only
-/// restarts the conversation
-fn session_active(cwd: Option<&str>, e: &crate::raw::RawEntry, start: i64) -> bool {
-    session_matches(cwd, e) && (start <= 0 || e.ts >= start)
-}
-
-/// 5.19c: the GLOBAL session's list (the web's /sessoes) — pure
-/// (testable): the segments between the saved markers (0 = the
-/// first conversation; the last segment is the current one, open).
-/// Newest first (the list the browser shows). Only the answered
-/// turns (the same criterion as the restore: a conversation)
-fn sessoes_listar(entries: &[crate::raw::RawEntry], markers: &[i64]) -> Vec<J> {
-    let mut bounds: Vec<i64> = vec![0];
-    for &m in markers.iter().filter(|&&m| m > 0) {
-        bounds.push(m);
-    }
-    bounds.sort_unstable();
-    bounds.dedup();
-    let n = bounds.len();
-    let mut out = Vec::new();
-    for i in 0..n {
-        let lo = bounds[i];
-        let hi = if i + 1 < n { bounds[i + 1] } else { i64::MAX };
-        let seg: Vec<&crate::raw::RawEntry> = entries
-            .iter()
-            .filter(|e| e.answer.is_some() && e.ts >= lo && e.ts < hi)
-            .collect();
-        out.push(json!({
-            "idx": i + 1,
-            "inicio": lo,
-            "atual": i + 1 == n,
-            "n": seg.len(),
-            "primeira": seg
-                .first()
-                .map(|e| e.text.chars().take(48).collect::<String>())
-                .unwrap_or_default(),
-            "ultima": seg.last().map(|e| e.ts).unwrap_or(lo),
-        }));
-    }
-    out.reverse();
-    out
-}
-
-/// build 5.7 (structural continuity, an opencode concept): the
-/// session as REAL MESSAGES — the K most recent turns
-/// (user/assistant pairs) become the conversation the model sees in the
-/// tools loop, instead of a text block in the system. The short follow-up
-/// ("sim quero") is the next message of that conversation: the
-/// model continues the thread without a special pipeline. Pure (testable).
-/// The drafting is fail-soft: if ANY part leaks a secret, the
-/// whole history is discarded (the ask goes on without the conversation — the
-/// conservative path, one-shot; the secret never enters the prompt,
-/// level 1 gate). The same window as the CURRENT SESSION block
-/// (SESSION_RECENT_LIMIT; the prompt doesn't grow without limit) and the same
-/// truncation (400 chars per part).
-fn session_messages(
-    secrets: &SecretStore,
-    session: Option<&[crate::raw::RawEntry]>,
-) -> Vec<J> {
-    let es = match session {
-        Some(es) => es,
-        None => return Vec::new(),
-    };
-    // the conversation: the answered turns + the FAILED asks
-    // (status "error", no answer). A failed ask is a turn too —
-    // without it the model's context jumps over the question and
-    // the next follow-up loses the thread (5.16u, measured in the
-    // TUI). Other entries without an answer (old captures,
-    // ingestions) are not turns: they stay out
-    let in_conv: Vec<&crate::raw::RawEntry> = es
-        .iter()
-        .filter(|e| e.answer.is_some() || e.status.as_deref() == Some("error"))
-        .collect();
-    if in_conv.is_empty() {
-        return Vec::new();
-    }
-    // the most recent ones, in chronological order
-    let mut recent: Vec<&crate::raw::RawEntry> = in_conv
-        .iter()
-        .rev()
-        .take(SESSION_RECENT_LIMIT)
-        .copied()
-        .collect();
-    recent.reverse();
-    let mut msgs = Vec::new();
-    for e in &recent {
-        let q = match secrets.redact(&plain_truncate(&e.text, 400)) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        msgs.push(json!({"role": "user", "content": q}));
-        match e.answer.as_deref() {
-            Some(a) => {
-                let a = match secrets.redact(&plain_truncate(a, 400)) {
-                    Ok(r) => r,
-                    Err(_) => return Vec::new(),
-                };
-                msgs.push(json!({"role": "assistant", "content": a}));
-            }
-            None => {
-                // the failed ask: the question stands and the model
-                // sees it was not answered (the marker keeps the
-                // conversation's user/assistant alternation)
-                msgs.push(json!({
-                    "role": "assistant",
-                    "content": crate::lang::ct("sessao_sem_resposta")
-                }));
-            }
-        }
-    }
-    msgs
-}
+// 5.42: the session's pure functions (SESSION_HEADER, TAIL_INTERNET,
+// SESSION_RECENT_LIMIT, session_recent_block, shared_tail_sections,
+// SESSION_GLOBAL, session_matches, session_active, sessoes_listar,
+// session_messages) are now in daemon/sessions.rs (re-exported at the
+// top of this file)
 
 // ====================================================================
 // build 5.7: conversation compaction — the opencode concept: the

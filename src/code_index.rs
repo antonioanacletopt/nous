@@ -170,7 +170,9 @@ pub fn parse_functions(
                                 break;
                             }
                         }
-                        // doc: the lines above (/// or //!)
+                        // doc: the lines above (/// or //!). The loop
+                        // stops at the top of the file (k == 0:
+                        // saturating_sub would otherwise spin forever)
                         let mut doc = String::new();
                         let mut k = i.saturating_sub(1);
                         loop {
@@ -183,7 +185,10 @@ pub fn parse_functions(
                                     0,
                                     &format!("{}\n", dl.trim_start_matches("///").trim_start_matches("//!").trim()),
                                 );
-                                k = k.saturating_sub(1);
+                                if k == 0 {
+                                    break;
+                                }
+                                k -= 1;
                             } else {
                                 break;
                             }
@@ -337,15 +342,21 @@ pub fn parse_functions(
             }
             Lang::CSharp => {
                 // public/private/static void/string name(...) | async Task name(...)
-                if trimmed.contains(" (")
+                // accepts both "name (" and "name(" (the space is optional)
+                let has_paren = trimmed.contains(" (") || trimmed.contains('(');
+                if has_paren
                     && (trimmed.starts_with("public")
                         || trimmed.starts_with("private")
                         || trimmed.starts_with("internal")
                         || trimmed.starts_with("protected")
                         || trimmed.starts_with("static"))
                 {
-                    // the name is the last identifier before " ("
-                    let before_paren = trimmed.split(" (").next().unwrap_or("");
+                    // the name is the last identifier before the first "("
+                    let before_paren = trimmed
+                        .split('(')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
                     let name = before_paren
                         .split_whitespace()
                         .last()

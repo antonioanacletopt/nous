@@ -209,7 +209,7 @@ flex-direction:column;gap:.7rem;-webkit-overflow-scrolling:touch}
 word-wrap:break-word;font-size:.95rem;line-height:1.45}
 .user{align-self:flex-end;background:rgba(31,111,235,.2);border:1px solid rgba(31,111,235,.4)}
 .nous{align-self:flex-start;background:#1c232b;border:1px solid #232b33}
-.md{white-space:normal}
+.md{white-space:normal;max-width:100%;width:100%}
 .md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
 .md p{margin:.4rem 0}.md h1,.md h2,.md h3,.md h4{margin:.7rem 0 .35rem;line-height:1.25;color:#e8eef4}
 .md h1{font-size:1.2rem}.md h2{font-size:1.08rem}.md h3,.md h4{font-size:.98rem}
@@ -221,7 +221,7 @@ word-wrap:break-word;font-size:.95rem;line-height:1.45}
 .md pre{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.55rem .7rem;
 overflow-x:auto;white-space:pre;font-size:.8rem}
 .md pre code{border:0;padding:0;background:none}
-.md table{border-collapse:collapse;margin:.45rem 0;font-size:.85rem;display:block;overflow-x:auto;max-width:100%}
+.md table{border-collapse:collapse;margin:.45rem 0;font-size:.85rem;width:100%;table-layout:auto}
 .md th,.md td{border:1px solid #30363d;padding:.25rem .5rem;text-align:left}
 .md th{background:#161b22;color:#8fa3b5}.md tr:nth-child(even) td{background:rgba(255,255,255,.02)}
 .md pre.mermaid{background:#f6f8fa;color:#24292f;white-space:pre;text-align:center}
