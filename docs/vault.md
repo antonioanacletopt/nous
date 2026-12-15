@@ -24,47 +24,107 @@ nunca no LLM, nunca no RAW, nunca no log.
 2. **Passphrase** (o modo seguro): a chave = argon2id(passphrase,
    salt). O arranque fica **BLOQUEADO** (fail-closed) e o daemon
    so funciona com a sessao aberta (30 min no unlock manual, 24h
-   no auto-unlock).
+   no auto-unlock). O procedimento completo e a seccao seguinte.
 
-### Ativar o modo passphrase
+## O procedimento completo (como deve ser)
 
-```bash
-nous vault stop            # ou para o daemon (o grafo tem escritor unico)
-nous vault enable --passphrase <pp>
-nous vault start           # ou deixa o supervisor arranjar
+### 1. Parar o daemon (o grafo tem escritor unico)
+
+```powershell
+Stop-Process -Name nous -Force
 ```
 
-Atencao: com a passphrase ativa, PERDER a passphrase = perder os
-valores (a rotacao re-encrypta tudo; sem a chave antiga nao ha
-recuperacao). Guarda-a fora da maquina.
+(E o que o deploy_dbg.py faz no "stop"; o Ollama 11434 nunca
+se toca.)
 
-### O auto-unlock do daemon (5.50)
+### 2. Ativar o modo passphrase (uma vez, com o daemon parado)
 
-O daemon tenta desbloquear sozinho no arranque:
+O binario instalado vive em
+`C:\Users\<user>\AppData\Local\Programs\nous\nous.exe`
+(o comando `nous` funciona se o install dir estiver no PATH;
+os exemplos usam o caminho completo).
 
-```bash
-setx NOUS_VAULT_PASSPHRASE "<pp>"   # o env do utilizador (persistente)
+```powershell
+& "C:\Users\<user>\AppData\Local\Programs\nous\nous.exe" vault enable --passphrase "<A FRASE MESTRA>"
 ```
 
-- com o env: o daemon desbloqueia no arranque (sessao de 24h) e
-  os MCP/tunnel/notify funcionam sem intervencao
-- sem o env: o cofre fica bloqueado (fail-closed); os MCP e o
-  notify morrem com erro limpo ate ao `nous vault unlock
-  --passphrase <pp>` (sessao de 30 min) ou ate definires o env
-- passphrase errada no env: o mesmo (o log diz a causa)
+O que acontece: a frase deriva a chave (argon2id), TUDO no cofre
+re-encrypta (rotacao) e o salt (publico) fica no grafo. O
+proximo arranque do daemon abre BLOQUEADO.
 
-## As operacoes
+### 3. Guardar a passphrase no env do utilizador (o auto-unlock)
 
-```bash
-nous vault status                          # o modo + a sessao
-nous vault unlock --passphrase <pp>        # sessao de 30 min
-nous vault rotate --passphrase <pp-nova>   # re-encrypta tudo (novo salt)
+```powershell
+setx NOUS_VAULT_PASSPHRASE "<A FRASE MESTRA>"
 ```
 
-A rotacao re-encrypta TUDO (os tokens, os segredos do user, a
-entrada de integridade) e grava um salt novo no grafo. O daemon
-(unico escritor do cofre) faz a rotacao pelo endpoint
-`/v1/vault/rotate` quando esta a correr.
+- o `setx` escreve no registo (HKCU\Environment); o arranque do
+  daemon herda o env do registo (o mesmo mecanismo do
+  NOUS_COPILOT_TOKEN) — e por isso o auto-unlock funciona sem
+  intervencao
+- a frase MESTRA nunca vai para o config, para ficheiro ou para
+  o chat: so no teu terminal e no registo do env
+
+### 4. Arrancar o daemon
+
+O arranque normal (o deploy ou o start da casa). O daemon ve o
+env do registo, desbloqueia o cofre sozinho (sessao de 24h) e
+grava no log:
+
+```
+cofre desbloqueado pelo env NOUS_VAULT_PASSPHRASE (sessao de 86400s)
+```
+
+### 5. Verificar
+
+```powershell
+# o estado (modo passphrase, desbloqueado pelo env)
+& "...nous.exe" vault status
+
+# via daemon (o token do api-token):
+# GET /v1/vault -> {"modo": "passphrase", "bloqueado": false, ...}
+
+# o que o cofre guarda (os ids, nunca os valores)
+& "...nous.exe" vault list
+
+# um valor, so no teu terminal
+& "...nous.exe" vault get --id <id> --passphrase "<pp>"
+
+# um teste ao vivo: pergunta algo com um segredo ("a password e
+# X") e ve `vault list` ganhar o id novo sem pedires nada
+```
+
+### O unlock manual (sem o env)
+
+Sem o env definido (ou antes de o definir), o daemon arranca
+bloqueado e os MCP/notify morrem com erro limpo ate ao:
+
+```powershell
+& "...nous.exe" vault unlock --passphrase "<pp>"   # sessao de 30 min
+```
+
+### Rotacao (trocar a frase mestra)
+
+```powershell
+# com o daemon a correr (a casa re-encrypta: escritor unico)
+& "...nous.exe" vault rotate --passphrase "<pp-nova>"
+# e atualiza o env:
+setx NOUS_VAULT_PASSPHRASE "<pp-nova>"
+```
+
+A rotacao re-encrypta TUDO (os tokens, os segredos, a entrada de
+integridade) e grava um salt novo no grafo. O daemon faz a
+rotacao pelo endpoint `/v1/vault/rotate` quando esta a correr.
+
+### O aviso serio
+
+PERDER a passphrase mestra = PERDER os valores (a rotacao
+re-encrypta; sem a chave antiga nao ha recuperacao). A frase
+vive so no teu terminal e no env do registo — guarda-a tambem
+FORA da maquina (o gestor de passwords, o papel no cofre fisico).
+O auto-vault continua a funcionar no modo aleatorio (a chave em
+`data/secret.key`) — o modo passphrase e o upgrade quando o disco
+da maquina tambem e uma ameaca.
 
 ## A regra automatica (5.50)
 
@@ -102,9 +162,9 @@ ve o seu texto normal no TUI/web; o valor nunca sai da casa.
 
 O modelo NUNCA ve o valor (regra da casa, nivel 1). Quem ve:
 
-```bash
-nous vault list        # os ids (nunca os valores)
-nous vault get <id>    # o valor, no terminal do utilizador
+```powershell
+& "...nous.exe" vault list                   # os ids (nunca os valores)
+& "...nous.exe" vault get --id <id> --passphrase "<pp>"
 ```
 
 E as tools internas que PRECISAM de um segredo (os tokens dos
@@ -116,8 +176,8 @@ MCP, os canais de notify) buscam-no ao cofre dentro do processo
 - PEM multi-linha (`-----BEGIN PRIVATE KEY-----`) nao e capturado
   pelo detetor v1 (o bloco e multi-linha; os padrões sao
   linha-a-linha). Se um PEM aparecer no chat, o utilizador
-  guarda-o com `nous vault set <id>` (pendente: o detetor de
-  blocos)
+  pede-me no chat e eu guardo-te no cofre (pendente: o detetor
+  de blocos v1)
 - um valor NAO detetado (a palavra de contexto ausente e sem
   prefixo) passa sem cofre; o sono continua a apanhar os
   segredos que o LLM classifica (a rede de seguranca atrasada)
