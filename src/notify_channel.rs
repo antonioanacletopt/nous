@@ -176,10 +176,20 @@ pub fn send(
 }
 
 /// 5.47: the named channels' names (the notify tool lists them on
-/// a wrong name; never the URLs — they carry tokens)
+/// a wrong name; never the URLs — they carry tokens). 5.49: the
+/// house's own channel ([notify]) is offered as "default" — the
+/// user's own telegram is reachable without a target copy
 pub fn target_names(cfg: Option<&NotifyConfig>) -> Vec<String> {
-    cfg.map(|c| c.targets.iter().map(|t| t.name.clone()).collect())
-        .unwrap_or_default()
+    let mut out: Vec<String> = Vec::new();
+    if cfg.map(|c| !c.url.trim().is_empty()).unwrap_or(false) {
+        out.push("default".to_string());
+    }
+    if let Some(c) = cfg {
+        for t in &c.targets {
+            out.push(t.name.clone());
+        }
+    }
+    out
 }
 
 /// 5.47: send a message through a NAMED channel (the assistant's
@@ -205,6 +215,41 @@ pub fn send_to(
                 .to_string(),
         );
     };
+    // 5.49: the house's own channel ([notify]) — reachable as
+    // "default" (the user's own telegram: the report's door, now
+    // also the tool's)
+    if want == "default" && !c.url.trim().is_empty() {
+        let secret = resolve_secret(vault, &c.token_file, DEFAULT_SECRET_ID);
+        if (c.url.contains("{secret}")
+            || c.header_value.contains("{secret}")
+            || c.payload.contains("{secret}"))
+            && secret.is_none()
+        {
+            return Err(format!(
+                "error: the default channel has no secret yet (the token goes in the file '{}' and is migrated to the vault at the restart)",
+                c.token_file.trim()
+            ));
+        }
+        if needs_destino(&c.payload) && destino.trim().is_empty() {
+            return Err(
+                "error: the default channel needs a 'destino' (the payload template has {destino})"
+                    .to_string(),
+            );
+        }
+        let sd = secret.as_deref();
+        let url = with_secret(&c.url, sd);
+        let hv = with_secret(&c.header_value, sd);
+        let body = render(&with_secret(&c.payload, sd), kind, msg, destino);
+        return match post(&url, &c.header_name, &hv, &body) {
+            Ok(()) => Ok(
+                "the message went to the default channel (the [notify] webhook)"
+                    .to_string(),
+            ),
+            Err(e) => Err(format!(
+                "error: the default channel refused the message ({e})"
+            )),
+        };
+    }
     let mut exact: Vec<&NotifyTarget> = c
         .targets
         .iter()
@@ -535,6 +580,49 @@ mod tests {
         };
         let e = send_to(Some(&cfg), Some(&vault), "sem_token", "k", "m", "").unwrap_err();
         assert!(e.contains("has no secret yet"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.49: the house's own channel ([notify]) is reachable as
+    // "default" — the user's telegram via the tool ("envia X para
+    // o meu telegram"), no target copy of the token needed
+    #[test]
+    fn the_default_channel_is_reachable_as_default() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-notify-defch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = crate::secrets::SecretStore::open(&dir).unwrap();
+        // no file, no vault entry: the refusal BEFORE any HTTP
+        let cfg = NotifyConfig {
+            url: "https://example.invalid/bot{secret}/sendMessage".to_string(),
+            payload: r#"{"chat_id": 42, "text": "{mensagem}"}"#.to_string(),
+            token_file: dir.join("telegram.txt").to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        // the names offered include default (never the urls)
+        let names = target_names(Some(&cfg));
+        assert!(names.contains(&"default".to_string()), "{names:?}");
+        let e = send_to(Some(&cfg), Some(&vault), "default", "k", "m", "").unwrap_err();
+        assert!(e.contains("has no secret yet"), "{e}");
+        // the vault resolves it (the migrated state); the url gets
+        // the value — the post goes to example.invalid (fails
+        // cleanly offline: the refusal is the SEND error, not the
+        // secret error)
+        vault.store_scoped(DEFAULT_SECRET_ID, "", "BOT-TOKEN").unwrap();
+        let r = send_to(Some(&cfg), Some(&vault), "default", "k", "m", "");
+        let Err(e) = r else {
+            panic!("example.invalid must fail (offline-safe)");
+        };
+        assert!(!e.contains("has no secret yet"), "the secret resolved: {e}");
+        // no config at all: default is not reachable
+        let e = send_to(None, None, "default", "k", "m", "").unwrap_err();
+        assert!(e.contains("no channels configured"), "{e}");
+        // a config with an EMPTY url: nothing usable — the same
+        // clean door (default is not offered with no url)
+        let empty = NotifyConfig::default();
+        let e = send_to(Some(&empty), None, "default", "k", "m", "").unwrap_err();
+        assert!(e.contains("no channels configured"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

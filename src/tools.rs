@@ -606,7 +606,7 @@ per call; call again for each distinct fact."
                     },
                     "para": {
                         "type": "string",
-                        "description": "optional: the channel's NAME to send the message to (a [notify.target] of the config; on an unknown name the error lists the configured ones). When set the panel does NOT get the alert — the message goes to the contact only"
+                        "description": "optional: the channel's NAME to send the message to (a [notify.target] of the config, or 'default' = the house's own [notify] channel — the user's telegram/webhook; on an unknown name the error lists the configured ones). When set the panel does NOT get the alert — the message goes to the contact only"
                     },
                     "destino": {
                         "type": "string",
