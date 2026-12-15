@@ -682,6 +682,27 @@ impl ModelRouter {
             .unwrap_or_else(|| fallback.to_string())
     }
 
+    /// 5.44: the sub-agent's model when the ORCHESTRATOR names one
+    /// (the optional `model` argument of the task tool). The orchestrator
+    /// (the main model) may have a clear reason a specific model fits the
+    /// sub-task; we honor it when it is a KNOWN model (in the catalog and
+    /// healthy). A model the orchestrator invented (not in the catalog)
+    /// is rejected and the router picks (the router's learning is the
+    /// safety net — a guessed id would just 404). None = no override
+    /// (empty argument = the router decides, as when the arg is absent)
+    pub fn model_validate(&self, m: &str) -> Option<String> {
+        let t = m.trim();
+        if t.is_empty() {
+            return None;
+        }
+        self.maybe_refresh();
+        if self.healthy(t) {
+            Some(t.to_string())
+        } else {
+            None
+        }
+    }
+
     /// the request's choice: (primary model, optional fallback).
     /// auto=false or no router = (preferred, None) — the current
     /// behavior, byte for byte.
@@ -1124,6 +1145,23 @@ mod tests {
         let r2 = mixed_router(Capabilities::default());
         fill(&r2, &["preferred"]);
         assert_eq!(r2.select_sub(TASK_SUB_EXPLORE, "preferred"), "preferred", "no tools = fallback");
+    }
+
+    // 5.44: the orchestrator's explicit model choice (the task tool's
+    // `model` arg) is honored only when it is a KNOWN model
+    #[test]
+    fn model_validate_honors_known_and_rejects_invented() {
+        let r = mixed_router(Capabilities::default());
+        fill(&r, &["preferred", "copilot/strong", "free-a"]);
+        // a known, healthy model = honored
+        assert_eq!(r.model_validate("free-a").as_deref(), Some("free-a"));
+        assert_eq!(r.model_validate("copilot/strong").as_deref(), Some("copilot/strong"));
+        // an INVENTED model (not in the catalog) = rejected (the router
+        // picks; a guessed id would just 404)
+        assert_eq!(r.model_validate("model-that-does-not-exist"), None);
+        // empty / whitespace = no override (the router decides)
+        assert_eq!(r.model_validate(""), None);
+        assert_eq!(r.model_validate("   "), None);
     }
 
     #[test]

@@ -468,10 +468,15 @@ files/modules) or when the sub-task is isolated (testing \
 something, summarizing a module). Types: 'explore' (read-only: \
 file_read, file_search, file_glob, web_fetch; \
 fast) and 'general' (coding: read, write, edit, run only \
-the allowed commands, web, memory). Up to 2 in parallel. The \
+the allowed commands, web, memory). Up to 4 in parallel. The \
 request must be AUTONOMOUS: the sub-agent does NOT see the \
 main conversation — give it everything it needs (paths, context, what to \
-return).".to_string(),
+return). The 'model' argument is OPTIONAL: when you have a clear reason a \
+specific model fits this sub-task (e.g. a free fast model for a simple \
+search, a strong one for heavy reasoning), set it; otherwise LEAVE IT \
+OUT and the router picks the best model for the sub-agent type from the \
+measured metrics (free first, quality/cost, the user's verdicts) — never \
+guess a model id you do not know".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -483,6 +488,10 @@ return).".to_string(),
                         "type": "string",
                         "enum": ["explore", "general"],
                         "description": "explore = read-only (search/map); general = coding (read/edit/run the allowed)"
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "OPTIONAL: the model for this sub-agent (a known id from the catalog, e.g. 'qwen-3.8-27b' or 'copilot/auto'). Omit it and the router picks the best model for the sub-agent type from the measured metrics"
                     }
                 },
                 "required": ["request", "type"]

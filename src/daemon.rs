@@ -1217,6 +1217,10 @@ struct SubagentLoopParams<'a> {
     kind: SubTipo,
     request: &'a str, rid: &'a str,
     stream: Option<&'a StreamCtx>,
+    /// 5.44: the orchestrator's explicit model choice (the task tool's
+    /// optional `model` arg, validated against the catalog). None =
+    /// the router picks (select_sub)
+    model_override: Option<&'a str>,
 }
 
 
@@ -9584,6 +9588,36 @@ proceder."
         if request.is_empty() {
             return "error: missing 'request' argument (autonomous: the sub-agent does not see the main conversation — give it the paths and the context)".to_string();
         }
+        // 5.44: the orchestrator's optional model choice. The main model
+        // may name a model it knows fits this sub-task; we honor it only
+        // when it is a KNOWN (catalog + healthy) model. Absent/empty =
+        // the router decides. An INVENTED id (not in the catalog) is
+        // rejected: we log it and fall back to the router (a guessed id
+        // would just 404 and waste the sub-agent)
+        let model_arg = args
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or("");
+        let model_override = match self.models.as_ref() {
+            Some(r) => r.model_validate(model_arg),
+            None if !model_arg.trim().is_empty() => Some(model_arg.trim().to_string()),
+            None => None,
+        };
+        if model_arg.trim().is_empty() {
+            // no override: the router picks (select_sub inside
+            // subagent_loop)
+        } else if model_override.is_none() {
+            self.log(&format!(
+                "{rid}: sub-agent {kind}: the orchestrator's model '{model_arg}' is unknown (not in the catalog) — the router picks instead",
+                kind = sub_type_tag(kind)
+            ));
+        } else {
+            self.log(&format!(
+                "{rid}: sub-agent {kind}: the orchestrator chose model '{}' (honored)",
+                model_arg,
+                kind = sub_type_tag(kind)
+            ));
+        }
         let tag = sub_type_tag(kind);
         self.log(&format!(
             "{rid}: sub-agent {tag}: started (request {} chars)",
@@ -9601,9 +9635,11 @@ proceder."
             }));
         }
         let t0 = Instant::now();
+        let override_s: Option<String> = model_override.clone();
         let summary = self.subagent_loop(SubagentLoopParams {
             up, model, cwd, kind,
             request: &request, rid, stream,
+            model_override: override_s.as_deref(),
         });
         self.log(&format!(
             "{rid}: sub-agent {tag}: {}ms, {} chars in the summary",
@@ -9625,7 +9661,7 @@ proceder."
     /// session, no parent's plan, no auth — bounded and
     /// isolated work; parent's Esc active) and the type's toolset
     fn subagent_loop(&self, p: SubagentLoopParams<'_>) -> String {
-        let SubagentLoopParams { up, model, cwd, kind, request, rid, stream } = p;
+        let SubagentLoopParams { up, model, cwd, kind, request, rid, stream, model_override } = p;
         // 5.44: the sub-agent's model is DYNAMIC (the router, never a
         // fixed table — the user's principle). The task is per type
         // (sub_explore / sub_general), so the metrics accumulate per
@@ -9637,9 +9673,19 @@ proceder."
             SubTipo::Explore => crate::modelrouter::TASK_SUB_EXPLORE,
             SubTipo::General => crate::modelrouter::TASK_SUB_GENERAL,
         };
-        let model_s = match self.models.as_ref() {
-            Some(m) => m.select_sub(task, model),
-            None => model.to_string(),
+        // 5.44: the model choice — the orchestrator's explicit model
+        // (the task tool's `model` arg, validated against the catalog)
+        // wins when present; otherwise the router picks dynamically
+        // (select_sub: free first, measured score, the user's verdicts);
+        // no router = the parent's model (the pre-5.44 behavior). The
+        // feedback below is ALWAYS on the sub task, so the router learns
+        // from whichever model ran (the override or the router's pick)
+        let model_s = match model_override {
+            Some(m) => m.to_string(),
+            None => match self.models.as_ref() {
+                Some(m) => m.select_sub(task, model),
+                None => model.to_string(),
+            },
         };
         let t0 = std::time::Instant::now();
         // 5.12 (P2.5): with review ON, the sub-agent does NOT write —
