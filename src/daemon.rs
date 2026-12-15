@@ -801,6 +801,11 @@ echo/type/cat/tail/head/ls/dir/grep/findstr/wc/sort/tree/where) asks the \
 user for authorization: do not promise what they have not authorized \
 yet. Prefer non-interactive commands (explicit flags -m/-y: a command \
 that prompts gets blocked and is cut by time).\n\
+- Every command already runs IN THE USER'S CWD (the project directory): \
+NEVER use cd to move around — a bare cd is a no-op here and only \
+adds a pointless authorization prompt. Use relative paths or the \
+absolute path of the file; do not chain 'cd X && ...' (just run the \
+command; it is already where the user is).\n\
 - In git, the subcommands that can DESTROY work (reset --hard, checkout \
 --, clean, push, branch -D, restore without --staged, stash drop/clear, \
 filter-*) also ask for authorization, even with git in the allowlist. \
@@ -12958,7 +12963,21 @@ fn shell_decision(
 ) -> ShellDecision {
     let segs = shell_segments(cmd);
     if segs.is_empty() {
-        return ShellDecision::Ask;
+        // MEASURED (2026-12-15, the user's web): the model ran a bare
+        // "cd C:\Windows\System32" (thinking like an interactive shell).
+        // The shell_segments already drop cd/pushd/popd/redirects as
+        // harmless (each command runs in the user's CWD; a cd only
+        // counts inside the one-shot process), so a bare "cd X" leaves
+        // an EMPTY segment list. Before, empty = Ask (the user was
+        // prompted to authorize a no-op). Now: the command carries
+        // nothing but cd/redirects = harmless = Run (no prompt). A
+        // truly EMPTY command still asks (the tool rejects it; the
+        // decision must not silently run "")
+        return if cmd.trim().is_empty() {
+            ShellDecision::Ask
+        } else {
+            ShellDecision::Run
+        };
     }
     let lists: [&[String]; 4] = [allow, always, always_proj, session];
     let ok = |p: &str| {

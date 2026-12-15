@@ -156,6 +156,7 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__CMD_ERRO__", &l("wb_cmd_erro"))
         .replace("__MCP_PAUSADO__", &l("wb_mcp_pausado"))
         .replace("__MCP_FORA__", &l("wb_mcp_fora"))
+        .replace("__FILA__", &l("wb_fila"))
 }
 
 /// 5.18d: the WEB's page, template (EN/PT via the __KEY__ holes —
@@ -255,6 +256,9 @@ border-radius:10px;padding:0 .9rem;font-size:1.25rem;line-height:1;cursor:pointe
 button#plus:disabled{opacity:.5}
 #prev{display:flex;gap:.6rem;padding:0 .7rem .5rem;background:#141a20;flex:none}
 #prev[hidden]{display:none}
+#fila{padding:.25rem .9rem;font-size:.72rem;color:#9aa4af;background:#101720;
+border-top:1px solid #1b232b;flex:none}
+#fila[hidden]{display:none}
 #prev .item{position:relative;flex:none}
 #prev img{width:56px;height:56px;object-fit:cover;border-radius:8px;border:1px solid #30363d}
 #prev .x{position:absolute;top:-7px;right:-7px;width:18px;height:18px;border-radius:50%;
@@ -284,6 +288,7 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 <div id="alertas"></div>
 <div id="msgs"></div>
 <div id="prev" hidden></div>
+<div id="fila" hidden></div>
 <footer>
 <button id="plus" type="button" title="__FICHEIRO__">+</button>
 <textarea id="q" rows="1" placeholder="__PH__" enterkeyhint="send"></textarea>
@@ -304,13 +309,15 @@ ajuda:"__AJUDA__",cmd_novo:"__CMD_NOVO__",cmd_cancelar:"__CMD_CANCELAR__",
 cmd_mcp:"__CMD_MCP__",cmd_sessoes:"__CMD_SESSOES__",
 sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
 sessao_reaberta:"__SESSAO_REABERTA__",cmd_erro:"__CMD_ERRO__",
-mcp_pausado:"__MCP_PAUSADO__",mcp_fora:"__MCP_FORA__"};
+mcp_pausado:"__MCP_PAUSADO__",mcp_fora:"__MCP_FORA__",
+fila:"__FILA__"};
 var K="nous-web-chat";
 function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
 return Array.isArray(a)?a:[]}catch(e){return[]}}
 function save(a){while(a.length>60){a.shift()}
 try{localStorage.setItem(K,JSON.stringify(a))}catch(e){}}
 var msgs=document.getElementById("msgs");
+queueEl=document.getElementById("fila");
 function add(r,t){var d=document.createElement("div");
 d.className="msg "+r;d.textContent=t;msgs.appendChild(d);
 msgs.scrollTop=msgs.scrollHeight;return d}
@@ -456,7 +463,24 @@ function showImage(src,msg){
 // STOP (the button or the Esc) = /v1/cancel + the client leaves
 // (the daemon sees the dead connection and aborts too)
 var curRid=null,curCtrl=null,curSt=null;
+// 5.43: the input queue (the OpenCode behavior, the TUI's 5.16s in
+// the web). While an ask is running, the user's new messages are NOT
+// lost and NOT a stop: they go to the queue (visible, "na fila: N")
+// and are delivered in order when the ask ends (same session). The
+// input box stays ACTIVE always (Enter = send/queue); only the
+// "parar" button cancels
+var pendingQ=[];
+var queueEl=null;
+function showQueue(){
+if(!queueEl){return}
+if(pendingQ.length){queueEl.hidden=false;
+queueEl.textContent=L.fila.replace("{}",String(pendingQ.length))}
+else{queueEl.hidden=true}}
 function stop(){
+// a full stop: cancel the running ask AND clear the queue (the
+// user stops when the current thing is wrong; the queued follow-ups
+// would be wrong too)
+pendingQ.length=0;showQueue();
 if(!curRid){return}
 var r=curRid;curRid=null;
 fetch("/v1/cancel",{method:"POST",
@@ -533,7 +557,18 @@ function ask(){
 var t=q.value.trim();
 if(!t&&!pend){return}
 if(t.charAt(0)==="/"){cmd(t);return}
-if(curRid){stop();return}
+// 5.43: an ask in progress = QUEUE, not stop (the OpenCode behavior).
+// The box never blocks: Enter always sends; while busy it enqueues
+// (visible) and the brain picks it up in order when the ask ends.
+// Only the "parar" button cancels. Commands (/...) run immediately
+// (they are local, not an LLM ask)
+if(curRid){
+q.value="";q.style.height="auto";
+var qimg=pend;pend=null;renderPrev();
+pendingQ.push({t:t,img:qimg});
+showQueue();
+add("sys",L.fila.replace("{}",String(pendingQ.length)));
+return}
 q.value="";q.style.height="auto";
 var img=pend;pend=null;renderPrev();
 var a=load();a.push({r:"u",t:(img?L.img+" ":"")+t});save(a);
@@ -549,7 +584,17 @@ if(closed){return}
 closed=true;
 if(curSt){curSt.remove();curSt=null}
 curRid=null;curCtrl=null;
-env.textContent=L.env;env.disabled=false;q.focus();}
+env.textContent=L.env;env.disabled=false;q.focus();
+// 5.43: the queue drains in order (the OpenCode behavior): the next
+// queued message runs now; it re-enters ask() with curRid null, so it
+// fires (and re-queues if the user typed more while this one ran). A
+// stopped ask cleared the queue in stop(), so nothing fires here
+if(pendingQ.length){
+var nx=pendingQ.shift();
+showQueue();
+q.value=nx.t||"";
+pend=nx.img;renderPrev();
+ask()}}
 function finish(d){
 if(closed){return}
 settle();
@@ -574,9 +619,6 @@ add("nous",cv.msg||"imagem");
 showImage(cv.src,cv.msg)}}
 else{var e=(d&&d.error)||L.sem_resp;
 dl.push({r:"err",t:e});save(dl);add("err",e)}}
-function answer(url,body,rm){return function(){
-fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
-body:JSON.stringify(body)}).then(function(){rm()}).catch(function(){rm()})}}
 function handle(line){
 var j;try{j=JSON.parse(line)}catch(e){return}
 if(j.t==="ping"){return}
@@ -642,6 +684,16 @@ settle();
 // break to one side of the connection
 var m=L.erro_lig+" ("+((e&&e.name)||"erro")+" "+((e&&e.message)||"")+")";
 var dl=load();dl.push({r:"err",t:m});save(dl);add("err",m)}});}
+// GLOBAL (not inside ask()): the auth/review/approval cards are
+// built by authCard/revCard/aprCard (global scope) when the stream's
+// events arrive — before they lived in ask()'s scope, so an auth
+// request raised a ReferenceError ("answer is not defined") and the
+// card broke (MEASURED on the user's phone: "erro de ligacao
+// (ReferenceError answer is not defined)"). answer() takes no closure
+// state, so global is safe
+function answer(url,body,rm){return function(){
+fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify(body)}).then(function(){rm()}).catch(function(){rm()})}}
 function authCard(j){
 var c=card(L.shell);
 var p=document.createElement("pre");p.textContent=j.cmd||"";

@@ -3626,7 +3626,8 @@ fn shell_programs_extracts_all_segments() {
         shell_programs("pushd x && find src -name '*.rs' || echo nada"),
         vec!["find", "echo"]
     );
-    // without programs (only cd) = empty (the decision asks)
+    // without programs (only cd) = empty (the decision runs: a bare
+    // cd is a no-op — it never asks, MEASURED 2026-12-15)
     assert_eq!(shell_programs(r#"cd "C:\a b""#), Vec::<String>::new());
 }
 
@@ -3649,6 +3650,14 @@ fn shell_decision_all_scopes_cover_the_command() {
     );
     assert_eq!(d(""), ShellDecision::Ask, "empty command asks");
     assert_eq!(d("cd /x && git log"), ShellDecision::Run);
+    // 5.43: a BARE cd (the model's no-op "cd C:\Windows\System32",
+    // MEASURED on the user's web) = nothing but cd/redirects = harmless
+    // = Run (before it was Ask: the user was prompted to authorize a
+    // no-op). The empty command still asks (the tool rejects it, but
+    // the decision must not silently run "")
+    assert_eq!(d(r#"cd C:\Windows\System32"#), ShellDecision::Run);
+    assert_eq!(d("cd /x"), ShellDecision::Run);
+    assert_eq!(d(""), ShellDecision::Ask, "truly empty still asks");
 }
 
 // 5.13 (fix, the user's MEASURED): the ALLOWLIST BY DEFAULT covers the
