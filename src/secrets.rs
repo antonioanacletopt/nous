@@ -91,6 +91,10 @@ pub struct SecretStore {
     enc: Mutex<Aes256Gcm>,
     /// 6.7: session validity (epoch secs; 0 = none)
     session_until: Mutex<i64>,
+    /// 5.48: one map write at a time (the load+save pair is not
+    /// atomic: two concurrent writers — the google servers'
+    /// refresh rotations — would lose one)
+    map_lock: Mutex<()>,
 }
 
 impl SecretStore {
@@ -120,6 +124,7 @@ impl SecretStore {
             mode: Mutex::new(VaultMode::Random),
             enc: Mutex::new(enc),
             session_until: Mutex::new(0),
+            map_lock: Mutex::new(()),
         })
     }
 
@@ -133,6 +138,7 @@ impl SecretStore {
             mode: Mutex::new(VaultMode::Passphrase),
             enc: Mutex::new(enc),
             session_until: Mutex::new(0),
+            map_lock: Mutex::new(()),
         })
     }
 
@@ -283,6 +289,8 @@ impl SecretStore {
             let plain = Self::decrypt_blob(&old, &e.enc)?;
             e.enc = encrypt_b64(&new_enc, &plain)?;
         }
+        // 5.48: the re-encryption's save shares the writer's lock
+        let _g = self.map_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.save_map(&map)?;
         *self.enc.lock().unwrap_or_else(|e| e.into_inner()) = new_enc;
         Ok(())
@@ -325,6 +333,9 @@ impl SecretStore {
     /// history).
     pub fn store_scoped(&self, id: &str, domain: &str, value: &str) -> Result<()> {
         let enc = self.active_enc()?;
+        // 5.48: one writer at a time (the load+save pair is not
+        // atomic: two concurrent rotations would lose one)
+        let _g = self.map_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_map()?;
         let prev = map.get(id).cloned();
         let entry = Entry {
@@ -345,6 +356,8 @@ impl SecretStore {
     /// Delete a claim's value (e.g. when the claim is deleted — the
     /// value does not stay orphaned in the vault).
     pub fn delete(&self, id: &str) -> Result<()> {
+        // 5.48: the same writer's lock as store_scoped
+        let _g = self.map_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_map()?;
         if map.remove(id).is_some() {
             self.save_map(&map)
@@ -422,6 +435,9 @@ impl SecretStore {
     /// redact/scan does not count (only the user asking counts).
     pub fn retrieve(&self, id: &str) -> Result<Option<String>> {
         let enc = self.active_enc()?;
+        // 5.48: the audit's save_map shares the writer's lock (a
+        // concurrent retrieve would overwrite a just-stored value)
+        let _g = self.map_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_map()?;
         let Some(e) = map.get(id) else {
             return Ok(None);

@@ -47,7 +47,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// 5.48: the tunnel token's vault id (`tunnel:token`): the value
+/// lives encrypted; the plaintext file is migrated away on the
+/// first run
+pub const TUNNEL_SECRET_ID: &str = "tunnel:token";
 
 /// the state file's name (in the data dir)
 pub const STATE_FILE: &str = "tunnel.json";
@@ -265,10 +271,37 @@ pub fn manage(
     log_path: &Path,
     metrics_port: u16,
     stop: &AtomicBool,
+    // 5.48: the vault — the tunnel token lives in it (`tunnel:token`);
+    // the plaintext file is migrated away on the first run and the
+    // spawn then uses the TUNNEL_TOKEN env (never the arg line, and
+    // no file at all while the child runs)
+    vault: Option<Arc<crate::secrets::SecretStore>>,
 ) {
     let log = |m: &str| crate::daemon::append_log(log_path, m);
     let tp = token_path(token_file, data_dir);
-    if !tp.is_file() {
+    // 5.48: the migration (once): the file's value goes to the
+    // vault and the file is removed; after that the spawn carries
+    // the token in the env only
+    if let Some(v) = vault.as_ref() {
+        if !v.retrieve(TUNNEL_SECRET_ID).map(|o| o.is_some()).unwrap_or(false) {
+            if let Ok(t) = std::fs::read_to_string(&tp) {
+                let t = t.trim().to_string();
+                if !t.is_empty() && v.store_scoped(TUNNEL_SECRET_ID, "", &t).is_ok() {
+                    let _ = std::fs::remove_file(&tp);
+                    log("tunnel: the token moved to the vault (the plaintext file removed)");
+                }
+            }
+        } else if tp.is_file() {
+            let _ = std::fs::remove_file(&tp);
+        }
+    }
+    // the vault-first token: Some = the spawn uses TUNNEL_TOKEN
+    let vault_token = vault
+        .as_ref()
+        .and_then(|v| v.retrieve(TUNNEL_SECRET_ID).ok().flatten())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    if vault_token.is_none() && !tp.is_file() {
         log(&format!(
             "tunnel: no token file ({}) - the daemon continues \
 without the tunnel (the phone's door is closed)",
@@ -282,8 +315,8 @@ without the tunnel (the phone's door is closed)",
             return;
         }
         clean_orphan(data_dir, &|m| log(m));
-        let spawn = Command::new(binary)
-            .args([
+        let mut cmd = Command::new(binary);
+        cmd.args([
                 // MEASURED: --logfile/--no-autoupdate are GLOBAL
                 // flags — after the subcommand cloudflared refuses
                 // ("flag provided but not defined: -logfile", exit 0
@@ -304,16 +337,21 @@ without the tunnel (the phone's door is closed)",
                 "--protocol",
                 "http2",
                 // the token by FILE (never in the argument line —
-                // the process list must not leak it)
-                "--token-file",
-                tp.to_str().unwrap_or_default(),
-            ])
-            // 5.20: the health watch reads the child's own metrics
-            // (a local port only). BY ENV VAR, not by flag: the
-            // --metrics flag is silently ignored before the
-            // subcommand and refused after it in this version
-            // (MEASURED); the env var binds it for real
-            .env("TUNNEL_METRICS", metrics_addr(metrics_port))
+                // the process list must not leak it). 5.48: with the
+                // vault the token goes in the env instead (TUNNEL_TOKEN)
+            ]);
+        if let Some(t) = &vault_token {
+            cmd.env("TUNNEL_TOKEN", t);
+        } else {
+            cmd.args(["--token-file", tp.to_str().unwrap_or_default()]);
+        }
+        // 5.20: the health watch reads the child's own metrics
+        // (a local port only). BY ENV VAR, not by flag: the
+        // --metrics flag is silently ignored before the
+        // subcommand and refused after it in this version
+        // (MEASURED); the env var binds it for real
+        cmd.env("TUNNEL_METRICS", metrics_addr(metrics_port));
+        let spawn = cmd
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();

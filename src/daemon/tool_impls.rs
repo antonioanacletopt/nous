@@ -1059,11 +1059,17 @@ pub(super) fn tool_notify(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -
                 ),
             };
         };
+        // 5.48: the recipient on demand (the contact the user asked
+        // for: "envia X para fulano") — the address comes from the
+        // user's message or the taught contacts (the graph); the
+        // channel's payload uses {destino} for it
+        let destino = args.get("destino").and_then(|d| d.as_str()).unwrap_or("");
         return match crate::notify_channel::send_to(
             Some(channels),
             para,
             "mensagem",
             msg,
+            destino,
         ) {
             Ok(out) => {
                 log(&format!(

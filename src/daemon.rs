@@ -1518,9 +1518,21 @@ impl Daemon {
             crate::lang::Idioma::Pt => "pt-PT, pt;q=0.9, en;q=0.8",
             crate::lang::Idioma::En => "en-US, en;q=0.9",
         };
-        let mcp = crate::mcp::McpRegistry::start(&cfg.mcp.servers, accept_language, &|m| {
+        // 5.48: the vault is the store of every secret (the user's
+        // standard: everything in secrets). BEFORE the MCP registry:
+        // the migration moves the plaintext token files into it
+        // (one import per path) and removes them — the transports
+        // then read the vault first
+        let vault = Arc::new(secrets);
+        crate::mcp::migrate_tokens_to_vault(&cfg.mcp.servers, &vault, &|m| {
             append_log(&data_dir.join("daemon.log"), m)
         });
+        let mcp = crate::mcp::McpRegistry::start(
+            &cfg.mcp.servers,
+            accept_language,
+            Some(vault.clone()),
+            &|m| append_log(&data_dir.join("daemon.log"), m),
+        );
         // build 3: the router is born with the upstream (same
         // optionality). 5.37: it routes across ALL the providers
         let models = upstream.as_ref().and_then(|_| {
@@ -1565,7 +1577,6 @@ impl Daemon {
             mpath,
             log_path: data_dir.join("daemon.log"),
             metrics: Arc::new(Mutex::new(m)),
-            secrets: Arc::new(secrets),
             gates: Gates::from_config(&cfg.gates),
             sleep_guard: Arc::new(Mutex::new(())),
             last_sleep: Arc::new(Mutex::new(None)),
@@ -1643,6 +1654,7 @@ impl Daemon {
             // 5.46: the weekly report's last-sent ts (persisted: a
             // restart does not re-send the report in the same week)
             weekly_report_ts: AtomicI64::new(Self::load_weekly_ts(data_dir)),
+            secrets: vault,
         })
     }
 
@@ -2123,6 +2135,9 @@ impl Daemon {
             let data_dir = self.data_dir.clone();
             let log_path = self.log_path.clone();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // 5.48: the vault for the tunnel's token (cloned before
+            // the move closure: self is not movable)
+            let tunnel_vault = self.secrets.clone();
             std::thread::Builder::new()
                 .name("tunnel".into())
                 .spawn(move || {
@@ -2133,6 +2148,7 @@ impl Daemon {
                         &log_path,
                         metrics_port,
                         &stop,
+                        Some(tunnel_vault),
                     );
                 })
                 .ok();

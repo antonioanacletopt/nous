@@ -129,6 +129,56 @@ Regras:
 Cada target tem o seu proprio `payload` (ex.: o Telegram quer
 `chat_id` + `text`; o CallMeBot leva o texto no proprio URL).
 
+### A quem se pode enviar (os contactos)
+
+O modelo NAO tem lista dos teus contactos: so conhece o que esta
+no config (os targets) ou o que ensinaste no chat (as claims do
+grafo). Duas formas de chegar a um contacto:
+
+1. target fixo: um `[[notify.target]]` por contacto (ex.: um
+   Telegram com o chat_id fixo no payload). Sem enderecos
+   dinamicos — a conta e sempre essa.
+
+2. destino on demand (5.48): o payload do target leva o marcador
+   `{destino}` e o pedido da tool leva `destino` — o endereco vai
+   no pedido ("envia isto para o +351912345678 por whatsapp") ou
+   vem dos contactos ensinados no chat ("o fulano tem whatsapp
+   +351912345678" — fica como claim; a proxima vez o modelo
+   busca-o ao grafo). Exemplo:
+
+```toml
+[[notify.target]]
+name = "whatsapp_meta"
+url = "https://graph.facebook.com/v21.0/<PHONE_ID>/messages"
+header_name = "Authorization"
+header_value = "Bearer <TOKEN>"
+payload = '{"messaging_product":"whatsapp","to":"{destino}","type":"text","text":{"body":"{mensagem}"}}'
+```
+
+Sem `destino` num canal `{destino}` a tool recusa (erro limpo: o
+modelo pede o endereco ou busca-o). Cada envio fica no log
+(daemon.log), com a mensagem e o canal.
+
+## O cofre (os tokens nunca em texto claro)
+
+5.48: os tokens viveram SEMPRE no cofre (`data/secrets.enc`,
+AES-256-GCM; a chave em `data/secret.key` — o modo fabrico). No
+primeiro arranque da 5.48 a casa migrou sozinha: os ficheiros
+`tokens/*.txt` (o access token dos MCP, o refresh token do google
+e o client secret) e o token do tunnel foram importados para o
+cofre e APAGADOS do disco. Desde ai:
+
+- os transports MCP leem o cofre primeiro (o id e o caminho do
+  config: `mcp:<caminho>`; os ficheiros partilhados — o refresh
+  do google — sao UMA entrada, a rotacao nao parte copias)
+- a rotacao do refresh token escreve no cofre, nunca em ficheiro
+  (o plaintext nao volta)
+- o cloudflared arranca com `TUNNEL_TOKEN` no env do processo
+  (nunca na linha de comandos, nao cria ficheiro)
+- em modo passphrase (a `nous vault unlock`), tudo fica fechado
+  ate ao unlock (fail-closed): os MCP morrem com erro limpo ate
+  la
+
 ## O relatorio semanal
 
 A cada 7 dias (o ts vive em `data/weekly_report_ts`: um restart

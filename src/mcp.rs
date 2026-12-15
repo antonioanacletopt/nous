@@ -31,6 +31,7 @@
 use crate::tools::ToolDef;
 use serde_json::{json, Value as J};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -51,7 +52,7 @@ pub struct McpConfig {
 /// `url` = streamable HTTP (5.16, the official hosted servers —
 /// Google Workspace, GitHub, ...); `command` = stdio (the
 /// daemon launches the process)
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct McpServerCfg {
     /// short name (logs and the /v1/tools listing)
     pub name: String,
@@ -305,6 +306,12 @@ struct HttpTransport {
     token_url: String,
     /// the client secret file (None = public client)
     client_secret_file: Option<std::path::PathBuf>,
+    /// 5.48: the vault (the user's standard: everything in
+    /// secrets). Some = the tokens are read from it first (the id
+    /// is the config's path: `mcp:<path>`) and the plaintext
+    /// files are never written again. None = the legacy files
+    /// (the tests; a house without the vault)
+    vault: Option<Arc<crate::secrets::SecretStore>>,
     /// 5.16c: the access token minted by the refresh grant
     token_cache: Mutex<Option<CachedToken>>,
     /// the Mcp-Session-Id (set by the server on initialize)
@@ -341,23 +348,45 @@ enum Raw {
 }
 
 impl HttpTransport {
+    /// 5.48: one secret value: the vault first (the id is the
+    /// config's path, so the shared files — the google refresh —
+    /// resolve to one entry), the file as the fallback (and the
+    /// migration's source)
+    fn secret_value(&self, p: &Path, name: &str, what: &str) -> Result<String, String> {
+        let id = format!("mcp:{}", p.to_string_lossy().trim());
+        if let Some(v) = self.vault.as_ref() {
+            if let Ok(Some(t)) = v.retrieve(&id) {
+                let t = t.trim().to_string();
+                if !t.is_empty() {
+                    return Ok(t);
+                }
+            }
+        }
+        let t = std::fs::read_to_string(p).map_err(|_| {
+            format!(
+                "mcp {name}: {what} not available (the vault missed and the file is unreadable: {})",
+                p.display()
+            )
+        })?;
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            return Err(format!(
+                "mcp {name}: {what} not available (the vault missed and the file is empty: {})",
+                p.display()
+            ));
+        }
+        Ok(t)
+    }
+
     /// the bearer token without auto-refresh (5.16): re-read from
-    /// the file on EVERY request (OAuth tokens expire in ~1h; a
-    /// refresh script can update the file without restarting the
-    /// daemon). No token_file = no auth header (some hosted
-    /// servers need no token)
+    /// the vault (5.48) or the file on EVERY request (OAuth
+    /// tokens expire in ~1h; a refresh script can update the file
+    /// without restarting the daemon). No token_file = no auth
+    /// header (some hosted servers need no token)
     fn read_token(&self, name: &str) -> Result<Option<String>, String> {
         match &self.token_file {
             None => Ok(None),
-            Some(p) => {
-                let t = std::fs::read_to_string(p)
-                    .map_err(|_| format!("mcp {name}: token file not readable ({})", p.display()))?;
-                let t = t.trim().to_string();
-                if t.is_empty() {
-                    return Err(format!("mcp {name}: token file is empty ({})", p.display()));
-                }
-                Ok(Some(t))
-            }
+            Some(p) => Ok(Some(self.secret_value(p, name, "token file")?)),
         }
     }
 
@@ -375,12 +404,7 @@ impl HttpTransport {
                 return Ok(Some(c.access));
             }
         }
-        let rt = std::fs::read_to_string(rf)
-            .map_err(|_| format!("mcp {name}: refresh token file not readable ({})", rf.display()))?;
-        let rt = rt.trim().to_string();
-        if rt.is_empty() {
-            return Err(format!("mcp {name}: refresh token file is empty ({})", rf.display()));
-        }
+        let rt = self.secret_value(rf, name, "refresh token file")?;
         // the grant form: the client secret goes in when the
         // client is confidential (a file with the registered
         // secret — the provider requires it in EVERY grant)
@@ -390,12 +414,7 @@ impl HttpTransport {
             ("client_id".to_string(), self.client_id.clone()),
         ];
         if let Some(sf) = &self.client_secret_file {
-            let s = std::fs::read_to_string(sf)
-                .map_err(|_| format!("mcp {name}: client secret file not readable ({})", sf.display()))?;
-            let s = s.trim().to_string();
-            if s.is_empty() {
-                return Err(format!("mcp {name}: client secret file is empty ({})", sf.display()));
-            }
+            let s = self.secret_value(sf, name, "client secret file")?;
             form.push(("client_secret".to_string(), s));
         }
         let client = reqwest::blocking::Client::builder()
@@ -429,18 +448,35 @@ impl HttpTransport {
                 valid_until,
             });
         }
-        // the token_file mirrors the live token (the file the
-        // user sees always holds a working token; best effort)
-        if let Some(tf) = &self.token_file {
-            let _ = std::fs::write(tf, access.as_bytes());
-        }
-        // refresh token rotation (google's single-use RTs: a
-        // grant returns the NEW one and the old one dies — the
-        // file must hold the live one, or the next refresh fails
-        // with invalid_grant)
-        if let Some(nrt) = v.get("refresh_token").and_then(|t| t.as_str()) {
-            if !nrt.trim().is_empty() {
-                let _ = std::fs::write(rf, nrt.trim());
+        // 5.48: the vault is the store — the RT rotation goes to
+        // the vault (id = the config's path) and the plaintext
+        // files are NEVER written again (the access-token mirror
+        // would recreate them hourly). Without the vault, the
+        // legacy files keep the 5.16 behavior
+        match self.vault.as_ref() {
+            Some(store) => {
+                let rt_id = format!("mcp:{}", rf.to_string_lossy().trim());
+                if let Some(nrt) = v.get("refresh_token").and_then(|t| t.as_str()) {
+                    if !nrt.trim().is_empty() {
+                        let _ = store.store_scoped(&rt_id, "", nrt.trim());
+                    }
+                }
+            }
+            None => {
+                // the token_file mirrors the live token (the file the
+                // user sees always holds a working token; best effort)
+                if let Some(tf) = &self.token_file {
+                    let _ = std::fs::write(tf, access.as_bytes());
+                }
+                // refresh token rotation (google's single-use RTs: a
+                // grant returns the NEW one and the old one dies — the
+                // file must hold the live one, or the next refresh fails
+                // with invalid_grant)
+                if let Some(nrt) = v.get("refresh_token").and_then(|t| t.as_str()) {
+                    if !nrt.trim().is_empty() {
+                        let _ = std::fs::write(rf, nrt.trim());
+                    }
+                }
             }
         }
         Ok(Some(access))
@@ -667,7 +703,11 @@ impl McpServer {
     /// there it is known if the server speaks MCP
     /// 5.16l: `accept_language` is the daemon's UI language as a
     /// BCP-47 list (the server localizes its messages in it)
-    fn start(cfg: McpServerCfg, accept_language: &str) -> Result<Self, String> {
+    fn start(
+        cfg: McpServerCfg,
+        accept_language: &str,
+        vault: Option<Arc<crate::secrets::SecretStore>>,
+    ) -> Result<Self, String> {
         let transport = if !cfg.url.is_empty() {
             let token_file = if cfg.token_file.is_empty() {
                 None
@@ -694,6 +734,7 @@ impl McpServer {
                 } else {
                     Some(std::path::PathBuf::from(&cfg.client_secret_file))
                 },
+                vault,
                 token_cache: Mutex::new(None),
                 session: Mutex::new(None),
                 headers: cfg.headers.clone(),
@@ -1083,12 +1124,17 @@ impl McpRegistry {
     /// 5.16l: `accept_language` (the daemon's UI language, BCP-47)
     /// goes on every request (the servers localize their messages
     /// in it)
-    pub fn start(cfgs: &[McpServerCfg], accept_language: &str, log: &dyn Fn(&str)) -> Self {
+    pub fn start(
+        cfgs: &[McpServerCfg],
+        accept_language: &str,
+        vault: Option<Arc<crate::secrets::SecretStore>>,
+        log: &dyn Fn(&str),
+    ) -> Self {
         let mut servers = Vec::new();
         let mut failed = Vec::new();
         for c in cfgs {
             let res: Result<(McpServer, Vec<ToolDef>), String> =
-                McpServer::start(c.clone(), accept_language).and_then(|s| {
+                McpServer::start(c.clone(), accept_language, vault.clone()).and_then(|s| {
                     let tools = s.handshake()?;
                     Ok((s, tools))
                 });
@@ -1338,6 +1384,83 @@ impl McpRegistry {
             }
         }
         out
+    }
+}
+
+/// 5.48: the tokens live in the vault (the user's standard:
+/// everything in secrets, the plaintext never on disk). One
+/// import per unique path: the file's value goes to the vault id
+/// `mcp:<path>` and the file is removed. The access-token
+/// mirrors of the auto-refresh servers are NOT stored (they
+/// expire in ~1h; the vault's refresh token regenerates them) —
+/// only the durable credentials (the no-refresh servers' token,
+/// the refresh token, the client secret). A vault that already
+/// holds the id = the value is safe: the file is still removed.
+/// The id is the path as the config writes it (trimmed): the
+/// same path shared by several servers (the google refresh) =
+/// one id, one value — the rotation cannot split the copies
+pub fn migrate_tokens_to_vault(
+    cfgs: &[McpServerCfg],
+    vault: &crate::secrets::SecretStore,
+    log: &dyn Fn(&str),
+) {
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let mut import = |p: &str, durable: bool, log: &dyn Fn(&str)| -> bool {
+        let p = p.trim();
+        if p.is_empty() || !seen.insert(p.to_string()) {
+            return true; // already handled (or nothing to do): not a failure
+        }
+        let path = std::path::PathBuf::from(p);
+        if !path.is_file() {
+            return vault.retrieve(&format!("mcp:{p}")).ok().flatten().is_some();
+        }
+        let id = format!("mcp:{p}");
+        if durable && vault.retrieve(&id).ok().flatten().is_some() {
+            let _ = std::fs::remove_file(&path);
+            log(&format!("vault: {p} already in the vault; the plaintext file removed"));
+            return true;
+        }
+        let Ok(value) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            return false;
+        }
+        if durable {
+            if vault.store_scoped(&id, "", &value).is_ok() {
+                let _ = std::fs::remove_file(&path);
+                log(&format!("vault: imported {p} and removed the plaintext file"));
+                true
+            } else {
+                log(&format!("vault: the import of {p} failed (the file stays)"));
+                false
+            }
+        } else {
+            // the access-token mirror: it expires in ~1h and the
+            // vault's refresh token regenerates it; only the
+            // plaintext goes away
+            let _ = std::fs::remove_file(&path);
+            log(&format!(
+                "vault: the token mirror {p} removed (the vault's refresh token regenerates it)"
+            ));
+            true
+        }
+    };
+    for c in cfgs {
+        if !c.refresh_file.trim().is_empty() {
+            // auto-refresh: the access token is a mirror (worthless
+            // in ~1h); the mirror only goes away when the vault
+            // HOLDS the refresh token (or already did)
+            let rt_ok = import(&c.refresh_file, true, log);
+            import(&c.client_secret_file, true, log);
+            if rt_ok && !c.token_file.trim().is_empty() {
+                import(&c.token_file, false, log);
+            }
+        } else if !c.token_file.trim().is_empty() {
+            // no auto-refresh: the file IS the credential
+            import(&c.token_file, true, log);
+        }
     }
 }
 
@@ -1624,7 +1747,7 @@ mod tests {
     /// the tests' server (no UI language: the daemon always passes
     /// one; the tests care about the wire)
     fn start_test(cfg: McpServerCfg) -> McpServer {
-        McpServer::start(cfg, "").unwrap()
+        McpServer::start(cfg, "", None).unwrap()
     }
 
     #[test]
@@ -2356,7 +2479,7 @@ mod tests {
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reg =
-            McpRegistry::start(&[http, bad], "", &|m| logs.lock().unwrap().push(m.to_string()));
+            McpRegistry::start(&[http, bad], "", None, &|m| logs.lock().unwrap().push(m.to_string()));
         // the live server kept its tools; the dead one is logged
         // and left without tools (the house never falls)
         let tools = reg.tools();
@@ -2515,7 +2638,7 @@ mod tests {
         }));
         let mut cfg = http_cfg("mock-st", port, "");
         cfg.protocol_version = Some("2026-07-28".into());
-        let s = McpServer::start(cfg, "pt-PT, pt;q=0.9").unwrap();
+        let s = McpServer::start(cfg, "pt-PT, pt;q=0.9", None).unwrap();
         // the handshake is ONE request (no initialize, no
         // notifications/initialized)
         let tools = s.handshake().unwrap();
@@ -2611,7 +2734,7 @@ mod tests {
         }));
         let mut cfg = http_cfg("mock-reg", port, "");
         cfg.protocol_version = Some("2026-07-28".into());
-        let reg = McpRegistry::start(&[cfg], "en-US", &|_| {});
+        let reg = McpRegistry::start(&[cfg], "en-US", None, &|_| {});
         assert!(reg.has_elicitation(), "the stateless server counts");
         match reg.call("t1", &json!({})) {
             Some((server, Ok(McpCallResult::Approval(a)))) => {
@@ -2626,5 +2749,238 @@ mod tests {
         }
         // a call of a dead/absent server is a clean error
         assert!(reg.call_approved("inexistente", "t1", &json!({}), STATE, "ALLOW_ONCE").is_err());
+    }
+
+/// 5.48: the vault-backed start (the transports read the
+    /// vault first)
+    fn start_test_vault(cfg: McpServerCfg, vault: Arc<crate::secrets::SecretStore>) -> McpServer {
+        McpServer::start(cfg, "", Some(vault)).unwrap()
+    }
+
+    // 5.48: the migration — the plaintext token files go to the
+    // vault and are removed. The durable credentials (the no-refresh
+    // server's token, the shared google refresh + client secret)
+    // are imported; the access-token mirrors are only deleted
+    // (worthless in ~1h) and only when the vault HOLDS the refresh
+    #[test]
+    fn the_migration_moves_the_tokens_to_the_vault() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-mcp-vaultmig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = crate::secrets::SecretStore::open(&dir).unwrap();
+        // the gitlab shape: no auto-refresh, the file IS the
+        // credential
+        let tok = dir.join("gitlab.txt");
+        std::fs::write(&tok, "GLTOK").unwrap();
+        // the google shape: the SHARED refresh + client secret (two
+        // servers pointing at the same files) and two worthless
+        // access-token mirrors
+        let rf = dir.join("google.refresh");
+        let cs = dir.join("google.client_secret");
+        let t1 = dir.join("gmail.txt");
+        let t2 = dir.join("drive.txt");
+        std::fs::write(&rf, "RT1").unwrap();
+        std::fs::write(&cs, "SEC1").unwrap();
+        std::fs::write(&t1, "AT-old").unwrap();
+        std::fs::write(&t2, "AT-old").unwrap();
+        let cfgs = vec![
+            McpServerCfg {
+                name: "gitlab".into(),
+                token_file: tok.to_string_lossy().to_string(),
+                command: String::new(),
+                args: vec![],
+                url: "http://127.0.0.1:1/mcp".into(),
+                env: Default::default(),
+                client_id: String::new(),
+                refresh_file: String::new(),
+                token_url: String::new(),
+                client_secret_file: String::new(),
+                headers: Default::default(),
+                aliases: vec![],
+                protocol_version: None,
+            },
+            McpServerCfg {
+                name: "gmail".into(),
+                token_file: t1.to_string_lossy().to_string(),
+                refresh_file: rf.to_string_lossy().to_string(),
+                client_secret_file: cs.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            McpServerCfg {
+                name: "drive".into(),
+                token_file: t2.to_string_lossy().to_string(),
+                refresh_file: rf.to_string_lossy().to_string(),
+                client_secret_file: cs.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+        ];
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let l = logs.clone();
+            migrate_tokens_to_vault(&cfgs, &vault, &move |m| {
+                l.lock().unwrap().push(m.to_string())
+            });
+        }
+        // the durable values are IN the vault...
+        assert_eq!(
+            vault
+                .retrieve(&format!("mcp:{}", tok.to_string_lossy()))
+                .unwrap()
+                .as_deref(),
+            Some("GLTOK")
+        );
+        // ...the SHARED files resolve to ONE vault entry (the two
+        // servers' paths are the same string: one id, one value —
+        // the rotation cannot split the copies)
+        assert_eq!(
+            vault
+                .retrieve(&format!("mcp:{}", rf.to_string_lossy()))
+                .unwrap()
+                .as_deref(),
+            Some("RT1")
+        );
+        assert_eq!(
+            vault
+                .retrieve(&format!("mcp:{}", cs.to_string_lossy()))
+                .unwrap()
+                .as_deref(),
+            Some("SEC1")
+        );
+        // ...and NO plaintext survives on disk
+        assert!(!tok.exists() && !rf.exists() && !cs.exists());
+        assert!(!t1.exists() && !t2.exists(), "the mirrors are gone too");
+        // the mirrors' id never entered the vault (worthless)
+        assert!(
+            vault
+                .retrieve(&format!("mcp:{}", t1.to_string_lossy()))
+                .unwrap()
+                .is_none()
+        );
+        // the migration is IDEMPOTENT: a second run finds the vault
+        // holding everything and does not fail
+        {
+            let l = logs.clone();
+            migrate_tokens_to_vault(&cfgs, &vault, &move |m| {
+                l.lock().unwrap().push(m.to_string())
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.48: the transport reads the token from the VAULT first —
+    // the file can be missing (the migration removed it) and the
+    // handshake still succeeds
+    #[test]
+    fn the_transport_reads_the_token_from_the_vault() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-mcp-vaultread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Arc::new(crate::secrets::SecretStore::open(&dir).unwrap());
+        // the file is missing (the migration removed it): the vault
+        // holds the value at the config path's id
+        vault
+            .store_scoped("mcp:C:/definitely/missing/token", "", "VLTOK")
+            .unwrap();
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 3, seen, Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            ),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(&id, json!({"tools": []})),
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let cfg = http_cfg("mock-vault", port, "C:/definitely/missing/token");
+        let s = start_test_vault(cfg, vault);
+        s.handshake().expect("the vault carried the token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.48: with the vault, the rotation writes the NEW refresh
+    // token to the VAULT (the id = the config's path) and NO
+    // plaintext file appears
+    #[test]
+    fn oauth_rotation_updates_the_vault_not_the_file() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-mcp-oauthrotv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Arc::new(crate::secrets::SecretStore::open(&dir).unwrap());
+        let tok_path = dir.join("tok.txt");
+        let rtf_path = dir.join("google.refresh");
+        // no files: the RT lives in the vault (the migrated state)
+        vault
+            .store_scoped(
+                &format!("mcp:{}", rtf_path.to_string_lossy()),
+                "",
+                "RT1",
+            )
+            .unwrap();
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let tport = server.server_addr().to_ip().unwrap().port();
+        {
+            let bodies = bodies.clone();
+            std::thread::spawn(move || {
+                for _ in 0..1 {
+                    let Ok(mut req) = server.recv() else {
+                        break;
+                    };
+                    let mut body = String::new();
+                    req.as_reader().read_to_string(&mut body).unwrap();
+                    bodies.lock().unwrap().push(body);
+                    req.respond(tiny_http::Response::from_string(
+                        json!({"access_token": "AT1", "expires_in": 3600, "refresh_token": "RT2"}).to_string(),
+                    ))
+                    .ok();
+                }
+            });
+        }
+        let seen: MockSeen = Arc::new(Mutex::new(Vec::new()));
+        let mut port = 0u16;
+        start_mock(&mut port, 3, seen, Box::new(|method, id| match method {
+            "initialize" => json_resp(
+                &id,
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}),
+            ),
+            "notifications/initialized" => {
+                tiny_http::Response::from_string("").with_status_code(202)
+            }
+            "tools/list" => json_resp(&id, json!({"tools": []})),
+            _ => tiny_http::Response::from_string("").with_status_code(500),
+        }));
+        let s = start_test_vault(
+            oauth_cfg(
+                "mock-rotv",
+                port,
+                tport,
+                &tok_path.to_string_lossy(),
+                &rtf_path.to_string_lossy(),
+            ),
+            vault.clone(),
+        );
+        s.handshake().unwrap();
+        // the grant went out with the vault's RT1...
+        let b = bodies.lock().unwrap().clone();
+        assert_eq!(b.len(), 1, "grants: {b:?}");
+        assert!(b[0].contains("refresh_token=RT1"), "{b:?}");
+        // ...and the vault holds the ROTATED RT2 (the next refresh
+        // — ours or a sibling server's — finds it)
+        assert_eq!(
+            vault
+                .retrieve(&format!("mcp:{}", rtf_path.to_string_lossy()))
+                .unwrap()
+                .as_deref(),
+            Some("RT2")
+        );
+        // no plaintext came back (neither the token mirror nor the
+        // refresh file)
+        assert!(!tok_path.exists() && !rtf_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

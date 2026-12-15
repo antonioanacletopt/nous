@@ -501,7 +501,7 @@ fn the_tool_truth_section_lists_the_exposed_servers() {
 // read-only. The mutators and the unknowns stay OUT (sequential)
 #[test]
 fn the_read_only_set_covers_the_builtin_readers_only() {
-    let reg = crate::mcp::McpRegistry::start(&[], "en", &|_| {});
+    let reg = crate::mcp::McpRegistry::start(&[], "en", None, &|_| {});
     let s = read_only_tool_names(&reg);
     for name in [
         "memory_search",

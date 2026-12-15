@@ -607,6 +607,10 @@ per call; call again for each distinct fact."
                     "para": {
                         "type": "string",
                         "description": "optional: the channel's NAME to send the message to (a [notify.target] of the config; on an unknown name the error lists the configured ones). When set the panel does NOT get the alert — the message goes to the contact only"
+                    },
+                    "destino": {
+                        "type": "string",
+                        "description": "optional: the recipient's ADDRESS when the channel's payload uses {destino} (a Telegram chat_id, a phone number in international format, ...). The user gives it in the message ('para o +351912345678') or it comes from the taught contacts (the graph). Without it a {destino} channel refuses the send"
                     }
                 },
                 "required": ["mensagem"]

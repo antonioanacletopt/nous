@@ -43,8 +43,10 @@ fn json_escaped(s: &str) -> String {
 /// placeholders replaced, or the house's default JSON (the
 /// Notification struct) when the template is empty. The {ts} is
 /// the raw number (no quotes); the text placeholders are
-/// JSON-escaped (the template stays valid JSON)
-pub fn render(tpl: &str, kind: &str, msg: &str) -> String {
+/// JSON-escaped (the template stays valid JSON). 5.48: {destino}
+/// = the recipient's address on demand (a chat_id, a phone
+/// number, ... — the contact the user asked for)
+pub fn render(tpl: &str, kind: &str, msg: &str, destino: &str) -> String {
     let ts = crate::raw::now_ts();
     if tpl.trim().is_empty() {
         let n = Notification {
@@ -56,7 +58,15 @@ pub fn render(tpl: &str, kind: &str, msg: &str) -> String {
     }
     tpl.replace("{mensagem}", &json_escaped(msg))
         .replace("{kind}", &json_escaped(kind))
+        .replace("{destino}", &json_escaped(destino))
         .replace("{ts}", &ts.to_string())
+}
+
+/// 5.48: does the channel's payload need a `destino` the caller
+/// did not give? (the template addresses the recipient: without
+/// it the send would go nowhere)
+pub fn needs_destino(tpl: &str) -> bool {
+    tpl.contains("{destino}")
 }
 
 /// 5.47: one POST to a channel (the endpoint + the optional auth
@@ -98,7 +108,7 @@ pub fn send(
         log(&format!("notify ({kind}): {msg}"));
         return;
     }
-    let body = render(&c.payload, kind, msg);
+    let body = render(&c.payload, kind, msg, "");
     match post(&c.url, &c.header_name, &c.header_value, &body) {
         Ok(()) => log(&format!("notify ({kind}): sent to channel")),
         Err(e) => log(&format!(
@@ -124,6 +134,7 @@ pub fn send_to(
     name: &str,
     kind: &str,
     msg: &str,
+    destino: &str,
 ) -> Result<String, String> {
     let want = name.trim().to_lowercase();
     if want.is_empty() {
@@ -166,7 +177,15 @@ pub fn send_to(
     if t.url.trim().is_empty() {
         return Err(format!("error: the channel '{}' has no url", t.name.trim()));
     }
-    let body = render(&t.payload, kind, msg);
+    // 5.48: the template addresses the recipient: no destino = no
+    // place to send (the tool asks the model for the address)
+    if needs_destino(&t.payload) && destino.trim().is_empty() {
+        return Err(format!(
+            "error: the channel '{}' needs a 'destino' (the payload template has {{destino}}: a chat_id, a phone number in international format, ...)",
+            t.name.trim()
+        ));
+    }
+    let body = render(&t.payload, kind, msg, destino);
     match post(&t.url, &t.header_name, &t.header_value, &body) {
         Ok(()) => Ok(format!("the message went to the channel '{}'", t.name.trim())),
         Err(e) => Err(format!(
@@ -182,7 +201,7 @@ mod tests {
 
     #[test]
     fn the_default_payload_is_the_json_of_the_three_fields() {
-        let body = render("", "tuning", "ola mundo");
+        let body = render("", "tuning", "ola mundo", "");
         let v: serde_json::Value = serde_json::from_str(&body).expect("valid json");
         assert_eq!(v["kind"], "tuning");
         assert_eq!(v["mensagem"], "ola mundo");
@@ -192,7 +211,7 @@ mod tests {
     #[test]
     fn the_template_uses_the_placeholders_and_stays_valid_json() {
         let tpl = r#"{"chat_id": 42, "text": "[{kind}] {mensagem}"}"#;
-        let body = render(tpl, "tuning", "linha 1\nlinha \"2\"");
+        let body = render(tpl, "tuning", "linha 1\nlinha \"2\"", "");
         let v: serde_json::Value =
             serde_json::from_str(&body).expect("the escaped body is valid json");
         assert_eq!(v["chat_id"], 42);
@@ -200,8 +219,24 @@ mod tests {
     }
 
     #[test]
+    fn the_destino_placeholder_carries_the_contact() {
+        // 5.48: the recipient on demand (the contact the user asked
+        // for: "envia X para fulano") — the channel's payload is
+        // addressed at send time
+        let tpl = r#"{"messaging_product":"whatsapp","to":"{destino}","type":"text","text":{"body":"{mensagem}"}}"#;
+        assert!(needs_destino(tpl), "the template declares the need");
+        let body = render(tpl, "mensagem", "ola fulano", "+351912345678");
+        let v: serde_json::Value =
+            serde_json::from_str(&body).expect("valid json");
+        assert_eq!(v["to"], "+351912345678");
+        assert_eq!(v["text"]["body"], "ola fulano");
+        let fixed = r#"{"chat_id": 42, "text": "{mensagem}"}"#;
+        assert!(!needs_destino(fixed), "a fixed-contact channel does not");
+    }
+
+    #[test]
     fn the_ts_placeholder_is_the_raw_number() {
-        let body = render("ts={ts}", "k", "m");
+        let body = render("ts={ts}", "k", "m", "");
         assert!(body.starts_with("ts="));
         let n: i64 = body[3..].parse().expect("the raw unix ts");
         assert!(n > 1_700_000_000);
@@ -221,14 +256,14 @@ mod tests {
         };
         // the resolution happens before any HTTP: a wrong name is
         // refused with the configured names in the message
-        let e = send_to(Some(&cfg), "antonio_telegram_xyz", "k", "m").unwrap_err();
+        let e = send_to(Some(&cfg), "antonio_telegram_xyz", "k", "m", "").unwrap_err();
         assert!(e.contains("unknown channel") && e.contains("Antonio_Telegram"), "{e}");
         // an empty channel list reads the same way
         let empty = NotifyConfig::default();
-        let e = send_to(Some(&empty), "x", "k", "m").unwrap_err();
+        let e = send_to(Some(&empty), "x", "k", "m", "").unwrap_err();
         assert!(e.contains("no channels configured"), "{e}");
         // no config at all: the same door
-        let e = send_to(None, "x", "k", "m").unwrap_err();
+        let e = send_to(None, "x", "k", "m", "").unwrap_err();
         assert!(e.contains("no channels configured"), "{e}");
     }
 
@@ -241,7 +276,25 @@ mod tests {
             }],
             ..Default::default()
         };
-        let e = send_to(Some(&cfg), "vazio", "k", "m").unwrap_err();
+        let e = send_to(Some(&cfg), "vazio", "k", "m", "").unwrap_err();
         assert!(e.contains("has no url"), "{e}");
+    }
+
+    #[test]
+    fn a_destino_channel_refuses_the_send_without_the_address() {
+        // 5.48: the template addresses the recipient; no destino =
+        // a clean refusal BEFORE any HTTP (the model then asks for
+        // the address or looks it up in the taught contacts)
+        let cfg = NotifyConfig {
+            targets: vec![NotifyTarget {
+                name: "meta_whatsapp".to_string(),
+                url: "https://graph.facebook.com/v21.0/x/messages".to_string(),
+                payload: r#"{"messaging_product":"whatsapp","to":"{destino}","type":"text","text":{"body":"{mensagem}"}}"#.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let e = send_to(Some(&cfg), "meta_whatsapp", "k", "m", "").unwrap_err();
+        assert!(e.contains("needs a 'destino'"), "{e}");
     }
 }
