@@ -235,12 +235,21 @@ pub fn lexical(reaction: &str, s: &Signals) -> Option<Verdict> {
     None
 }
 
-/// the judge model's instructions (one word back)
+/// the judge model's instructions. 5.45: GRADED (the user's principle:
+/// the greys, not black/white). The judge replies with a single integer
+/// 0-10 (how satisfied the user is with the answer) followed by a word
+/// (APPROVED / REJECTED / NEUTRAL) — the number is the degree (the
+/// strongest signal, in grey), the word is the display class
 pub const JUDGE_SYSTEM: &str = "You judge how a user reacted to an assistant's answer. \
-Reply with exactly one word:\n\
-APPROVED - the user is satisfied: thanks, confirms it worked, accepts it.\n\
-REJECTED - the user says it is wrong, failed, incomplete, asks to redo it, or corrects it.\n\
-NEUTRAL - a new or unrelated request, or it is unclear.";
+Reply with EXACTLY one integer from 0 to 10, then a space, then one word.\n\
+The integer is how satisfied the user is with the answer (the degree):\n\
+10 = fully satisfied, thanks, confirms it worked, moves on.\n\
+7-9 = mostly satisfied, minor complaints or a small correction.\n\
+4-6 = mixed: part of it worked, part is missing or wrong, the user asks to fix or complete it.\n\
+1-3 = mostly not satisfied: wrong, failed, incomplete, the user asks to redo it.\n\
+0 = clearly rejected, the user says it is useless or wrong.\n\
+The word is the class: APPROVED (7-10), REJECTED (0-3), NEUTRAL (4-6, or a new/unrelated request, or it is unclear).\n\
+Example replies: \"9 APPROVED\", \"5 NEUTRAL\", \"2 REJECTED\".";
 
 pub fn judge_prompt(t: &Turn) -> String {
     format!(
@@ -251,16 +260,34 @@ pub fn judge_prompt(t: &Turn) -> String {
     )
 }
 
-/// the judge model's reply -> a verdict (anything else is neutral)
-pub fn parse_judge(reply: &str) -> Verdict {
-    let w = reply.trim().trim_start_matches(['*', '"', '\'']).to_uppercase();
-    if w.starts_with("APPROVED") {
+/// the judge model's reply -> (grade 0..1.0, class). 5.45: the grade is
+/// the DEGREE (the strongest signal, in grey); the class is the display
+/// (Approved / Rejected / Neutral). Anything unparseable = neutral at
+/// 0.5 (no evidence, not wrong)
+pub fn parse_judge(reply: &str) -> (f64, Verdict) {
+    let w = reply.trim().trim_start_matches(['*', '"', '\'']);
+    let up = w.to_uppercase();
+    // the integer: the first run of digits
+    let grade = w
+        .chars()
+        .find(|c| c.is_ascii_digit())
+        .map(|_| {
+            let digits: String = w
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<i64>().unwrap_or(5)
+        })
+        .unwrap_or(5);
+    let grade = (grade.clamp(0, 10)) as f64 / 10.0;
+    let verdict = if up.contains("APPROVED") {
         Verdict::Approved
-    } else if w.starts_with("REJECTED") {
+    } else if up.contains("REJECTED") {
         Verdict::Rejected
     } else {
         Verdict::Neutral
-    }
+    };
+    (grade, verdict)
 }
 
 #[cfg(test)]
@@ -325,9 +352,24 @@ mod tests {
     }
 
     #[test]
-    fn the_judge_reply_is_one_word() {
-        assert_eq!(parse_judge("APPROVED"), Verdict::Approved);
-        assert_eq!(parse_judge(" **Rejected** - wrong total"), Verdict::Rejected);
-        assert_eq!(parse_judge("I think the user..."), Verdict::Neutral);
+    fn the_judge_reply_is_graded_and_classed() {
+        // 5.45: the judge gives a degree (0..1) AND a class
+        let (g, v) = parse_judge("9 APPROVED");
+        assert!((g - 0.9).abs() < 1e-9, "the degree is 0.9");
+        assert_eq!(v, Verdict::Approved);
+        let (g, v) = parse_judge("5 NEUTRAL");
+        assert!((g - 0.5).abs() < 1e-9, "mixed = 0.5");
+        assert_eq!(v, Verdict::Neutral);
+        let (g, v) = parse_judge("2 REJECTED");
+        assert!((g - 0.2).abs() < 1e-9, "mostly rejected = 0.2");
+        assert_eq!(v, Verdict::Rejected);
+        // a bare class (no number) = neutral at 0.5 (no evidence)
+        let (g, v) = parse_judge("APPROVED");
+        assert!((g - 0.5).abs() < 1e-9);
+        assert_eq!(v, Verdict::Approved);
+        // unparseable = neutral at 0.5
+        let (g, v) = parse_judge("I think the user...");
+        assert!((g - 0.5).abs() < 1e-9);
+        assert_eq!(v, Verdict::Neutral);
     }
 }

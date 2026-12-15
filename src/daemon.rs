@@ -4314,14 +4314,18 @@ degraded={degraded})"
         let signals = crate::verdict::load_signals(&self.data_dir).unwrap_or_default();
         for t in pending.into_iter().take(PER_TICK) {
             let reaction = t.reaction.clone().unwrap_or_default();
-            let (verdict, by) = match crate::verdict::lexical(&reaction, &signals) {
-                Some(v) => (v, "signals".to_string()),
+            // 5.45: the verdict is GRADED (the greys). The lexical
+            // signals give a class (a coarse 0.5 / 1.0 / 0.0); the judge
+            // model gives the DEGREE (0..1, the strongest signal in
+            // grey). The grade is what feeds the router's score
+            let (verdict, grade, by) = match crate::verdict::lexical(&reaction, &signals) {
+                Some(v) => (v, Self::verdict_to_grade(v), "signals".to_string()),
                 None => match (self.upstream.as_ref(), router.select_judge()) {
                     (Some(up), Some(judge)) => {
                         let b = json!({
                             "model": &judge,
                             "stream": false,
-                            "max_tokens": 8,
+                            "max_tokens": 12,
                             "messages": [
                                 {"role": "system", "content": crate::verdict::JUDGE_SYSTEM},
                                 {"role": "user", "content": crate::verdict::judge_prompt(&t)}
@@ -4331,7 +4335,8 @@ degraded={degraded})"
                         match up.call(&b) {
                             Ok(r) => {
                                 router.on_success(&judge, crate::modelrouter::TASK_JUDGE, t0.elapsed().as_millis() as u64);
-                                (crate::verdict::parse_judge(&final_answer_content(&r)), judge)
+                                let (g, v) = crate::verdict::parse_judge(&final_answer_content(&r));
+                                (v, g, judge)
                             }
                             Err(e) => {
                                 router.on_failure(&judge, crate::modelrouter::TASK_JUDGE, &e.to_string());
@@ -4340,13 +4345,12 @@ degraded={degraded})"
                             }
                         }
                     }
-                    _ => (crate::verdict::Verdict::Neutral, "no judge".to_string()),
+                    _ => (crate::verdict::Verdict::Neutral, 0.5, "no judge".to_string()),
                 },
             };
             if verdict != crate::verdict::Verdict::Neutral {
-                let good = verdict == crate::verdict::Verdict::Approved;
                 for (m, task) in &t.models {
-                    router.user_verdict(m, task, good);
+                    router.user_verdict_graded(m, task, grade);
                 }
             }
             if let Err(e) = crate::verdict::set_verdict(&self.data_dir, &t.rid, verdict, &by) {
@@ -4354,12 +4358,23 @@ degraded={degraded})"
                 continue;
             }
             self.log(&format!(
-                "verdict: {} {:?} by {by} for {} (reaction: {})",
+                "verdict: {} {:?} grade {grade:.1} by {} for {} (reaction: {})",
                 t.rid,
                 verdict,
+                by,
                 t.models.iter().map(|(m, task)| format!("{m}/{task}")).collect::<Vec<_>>().join(", "),
                 truncate_chars(reaction.trim(), 60)
             ));
+        }
+    }
+
+    /// 5.45: the lexical class -> a coarse grade (the signals are
+    /// binary: approve = 1.0, reject = 0.0; the judge gives the grey)
+    fn verdict_to_grade(v: crate::verdict::Verdict) -> f64 {
+        match v {
+            crate::verdict::Verdict::Approved => 1.0,
+            crate::verdict::Verdict::Rejected => 0.0,
+            crate::verdict::Verdict::Neutral => 0.5,
         }
     }
 
@@ -9345,18 +9360,24 @@ proceder."
                 }
             }
         }
-        // the answer's quality on the tool loop, for the router: a
-        // guard had to bounce it (a mandatory tool skipped, an
-        // invented id, a claimed registration) or the loop broke.
-        // 5.44: on the loop's OWN task (the sub-agent's sub task, not
-        // the parent's TASK_TOOLS — the sub no longer pollutes the
-        // parent's metrics)
+        // the answer's quality on the tool loop, for the router: how
+        // many times the house's guards had to step in (a mandatory
+        // tool skipped, an invented id, a claimed registration) or the
+        // loop broke. 5.45: GRADED (the greys) — the nudges map to a
+        // grade (0 = clean 1.0, 1 = 0.7, 2+ = 0.3, broken = 0.0), so a
+        // call that needed ONE nudge is not the same as a clean one and
+        // not the same as a fail. 5.44: on the loop's OWN task (the
+        // sub-agent's sub task, not the parent's TASK_TOOLS)
         if let (Some(r), Some(m)) = (self.models.as_ref(), b2.get("model").and_then(|m| m.as_str())) {
-            let clean = mandatory_nudges == 0 && gate_nudges == 0 && id_nudges == 0 && !recall_failed;
+            let nudges = mandatory_nudges + gate_nudges + id_nudges;
             let task = sub.map(|s| s.task).unwrap_or(crate::modelrouter::TASK_TOOLS);
-            r.quality(m, task, clean);
-            if !clean {
-                self.log(&format!("{rid}: router: {m} needed the house's guards on the tool loop (counted against it)"));
+            if recall_failed {
+                r.on_failure(m, task, "the tool loop's re-call failed");
+            } else {
+                r.on_success_graded(m, task, nudges, 0);
+            }
+            if nudges > 0 || recall_failed {
+                self.log(&format!("{rid}: router: {m} needed the house's guards on the tool loop ({nudges} nudges, graded)"));
             }
         }
         // 5.41: the loop's measurement (rounds + total time); the

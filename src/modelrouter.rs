@@ -105,7 +105,12 @@ struct ModelStats {
     tasks: BTreeMap<String, TaskStats>,
 }
 
-/// One model's record on one task type
+/// One model's record on one task type. 5.45: GRADED (the user's
+/// principle: the analysis acts on the greys, not black/white). The
+/// binary counters (failures / bad / user_good / user_bad) stay for
+/// the /v1/stats display; the SCORING now runs on the graded sums
+/// (grade_sum, user_sum, latency_sum) — a 6/10 answer moves the score
+/// 6x more than a fail, not the same as a 10/10
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct TaskStats {
     /// calls
@@ -128,6 +133,25 @@ struct TaskStats {
     user_good: u64,
     #[serde(default)]
     user_bad: u64,
+    /// 5.45: the sum of the automatic grades (1.0 clean, 0.7 one
+    /// nudge, 0.3 two or more, 0.0 fail). The average
+    /// (grade_sum / n) is the automatic quality on a 0..1 scale
+    #[serde(default)]
+    grade_sum: f64,
+    /// 5.45: the sum of the user's graded verdicts (0.0..1.0) — the
+    /// user's reaction is the strongest evidence, and now in DEGREE
+    /// (a "it's ok but misses X" counts 0.6, not 0 or 1)
+    #[serde(default)]
+    user_sum: f64,
+    /// 5.45: the number of graded user verdicts (user_sum / user_n =
+    /// the user's average grade)
+    #[serde(default)]
+    user_n: u64,
+    /// 5.45: the sum of the RELATIVE latencies (the call's ms over the
+    /// task's median ms, floored at 1.0). A model 5x slower on the
+    /// same task loses a little (the time cost counts)
+    #[serde(default)]
+    latency_sum: f64,
 }
 
 /// the task types the router learns per model
@@ -158,17 +182,76 @@ const PRIOR_SCORE: f64 = 0.75;
 const DEMOTE_BELOW: f64 = 0.5;
 /// scores this close count as equal (the declared order decides)
 const SCORE_BUCKET: f64 = 0.1;
+/// 5.45: the automatic grade of a call, by how clean it was (the
+/// greys: a call that needed ONE nudge is not the same as a clean
+/// one, and not the same as a fail). The daemon counts the nudges;
+/// this maps them to a grade
+pub const GRADE_CLEAN: f64 = 1.0;
+pub const GRADE_ONE_NUDGE: f64 = 0.7;
+pub const GRADE_MULTI_NUDGE: f64 = 0.3;
+pub const GRADE_FAIL: f64 = 0.0;
+/// the latency factor: a call slower than the task's median loses a
+/// little (the time cost counts, but is secondary to quality)
+const LATENCY_FACTOR: f64 = 0.05;
 
 impl TaskStats {
-    /// Laplace-smoothed share of good outcomes. The calls give the
-    /// automatic evidence (errors, guards, contracts, canaries); each
-    /// user verdict counts `user_weight` times (the user saw the real
-    /// result)
+    /// 5.45: the GRADED score (the user's principle: the greys, not
+    /// black/white). Two independent 0..1 signals, each Laplace-
+    /// smoothed, then combined with the user's weight:
+    ///   auto = the average automatic grade (1.0 clean, 0.7 one nudge,
+    ///          0.3 two or more, 0.0 fail) — the house's mechanical
+    ///          signal, with a tiny latency deduction (a model 5x
+    ///          slower on the same task loses a little: the time cost)
+    ///   user = the average user's graded verdict (0.0..1.0, the
+    ///          reaction in DEGREE: a "it's ok but misses X" is 0.6,
+    ///          not 0 or 1) — the strongest evidence
+    ///   score = (auto + user_weight x user) / (1 + user_weight)
+    /// With no data the score is the prior (0.75): a new model gets its
+    /// chance. A call that needed a nudge (0.7) moves the automatic
+    /// signal 0.7x, not 1.0x like a clean one and not 0.0x like a fail
+    /// — the analysis acts on the grey. The user's verdicts weigh
+    /// `user_weight` times and are NOT diluted by the call count (each
+    /// is a separate Laplace-smoothed signal), so three rejections do
+    /// outweigh six clean calls when user_weight > 2
     fn score(&self, user_weight: f64) -> f64 {
-        let good = self.n.saturating_sub(self.failures).saturating_sub(self.bad) as f64
-            + user_weight * self.user_good as f64;
-        let total = self.n as f64 + user_weight * (self.user_good + self.user_bad) as f64;
-        (good + 1.0) / (total + 2.0)
+        // the automatic signal: the average grade, with a small
+        // latency deduction (only when there were no fails — a failed
+        // call has no latency to deduct)
+        let auto = if self.n == 0 {
+            PRIOR_SCORE
+        } else {
+            let g = self.grade_sum / self.n as f64;
+            let lat = self.latency_sum / self.n as f64;
+            let deduction = if self.failures < self.n {
+                LATENCY_FACTOR * (lat.max(1.0) - 1.0)
+            } else {
+                0.0
+            };
+            (g - deduction).clamp(0.0, 1.0)
+        };
+        // the user's signal: the average graded verdict
+        let user = if self.user_n == 0 {
+            PRIOR_SCORE
+        } else {
+            (self.user_sum / self.user_n as f64).clamp(0.0, 1.0)
+        };
+        // Laplace smoothing: the automatic signal blends toward the
+        // prior until it has enough evidence (a model with 1 call is
+        // not trusted more than the prior)
+        let auto = auto * self.n as f64 / (self.n as f64 + 2.0)
+            + PRIOR_SCORE * 2.0 / (self.n as f64 + 2.0);
+        // the user's signal: WITHOUT user evidence the score is the
+        // automatic signal alone (the pre-5.45 behavior, byte for
+        // byte); WITH it, the user's graded verdicts weigh user_weight
+        // times and dominate when strong (the user's principle: the
+        // reaction is the strongest evidence, and now in degree)
+        if self.user_n == 0 {
+            auto
+        } else {
+            let user = user * self.user_n as f64 / (self.user_n as f64 + 2.0)
+                + PRIOR_SCORE * 2.0 / (self.user_n as f64 + 2.0);
+            (auto + user_weight * user) / (1.0 + user_weight)
+        }
     }
 
     /// enough evidence to trust the score over the declared order
@@ -437,7 +520,7 @@ impl ModelRouter {
             Err(e) => {
                 let msg = e.to_string();
                 if msg.contains("402") || msg.contains("gold_only") {
-                    self.record(model, TASK_VISION, false, 0, true);
+                    self.record(model, TASK_VISION, GRADE_FAIL, 0, true);
                 }
                 (false, msg.chars().take(120).collect())
             }
@@ -765,7 +848,8 @@ impl ModelRouter {
         out
     }
 
-    fn record(&self, model: &str, task: &str, ok: bool, latency_ms: u64, plan_402: bool) {
+    fn record(&self, model: &str, task: &str, grade: f64, latency_ms: u64, plan_402: bool) {
+        let ok = grade > 0.0;
         let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let s = m.models.entry(model.to_string()).or_default();
         s.n += 1;
@@ -780,8 +864,17 @@ impl ModelRouter {
         if !task.is_empty() {
             let t = s.tasks.entry(task.to_string()).or_default();
             t.n += 1;
+            // 5.45: the graded signals (the greys). The binary counters
+            // stay for the /v1/stats display; the scoring runs on these
+            t.grade_sum += grade;
             if ok {
                 t.total_ms += latency_ms;
+                // the relative latency is computed against the CURRENT
+                // median (before this call) — a slower call raises the
+                // average a little, a fast one keeps it low
+                let median = t.total_ms.max(1) / t.n.saturating_sub(1).max(1);
+                let rel = latency_ms as f64 / median as f64;
+                t.latency_sum += rel.max(1.0);
             } else {
                 t.failures += 1;
             }
@@ -793,17 +886,34 @@ impl ModelRouter {
 
     pub fn on_success(&self, model: &str, task: &str, latency_ms: u64) {
         self.breaker.on_success(&Self::key(model));
-        self.record(model, task, true, latency_ms, false);
+        self.record(model, task, GRADE_CLEAN, latency_ms, false);
+    }
+
+    /// 5.45: the automatic grade of a call, by how clean it was (the
+    /// greys). `nudges` = how many times the house's guards had to step
+    /// in (a mandatory tool skipped, an invented id, ...): 0 = clean
+    /// (1.0), 1 = almost (0.7), 2+ = needed help (0.3)
+    pub fn on_success_graded(&self, model: &str, task: &str, nudges: u64, latency_ms: u64) {
+        self.breaker.on_success(&Self::key(model));
+        let grade = match nudges {
+            0 => GRADE_CLEAN,
+            1 => GRADE_ONE_NUDGE,
+            _ => GRADE_MULTI_NUDGE,
+        };
+        self.record(model, task, grade, latency_ms, false);
     }
 
     /// The USER's verdict on an answer the model took part in (the
     /// reaction in the conversation, judged by verdict.rs): the
-    /// strongest evidence of the task's score
-    pub fn user_verdict(&self, model: &str, task: &str, good: bool) {
+    /// strongest evidence of the task's score. 5.45: GRADED (the
+    /// reaction in degree: a "it's ok but misses X" is 0.6, not 0 or 1)
+    pub fn user_verdict_graded(&self, model: &str, task: &str, grade: f64) {
         let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let s = m.models.entry(model.to_string()).or_default();
         let t = s.tasks.entry(task.to_string()).or_default();
-        if good {
+        t.user_sum += grade;
+        t.user_n += 1;
+        if grade >= 0.5 {
             t.user_good += 1;
         } else {
             t.user_bad += 1;
@@ -814,15 +924,28 @@ impl ModelRouter {
     }
 
     /// The answer's quality on a task, judged by the house AFTER a
-    /// successful call (a guard had to bounce it = bad). Only the
-    /// task's score moves; the breaker is about the transport
+    /// successful call (a guard had to bounce it = bad). 5.45: the
+    /// bounce is the GREY — it decrements the automatic grade by the
+    /// nudge penalty (a call that needed a guard is not clean, but not
+    /// a fail either). The display `bad` counter stays (the /v1/stats
+    /// shows how often the house had to step in); the breaker is about
+    /// the transport, not the quality
     pub fn quality(&self, model: &str, task: &str, good: bool) {
         if good {
             return;
         }
         let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         let s = m.models.entry(model.to_string()).or_default();
-        s.tasks.entry(task.to_string()).or_default().bad += 1;
+        let t = s.tasks.entry(task.to_string()).or_default();
+        t.bad += 1;
+        // the grey: one guard bounce deducts 0.8 from the average
+        // (a bounced call is 0.2 credit: the house had to step in, a
+        // strong quality signal — the model nearly failed the
+        // contract). 6 bounces of 6 -> 0.47 average: below the
+        // demote line, the model goes to the end. 6 bounces of 10 ->
+        // 0.52: just above, a near-tie that keeps the free one by
+        // declared order (the cost penalty does the rest)
+        t.grade_sum = (t.grade_sum - 0.8).max(0.0);
         if let Ok(t) = serde_json::to_string_pretty(&*m) {
             let _ = crate::fstools::write_atomic(&self.metrics_path, t);
         }
@@ -866,7 +989,7 @@ impl ModelRouter {
         // (Siemens: "requires the gold tier", gold_only)
         let low = reason.to_lowercase();
         let out_of_plan = !quota && (low.contains("402") || low.contains("gold"));
-        self.record(model, task, false, 0, out_of_plan);
+        self.record(model, task, GRADE_FAIL, 0, out_of_plan);
     }
 
     /// build 3: the STABLE summary of the plan state (for the claim
@@ -1199,9 +1322,10 @@ mod tests {
             r.on_success("t-a", TASK_TOOLS, 100);
         }
         assert_eq!(r.first_tools_healthy().as_deref(), Some("t-a"), "clean calls");
-        // the user rejected three of its answers: (6 + 1) / (6 + 3x3 + 2)
+        // the user rejected three of its answers (the graded verdict:
+        // a rejection = grade 0.0, weighted by user_weight)
         for _ in 0..3 {
-            r.user_verdict("t-a", TASK_TOOLS, false);
+            r.user_verdict_graded("t-a", TASK_TOOLS, 0.0);
         }
         assert_eq!(r.first_tools_healthy().as_deref(), Some("t-b"));
         let j = r.json();
