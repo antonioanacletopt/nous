@@ -5448,7 +5448,13 @@ degraded={degraded})"
                 if !pairs.is_empty() && used + cost > COMPACT_INPUT_BUDGET {
                     break;
                 }
-                match (self.secrets.redact(&q), self.secrets.redact(&a)) {
+                // 5.50: the house rule — the secrets detected here go to the
+        // vault WITHOUT being asked and the text keeps only the
+        // tokens (the compact input never carries a value)
+        match (
+            self.secrets.auto_vault(&q),
+            self.secrets.auto_vault(&a),
+        ) {
                     (Ok(qr), Ok(ar)) => {
                         pairs.push((qr, ar));
                         included.push(i);
@@ -5645,11 +5651,11 @@ state kept"
         if brain.is_empty() {
             return; // both failed (already logged) — previous state
         }
-        // level 1 gate on the OUTPUT: the summary goes to the system of all
-        // following asks — cap of 1200 chars (bounded); if it carries the
-        // value of a secret (or comes out empty), the compaction fails and
+        // 5.50: the summary goes to the system of all following asks
+        // (cap of 1200 chars, bounded); if it carries the value of a
+        // secret (or comes out empty), the compaction fails and
         // the previous state keeps holding
-        let summary = match self.secrets.redact(&truncate_chars(out.trim(), 1200)) {
+        let summary = match self.secrets.auto_vault(&truncate_chars(out.trim(), 1200)) {
             Ok(s) if !s.trim().is_empty() => s,
             _ => {
                 self.log("compaction: output empty or with secret — previous \
@@ -10024,11 +10030,26 @@ proceder."
                 // capture (v6): you don't talk to the baby without it learning.
                 // step 2: structured turn (question + answer
                 // + status) — the RAW stores the WITH-TOKEN version (never
-                // the value: plain file) and the context of where it came from
+                // the value: plain file) and the context of where it came
+                // from. 5.50: the with-token version is not a promise
+                // anymore — auto_vault detects, STORES and redacts in the
+                // same pass (the ask already passed = the vault is open)
+                let user_v = match self.secrets.auto_vault(user_text) {
+                    Ok(r) => r,
+                    // in practice unreachable (the ask already passed
+                    // = the vault is open; the values are already in
+                    // the vault with the same ids) — fail-soft: the
+                    // original goes to the log (the same pre-5.50
+                    // behavior), the log names the cause
+                    Err(e) => {
+                        self.log(&format!("auto-vault (raw): {e} — the capture keeps the original"));
+                        user_text.to_string()
+                    }
+                };
                 if let Err(e) = self.raw.append_answer(
                     "api",
                     Some(ctx_label),
-                    user_text,
+                    &user_v,
                     Some(&raw),
                     Some(&status),
                 ) {
@@ -11775,7 +11796,7 @@ fn conversation_answer(
     // (the caller goes back to the original abstention of the normal pipeline).
     let system = "You are Nous, the user's memory. The question is about the ongoing conversation, or a short answer to a question THAT YOU asked in the last exchange of the transcript. Respond in European Portuguese (pt-PT), plain text (no bold, no emoji, no gerund), based ONLY on the transcript you are given. NEVER invent content: use only what the transcript contains. Three readings: (1) question about what was said, or a summary - summarize the exchanges of the transcript (max 2 sentences): the transcript IS the answer, it is not a lack of memory. (2) short follow-up ('sim', 'quero', 'faz isso', 'continua') - the user ANSWERS a question that YOU asked in the last exchange of the transcript: locate THAT question in the transcript and carry out what it offered, with the content of the transcript. (3) if in the last exchange of the transcript YOU did not ask any question to the user, or the request is not in the transcript - answer EXACTLY: [NAO ESTA NO TRANSCRITO] (nothing else, do not invent). Example of reading (1): Pergunta: 'Sobre o que falamos ate agora?' Resposta: 'Falamos do invariavel golden e do cache do oraculo.'";
     let user = format!("Session transcript:\n{transcript}\nQuestion: {user_text}");
-    let user_r = match secrets.redact(&user) {
+    let user_r = match secrets.auto_vault(&user) {
         Ok(r) => r,
         Err(e) => {
             log(&format!("{rid}: conversation (h): redact failed (normal pipeline): {e}"));
@@ -12664,7 +12685,7 @@ messages):\n",
     // context of the LLM. Prevention: known values become
     // tokens (the model sees references). Tripwire: if any
     // remain, it blocks and records.
-    let system_r = match secrets.redact(&system) {
+    let system_r = match secrets.auto_vault(&system) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("cofre: {e}");
@@ -12680,7 +12701,7 @@ messages):\n",
             );
         }
     };
-    let user_r = match secrets.redact(user_text) {
+    let user_r = match secrets.auto_vault(user_text) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("cofre: {e}");

@@ -136,7 +136,7 @@ force final answer with the material already obtained",
             // level 1 gate (the same guard as the prompt): the result
             // of the tool is prompt material — if it carries the value
             // of a secret, it blocks (the token was already redacted)
-            let res_r = match secrets.redact(res.text()) {
+            let res_r = match secrets.auto_vault(res.text()) {
                 Ok(r) => r,
                 Err(e) => {
                     log(&format!(

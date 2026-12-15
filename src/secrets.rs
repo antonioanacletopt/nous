@@ -229,8 +229,20 @@ impl SecretStore {
         Ok(())
     }
 
+    /// 5.50: the daemon's longer session (the auto-unlock): the
+    /// interactive unlock is 30 min (a human session); the daemon
+    /// needs the vault for the whole run (the MCPs, the notify, the
+    /// tunnel) — the env re-unlocks at each boot, so a shorter
+    /// window than the process' life would lock it mid-run. Extends
+    /// the CURRENT session (only after a successful unlock)
+    pub fn extend_session(&self, secs: i64) {
+        *self.session_until.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::raw::now_ts() + secs;
+    }
+
     /// 6.7: enable the master passphrase (once): re-encrypts
     /// everything with the derived key (ROTATION), creates the
+    /// integrity entry and enters a session. The salt and the mode
     /// integrity entry and enters a session. The salt and the mode
     /// are kept in the graph by the caller (the daemon). After this,
     /// a restart starts locked.
@@ -430,6 +442,24 @@ impl SecretStore {
         hit
     }
 
+    /// 5.50: the house's rule (the user's standard): every secret
+    /// that crosses the house goes to the VAULT without being
+    /// asked. The deterministic detector (zero LLM, zero delay)
+    /// finds the secret-shaped values, stores the new ones (the id:
+    /// `secret:` + the value's sha256 prefix — the same value = the
+    /// same id, so the store is idempotent and the dedup is free)
+    /// and returns the text with EVERY known value redacted
+    /// ([[SEGREDO:id]]) — the LLM context, the RAW and the tool
+    /// results never hold the value. A locked vault fails here (the
+    /// callers keep the 6.7 fail-closed contract)
+    pub fn auto_vault(&self, text: &str) -> Result<String> {
+        for v in detect_secret_values(text) {
+            let id = secret_id(&v);
+            let _ = self.store_scoped(&id, "", &v);
+        }
+        self.redact(text)
+    }
+
     /// Decrypt locally. None if the claim has no stored value.
     /// 6.7: audit (last_access + count) on every explicit retrieval —
     /// redact/scan does not count (only the user asking counts).
@@ -614,6 +644,176 @@ pub fn rotate_passphrase(
     Ok(())
 }
 
+/// 5.50: the credential-ish words that give context to a value
+/// (the user speaks PT: senha/chave included). The value only
+/// counts with one of these in the same line
+const KEYWORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "senha",
+    "api_key",
+    "apikey",
+    "api-key",
+    "token",
+    "secret",
+    "segredo",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "private_key",
+    "chave",
+    "bearer",
+];
+
+/// 5.50: the well-known prefixes — the prefix ALONE is context
+/// (no keyword needed). (prefix, the value's minimum total length)
+const PREFIXES: &[(&str, usize)] = &[
+    ("ghp_", 36),
+    ("gho_", 36),
+    ("ghs_", 36),
+    ("github_pat_", 22),
+    ("sk-", 20),
+    ("sk-ant-", 20),
+    ("sk-proj-", 20),
+    ("AKIA", 20),
+    ("xoxb-", 20),
+    ("xoxp-", 20),
+    ("xoxa-", 20),
+    ("AIza", 35),
+    ("gsk_", 20),
+    ("hf_", 20),
+    ("eyJ", 20),
+];
+
+/// 5.50: does the value LOOK like a credential? (a conservative
+/// filter: the length, no whitespace, at least two character
+/// classes — a word, a number or a date never passes; an url or an
+/// email never passes)
+fn secret_shaped(v: &str, min: usize) -> bool {
+    if v.len() < min || v.contains(char::is_whitespace) {
+        return false;
+    }
+    let has_l = v.chars().any(|c| c.is_ascii_lowercase());
+    let has_u = v.chars().any(|c| c.is_ascii_uppercase());
+    let has_d = v.chars().any(|c| c.is_ascii_digit());
+    let has_p = v.chars().any(|c| !c.is_ascii_alphanumeric());
+    let classes = has_l as usize + has_u as usize + has_d as usize + has_p as usize;
+    if classes < 2 {
+        return false; // a word or a number: not a credential
+    }
+    // the shapes that only LOOK like tokens
+    if v.len() == 10 && v.as_bytes()[4] == b'-' {
+        return false; // the ISO date
+    }
+    if v.contains('/') || v.contains('@') || v.contains('#') {
+        return false; // an url, an email, a fragment
+    }
+    true
+}
+
+/// 5.50: the end of a value run (the delimiters that end a token in
+/// the natural text)
+fn run_end(s: &str) -> usize {
+    s.find(|c: char| {
+        c.is_whitespace()
+            || c == '"'
+            || c == '\''
+            || c == ','
+            || c == ';'
+            || c == '`'
+            || c == '('
+            || c == ')'
+            || c == '<'
+            || c == '>'
+    })
+    .unwrap_or(s.len())
+}
+
+/// 5.50: the deterministic secret detector (zero LLM): the values
+/// that look like credentials. Two doors: (1) a well-known prefix
+/// alone (ghp_, AKIA, sk-, JWT, Bearer, ...); (2) a credential-ish
+/// word (password, token, chave, ...) in the same line followed by
+/// a long shaped value. The result: the VALUES (the redact replaces
+/// them everywhere in the text)
+pub fn detect_secret_values(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        // the well-known prefixes, every occurrence in the line
+        for (prefix, min) in PREFIXES {
+            let needle = if prefix.ends_with(' ') {
+                prefix.to_lowercase()
+            } else {
+                prefix.to_string()
+            };
+            let mut start = 0;
+            while let Some(p) = lower[start..].find(&needle) {
+                let abs = start + p;
+                let rest = if prefix.ends_with(' ') {
+                    // the prefix carries its own space: the value
+                    // comes after it
+                    &line[abs + needle.len()..]
+                } else {
+                    &line[abs..]
+                };
+                let end = run_end(rest);
+                let val = rest[..end].trim_end_matches(['.', ';', ',', ':']);
+                if val.len() >= *min && secret_shaped(val, *min) {
+                    let v = val.trim().to_string();
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+                start = abs + needle.len();
+            }
+        }
+        // the credential-ish assignments: word: value / word=value
+        // (the PT copula "é X" / "e X" is skipped too)
+        for kw in KEYWORDS {
+            let mut start = 0;
+            while let Some(p) = lower[start..].find(kw) {
+                let after = start + p + kw.len();
+                let mut rest = line[after..]
+                    .trim_start()
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || c == ':' || c == '=' || c == 'é' || c == 'É'
+                    })
+                    .trim_start()
+                    .to_string();
+                // the unaccented copula: a lone "e " before the value
+                if rest.starts_with("e ") || rest.starts_with("E ") {
+                    rest = rest[2..].to_string();
+                }
+                let end = run_end(&rest);
+                let val = rest[..end]
+                    .trim_matches(['"', '\'', '`', '<', '>'])
+                    .trim_end_matches(['.', ';', ',', ':']);
+                if secret_shaped(val, 16) {
+                    let v = val.to_string();
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+                start = after;
+            }
+        }
+    }
+    out
+}
+
+/// 5.50: the vault id of a detected value (deterministic: the same
+/// value = the same id — the store is idempotent, no dedup pass
+/// needed; no semantic leak: the id is a hash)
+fn secret_id(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(value.as_bytes());
+    let d = h.finalize();
+    let hex: String = d[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("secret:{hex}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,5 +952,70 @@ mod tests {
         assert!(SecretStore::derive_key("pp", "xyz").is_err()); // odd-length hex
         // password-hash requires salt >= 8 bytes (ours is 32)
         assert!(SecretStore::derive_key("pp", "aabbccddeeff0011").is_ok());
+    }
+
+    // 5.50: the deterministic detector (the user's rule: every
+    // secret goes to the vault without being asked). The prefixes
+    // alone, the contextual assignments (the PT copula included)
+    // and the NO false positives (dates, plates, urls, emails)
+    #[test]
+    fn the_detector_catches_the_credential_shapes() {
+        // the well-known prefixes alone
+        let got = detect_secret_values(
+            "o token ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 chegou",
+        );
+        assert!(got.iter().any(|v| v.starts_with("ghp_")), "{got:?}");
+        // the contextual assignment (the PT copula)
+        let got = detect_secret_values("a password é MinhaSenhaForte123");
+        assert!(got.iter().any(|v| v == "MinhaSenhaForte123"), "{got:?}");
+        let got = detect_secret_values("a password e MinhaSenhaForte123");
+        assert!(got.iter().any(|v| v == "MinhaSenhaForte123"), "{got:?}");
+        let got = detect_secret_values("api_key: sk-proj-abcdefghij0123456789");
+        assert!(got.iter().any(|v| v.starts_with("sk-proj-")), "{got:?}");
+        let got = detect_secret_values("token = Abcdef1234567890xy");
+        assert!(got.iter().any(|v| v == "Abcdef1234567890xy"), "{got:?}");
+        // the JWT (the whole thing, dots included)
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let got = detect_secret_values(&format!("o token é {jwt}"));
+        assert!(got.iter().any(|v| v == jwt), "{got:?}");
+        // the innocuous text: NO false positives
+        let got =
+            detect_secret_values("a chave do meu carro é 12-AB-34 e a reunion e as 15h");
+        assert!(got.is_empty(), "{got:?}");
+        let got = detect_secret_values("ve https://example.com/path?query=1 e https://x.com");
+        assert!(got.is_empty(), "{got:?}");
+        let got = detect_secret_values(
+            "o email dele e antonio@gmail.com e o numero 912345678",
+        );
+        assert!(got.is_empty(), "{got:?}");
+        let got = detect_secret_values("o processo correu bem no dia 2026-12-15");
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    // 5.50: auto_vault = detect + store + redact in one pass (the
+    // same value = the same id: the store is idempotent)
+    #[test]
+    fn auto_vault_stores_and_redacts_the_same_pass() {
+        let dir = tmp("autovault");
+        let store = SecretStore::open(&dir).unwrap();
+        let value = "MinhaSenhaForte123";
+        let text = format!("a password é {value} e fica no cofre");
+        let out = store.auto_vault(&text).unwrap();
+        assert!(!out.contains(value), "the value never passes: {out}");
+        assert!(out.contains("[[SEGREDO:secret:"), "{out}");
+        assert_eq!(
+            store.retrieve(&secret_id(value)).unwrap().as_deref(),
+            Some(value)
+        );
+        // idempotent: the same value again = the same id
+        let out2 = store
+            .auto_vault(&format!("outra frase com {value}"))
+            .unwrap();
+        assert!(!out2.contains(value), "{out2}");
+        assert_eq!(
+            store.retrieve(&secret_id(value)).unwrap().as_deref(),
+            Some(value)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -189,10 +189,13 @@ enum Cmd {
     /// and the 30min session opens with unlock
     #[command(name = "vault")]
     Vault {
-        /// status | enable | unlock | rotate
+        /// status | enable | unlock | rotate | list | get <id>
         op: String,
         #[arg(long)]
         passphrase: Option<String>,
+        /// the secret's id (for the `get` op)
+        #[arg(long)]
+        id: Option<String>,
     },
     /// 7: warmup of the embeds cache (the daemon runs in a background
     /// thread; resumable — what already went up is skipped)
@@ -3060,8 +3063,46 @@ fn main() -> Result<()> {
             println!("{}", cf1("segredo_destruido", &id));
             println!("{}", ct("claim_permanece"));
         }
-        Cmd::Vault { op, passphrase } => {
+        Cmd::Vault { op, passphrase, id } => {
             match op.as_str() {
+                // 5.50: the ids only (never the values) — the audit
+                // trail of what the vault holds. Metadata reads the
+                // map without decrypting: works locked too
+                "list" => {
+                    for m in vault.metadata()? {
+                        let dom = if m.domain.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", m.domain)
+                        };
+                        println!("{}{} (acessos: {})", m.id, dom, m.access_count);
+                    }
+                    return Ok(());
+                }
+                // 5.50: the value, to the USER'S TERMINAL only (never
+                // the LLM, never a log). In passphrase mode the vault
+                // is locked: the CLI unlocks in-process with
+                // --passphrase (the daemon's session is its own)
+                "get" => {
+                    let want = id.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!("{}", ct("falta_id_get"))
+                    })?;
+                    if vault.is_locked() {
+                        let pp = passphrase.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!("{}", ct("falta_pp_get"))
+                        })?;
+                        let salt = graph
+                            .as_ref()
+                            .and_then(secrets::SecretStore::read_salt)
+                            .unwrap_or_default();
+                        vault.unlock(pp, &salt)?;
+                    }
+                    match vault.retrieve(want)? {
+                        Some(v) => println!("{v}"),
+                        None => anyhow::bail!("{}", cf1("cofre_sem_id", want)),
+                    }
+                    return Ok(());
+                }
                 "status" => {
                     if let Some(base) = daemon_base(&cfg) {
                         let v: serde_json::Value =
@@ -3852,6 +3893,46 @@ fn main() -> Result<()> {
             // MEASURED: two houses running at the same time with a
             // single probe)
             let g = graph.unwrap_or_else(|| panic!("{}", ct("daemon_grafo")));
+            // 5.50: the vault's auto-unlock (the user's standard: the
+            // system must work). With the passphrase mode active the
+            // vault opens LOCKED (fail-closed); the env
+            // NOUS_VAULT_PASSPHRASE (the house's pattern: the secrets
+            // live in the environment, never on disk) unlocks it for
+            // the WHOLE run (the daemon is not interactive: the
+            // 30-min session would lock the MCPs mid-run). A wrong
+            // passphrase = stays locked: the MCPs/notify die with
+            // clean errors (the house keeps running; the log names
+            // the cause). Missing env = the same (the user chose
+            // fail-closed; the unlock is then manual: nous vault
+            // unlock --passphrase)
+            if vault.is_locked() {
+                match std::env::var("NOUS_VAULT_PASSPHRASE") {
+                    Ok(pp) if !pp.trim().is_empty() => {
+                        let salt = secrets::SecretStore::read_salt(&g).unwrap_or_default();
+                        match vault.unlock(pp.trim(), &salt) {
+                            Ok(()) => {
+                                vault.extend_session(DAEMON_VAULT_SESSION_SECS);
+                                println!(
+                                    "{}",
+                                    cf1(
+                                        "vault_auto_unlock",
+                                        DAEMON_VAULT_SESSION_SECS.to_string()
+                                    )
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "{}",
+                                    cf1("vault_auto_unlock_falhou", e.to_string())
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        eprintln!("{}", ct("vault_sem_env"));
+                    }
+                }
+            }
             let llm = llm::Llm::new(
                 &cfg.llm.base_url,
                 &cfg.llm.model,
@@ -3866,6 +3947,13 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+/// 5.50: the daemon's vault session (the auto-unlock's duration).
+/// The interactive unlock is 30 min (the security posture of a
+/// human session); the daemon's is one day (a compromise: the MCPs
+/// keep working without a human re-unlocking, and a reboot starts
+/// a fresh unlock from the env — the passphrase is never stored
+const DAEMON_VAULT_SESSION_SECS: i64 = 24 * 3600;
 
 /// 6.2: show the core memory block (the API and the direct CLI use
 /// the same shape)
