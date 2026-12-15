@@ -290,14 +290,26 @@ pub fn send_to(
         ));
     }
     // 5.49: the channel's secret (the vault first; the file is the
-    // pre-migration fallback). A template with {secret} and no
-    // secret = a clean refusal (the token was never given)
-    let secret = resolve_secret(vault, &t.token_file, &target_secret_id(&t.name));
+    // pre-migration fallback). A target WITHOUT its own token_file
+    // inherits the DEFAULT channel's secret (the same bot: the
+    // house's telegram token is one vault entry, the contacts'
+    // targets share it instead of duplicating it). A template with
+    // {secret} and no secret = a clean refusal (the token was
+    // never given)
+    let own_id = target_secret_id(&t.name);
+    let (token_file, secret_id): (&str, &str) = if t.token_file.trim().is_empty() {
+        // the inheritance: the default channel's secret file
+        // decides (the vault id is the default's)
+        (c.token_file.as_str(), DEFAULT_SECRET_ID)
+    } else {
+        (t.token_file.as_str(), own_id.as_str())
+    };
+    let secret = resolve_secret(vault, token_file, secret_id);
     if needs_secret(t) && secret.is_none() {
         return Err(format!(
             "error: the channel '{}' has no secret yet (the url/payload/header has {{secret}}; the token goes in the file '{}' and is migrated to the vault at the restart, or the user gives it and it is stored)",
             t.name.trim(),
-            t.token_file.trim()
+            token_file.trim()
         ));
     }
     let secret_d = secret.as_deref();
@@ -623,6 +635,55 @@ mod tests {
         let empty = NotifyConfig::default();
         let e = send_to(Some(&empty), None, "default", "k", "m", "").unwrap_err();
         assert!(e.contains("no channels configured"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.49b: a target WITHOUT its own token_file inherits the
+    // DEFAULT channel's secret (the house's bot: one vault entry,
+    // the contacts' targets share it instead of duplicating)
+    #[test]
+    fn a_target_without_own_token_inherits_the_default_secret() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-notify-inherit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = crate::secrets::SecretStore::open(&dir).unwrap();
+        // FIRST the refusal (the vault is empty: nothing to inherit)
+        let cfg2 = NotifyConfig {
+            url: "https://example.invalid/bot{secret}/sendMessage".to_string(),
+            token_file: dir.join("nao-existe.txt").to_string_lossy().to_string(),
+            targets: vec![NotifyTarget {
+                name: "sem_token".to_string(),
+                url: "https://example.invalid/bot{secret}/sendMessage".to_string(),
+                payload: r#"{"chat_id": 1, "text": "{mensagem}"}"#.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let e = send_to(Some(&cfg2), Some(&vault), "sem_token", "k", "m", "").unwrap_err();
+        assert!(e.contains("has no secret yet"), "{e}");
+        // THEN the inheritance: the default secret stored, the
+        // target without its own token resolves it (the failure is
+        // the SEND — the offline host — never the secret)
+        vault.store_scoped(DEFAULT_SECRET_ID, "", "SHARED-TOKEN").unwrap();
+        let cfg = NotifyConfig {
+            url: "https://example.invalid/bot{secret}/sendMessage".to_string(),
+            payload: r#"{"chat_id": 1, "text": "{mensagem}"}"#.to_string(),
+            token_file: dir.join("telegram.txt").to_string_lossy().to_string(),
+            targets: vec![NotifyTarget {
+                name: "fulano_telegram".to_string(),
+                url: "https://example.invalid/bot{secret}/sendMessage".to_string(),
+                payload: r#"{"chat_id": 99, "text": "{mensagem}"}"#.to_string(),
+                // no token_file: inherits the default's
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let e = send_to(Some(&cfg), Some(&vault), "fulano_telegram", "k", "m", "").unwrap_err();
+        assert!(
+            !e.contains("has no secret yet"),
+            "the inherited token resolved: {e}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
