@@ -1178,6 +1178,31 @@ impl McpRegistry {
         None
     }
 
+    /// 5.47: runs a tool on a NAMED server (the weekly report's
+    /// email: the first-match of call() could run another server's
+    /// same-named tool — here the server is explicit). None = the
+    /// server is not live, or it has no tool with that name (the
+    /// caller logs which of the two: check tools_for first)
+    pub fn call_on(
+        &self,
+        server: &str,
+        name: &str,
+        args: &J,
+    ) -> Option<Result<McpCallResult, String>> {
+        for (s, ts) in &self.servers {
+            if self.is_paused(&s.cfg.name) {
+                continue;
+            }
+            if s.cfg.name == server {
+                if ts.iter().any(|t| t.name == name) {
+                    return Some(s.call(name, args));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     /// 5.16l: the retry with the user's decision (on the named
     /// server)
     pub fn call_approved(

@@ -2337,6 +2337,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             eb_guard: Some(&d.eb_guard),
                             artifact: Arc::new(Mutex::new(None)),
                             graph: Some(d.graph.as_ref()),
+                            notify: d.cfg.notify.as_ref(),
                         };
                         let rid = format!("c{}", d.req_seq.fetch_add(1, Ordering::SeqCst));
                         match d.run_tool(&env, &name, &args, &rid) {
@@ -4146,6 +4147,7 @@ degraded={degraded})"
                         artifact: canvas.clone(),
                         // 5.22: the knowledge graph (the page's requirements)
                         graph: Some(self.graph.as_ref()),
+                        notify: self.cfg.notify.as_ref(),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(AskParams {
                         graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
@@ -4431,6 +4433,85 @@ degraded={degraded})"
             &summary,
             &|s| self.log(s),
         );
+        // 5.47: the EMAIL (the user's channel of choice: the gmail
+        // MCP's send_message, the recipient in [notify] email_to).
+        // Fail-soft like the rest: an error never blocks the tick,
+        // an approval-needed is logged (no human in the tick)
+        self.send_weekly_email(&summary);
+    }
+
+    /// 5.47: the weekly report's email — through the gmail MCP (the
+    /// user's OAuth token sends it as the user). The recipient is
+    /// the config's email_to (never hardcoded). The tool is looked
+    /// up on the gmail server (the send_message; the presence is
+    /// verified before the call — the first-match of mcp.call could
+    /// be another server's same-named tool)
+    fn send_weekly_email(&self, summary: &str) {
+        let Some(notify) = self.cfg.notify.as_ref() else {
+            return;
+        };
+        let to = notify.email_to.trim().to_string();
+        if to.is_empty() {
+            self.log(
+                "weekly report: no email_to in [notify]: no email (the log + the channel only)",
+            );
+            return;
+        }
+        // the server + the tool: the config's, with the documented
+        // defaults (the gmail MCP's send_message)
+        let server = if notify.email_server.trim().is_empty() {
+            "gmail"
+        } else {
+            notify.email_server.trim()
+        };
+        let tool = if notify.email_tool.trim().is_empty() {
+            "send_message"
+        } else {
+            notify.email_tool.trim()
+        };
+        if self.mcp.tools_for(server).is_empty() {
+            self.log(&format!(
+                "weekly report: no {server} MCP: no email (the log + the channel only)"
+            ));
+            return;
+        }
+        if !self
+            .mcp
+            .tools_for(server)
+            .iter()
+            .any(|t| t.name == tool)
+        {
+            self.log(&format!(
+                "weekly report: no {tool} tool on {server}: no email"
+            ));
+            return;
+        }
+        let args = serde_json::json!({
+            "to": [to],
+            "subject": format!(
+                "Nous - relatorio semanal de modelos ({})",
+                chrono::Local::now().format("%Y-%m-%d")
+            ),
+            "body": summary,
+        });
+        match self.mcp.call_on(server, tool, &args) {
+            Some(Ok(crate::mcp::McpCallResult::Text(_))) => {
+                self.log(&format!("weekly report: email sent via {server} to {to}"));
+            }
+            Some(Ok(crate::mcp::McpCallResult::Approval(_))) => {
+                self.log(&format!(
+                    "weekly report: email needs approval on {server}: not sent (the tick has no human)"
+                ));
+            }
+            Some(Err(e)) => {
+                self.log(&format!("weekly report: email failed: {e}"));
+            }
+            None => {
+                self.log(&format!(
+                    "weekly report: {server} not live between the checks: no email"
+                ));
+            }
+        }
     }
 
     /// The router's canaries (src/canary.rs): once a day, the review
@@ -8793,6 +8874,7 @@ request.".to_string()
             artifact: canvas,
             // 5.22: the knowledge graph (the page's requirements)
             graph: Some(self.graph.as_ref()),
+            notify: self.cfg.notify.as_ref(),
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -13513,6 +13595,10 @@ pub struct ToolEnv<'a> {
     /// page_requirements tool reads the page's requirement from it;
     /// None outside the daemon's ask paths)
     graph: Option<&'a crate::graph::Graph>,
+    /// 5.47: the notify channels' config (the notify tool's `para`
+    /// sends through a named channel; None outside the daemon =
+    /// the tool answers the error)
+    notify: Option<&'a crate::config::NotifyConfig>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the

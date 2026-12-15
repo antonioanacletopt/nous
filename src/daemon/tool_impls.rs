@@ -1040,6 +1040,47 @@ pub(super) fn tool_notify(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -
             "error: missing 'mensagem' argument (the alert's text)".to_string(),
         );
     }
+    // 5.47: the NAMED channel (the user's request to reach a
+    // contact: telegram, whatsapp, ...). The message goes through
+    // the channel and NOT to the panel (a deliberate send, not a
+    // house alert)
+    let para = args.get("para").and_then(|p| p.as_str()).unwrap_or("");
+    if !para.trim().is_empty() {
+        let Some(channels) = env.and_then(|e| e.notify) else {
+            return match env {
+                // outside the daemon's ask paths (no context at all)
+                None => ToolResult::Error(
+                    "error: notify needs the daemon's context (the chat)".to_string(),
+                ),
+                // the daemon runs, the user has no channels yet
+                Some(_) => ToolResult::Error(
+                    "error: no channels configured ([notify.target] in the config; docs/notify.md)"
+                        .to_string(),
+                ),
+            };
+        };
+        return match crate::notify_channel::send_to(
+            Some(channels),
+            para,
+            "mensagem",
+            msg,
+        ) {
+            Ok(out) => {
+                log(&format!(
+                    "notify: sent to '{}': {}",
+                    para.trim(),
+                    msg.chars().take(120).collect::<String>()
+                ));
+                ToolResult::Material(format!(
+                    "{out}. Finish with 1 short sentence; do not repeat the message at length."
+                ))
+            }
+            Err(e) => {
+                log(&format!("notify: {e}"));
+                ToolResult::Error(e)
+            }
+        };
+    }
     let Some(q) = env.and_then(|e| e.alerts) else {
         return ToolResult::Error(
             "error: notify needs the daemon's context (the chat)".to_string(),

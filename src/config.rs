@@ -77,13 +77,46 @@ pub struct Config {
 /// webhook, or any HTTP). `header_name` + `header_value` = an
 /// optional auth header (e.g. "Authorization" + "Bearer <token>").
 /// Empty url = no channel (fail-soft: the message stays in the
-/// log + the panel's alerts)
+/// log + the panel's alerts). 5.47: `payload` = the body's
+/// template (the channel's own format: the placeholders
+/// {mensagem} {kind} {ts}; empty = the house's default JSON);
+/// `email_to` = the weekly report's email recipient (the gmail
+/// MCP sends it; empty = no email); `targets` = the named
+/// channels the assistant sends to on request (docs/notify.md)
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct NotifyConfig {
     pub url: String,
     pub header_name: String,
     pub header_value: String,
+    /// 5.47: the body's template (the channel's format). The
+    /// placeholders {mensagem} {kind} {ts} are replaced (the text
+    /// ones JSON-escaped, so a JSON template stays valid)
+    pub payload: String,
+    /// 5.47: the weekly report's email recipient (the gmail MCP's
+    /// send_message sends it). Empty = no email (the channel only)
+    pub email_to: String,
+    /// 5.47: the MCP server that sends the report's email (the
+    /// empty default = "gmail") and the tool to call (the empty
+    /// default = "send_message") — config-driven, no hardcode
+    pub email_server: String,
+    pub email_tool: String,
+    /// 5.47: the named channels — the assistant sends to them on
+    /// request (the notify tool's `para`: "envia X para Y")
+    pub targets: Vec<NotifyTarget>,
+}
+
+/// 5.47: one named channel ([notify.target]): where the assistant
+/// can send a message on the user's request (a contact on
+/// Telegram, WhatsApp, ...). Same shape as [notify] + the name
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct NotifyTarget {
+    pub name: String,
+    pub url: String,
+    pub header_name: String,
+    pub header_value: String,
+    pub payload: String,
 }
 
 /// build 5.15 (phase 4): [linguagem] lingua = "pt" | "en" (default

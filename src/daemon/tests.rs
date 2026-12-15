@@ -77,6 +77,7 @@ fn the_page_tools_read_edit_and_show_files() {
         eb_guard: None,
         artifact: Arc::new(Mutex::new(None)),
         graph: Some(&g),
+        notify: None,
     };
     let mat = |r: ToolResult| match r {
         ToolResult::Material(m) => m,
@@ -155,6 +156,7 @@ fn fin_report_stashes_the_canvas_pointer_and_persists_the_artifact() {
         eb_guard: None,
         artifact,
         graph: None,
+        notify: None,
     };
     let args = json!({"mes": "2026-03"});
     let r = tool_fin_report(Some(&env), &args, &|_: &str| {});
@@ -1446,6 +1448,7 @@ fn test_toolenv<'a>(
         eb_guard: None,
         artifact: Arc::new(Mutex::new(None)),
         graph: None,
+        notify: None,
     }
 }
 
@@ -1713,6 +1716,7 @@ fn run_background_without_an_interactive_session_is_an_error() {
         eb_guard: None,
         artifact: Arc::new(Mutex::new(None)),
         graph: None,
+        notify: None,
     };
     let args = json!({"cmd": "echo x", "background": true});
     let r = tool_run(Some(&env), &args, &|_| {});
@@ -2039,6 +2043,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         eb_guard: None,
         artifact: Arc::new(Mutex::new(None)),
         graph: None,
+        notify: None,
     };
     // creates the plan
     let r = tool_todo(
@@ -2113,6 +2118,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         eb_guard: None,
         artifact: Arc::new(Mutex::new(None)),
         graph: None,
+        notify: None,
     };
     let _ = tool_todo(
         Some(&mut env_b),
@@ -3887,4 +3893,124 @@ fn memory_file_hash_and_freshness() {
         !file_equal(&None, "h"),
         "sem hash anterior = primeira ingesta"
     );
+}
+
+// 5.47: the notify tool's `para` — the NAMED channel (the user's
+// request to reach a contact: telegram, whatsapp, ...). The name
+// is matched against the config: a wrong name lists the configured
+// ones (the model corrects itself); no channels = a clean error;
+// without `para` the panel's alert path is unchanged
+#[test]
+fn the_notify_tool_sends_through_the_named_channel() {
+    let cfg = crate::config::NotifyConfig {
+        targets: vec![crate::config::NotifyTarget {
+            name: "antonio_telegram".to_string(),
+            url: "https://example.invalid/post".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let env = ToolEnv {
+        cwd: PathBuf::from("."),
+        allow: vec![],
+        always: vec![],
+        always_path: None,
+        always_proj: vec![],
+        always_proj_path: None,
+        session: Arc::new(Mutex::new(Vec::new())),
+        auth: None,
+        sink: None,
+        snap_rid: None,
+        cancel: None,
+        procs: None,
+        todos: None,
+        todo_key: None,
+        tasks: None,
+        alerts: None,
+        db: None,
+        data_dir: None,
+        eb_guard: None,
+        artifact: Arc::new(Mutex::new(None)),
+        graph: None,
+        notify: Some(&cfg),
+    };
+    let r = tool_notify(
+        Some(&env),
+        &json!({"mensagem": "ola", "para": "whatsapp"}),
+        &|_: &str| {},
+    );
+    let ToolResult::Error(e) = r else {
+        panic!("a wrong name must be refused");
+    };
+    assert!(
+        e.contains("unknown channel 'whatsapp'") && e.contains("antonio_telegram"),
+        "{e}"
+    );
+
+    // no channels configured: the clean error (the model stops
+    // offering the send)
+    let env_none = ToolEnv {
+        cwd: PathBuf::from("."),
+        allow: vec![],
+        always: vec![],
+        always_path: None,
+        always_proj: vec![],
+        always_proj_path: None,
+        session: Arc::new(Mutex::new(Vec::new())),
+        auth: None,
+        sink: None,
+        snap_rid: None,
+        cancel: None,
+        procs: None,
+        todos: None,
+        todo_key: None,
+        tasks: None,
+        alerts: None,
+        db: None,
+        data_dir: None,
+        eb_guard: None,
+        artifact: Arc::new(Mutex::new(None)),
+        graph: None,
+        notify: None,
+    };
+    let r = tool_notify(
+        Some(&env_none),
+        &json!({"mensagem": "ola", "para": "x"}),
+        &|_: &str| {},
+    );
+    let ToolResult::Error(e) = r else {
+        panic!("no channels = a clean error");
+    };
+    assert!(e.contains("no channels configured"), "{e}");
+
+    // without `para`: the panel's alert path is unchanged (the
+    // channel is not touched)
+    let alerts = Arc::new(Mutex::new(Vec::new()));
+    let env_panel = ToolEnv {
+        cwd: PathBuf::from("."),
+        allow: vec![],
+        always: vec![],
+        always_path: None,
+        always_proj: vec![],
+        always_proj_path: None,
+        session: Arc::new(Mutex::new(Vec::new())),
+        auth: None,
+        sink: None,
+        snap_rid: None,
+        cancel: None,
+        procs: None,
+        todos: None,
+        todo_key: None,
+        tasks: None,
+        alerts: Some(&alerts),
+        db: None,
+        data_dir: None,
+        eb_guard: None,
+        artifact: Arc::new(Mutex::new(None)),
+        graph: None,
+        notify: Some(&cfg),
+    };
+    let r = tool_notify(Some(&env_panel), &json!({"mensagem": "ola"}), &|_: &str| {});
+    assert!(matches!(r, ToolResult::Material(_)), "the alert goes on");
+    assert_eq!(alerts.lock().unwrap().len(), 1, "one alert enqueued");
 }

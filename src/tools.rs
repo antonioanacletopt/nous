@@ -595,7 +595,7 @@ per call; call again for each distinct fact."
         ToolDef {
             name: "notify".to_string(),
             read_only_hint: None,
-            description: "Sends an ALERT to the user (the TUI's status panel while it is open, a page in the browser otherwise). Use while RUNNING A SCHEDULED TASK when something needs the user's attention (a new email arrived, a failure, a value out of the range, the thing to check is done). The message is SHORT and COMPLETE: it is read without the conversation. Do not use it for normal chat replies (the answer already reaches the user)."
+            description: "Sends an ALERT to the user (the TUI's status panel while it is open, a page in the browser otherwise). Use while RUNNING A SCHEDULED TASK when something needs the user's attention (a new email arrived, a failure, a value out of the range, the thing to check is done). The message is SHORT and COMPLETE: it is read without the conversation. Do not use it for normal chat replies (the answer already reaches the user). With 'para' set (5.47), the message goes through the NAMED channel instead ([notify.target] of the config: a contact on Telegram, WhatsApp, ... — the user asked for it: 'envia isso para o Antonio por telegram')."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -603,6 +603,10 @@ per call; call again for each distinct fact."
                     "mensagem": {
                         "type": "string",
                         "description": "the alert's text (short and complete, in the user's language)"
+                    },
+                    "para": {
+                        "type": "string",
+                        "description": "optional: the channel's NAME to send the message to (a [notify.target] of the config; on an unknown name the error lists the configured ones). When set the panel does NOT get the alert — the message goes to the contact only"
                     }
                 },
                 "required": ["mensagem"]
