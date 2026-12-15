@@ -3904,7 +3904,23 @@ raw-archive.jsonl (buffer keeps only the pending)"
         self.last_activity.store(now_ts(), Ordering::Relaxed);
         self.asks_active.fetch_add(1, Ordering::Relaxed);
         let _in_flight = AskGuard(self.asks_active.clone());
-        let q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let raw_q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        // 5.50: the house rule (the user's standard): every secret in
+        // the question goes to the vault WITHOUT being asked, and the
+        // question continues with the tokens only — the LLM, the RAW,
+        // the session and the notify never hold the value. Fail-closed
+        // (the 6.7 contract): a locked vault = the ask refuses with a
+        // clear message
+        let q = match self.secrets.auto_vault(&raw_q) {
+            Ok(r) => r,
+            Err(e) => {
+                self.log(&format!("auto-vault (ask): {e}"));
+                return (
+                    json!({"error": format!("cofre: {e}")}),
+                    500,
+                );
+            }
+        };
         // build 5.4: attached images (local paths; the client already
         // verified their existence). The local kernel has no vision, so
         // these do NOT go through ask_once — the request goes to the
