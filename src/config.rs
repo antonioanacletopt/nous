@@ -104,11 +104,21 @@ pub struct NotifyConfig {
     /// 5.47: the named channels — the assistant sends to them on
     /// request (the notify tool's `para`: "envia X para Y")
     pub targets: Vec<NotifyTarget>,
+    /// 5.49: the DEFAULT channel's secret file (same rule as the
+    /// targets: imported into the vault as `notify:default` and
+    /// deleted; the send substitutes `{secret}`)
+    pub token_file: String,
 }
 
 /// 5.47: one named channel ([notify.target]): where the assistant
 /// can send a message on the user's request (a contact on
-/// Telegram, WhatsApp, ...). Same shape as [notify] + the name
+/// Telegram, WhatsApp, ...). Same shape as [notify] + the name.
+/// 5.49: `token_file` = the path of the FILE holding the channel's
+/// secret (a bot token, an api key): the startup migration imports
+/// it into the vault (id `notify:<name>`) and deletes the file;
+/// the send then substitutes `{secret}` (in the url, the header
+/// and the payload) with the vault's value — the token NEVER
+/// lives in the config
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct NotifyTarget {
@@ -117,6 +127,7 @@ pub struct NotifyTarget {
     pub header_name: String,
     pub header_value: String,
     pub payload: String,
+    pub token_file: String,
 }
 
 /// build 5.15 (phase 4): [linguagem] lingua = "pt" | "en" (default

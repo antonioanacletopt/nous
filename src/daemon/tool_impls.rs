@@ -1066,6 +1066,7 @@ pub(super) fn tool_notify(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -
         let destino = args.get("destino").and_then(|d| d.as_str()).unwrap_or("");
         return match crate::notify_channel::send_to(
             Some(channels),
+            env.and_then(|e| e.vault),
             para,
             "mensagem",
             msg,

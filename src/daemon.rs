@@ -1527,6 +1527,10 @@ impl Daemon {
         crate::mcp::migrate_tokens_to_vault(&cfg.mcp.servers, &vault, &|m| {
             append_log(&data_dir.join("daemon.log"), m)
         });
+        // 5.49: the notify channels' secrets (the same rule)
+        crate::notify_channel::migrate_notify_to_vault(cfg.notify.as_ref(), &vault, &|m| {
+            append_log(&data_dir.join("daemon.log"), m)
+        });
         let mcp = crate::mcp::McpRegistry::start(
             &cfg.mcp.servers,
             accept_language,
@@ -1790,6 +1794,7 @@ impl Daemon {
                             });
                         crate::notify_channel::send(
                             cfg.notify.as_ref(),
+                            Some(secrets.as_ref()),
                             "tuning",
                             &msg,
                             &|s| append_log(&log_path, s),
@@ -2354,6 +2359,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             artifact: Arc::new(Mutex::new(None)),
                             graph: Some(d.graph.as_ref()),
                             notify: d.cfg.notify.as_ref(),
+                            vault: Some(d.secrets.as_ref()),
                         };
                         let rid = format!("c{}", d.req_seq.fetch_add(1, Ordering::SeqCst));
                         match d.run_tool(&env, &name, &args, &rid) {
@@ -4164,6 +4170,7 @@ degraded={degraded})"
                         // 5.22: the knowledge graph (the page's requirements)
                         graph: Some(self.graph.as_ref()),
                         notify: self.cfg.notify.as_ref(),
+                        vault: Some(self.secrets.as_ref()),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(AskParams {
                         graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
@@ -4445,6 +4452,7 @@ degraded={degraded})"
         self.log(&format!("weekly report: model metrics built ({} chars)", summary.chars().count()));
         crate::notify_channel::send(
             self.cfg.notify.as_ref(),
+            Some(self.secrets.as_ref()),
             "weekly_report",
             &summary,
             &|s| self.log(s),
@@ -8891,6 +8899,7 @@ request.".to_string()
             // 5.22: the knowledge graph (the page's requirements)
             graph: Some(self.graph.as_ref()),
             notify: self.cfg.notify.as_ref(),
+            vault: Some(self.secrets.as_ref()),
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -13615,6 +13624,9 @@ pub struct ToolEnv<'a> {
     /// sends through a named channel; None outside the daemon =
     /// the tool answers the error)
     notify: Option<&'a crate::config::NotifyConfig>,
+    /// 5.49: the vault (the channels' secrets live in it; the
+    /// notify tool resolves `{secret}` through it)
+    vault: Option<&'a crate::secrets::SecretStore>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
@@ -14507,6 +14519,7 @@ impl SleepWatcher {
                         });
                     crate::notify_channel::send(
                         self.cfg.notify.as_ref(),
+                        Some(self.secrets.as_ref()),
                         "tuning",
                         &msg,
                         &|s| append_log(&self.log_path, s),

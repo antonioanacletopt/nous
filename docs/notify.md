@@ -24,6 +24,7 @@ payload = ""      # o corpo do pedido (o formato do canal)
 email_to = ""     # o destinatario do email do relatorio semanal
 email_server = "" # o MCP que envia o email (vazio = gmail)
 email_tool = ""   # a tool do MCP (vazia = send_message)
+token_file = ""   # o FICHEIRO com o segredo do canal (o cofre)
 
 [[notify.target]]
 name = "antonio_telegram"
@@ -31,6 +32,7 @@ url = "..."
 payload = "..."
 header_name = ""
 header_value = ""
+token_file = ""   # o FICHEIRO com o segredo deste canal
 ```
 
 - `url` vazio = sem canal (so o log + o painel). `email_to` vazio =
@@ -44,24 +46,32 @@ header_value = ""
 
 ## Telegram (passo a passo)
 
-1. Criar o bot: falar com o @BotFather no Telegram, comando
-   `/newbot`, escolher nome e username. O BotFather devolve o
-   TOKEN (formato `123456:ABC-DEF...`).
+1. Criar o bot: falar com o **@BotFather OFICIAL** (o do link
+   https://t.me/BotFather — a pesquisa do Telegram mistura
+   imitacoes; o verdadeiro tem visto azul). Comando `/newbot`,
+   escolher nome e username (acaba em `bot`). O BotFather
+   devolve o TOKEN (formato `123456:ABC-DEF...`).
 2. Descobrir o chat_id: falar com o bot (mandar qualquer
    mensagem) e abrir
    `https://api.telegram.org/bot<TOKEN>/getUpdates` — o campo
    `result[0].message.chat.id`.
-3. Config no `config.toml`:
+3. Guardar o token num ficheiro (o cofre leva-o no arranque):
 
 ```toml
 [notify]
-url = "https://api.telegram.org/bot<TOKEN>/sendMessage"
+url = "https://api.telegram.org/bot{secret}/sendMessage"
 payload = '{"chat_id": <CHAT_ID>, "text": "{mensagem}"}'
+token_file = "tokens/telegram.txt"
 ```
 
+O token NUNCA vai no config: escreve-se no ficheiro
+`tokens/telegram.txt` (uma vez) e no arranque seguinte a
+migracao move-o ao cofre e apaga o ficheiro. A partir dai o
+cofre e a unica casa do valor (a send substitui o `{secret}` do
+url pelo valor do cofre).
+
 4. Reiniciar o daemon. Teste: pedir no chat "envia teste para o
-   telegram" (com o target criado; ver abaixo) ou esperar por um
-   aviso do sistema.
+   telegram" ou esperar por um aviso do sistema.
 
 Nota: o Telegram recusa o JSON por omissao (quer `chat_id` +
 `text`), por isso o `payload` e obrigatorio aqui.
@@ -78,7 +88,8 @@ Opcao simples (CallMeBot, mensagens para o PROPRIO numero):
 ```toml
 [[notify.target]]
 name = "antonio_whatsapp"
-url = "https://api.callmebot.com/whatsapp.php?phone=<NUMERO>&text={mensagem}&apikey=<KEY>"
+url = "https://api.callmebot.com/whatsapp.php?phone=<NUMERO>&text={mensagem}&apikey={secret}"
+token_file = "tokens/callmebot.txt"
 ```
 
 Opcao completa (Meta Cloud API, pode enviar a outros contactos,
@@ -89,8 +100,9 @@ precisa de uma app na Meta Developer Platform):
 name = "negocio_whatsapp"
 url = "https://graph.facebook.com/v21.0/<PHONE_ID>/messages"
 header_name = "Authorization"
-header_value = "Bearer <TOKEN>"
-payload = '{"messaging_product":"whatsapp","to":"<NUMERO>","type":"text","text":{"body":"{mensagem}"}}'
+header_value = "Bearer {secret}"
+payload = '{"messaging_product":"whatsapp","to":"{destino}","type":"text","text":{"body":"{mensagem}"}}'
+token_file = "tokens/whatsapp_meta.txt"
 ```
 
 ## Email (o MCP gmail)
@@ -178,6 +190,12 @@ cofre e APAGADOS do disco. Desde ai:
 - em modo passphrase (a `nous vault unlock`), tudo fica fechado
   ate ao unlock (fail-closed): os MCP morrem com erro limpo ate
   la
+
+5.49: os canais de notify tambem tem o segredo no cofre. O config
+leva so o `token_file` (o caminho do ficheiro com o token) e o
+`{secret}` no url/cabecalho/payload; no arranque a migracao
+importa o ficheiro ao cofre (id `notify:<nome>` / `notify:default`)
+e apaga-o. Cada envio substitui o `{secret}` pelo valor do cofre.
 
 ## O relatorio semanal
 

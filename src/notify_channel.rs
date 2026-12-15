@@ -12,10 +12,64 @@
 /// sends a message to a contact on the user's request (the notify
 /// tool's `para`: "envia X para Y").
 ///
+/// 5.48: the recipient on demand (the contact the user asked
+/// for: "envia X para fulano"). 5.49: the channel's secret lives
+/// in the VAULT (id `notify:<name>` / `notify:default`) — the
+/// config only holds the token_file path (the migration imports
+/// and deletes it); the send substitutes `{secret}` (in the url,
+/// the header, the payload) with the vault's value.
+///
 /// The channel is fail-soft: a failure to send never blocks
 /// the daemon. The message is logged either way.
 use crate::config::{NotifyConfig, NotifyTarget};
 use serde::Serialize;
+
+/// The vault id of the DEFAULT channel's secret
+pub const DEFAULT_SECRET_ID: &str = "notify:default";
+
+/// The vault id of a named target's secret
+fn target_secret_id(name: &str) -> String {
+    format!("notify:{}", name.trim())
+}
+
+/// 5.49: the channel's secret: the vault first, the file as the
+/// fallback (and the migration's source). None = no secret file
+/// configured (the channel needs no token)
+fn resolve_secret(
+    vault: Option<&crate::secrets::SecretStore>,
+    token_file: &str,
+    id: &str,
+) -> Option<String> {
+    if token_file.trim().is_empty() {
+        return None;
+    }
+    if let Some(v) = vault {
+        if let Ok(Some(t)) = v.retrieve(id) {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    // the file fallback (pre-migration, or a house without the vault)
+    let t = std::fs::read_to_string(token_file.trim()).ok()?;
+    let t = t.trim().to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+/// 5.49: `{secret}` in the url / the header / the payload — the
+/// token goes where the user put the placeholder (the Telegram
+/// token rides in the URL; the WhatsApp Meta one in the header)
+fn with_secret(s: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(t) => s.replace("{secret}", t),
+        None => s.to_string(),
+    }
+}
 
 /// The notification's payload (the default webhook's body).
 #[derive(Serialize)]
@@ -94,6 +148,7 @@ fn post(url: &str, header_name: &str, header_value: &str, body: &str) -> Result<
 /// `msg` is the human-readable text.
 pub fn send(
     cfg: Option<&NotifyConfig>,
+    vault: Option<&crate::secrets::SecretStore>,
     kind: &str,
     msg: &str,
     log: &dyn Fn(&str),
@@ -108,8 +163,11 @@ pub fn send(
         log(&format!("notify ({kind}): {msg}"));
         return;
     }
-    let body = render(&c.payload, kind, msg, "");
-    match post(&c.url, &c.header_name, &c.header_value, &body) {
+    let secret = resolve_secret(vault, &c.token_file, DEFAULT_SECRET_ID);
+    let url = with_secret(&c.url, secret.as_deref());
+    let hv = with_secret(&c.header_value, secret.as_deref());
+    let body = render(&with_secret(&c.payload, secret.as_deref()), kind, msg, "");
+    match post(&url, &c.header_name, &hv, &body) {
         Ok(()) => log(&format!("notify ({kind}): sent to channel")),
         Err(e) => log(&format!(
             "notify ({kind}): send failed ({e}) — the message is in the log and the panel"
@@ -131,6 +189,7 @@ pub fn target_names(cfg: Option<&NotifyConfig>) -> Vec<String> {
 /// The outcome comes back for the tool's answer
 pub fn send_to(
     cfg: Option<&NotifyConfig>,
+    vault: Option<&crate::secrets::SecretStore>,
     name: &str,
     kind: &str,
     msg: &str,
@@ -185,8 +244,22 @@ pub fn send_to(
             t.name.trim()
         ));
     }
-    let body = render(&t.payload, kind, msg, destino);
-    match post(&t.url, &t.header_name, &t.header_value, &body) {
+    // 5.49: the channel's secret (the vault first; the file is the
+    // pre-migration fallback). A template with {secret} and no
+    // secret = a clean refusal (the token was never given)
+    let secret = resolve_secret(vault, &t.token_file, &target_secret_id(&t.name));
+    if needs_secret(t) && secret.is_none() {
+        return Err(format!(
+            "error: the channel '{}' has no secret yet (the url/payload/header has {{secret}}; the token goes in the file '{}' and is migrated to the vault at the restart, or the user gives it and it is stored)",
+            t.name.trim(),
+            t.token_file.trim()
+        ));
+    }
+    let secret_d = secret.as_deref();
+    let url = with_secret(&t.url, secret_d);
+    let hv = with_secret(&t.header_value, secret_d);
+    let body = render(&with_secret(&t.payload, secret_d), kind, msg, destino);
+    match post(&url, &t.header_name, &hv, &body) {
         Ok(()) => Ok(format!("the message went to the channel '{}'", t.name.trim())),
         Err(e) => Err(format!(
             "error: the channel '{}' refused the message ({e})",
@@ -195,9 +268,67 @@ pub fn send_to(
     }
 }
 
+/// 5.49: does the channel need a secret? (a {secret} in the url,
+/// the header value or the payload)
+fn needs_secret(t: &NotifyTarget) -> bool {
+    t.url.contains("{secret}")
+        || t.header_value.contains("{secret}")
+        || t.payload.contains("{secret}")
+}
+
+/// 5.49: the migration of the notify channels' secrets — the same
+/// rule as the MCP tokens: the file's value goes to the vault (the
+/// id: `notify:<name>` for a target, `notify:default` for the
+/// [notify] section) and the plaintext file is removed. Idempotent:
+/// a vault that already holds the id still removes the file (the
+/// plaintext is redundant); a missing/empty file = nothing to do
+pub fn migrate_notify_to_vault(
+    cfg: Option<&NotifyConfig>,
+    vault: &crate::secrets::SecretStore,
+    log: &dyn Fn(&str),
+) {
+    let Some(c) = cfg else {
+        return;
+    };
+    let import = |token_file: &str, id: &str, name: &str| {
+        if token_file.trim().is_empty() {
+            return;
+        }
+        let path = std::path::PathBuf::from(token_file.trim());
+        if !path.is_file() {
+            return;
+        }
+        let in_vault = vault.retrieve(id).ok().flatten().is_some();
+        if in_vault {
+            let _ = std::fs::remove_file(&path);
+            log(&format!("vault: the channel '{name}' is already in the vault; the plaintext file removed"));
+            return;
+        }
+        let Ok(value) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            return;
+        }
+        if vault.store_scoped(id, "", &value).is_ok() {
+            let _ = std::fs::remove_file(&path);
+            log(&format!("vault: the channel '{name}' imported and the plaintext file removed"));
+        } else {
+            log(&format!("vault: the import of the channel '{name}' failed (the file stays)"));
+        }
+    };
+    import(&c.token_file, DEFAULT_SECRET_ID, "[notify]");
+    for t in &c.targets {
+        let id = target_secret_id(&t.name);
+        import(&t.token_file, &id, t.name.trim());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn the_default_payload_is_the_json_of_the_three_fields() {
@@ -251,19 +382,20 @@ mod tests {
                 header_name: String::new(),
                 header_value: String::new(),
                 payload: String::new(),
+                token_file: String::new(),
             }],
             ..Default::default()
         };
         // the resolution happens before any HTTP: a wrong name is
         // refused with the configured names in the message
-        let e = send_to(Some(&cfg), "antonio_telegram_xyz", "k", "m", "").unwrap_err();
+        let e = send_to(Some(&cfg), None, "antonio_telegram_xyz", "k", "m", "").unwrap_err();
         assert!(e.contains("unknown channel") && e.contains("Antonio_Telegram"), "{e}");
         // an empty channel list reads the same way
         let empty = NotifyConfig::default();
-        let e = send_to(Some(&empty), "x", "k", "m", "").unwrap_err();
+        let e = send_to(Some(&empty), None, "x", "k", "m", "").unwrap_err();
         assert!(e.contains("no channels configured"), "{e}");
         // no config at all: the same door
-        let e = send_to(None, "x", "k", "m", "").unwrap_err();
+        let e = send_to(None, None, "x", "k", "m", "").unwrap_err();
         assert!(e.contains("no channels configured"), "{e}");
     }
 
@@ -276,7 +408,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let e = send_to(Some(&cfg), "vazio", "k", "m", "").unwrap_err();
+        let e = send_to(Some(&cfg), None, "vazio", "k", "m", "").unwrap_err();
         assert!(e.contains("has no url"), "{e}");
     }
 
@@ -294,7 +426,115 @@ mod tests {
             }],
             ..Default::default()
         };
-        let e = send_to(Some(&cfg), "meta_whatsapp", "k", "m", "").unwrap_err();
+        let e = send_to(Some(&cfg), None, "meta_whatsapp", "k", "m", "").unwrap_err();
         assert!(e.contains("needs a 'destino'"), "{e}");
+    }
+
+    // 5.49: the channels' secrets live in the vault — the migration
+    // imports the token file (id notify:<name>) and deletes the
+    // plaintext; idempotent
+    #[test]
+    fn the_migration_moves_the_channel_secrets_to_the_vault() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-notify-vaultmig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = crate::secrets::SecretStore::open(&dir).unwrap();
+        let tok_default = dir.join("telegram_default.txt");
+        let tok_target = dir.join("telegram_target.txt");
+        std::fs::write(&tok_default, "BOT-TOKEN-1").unwrap();
+        std::fs::write(&tok_target, "BOT-TOKEN-2").unwrap();
+        let cfg = NotifyConfig {
+            url: "https://api.telegram.org/bot{secret}/sendMessage".to_string(),
+            token_file: tok_default.to_string_lossy().to_string(),
+            targets: vec![NotifyTarget {
+                name: "antonio_telegram".to_string(),
+                url: "https://api.telegram.org/bot{secret}/sendMessage".to_string(),
+                payload: r#"{"chat_id": 42, "text": "{mensagem}"}"#.to_string(),
+                token_file: tok_target.to_string_lossy().to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let l = logs.clone();
+            migrate_notify_to_vault(Some(&cfg), &vault, &move |m| {
+                l.lock().unwrap().push(m.to_string())
+            });
+        }
+        // the values are IN the vault...
+        assert_eq!(
+            vault.retrieve(DEFAULT_SECRET_ID).unwrap().as_deref(),
+            Some("BOT-TOKEN-1")
+        );
+        assert_eq!(
+            vault.retrieve("notify:antonio_telegram").unwrap().as_deref(),
+            Some("BOT-TOKEN-2")
+        );
+        // ...and NO plaintext survives
+        assert!(!tok_default.exists() && !tok_target.exists());
+        // idempotent: a second run finds the vault holding everything
+        {
+            let l = logs.clone();
+            migrate_notify_to_vault(Some(&cfg), &vault, &move |m| {
+                l.lock().unwrap().push(m.to_string())
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5.49: the {secret} resolution — the vault first, the file as
+    // the pre-migration fallback; a {secret} channel with no token
+    // anywhere refuses cleanly BEFORE any HTTP
+    #[test]
+    fn the_secret_resolves_from_the_vault_and_the_refusal_is_clean() {
+        let dir =
+            std::env::temp_dir().join(format!("nous-notify-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = crate::secrets::SecretStore::open(&dir).unwrap();
+        let tok = dir.join("bot.txt");
+        // the vault is empty: the file fallback answers
+        std::fs::write(&tok, "BOT-TOKEN-FILE").unwrap();
+        let got = resolve_secret(
+            Some(&vault),
+            tok.to_string_lossy().as_ref(),
+            "notify:antonio_telegram",
+        );
+        assert_eq!(got.as_deref(), Some("BOT-TOKEN-FILE"));
+        // the vault value wins over the file once migrated
+        vault
+            .store_scoped("notify:antonio_telegram", "", "BOT-TOKEN-VAULT")
+            .unwrap();
+        let got = resolve_secret(
+            Some(&vault),
+            tok.to_string_lossy().as_ref(),
+            "notify:antonio_telegram",
+        );
+        assert_eq!(got.as_deref(), Some("BOT-TOKEN-VAULT"));
+        // the substitution in the url (the Telegram token rides in it)
+        let url = with_secret("https://api.telegram.org/bot{secret}/sendMessage", got.as_deref());
+        assert_eq!(
+            url,
+            "https://api.telegram.org/botBOT-TOKEN-VAULT/sendMessage"
+        );
+        // a {secret} channel with NO secret anywhere: the clean
+        // refusal (before any HTTP). A DIFFERENT target (its vault
+        // id untouched, the token file missing) — the one above has
+        // the value in the vault and would send for real
+        let cfg = NotifyConfig {
+            targets: vec![NotifyTarget {
+                name: "sem_token".to_string(),
+                url: "https://example.invalid/bot{secret}/sendMessage".to_string(),
+                payload: r#"{"chat_id": 42, "text": "{mensagem}"}"#.to_string(),
+                token_file: dir.join("nao-existe.txt").to_string_lossy().to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let e = send_to(Some(&cfg), Some(&vault), "sem_token", "k", "m", "").unwrap_err();
+        assert!(e.contains("has no secret yet"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
