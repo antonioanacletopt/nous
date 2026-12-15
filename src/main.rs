@@ -3912,24 +3912,34 @@ fn main() -> Result<()> {
                         match vault.unlock(pp.trim(), &salt) {
                             Ok(()) => {
                                 vault.extend_session(DAEMON_VAULT_SESSION_SECS);
-                                println!(
-                                    "{}",
-                                    cf1(
-                                        "vault_auto_unlock",
-                                        DAEMON_VAULT_SESSION_SECS.to_string()
-                                    )
+                                let msg = cf1(
+                                    "vault_auto_unlock",
+                                    DAEMON_VAULT_SESSION_SECS.to_string(),
                                 );
+                                // the log too: the daemon's stdout is
+                                // DEVNULL in the detached start — the
+                                // security state must be visible in
+                                // daemon.log (the docs promise it)
+                                crate::daemon::append_log(
+                                    &data.join("daemon.log"),
+                                    &msg,
+                                );
+                                println!("{msg}");
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "{}",
-                                    cf1("vault_auto_unlock_falhou", e.to_string())
+                                let msg = cf1("vault_auto_unlock_falhou", e.to_string());
+                                crate::daemon::append_log(
+                                    &data.join("daemon.log"),
+                                    &msg,
                                 );
+                                eprintln!("{msg}");
                             }
                         }
                     }
                     _ => {
-                        eprintln!("{}", ct("vault_sem_env"));
+                        let msg = ct("vault_sem_env").to_string();
+                        crate::daemon::append_log(&data.join("daemon.log"), &msg);
+                        eprintln!("{msg}");
                     }
                 }
             }
