@@ -67,8 +67,8 @@ pub fn session_recent_block(entries: &[crate::raw::RawEntry], limit: usize) -> S
             "- [{} {}] user: {}\n  nous: {}\n",
             e.source,
             crate::raw::fmt_ts(e.ts),
-            plain_truncate(&e.text, 400),
-            plain_truncate(e.answer.as_deref().unwrap_or(""), 400)
+            plain_truncate(&e.text, 400, false),
+            plain_truncate(e.answer.as_deref().unwrap_or(""), 400, false)
         ));
     }
     out
@@ -100,14 +100,21 @@ pub fn shared_tail_sections(
 /// transcript of the session as plain text (no markdown: the style of
 /// old answers cannot leak into the new ones) + truncation. Local
 /// copy for the session's functions (the daemon's plain_truncate is
-/// a method on the Daemon's scope; this is the same pure function)
-fn plain_truncate(s: &str, max: usize) -> String {
+/// a method on the Daemon's scope; this is the same pure function).
+/// `keep_lines`: the CONVERSATION (session_messages, the upstream's
+/// real messages) keeps the newlines — a table answer must stay a
+/// table, not collapse to one line (MEASURED: the model imitated the
+/// flattened version and re-emitted the 20-row table on a single
+/// line). The oracle's TEXT BLOCK (session_recent_block) flattens to
+/// spaces: each turn stays on its clean "user:/nous:" lines for the 8B
+fn plain_truncate(s: &str, max: usize, keep_lines: bool) -> String {
+    let sep = if keep_lines { "\n" } else { " " };
     let flat: String = s
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(sep)
         .replace("**", "")
         .replace('`', "");
     truncate_chars(&flat, max)
@@ -231,14 +238,14 @@ pub fn session_messages(
     recent.reverse();
     let mut msgs = Vec::new();
     for e in &recent {
-        let q = match secrets.redact(&plain_truncate(&e.text, 400)) {
+        let q = match secrets.redact(&plain_truncate(&e.text, 400, true)) {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
         msgs.push(json!({"role": "user", "content": q}));
         match e.answer.as_deref() {
             Some(a) => {
-                let a = match secrets.redact(&plain_truncate(a, 400)) {
+                let a = match secrets.redact(&plain_truncate(a, 400, true)) {
                     Ok(r) => r,
                     Err(_) => return Vec::new(),
                 };
@@ -359,6 +366,26 @@ mod tests {
         assert!(!is_degenerate_answer("2026"));
         // long answers are never degenerate (the length bound)
         assert!(!is_degenerate_answer("uma resposta normal e completa"));
+    }
+
+    #[test]
+    fn plain_truncate_keep_lines_preserves_tables() {
+        let table = "| # | A |\n|---|---|\n| 1 | x |\n| 2 | y |";
+        // the conversation (upstream): newlines kept, the table stays a table
+        let kept = plain_truncate(table, 400, true);
+        assert!(kept.contains('\n'));
+        assert_eq!(kept, table);
+        // the oracle's text block: flattened to spaces (the 8B's clean lines)
+        let flat = plain_truncate(table, 400, false);
+        assert!(!flat.contains('\n'));
+        assert_eq!(flat, "| # | A | |---|---| | 1 | x | | 2 | y |");
+        // markdown emphasis is stripped in BOTH (style does not leak)
+        let md = "**bold** and `code`\nline2";
+        assert!(!plain_truncate(md, 400, true).contains('*'));
+        assert!(!plain_truncate(md, 400, false).contains('`'));
+        // truncation still bounds the size (400 + "...")
+        let long = "x\n".repeat(300);
+        assert_eq!(plain_truncate(&long, 400, true).chars().count(), 403);
     }
 
     #[test]
