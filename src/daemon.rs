@@ -1089,6 +1089,10 @@ pub struct Daemon {
     /// upstream (or missing key) = None: the proxy continues with
     /// only the preferred model.
     models: Option<Arc<crate::modelrouter::ModelRouter>>,
+    /// 5.46: the last time the weekly model-metrics report was sent
+    /// (persisted in data/weekly_report_ts: a restart does not
+    /// re-send; the user always gets the report in the weekly email)
+    weekly_report_ts: AtomicI64,
     /// build 5.7: MCP servers (stdio; the user declares them in config).
     /// Empty = no MCP; the Drop kills the processes at the end of the daemon.
     mcp: crate::mcp::McpRegistry,
@@ -1636,7 +1640,20 @@ impl Daemon {
             .map(std::sync::Arc::new),
             embed_cache: crate::embed::EmbedCacheStore::open(data_dir),
             embed_warm_running: Arc::new(AtomicBool::new(false)),
+            // 5.46: the weekly report's last-sent ts (persisted: a
+            // restart does not re-send the report in the same week)
+            weekly_report_ts: AtomicI64::new(Self::load_weekly_ts(data_dir)),
         })
+    }
+
+    /// 5.46: the last time the weekly model-metrics report was sent
+    /// (data/weekly_report_ts, the unix ts as a line). Missing file =
+    /// 0 (the first tick of the week sends it)
+    fn load_weekly_ts(data_dir: &Path) -> i64 {
+        std::fs::read_to_string(data_dir.join("weekly_report_ts"))
+            .ok()
+            .and_then(|t| t.trim().parse::<i64>().ok())
+            .unwrap_or(0)
     }
 
     /// 5.40: the retrieval tuning's parameters (read from
@@ -4295,6 +4312,10 @@ degraded={degraded})"
         self.tick_proc_endings();
         self.tick_canaries();
         self.tick_verdicts();
+        // 5.46: the weekly model-metrics report (the user always gets
+        // the greys in the weekly email: per-task scores, the user's
+        // verdicts, the nudges, the cost)
+        self.tick_weekly_report();
         self.deliver_alerts();
     }
 
@@ -4376,6 +4397,40 @@ degraded={degraded})"
             crate::verdict::Verdict::Rejected => 0.0,
             crate::verdict::Verdict::Neutral => 0.5,
         }
+    }
+
+    /// 5.46: the weekly model-metrics report (the user's principle:
+    /// the greys in the weekly email). Once every 7 days (the ts is
+    /// persisted, so a restart does not re-send in the same week), the
+    /// router's summary (per task: the graded score, the user's grade,
+    /// the nudges, the cost) reaches the notify channel (Telegram /
+    /// WhatsApp / email endpoint — the [notify] section of the config).
+    /// Fail-soft: no channel = logged only; an error never blocks the
+    /// tick
+    fn tick_weekly_report(&self) {
+        let Some(router) = self.models.as_ref() else {
+            return;
+        };
+        let now = now_ts();
+        let last = self.weekly_report_ts.load(Ordering::SeqCst);
+        // 7 days (the ts starts at 0: the first tick of the life of the
+        // daemon sends it, so the user sees the report early)
+        if now - last < 7 * 24 * 3600 {
+            return;
+        }
+        // stamp BEFORE building (a slow summary does not re-trigger the
+        // tick in the same window)
+        self.weekly_report_ts.store(now, Ordering::SeqCst);
+        let path = self.data_dir.join("weekly_report_ts");
+        let _ = std::fs::write(&path, now.to_string());
+        let summary = router.weekly_summary();
+        self.log(&format!("weekly report: model metrics built ({} chars)", summary.chars().count()));
+        crate::notify_channel::send(
+            self.cfg.notify.as_ref(),
+            "weekly_report",
+            &summary,
+            &|s| self.log(s),
+        );
     }
 
     /// The router's canaries (src/canary.rs): once a day, the review

@@ -258,6 +258,33 @@ impl TaskStats {
     fn trusted(&self) -> bool {
         self.n + self.user_good + self.user_bad >= MIN_SAMPLES
     }
+
+    /// 5.45: the greys, decomposed (the panel and the weekly report
+    /// show the user WHERE the score comes from). Each is 0..1:
+    ///   auto  = the average automatic grade (nudges / the house's
+    ///           guards), before the latency deduction
+    ///   user  = the average user's graded verdict (0 when no data)
+    ///   lat   = the average relative latency (1.0 = the median; >1
+    ///           = slower)
+    ///   score = the combined graded score (what the ranking uses)
+    fn graded(&self, user_weight: f64) -> (f64, f64, f64, f64) {
+        let auto_raw = if self.n == 0 {
+            PRIOR_SCORE
+        } else {
+            (self.grade_sum / self.n as f64).clamp(0.0, 1.0)
+        };
+        let user = if self.user_n == 0 {
+            0.0
+        } else {
+            (self.user_sum / self.user_n as f64).clamp(0.0, 1.0)
+        };
+        let lat = if self.n == 0 {
+            1.0
+        } else {
+            (self.latency_sum / self.n as f64).max(1.0)
+        };
+        (auto_raw, user, lat, self.score(user_weight))
+    }
 }
 
 /// the task of a request (the chat path's classes)
@@ -301,6 +328,22 @@ pub struct ModelRouter {
     /// (panic at daemon startup — MEASURED on the 2026-12-02
     /// reboot)
     last_refresh: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// 5.46: one row of the weekly report (a (task, model) pair with its
+/// greys) — factored out of a 10-field tuple (clippy: very complex
+/// type)
+struct WeeklyRow {
+    task: String,
+    model: String,
+    score: f64,
+    auto: f64,
+    user: f64,
+    lat: f64,
+    n: u64,
+    failures: u64,
+    nudges: u64,
+    cost: u8,
 }
 
 impl ModelRouter {
@@ -1047,6 +1090,11 @@ impl ModelRouter {
                     .map(|(t, st)| {
                         let score = st.score(self.caps.user_weight);
                         let cost = self.providers.cost_tier(id) as f64;
+                        // 5.45: the greys, decomposed (the panel and
+                        // the weekly report show WHERE the score comes
+                        // from — the automatic grade, the user's grade,
+                        // the relative latency)
+                        let (auto, user, lat, _) = st.graded(self.caps.user_weight);
                         (
                             t.clone(),
                             serde_json::json!({
@@ -1057,6 +1105,9 @@ impl ModelRouter {
                                 "rejeitadas_utilizador": st.user_bad,
                                 "score": (score * 100.0).round() / 100.0,
                                 "valor": (score / (1.0 + self.caps.cost_weight * cost) * 100.0).round() / 100.0,
+                                "score_automatico": (auto * 100.0).round() / 100.0,
+                                "score_utilizador": (user * 100.0).round() / 100.0,
+                                "latencia_relativa": (lat * 100.0).round() / 100.0,
                                 "media_ms": st.total_ms / st.n.saturating_sub(st.failures).max(1),
                             }),
                         )
@@ -1099,6 +1150,86 @@ impl ModelRouter {
             "metricas": models,
             "providers": self.providers.json(),
         })
+    }
+
+    /// 5.46: the WEEKLY report of the model metrics (the user's
+    /// principle: the greys in the weekly email). A human-readable
+    /// summary, per task, of every model with data: the graded score
+    /// (the grey), the user's grade (the reaction in degree), the
+    /// nudges (how often the house had to step in), the calls, the
+    /// cost tier. Tasks with no data are skipped. The text is what
+    /// reaches the notify channel (Telegram/WhatsApp/email endpoint)
+    pub fn weekly_summary(&self) -> String {
+        let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        if m.models.iter().all(|(_, s)| s.n == 0) {
+            return "sem metricas de modelos esta semana (nenhuma call registada)".to_string();
+        }
+        // one row per (task, model) with data; the score and the greys
+        // are computed here (TaskStats is private to the module)
+        let mut rows: Vec<WeeklyRow> = Vec::new();
+        for (id, s) in m.models.iter() {
+            for (t, st) in s.tasks.iter() {
+                if st.n == 0 && st.user_n == 0 {
+                    continue;
+                }
+                let (auto, user, lat, score) = st.graded(self.caps.user_weight);
+                rows.push(WeeklyRow {
+                    task: t.clone(),
+                    model: id.clone(),
+                    score,
+                    auto,
+                    user,
+                    lat,
+                    n: st.n,
+                    failures: st.failures,
+                    nudges: st.bad,
+                    cost: self.providers.cost_tier(id),
+                });
+            }
+        }
+        if rows.is_empty() {
+            return "sem metricas de modelos esta semana (nenhuma call registada)".to_string();
+        }
+        // group by task (a task may span several models: the review
+        // panel, the sub-agents, ...); the models of a task, best
+        // score first
+        let mut by_task: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            by_task.entry(row.task.clone()).or_default().push(i);
+        }
+        let mut out: Vec<String> = Vec::new();
+        out.push("RELATORIO SEMANAL - MODELOS (os cinzas)".to_string());
+        for (task, idxs) in by_task.iter() {
+            let mut order: Vec<usize> = idxs.clone();
+            order.sort_by(|&a, &b| {
+                rows[b]
+                    .score
+                    .partial_cmp(&rows[a].score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out.push(format!("\n[task: {task}]"));
+            for i in order.iter() {
+                let r = &rows[*i];
+                let user_s = if r.user > 0.0 {
+                    format!("{:.2}", r.user)
+                } else {
+                    "-".to_string()
+                };
+                out.push(format!(
+                    "  {}: score {:.2} (auto {:.2}, user {}, lat {:.2}x) | \
+calls {} ({} falhas, {} nudges) | custo tier {}",
+                    r.model, r.score, r.auto, user_s, r.lat, r.n, r.failures, r.nudges, r.cost
+                ));
+            }
+        }
+        out.push(
+            "\nlegenda: score = o cinza combinado (0..1); auto = o grau \
+automatico (nudges); user = o grau do user (0..1, '-' = sem reaccoes); \
+lat = latencia relativa (1x = a mediana); nudges = quantas vezes a casa \
+teve de intervir; custo tier 0 = gratis".to_string(),
+        );
+        out.join("\n")
     }
 }
 
@@ -1287,6 +1418,41 @@ mod tests {
         assert_eq!(r.model_validate("   "), None);
     }
 
+    // 5.46: the weekly report shows the greys (the user's principle:
+    // the metrics in the weekly email, in degree, not black/white)
+    #[test]
+    fn the_weekly_report_shows_the_greys_per_task() {
+        let caps = Capabilities {
+            tools: vec!["t-a".into(), "t-b".into()],
+            ..Default::default()
+        };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "t-a", "t-b"]);
+        // no data yet = the "no metrics" message
+        assert!(r.weekly_summary().contains("sem metricas"));
+        // some data: t-a clean, t-b with a nudge + a user rejection
+        for _ in 0..4 {
+            r.on_success("t-a", TASK_TOOLS, 100);
+        }
+        for _ in 0..4 {
+            r.on_success("t-b", TASK_TOOLS, 100);
+            r.quality("t-b", TASK_TOOLS, false);
+        }
+        r.user_verdict_graded("t-b", TASK_TOOLS, 0.2);
+        let s = r.weekly_summary();
+        assert!(s.contains("RELATORIO SEMANAL"), "the title");
+        assert!(s.contains("[task: tools]"), "the task group");
+        assert!(s.contains("t-a"), "the clean model");
+        assert!(s.contains("t-b"), "the bounced model");
+        // t-a (clean) must be ranked BEFORE t-b (bounced): the greys
+        // order the report best-first
+        let pos_a = s.find("t-a").unwrap();
+        let pos_b = s.find("t-b").unwrap();
+        assert!(pos_a < pos_b, "the cleaner model comes first");
+        // the user's grade is shown for t-b (it has a verdict)
+        assert!(s.contains("user 0.20"), "the user's graded verdict");
+    }
+
     #[test]
     fn a_quota_error_moves_the_work_to_the_free_models_at_once() {
         let caps = Capabilities {
@@ -1372,12 +1538,51 @@ mod tests {
         assert_eq!(r2.rank(TASK_SIMPLE, &r2.caps.fast, true)[0], "copilot/great");
     }
 
+    // 5.45: the EXTREME situation (the user's principle: even when
+    // every model is bad, the system keeps working with the one that
+    // behaves BEST). All the models measure below the demote line on
+    // the task; the ranking must still pick one (the least bad), not
+    // refuse to answer
+    #[test]
+    fn when_every_model_is_bad_the_least_bad_still_wins() {
+        let caps = Capabilities {
+            fast: vec!["free-bad".into(), "free-worse".into()],
+            ..Default::default()
+        };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "free-bad", "free-worse"]);
+        // both models measure badly (below the 0.5 demote line), but
+        // free-bad is LESS bad than free-worse
+        for _ in 0..8 {
+            r.on_failure("free-bad", TASK_SIMPLE, "timeout");
+        }
+        for _ in 0..6 {
+            r.on_failure("free-worse", TASK_SIMPLE, "timeout");
+        }
+        r.breaker.on_success(&ModelRouter::key("free-bad"));
+        r.breaker.on_success(&ModelRouter::key("free-worse"));
+        // both are demoted (score < 0.5): they go to the end, but the
+        // LESS bad one is before the worse one (the ranking never
+        // refuses — it always orders every healthy model)
+        let ranked = r.rank(TASK_SIMPLE, &r.caps.fast, true);
+        assert_eq!(ranked.len(), 2, "both models are still in the line");
+        assert!(
+            ranked.iter().position(|m| m == "free-bad").unwrap()
+                < ranked.iter().position(|m| m == "free-worse").unwrap(),
+            "the least bad comes first: the system keeps working"
+        );
+        // and select still returns a model (the house never answers
+        // "I have no model" — it picks the best available)
+        let (primary, _) = r.select(true, false, false);
+        assert!(!primary.is_empty(), "the router always picks a model");
+    }
+
     #[test]
     fn the_task_of_a_request() {
         assert_eq!(task_of(true, true, true), TASK_VISION);
         assert_eq!(task_of(false, true, true), TASK_TOOLS);
-        assert_eq!(task_of(false, false, true), TASK_COMPLEX);
         assert_eq!(task_of(false, false, false), TASK_SIMPLE);
+        assert_eq!(task_of(false, false, true), TASK_COMPLEX);
     }
 
     #[test]
