@@ -51,7 +51,7 @@ mod prompt;
 pub use prompt::{asks_for_fin_report, asks_for_page_change, asks_for_real_image, ctx_with_cwd, cwd_norm, language_few_shot, prompt_template};
 #[path = "daemon/sessions.rs"]
 mod sessions;
-pub use sessions::{session_active, session_messages, sessoes_listar, shared_tail_sections, SESSION_GLOBAL, SESSION_RECENT_LIMIT, TAIL_INTERNET};
+pub use sessions::{is_degenerate_answer, session_active, session_messages, sessoes_listar, shared_tail_sections, SESSION_GLOBAL, SESSION_RECENT_LIMIT, TAIL_INTERNET};
 #[cfg(test)]
 use sessions::{session_matches, session_recent_block, SESSION_HEADER};
 #[cfg(test)]
@@ -4204,9 +4204,28 @@ degraded={degraded})"
         if cancelled {
             // nothing
         } else if ok {
-            self.raw
-                .append_answer("cli", Some(&ctx_raw), &raw_q, Some(&raw), Some(&status))
-                .ok();
+            // 5.42e: a DEGENERATE answer (a lone "|" from a truncated
+            // upstream) is not a usable answer — storing it would put
+            // "assistant: |" in the conversation (session_messages) and
+            // the model would imitate its own broken pattern (the table
+            // stayed broken even AFTER the prompt was fixed, MEASURED).
+            // Store it LIKE A FAILED ASK (5.16u): the question with
+            // "error", no answer — the model re-answers instead of
+            // imitating the junk. The user still SEES the short answer
+            // (transparency); only the session record is corrected.
+            if is_degenerate_answer(&raw) {
+                self.log(&format!(
+                    "{rid}: session: degenerate answer ({} non-ws chars) stored as a failed ask — the model would imitate its own junk",
+                    raw.chars().filter(|c| !c.is_whitespace()).count()
+                ));
+                self.raw
+                    .append_answer("cli", Some(&ctx_raw), &raw_q, None, Some("error"))
+                    .ok();
+            } else {
+                self.raw
+                    .append_answer("cli", Some(&ctx_raw), &raw_q, Some(&raw), Some(&status))
+                    .ok();
+            }
         } else {
             self.raw
                 .append_answer("cli", Some(&ctx_raw), &raw_q, None, Some("error"))
@@ -8221,7 +8240,16 @@ has no tools; the route passes to {m} (coding agent)"
         if let Some(q) = &last_user {
             if q.chars().count() >= 120 {
                 let status = if degraded { "degraded" } else { "upstream" };
-                let ans = content_raw.as_deref().filter(|c| !c.trim().is_empty());
+                // 5.42e: a degenerate answer (a lone "|") is not content —
+                // storing it would put "assistant: |" in the global
+                // session and the model would imitate its own broken
+                // pattern (the chat's measured bug). Save the question
+                // with no answer; the status is unchanged (the sleep's
+                // extraction is untouched — a "|" has nothing to learn)
+                let ans = content_raw
+                    .as_deref()
+                    .filter(|c| !c.trim().is_empty())
+                    .filter(|c| !is_degenerate_answer(c));
                 if let Err(e) =
                     self.raw.append_answer("opencode", Some(&ctx.label), q, ans, Some(status))
                 {

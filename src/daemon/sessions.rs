@@ -258,6 +258,35 @@ pub fn session_messages(
     msgs
 }
 
+/// 5.42e: is this answer DEGENERATE for the session — a fragment of
+/// punctuation/structure that carries no word (a lone "|" from a
+/// truncated upstream, "```", "#", "|---|")?
+///
+/// MEASURED (2026-12-14, "faz uma tabela com 20 linhas"): the model
+/// returned "|" (a single pipe) for the table. That "|" was stored in
+/// the RAW session, and every following question then arrived with
+/// "assistant: |" in the conversation (see `session_messages`) — the
+/// model imitated its own broken pattern and the table stayed broken
+/// even AFTER the prompt was fixed. A clean session answers the same
+/// question perfectly (20 rows, MEASURED).
+///
+/// A degenerate answer is stored in the session LIKE A FAILED ASK
+/// (the question with status "error" and NO answer): the model then
+/// sees the question was asked and NOT answered, and re-answers it —
+/// instead of imitating the junk. A short but real answer ("Sim.",
+/// "Nao sei.", a bare number like "2026") has letters or digits and is
+/// stored normally. Pure, testable.
+pub fn is_degenerate_answer(ans: &str) -> bool {
+    let non_ws: Vec<char> = ans.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.len() >= 15 {
+        return false;
+    }
+    // a real word (even a short one: "Sim.", "Nao") has letters; a bare
+    // number ("2026") has digits. Neither is junk. Junk is pure
+    // punctuation/structure with neither.
+    !non_ws.iter().any(|c| c.is_alphabetic() || c.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +340,25 @@ mod tests {
         assert!(session_active(cwd, &after, 0));
         assert!(!session_active(cwd, &before, 150));
         assert!(session_active(cwd, &after, 150));
+    }
+
+    #[test]
+    fn is_degenerate_answer_catches_junk_and_keeps_real() {
+        // the MEASURED case: a lone pipe (the truncated table)
+        assert!(is_degenerate_answer("|"));
+        assert!(is_degenerate_answer("  |\n"));
+        // pure structure / markdown fragments
+        assert!(is_degenerate_answer("```"));
+        assert!(is_degenerate_answer("#"));
+        assert!(is_degenerate_answer("|---|"));
+        // short but REAL answers keep their letters
+        assert!(!is_degenerate_answer("Sim."));
+        assert!(!is_degenerate_answer("Nao sei."));
+        assert!(!is_degenerate_answer("Ok"));
+        // a bare number is a real answer (a year, a count)
+        assert!(!is_degenerate_answer("2026"));
+        // long answers are never degenerate (the length bound)
+        assert!(!is_degenerate_answer("uma resposta normal e completa"));
     }
 
     #[test]
