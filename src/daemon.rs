@@ -8609,7 +8609,7 @@ request.".to_string()
     /// are the same. from_chat only: the chat's client is the TUI, which
     /// doesn't execute tools
     fn chat_tool_loop(&self, p: ToolLoopParams<'_, '_>) -> Vec<String> {
-        let ToolLoopParams { up, b2, resp, rid, stream, sub, mandatory, canvas, metrics } = p;
+        let ToolLoopParams { up, b2, resp, rid, stream, sub, mandatory, canvas, metrics, .. } = p;
         let loop_t0 = Instant::now();
         let mut llm_ms: u64 = 0;
         // 5.12 (P1.3): how many times each exact call has been asked for
@@ -9343,10 +9343,14 @@ proceder."
         }
         // the answer's quality on the tool loop, for the router: a
         // guard had to bounce it (a mandatory tool skipped, an
-        // invented id, a claimed registration) or the loop broke
+        // invented id, a claimed registration) or the loop broke.
+        // 5.44: on the loop's OWN task (the sub-agent's sub task, not
+        // the parent's TASK_TOOLS — the sub no longer pollutes the
+        // parent's metrics)
         if let (Some(r), Some(m)) = (self.models.as_ref(), b2.get("model").and_then(|m| m.as_str())) {
             let clean = mandatory_nudges == 0 && gate_nudges == 0 && id_nudges == 0 && !recall_failed;
-            r.quality(m, crate::modelrouter::TASK_TOOLS, clean);
+            let task = sub.map(|s| s.task).unwrap_or(crate::modelrouter::TASK_TOOLS);
+            r.quality(m, task, clean);
             if !clean {
                 self.log(&format!("{rid}: router: {m} needed the house's guards on the tool loop (counted against it)"));
             }
@@ -9622,6 +9626,22 @@ proceder."
     /// isolated work; parent's Esc active) and the type's toolset
     fn subagent_loop(&self, p: SubagentLoopParams<'_>) -> String {
         let SubagentLoopParams { up, model, cwd, kind, request, rid, stream } = p;
+        // 5.44: the sub-agent's model is DYNAMIC (the router, never a
+        // fixed table — the user's principle). The task is per type
+        // (sub_explore / sub_general), so the metrics accumulate per
+        // type: the router learns the best model to EXPLORE and the
+        // best to WORK independently, and a model that measures badly
+        // on one demotes only for that one. No router = the parent's
+        // model (the pre-5.44 behavior, byte for byte)
+        let task = match kind {
+            SubTipo::Explore => crate::modelrouter::TASK_SUB_EXPLORE,
+            SubTipo::General => crate::modelrouter::TASK_SUB_GENERAL,
+        };
+        let model_s = match self.models.as_ref() {
+            Some(m) => m.select_sub(task, model),
+            None => model.to_string(),
+        };
+        let t0 = std::time::Instant::now();
         // 5.12 (P2.5): with review ON, the sub-agent does NOT write —
         // the diff/review only exists at the user's door (the
         // main conversation): the write tools leave the toolset and the sub
@@ -9650,7 +9670,7 @@ proceder."
             .map(|d| d.to_ollama())
             .collect();
         let mut b2 = json!({
-            "model": model,
+            "model": model_s,
             "stream": false,
             "cwd": cwd,
             "messages": [
@@ -9669,10 +9689,16 @@ proceder."
             },
             cancel: stream.map(|sc| &sc.cancel),
             todos: &todos_local,
+            task,
         };
         let mut resp = match upstream_call(up, &b2, None) {
             Ok(r) => r,
             Err(e) => {
+                // 5.44: the transport failure is the sub task's (the
+                // router demotes the model for this type only)
+                if let Some(m) = self.models.as_ref() {
+                    m.on_failure(&model_s, task, &e.to_string());
+                }
                 return format!("error: the sub-agent could not reach the model ({e})");
             }
         };
@@ -9691,6 +9717,19 @@ proceder."
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str())
             .unwrap_or("");
+        // 5.44: the sub-agent's success feeds the router on its OWN
+        // task (the quality signal: a non-empty summary = the sub
+        // actually did the work; the per-round guard bounces are
+        // already counted by chat_tool_loop on the same task)
+        if let Some(m) = self.models.as_ref() {
+            let ok = !txt.trim().is_empty();
+            if ok {
+                m.on_success(&model_s, task, t0.elapsed().as_millis() as u64);
+                m.observe_usage(&model_s, &resp);
+            } else {
+                m.on_failure(&model_s, task, "the sub-agent finished without a summary");
+            }
+        }
         if txt.trim().is_empty() {
             "(the sub-agent finished without a summary)".to_string()
         } else {
@@ -13092,8 +13131,12 @@ const SUB_EXPLORE_ROUNDS: usize = 4;
 const SUB_GENERAL_ROUNDS: usize = 8;
 /// the cap of the summary that returns to the main conversation
 const SUB_SUMMARY_MAX: usize = 4000;
-/// the sub-agents in parallel (the 3rd waits for the previous batch)
-const SUB_PARALLEL_MAX: usize = 2;
+/// 5.44: the sub-agents in parallel (the 5th waits for the previous
+/// batch). Raised from 2 to 4: with the dynamic per-sub-agent model
+/// (the cheap ones run explore tasks on free models), the cost of 4
+/// in parallel is controlled — the expensive ones (general) are the
+/// router's choice and usually fewer
+const SUB_PARALLEL_MAX: usize = 4;
 
 /// the batching of the sub-agents (pure, testable): groups of up to
 /// SUB_PARALLEL_MAX (the rest waits — the parallelism cap)
@@ -13133,6 +13176,10 @@ struct SubCtx<'a> {
     max_rounds: usize,
     cancel: Option<&'a Arc<AtomicBool>>,
     todos: &'a Mutex<HashMap<String, Vec<Task>>>,
+    /// 5.44: the router task of this loop (the sub-agent's own: its
+    /// quality is counted on the sub task, not on the parent's
+    /// TASK_TOOLS — before the sub polluted the parent's metrics)
+    task: &'a str,
 }
 
 /// 5.10 (A3): the authorization channel — the Daemon implements it:

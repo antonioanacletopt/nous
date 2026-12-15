@@ -1846,13 +1846,14 @@ fn sub_toolset_by_type_is_bounded() {
 }
 
 #[test]
-fn sub_batch_up_to_two_in_parallel() {
+fn sub_batch_up_to_four_in_parallel() {
     assert_eq!(sub_batch(0), Vec::<Vec<usize>>::new());
     assert_eq!(sub_batch(1), vec![vec![0]]);
     assert_eq!(sub_batch(2), vec![vec![0, 1]]);
-    // the 3rd waits (a batch of 2, then the rest)
-    assert_eq!(sub_batch(3), vec![vec![0, 1], vec![2]]);
-    assert_eq!(sub_batch(4), vec![vec![0, 1], vec![2, 3]]);
+    assert_eq!(sub_batch(4), vec![vec![0, 1, 2, 3]]);
+    // 5.44: the 5th waits (a batch of 4, then the rest)
+    assert_eq!(sub_batch(5), vec![vec![0, 1, 2, 3], vec![4]]);
+    assert_eq!(sub_batch(8), vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
 }
 
 #[test]

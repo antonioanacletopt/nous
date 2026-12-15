@@ -140,6 +140,14 @@ pub const TASK_REVIEW: &str = "review";
 pub const TASK_JUDGE: &str = "judge";
 pub const TASK_PLAN: &str = "plan";
 pub const TASK_SUMMARY: &str = "summary";
+/// 5.44: the sub-agent tasks (the router learns a DIFFERENT model per
+/// sub-agent type: "explore" = read-only search, usually cheap/fast is
+/// enough; "general" = real work, needs the stronger model). Before,
+/// the sub-agents inherited the parent's model and polluted the
+/// parent's TASK_TOOLS metrics (the sub's rounds counted as the
+/// parent's tool work — the router learned the wrong thing)
+pub const TASK_SUB_EXPLORE: &str = "sub_explore";
+pub const TASK_SUB_GENERAL: &str = "sub_general";
 
 /// calls on a task before its score is trusted over the declared order
 const MIN_SAMPLES: u64 = 5;
@@ -653,6 +661,27 @@ impl ModelRouter {
             .find(|m| m != executor)
     }
 
+    /// 5.44: the sub-agent's model — DYNAMIC (the user's principle: the
+    /// router, never a fixed table). Each sub-agent type has its OWN
+    /// task (sub_explore / sub_general), so the metrics accumulate per
+    /// type: the router learns "the best model to EXPLORE" and "the best
+    /// model to WORK" independently, and a model that measures badly on
+    /// one demotes only for that one. The candidates are the tool-
+    /// capable models (a sub-agent always runs the tool loop) ranked on
+    /// the sub task (free first, measured score, the user's verdicts);
+    /// the preferred is the last resort (no router / no tool decl = the
+    /// parent's model, byte for byte as before)
+    pub fn select_sub(&self, task: &str, fallback: &str) -> String {
+        if self.caps.tools.is_empty() {
+            return fallback.to_string();
+        }
+        self.maybe_refresh();
+        self.rank(task, &self.caps.tools, true)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
     /// the request's choice: (primary model, optional fallback).
     /// auto=false or no router = (preferred, None) — the current
     /// behavior, byte for byte.
@@ -1068,6 +1097,33 @@ mod tests {
             r.quality("free-strong", TASK_PLAN, false);
         }
         assert_eq!(r.select_planner("preferred").as_deref(), Some("copilot/strong"));
+    }
+
+    // 5.44: the sub-agent's model is DYNAMIC per type (the user's
+    // principle: the router learns, never a fixed table)
+    #[test]
+    fn select_sub_picks_per_type_and_learns_independently() {
+        let caps = Capabilities {
+            tools: vec!["t-a".into(), "t-b".into()],
+            ..Default::default()
+        };
+        let r = mixed_router(caps);
+        fill(&r, &["preferred", "t-a", "t-b"]);
+        // no metrics yet: the declared order (t-a first), for both types
+        assert_eq!(r.select_sub(TASK_SUB_EXPLORE, "preferred"), "t-a");
+        assert_eq!(r.select_sub(TASK_SUB_GENERAL, "preferred"), "t-a");
+        // t-a keeps failing ONLY the explore task: it demotes for
+        // explore, t-b takes over; general is untouched (per-type)
+        for _ in 0..6 {
+            r.on_failure("t-a", TASK_SUB_EXPLORE, "timeout");
+        }
+        r.breaker.on_success(&ModelRouter::key("t-a"));
+        assert_eq!(r.select_sub(TASK_SUB_EXPLORE, "preferred"), "t-b", "explore: the bad one is last");
+        assert_eq!(r.select_sub(TASK_SUB_GENERAL, "preferred"), "t-a", "general: unaffected");
+        // no tools declared = the fallback (the parent's model)
+        let r2 = mixed_router(Capabilities::default());
+        fill(&r2, &["preferred"]);
+        assert_eq!(r2.select_sub(TASK_SUB_EXPLORE, "preferred"), "preferred", "no tools = fallback");
     }
 
     #[test]
