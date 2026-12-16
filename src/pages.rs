@@ -27,8 +27,17 @@
 //! query parameters) and `now` (the current month, YYYY-MM).
 //! Display filters (generic, not page-specific): `eur` (pt money:
 //! 1.234,56), `data_pt` (dd-mm-aaaa), `mes_pt` (mm-aaaa), `dia` (the
-//! day of a date); test `negative`. The money is computed by the data
-//! layer (cents, exact): a template presents, it never sums money.
+//! day of a date); object filters `keys` (the object's keys) and
+//! `best` (the max of a tasks object's scores); test `negative`. The
+//! money is computed by the data layer (cents, exact): a template
+//! presents, it never sums money.
+//!
+//! SYNTAX TRAP (MEASURED): these are FILTERS, not functions. A template
+//! must use the pipe syntax (`{{ x|mes_pt }}`); the call syntax
+//! `{{ mes_pt(x) }}` is parsed as a FUNCTION call and fails with
+//! "unknown function: mes_pt" (a string-literal argument triggers it
+//! even more readily). The financial report uses the pipe syntax; a new
+//! page must too.
 //!
 //! A SQL source must be a single read-only statement (SQLite checks
 //! it: `Statement::readonly`); named parameters (`:mes`) are bound
