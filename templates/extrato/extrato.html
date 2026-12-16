@@ -28,7 +28,7 @@ border:1px solid #24313d;border-radius:6px;padding:.45rem .9rem;font-size:.9rem;
 </head>
 <body>
 <h1>Extrato</h1>
-<p class="sub">Movimentos de {{ contas|length if contas else 0 }} contas — read-only, da base ({{ mes_pt(mes) }})</p>
+<p class="sub">Movimentos de {{ contas|length if contas else 0 }} contas — read-only, da base{% if params.mes %} ({{ mes_pt(params.mes) }}){% else %} (mes atual){% endif %}</p>
 
 <div class="bar">
   <select id="fMes" onchange="go()">
