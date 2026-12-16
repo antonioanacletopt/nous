@@ -131,7 +131,15 @@ fn post(url: &str, header_name: &str, header_value: &str, body: &str) -> Result<
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .and_then(|client| {
-            let mut req = client.post(url).body(body.to_string());
+            // 5.51: the body is always the house's JSON (the default
+            // or the template) — Telegram REQUIRES the header (a
+            // body without it is read as form data: "message text
+            // is empty", 400); the param-in-url channels (CallMeBot)
+            // ignore the body, the header is harmless there
+            let mut req = client
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body.to_string());
             if !header_name.is_empty() && !header_value.is_empty() {
                 req = req.header(header_name, header_value);
             }
