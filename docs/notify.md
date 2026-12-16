@@ -8,10 +8,11 @@ envio nunca trava o daemon — a mensagem fica sempre no log
 
 ## O que o canal leva
 
-- o relatorio semanal de modelos (a cada 7 dias; ver abaixo)
-- os avisos do auto-melhoramento (tuning)
-- o que o utilizador pedir no chat: "envia X para Y" (a tool
-  `notify` com o argumento `para`; ver targets abaixo)
+- os avisos pequenos: o auto-melhoramento (tuning), os erros de
+  quota, o que o utilizador pedir no chat ("envia X para Y" pela
+  tool `notify` com o argumento `para`)
+- 5.51: o RELATORIO SEMANAL NAO passa aqui (a decisao do
+  utilizador: so por email, via o gmail MCP; ver email_to)
 
 ## As opcoes do [notify]
 
@@ -201,8 +202,10 @@ e apaga-o. Cada envio substitui o `{secret}` pelo valor do cofre.
 
 A cada 7 dias (o ts vive em `data/weekly_report_ts`: um restart
 nao reenvia na mesma semana) o daemon constroi o resumo das
-metricas dos modelos e envia pelo canal (url) e por email
-(email_to). O conteudo, por tarefa (simple, complex, tools,
+metricas dos modelos e envia-o por EMAIL (o gmail MCP, o
+`email_to`). 5.51: o telegram NAO recebe o report (a decisao do
+utilizador: o canal so leva os alertas pequenos). O conteudo, por
+tarefa (simple, complex, tools,
 vision, review, plan, judge, sub_explore, sub_general), cada
 modelo com dados, do melhor score para o pior:
 

@@ -4466,17 +4466,12 @@ degraded={degraded})"
         let _ = std::fs::write(&path, now.to_string());
         let summary = router.weekly_summary();
         self.log(&format!("weekly report: model metrics built ({} chars)", summary.chars().count()));
-        crate::notify_channel::send(
-            self.cfg.notify.as_ref(),
-            Some(self.secrets.as_ref()),
-            "weekly_report",
-            &summary,
-            &|s| self.log(s),
-        );
         // 5.47: the EMAIL (the user's channel of choice: the gmail
         // MCP's send_message, the recipient in [notify] email_to).
         // Fail-soft like the rest: an error never blocks the tick,
         // an approval-needed is logged (no human in the tick)
+        // 5.51: the user's decision — the report goes ONLY by email
+        // (the telegram carries the small alerts, not the report)
         self.send_weekly_email(&summary);
     }
 
