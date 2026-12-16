@@ -14,8 +14,11 @@
   the routes are byte-identical; the url_decode moved with it)
 - DONE: daemon/ask.rs (the ask's core: handle_ask_core — the chat's
   door, /v1/ask and /v1/ask-stream; byte-identical, self->d)
-- PENDING: daemon/proxy.rs (the proxy's ask: the OpenAI's
-  completions and its streaming — the /v1/chat/completions path)
+- DONE: daemon/proxy.rs (the proxy's ask: chat_completion +
+  agent_proxy — the /v1/chat/completions path; the free functions
+  stay in the daemon)
+- the modularization is DONE (the plan's 3 extractions: http.rs,
+  ask.rs, proxy.rs)
 
 ## Proposed extraction (safe, no behavior change)
 
