@@ -12,9 +12,10 @@
 - DONE: daemon/prompt.rs (the prompt's pieces)
 - DONE: daemon/http.rs (the dispatch: the server loop's if/else chain;
   the routes are byte-identical; the url_decode moved with it)
-- PENDING: daemon/ask.rs (the ask's core: handle_ask_core and its
-  helpers) and daemon/proxy.rs (the proxy's ask: the OpenAI's
-  completions and its streaming)
+- DONE: daemon/ask.rs (the ask's core: handle_ask_core — the chat's
+  door, /v1/ask and /v1/ask-stream; byte-identical, self->d)
+- PENDING: daemon/proxy.rs (the proxy's ask: the OpenAI's
+  completions and its streaming — the /v1/chat/completions path)
 
 ## Proposed extraction (safe, no behavior change)
 
