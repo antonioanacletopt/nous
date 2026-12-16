@@ -33,7 +33,7 @@ border:1px solid #24313d;border-radius:6px;padding:.45rem .9rem;font-size:.9rem;
   <select id="fMes" onchange="go()">
     <option value="">todos os meses</option>
     {%- for m in meses %}
-    <option value="{{ m.mes }}" {% if params.mes == m.mes %}selected{% endif %}>{{ mes_pt(m.mes) }}</option>
+    <option value="{{ m.mes }}" {% if params.mes == m.mes %}selected{% endif %}>{{ m.mes|mes_pt }}</option>
     {%- endfor %}
   </select>
   <select id="fConta" onchange="go()">
