@@ -1,0 +1,440 @@
+//! 5.52: the ask's core (the chat's door: /v1/ask and
+//! /v1/ask-stream share this function) — extracted from daemon.rs
+//! (the modularization, see docs/daemon-modularization.md). ZERO
+//! behavior change: the code is byte-identical except `self` -> `d`
+//! (the daemon, the same Arc the caller holds)
+use super::{append_log, ask_once, ctx_with_cwd, is_degenerate_answer, shell_always_load, AskGuard, AskParams, Daemon, ToolEnv};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use crate::raw::now_ts;
+use serde_json::{json, Value as J};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// the ask's core (the signature's `d` is the daemon)
+pub(super) fn handle_ask_core(d: &Arc<Daemon>, v: &J, rid: &str, stream: Option<&super::StreamCtx>) -> (J, u16) {
+        // 5.17.2: the heartbeat (the panel shows when the house
+        // last moved; one stamp, at the single entry of every ask) +
+        // the in-flight count (the guard un-counts on every return)
+        d.last_activity.store(now_ts(), Ordering::Relaxed);
+        d.asks_active.fetch_add(1, Ordering::Relaxed);
+        let _in_flight = AskGuard(d.asks_active.clone());
+        let raw_q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        // 5.50: the house rule (the user's standard): every secret in
+        // the question goes to the vault WITHOUT being asked, and the
+        // question continues with the tokens only — the LLM, the RAW,
+        // the session and the notify never hold the value. Fail-closed
+        // (the 6.7 contract): a locked vault = the ask refuses with a
+        // clear message
+        let q = match d.secrets.auto_vault(&raw_q) {
+            Ok(r) => r,
+            Err(e) => {
+                d.log(&format!("auto-vault (ask): {e}"));
+                return (
+                    json!({"error": format!("cofre: {e}")}),
+                    500,
+                );
+            }
+        };
+        // build 5.4: attached images (local paths; the client already
+        // verified their existence). The local kernel has no vision, so
+        // these do NOT go through ask_once — the request goes to the
+        // upstream (the remote models' channel, phase 8)
+        let images: Vec<String> = v
+            .get("imagens")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // build 5.7: 400 only when there is NEITHER text NOR image.
+        // No text + image = vision: the model asks what to do
+        // with it (the user's design) — before 5.7 this case died
+        // at the guard (400) without reaching the vision body
+        if q.trim().is_empty() && images.is_empty() {
+            return (json!({"error": crate::lang::t(d.lang(), "falta_campo_pergunta")}), 400);
+        }
+        let ctx = v
+            .get("ctx")
+            .and_then(|x| x.as_str())
+            .unwrap_or("desconhecido")
+            .to_string();
+        // 5.10: the caller's CWD (the TUI/CLI sends where the user is)
+        // — the file tools resolve relative paths here and
+        // the shell tool runs here. Empty = the daemon's CWD
+        let cwd = v
+            .get("cwd")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        // 5.10 (A4): client opt-in snapshot (the chat sends true;
+        // the eval/smoke doesn't — no snapshots scattered in the tests)
+        let snap = v.get("snap").and_then(|x| x.as_bool()).unwrap_or(false);
+        // the RAW stores the image paths next to the question
+        // (the session memory knows there was an image; the model
+        // receives only the clean text). 5.23: the web's data-URLs
+        // never enter the RAW (an 8 MB base64 is not memory) — only
+        // a marker of what was attached
+        let raw_q = if images.is_empty() {
+            q.clone()
+        } else {
+            let nomes: Vec<String> = images
+                .iter()
+                .map(|i| {
+                    if let Some(rest) = i.strip_prefix("data:image/") {
+                        let ext = rest.split(';').next().unwrap_or("");
+                        format!("[imagem {ext}, inline]")
+                    } else {
+                        i.clone()
+                    }
+                })
+                .collect();
+            format!("{q} (com imagens: {})", nomes.join(", "))
+        };
+        // 5.18d: the ask's CANVAS (the response's artifact) — the
+        // tools stash here what the response should render (the
+        // report's pointer). The Arc is shared between the tool's
+        // loops (the local's and the proxy's) and the response's
+        // construction. Declared BEFORE the routing's if: the
+        // response (below it) reads it
+        let canvas = Arc::new(Mutex::new(None::<J>));
+        // (answer, raw version for the RAW, ok, ids, status, error,
+        // brain that answered — the TUI shows it)
+        let (ans, raw, ok, ids, status, error, brain):
+            (String, String, bool, Vec<String>, String, Option<String>, String) =
+            if images.is_empty() {
+                // Trail B (h): session memory — the unprocessed
+                // tail of the RAW is the conversation in progress (it enters the
+                // prompt; the oracle remembers what was said in this
+                // session)
+                // 5.12 (P2.1): the session is per PROJECT — the tail only
+                // from the SAME CWD (the user switches projects in the same TUI
+                // without carrying the other's context). No CWD = global
+                let session_entries = d.session_for(cwd.as_deref());
+                // build 5.7 (compaction): the rolling summary of the part
+                // of the conversation that aged beyond the
+                // verbatim window (opencode's timing: lazy, before the
+                // request). Fail-soft: any failure = None
+                let conv_summary = d.compact_session(&session_entries);
+                // build 5.8 (pivot, MEASURED in the TUI by the user): the
+                // quality of the 8B in the chat fell below the bar
+                // (irrelevant answer to the poem; narration in
+                // the third person in the follow-up). The user's decision:
+                // "use only the LLM". The chat is ALWAYS the proxy's route
+                // (the same as the agents' — one proxy, N
+                // consumers): the auto_model routes by activity
+                // (greeting -> fast model, work ->
+                // preferred one with the deep variant), the memory + the
+                // graph's rules enter injected and the session is
+                // visible. The local oracle 8B stays as: the golden
+                // set (eval), the fallback when the upstream fails
+                // (visible warning), the sleep and the kernel of the memory.
+                // routing OFF in the config ([chat]) = 5.7 (all local)
+                let route_upstream =
+                    d.chat_routing && d.upstream.is_some();
+                if route_upstream {
+                    // the chat's context goes in the "context" field of
+                    // the body (the same mechanism of the proxy:
+                    // caller_context) — the upstream sees the user's project
+                    // as the agent
+                    let mut b = json!({
+                        "model": "nous",
+                        "stream": false,
+                        "context": &ctx,
+                        "messages": [{"role": "user", "content": &q}]
+                    });
+                    // 5.10: the user's CWD goes to the proxy (the tools of
+                    // file + shell operate here; the <env> block of the
+                    // prompt also uses it)
+                    if let Some(c) = &cwd {
+                        b["cwd"] = json!(c);
+                    }
+                    // 5.12 (P2.4): the conversation's agent (the TUI asks
+                    // with /agente <name>; the proxy uses its instructions
+                    // in place of CODING_AGENT)
+                    if let Some(a) = v
+                        .get("agente")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        b["agente"] = json!(a);
+                    }
+                    // 5.10 (A4): the snapshot (diff/revert later) + the
+                    // ASK'S RID (the snapshot is keyed by it; the proxy's rid
+                    // a{seq} is only for logging) — the TUI does the
+                    // diff/revert with the ask's rid
+                    if snap {
+                        b["snap"] = json!(true);
+                        b["rid"] = json!(rid);
+                    }
+                    let (payload, okp, _ct) =
+                        d.agent_proxy(None, &b, true, stream, canvas.clone());
+                    if okp {
+                        let v: J =
+                            serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+                        let model = v
+                            .get("nous_model")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("upstream")
+                            .to_string();
+                        let degraded = v
+                            .get("nous_degraded")
+                            .and_then(|m| m.as_bool())
+                            .unwrap_or(false);
+                        // the RAW stores the WITH-TOKEN version (the value
+                        // never touches the plain file); the user sees
+                        // the resolved answer (+ degraded warning)
+                        let raw0 = v
+                            .get("nous_content_raw")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let content = v
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("message"))
+                            .and_then(|m| m.get("content"))
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if degraded {
+                            d.routing_upstream_fallback
+                                .fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            d.routing_upstream
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                        d.log(&format!(
+                            "{rid}: routing: upstream ({model}, \
+degraded={degraded})"
+                        ));
+                        if content.trim().is_empty() {
+                            let msg = crate::lang::t(d.lang(), "upstream_vazio").to_string();
+                            (
+                                msg.clone(),
+                                msg.clone(),
+                                false,
+                                Vec::new(),
+                                "error".to_string(),
+                                Some(msg),
+                                model,
+                            )
+                        } else {
+                            // the badge shows WHO answered (not who
+                            // was destined to): when degraded, the local 8B
+                            // answered (the visible warning is already
+                            // in the content)
+                            (
+                                content,
+                                raw0,
+                                true,
+                                Vec::new(),
+                                "upstream".to_string(),
+                                None,
+                                if degraded {
+                                    crate::lang::tf1(d.lang(), "local_falhou", model)
+                                } else {
+                                    format!("upstream: {model}")
+                                },
+                            )
+                        }
+                    } else {
+                        let msg = serde_json::from_str::<J>(&payload)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("error")
+                                    .and_then(|e| e.as_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| crate::lang::t(d.lang(), "falha_no_upstream").to_string());
+                        (
+                            msg.clone(),
+                            msg.clone(),
+                            false,
+                            Vec::new(),
+                            "error".to_string(),
+                            Some(msg),
+                            "upstream".to_string(),
+                        )
+                    }
+                } else {
+                    d.routing_local.fetch_add(1, Ordering::SeqCst);
+                    // 6.4: cache ACTIVE on the CLI's ask (it is a real ask,
+                    // like the proxy's ones): resending the same question =
+                    // same answer, without a second LLM (idempotency;
+                    // the eval is the one that bypasses)
+                    // 5.10: context of the new tools (files +
+                    // shell) — no stream here, only the allowlist runs
+                    let cwd_p = cwd
+                        .clone()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let proj_always =
+                        cwd_p.join(".nous").join("shell-always.json");
+                    let env = ToolEnv {
+                        cwd: cwd_p,
+                        allow: d.shell_allow.clone(),
+                        always: shell_always_load(&d.shell_always_path),
+                        always_path: Some(d.shell_always_path.clone()),
+                        always_proj: shell_always_load(&proj_always),
+                        always_proj_path: Some(proj_always),
+                        session: d.shell_session.clone(),
+                        auth: None,
+                        sink: None,
+                        snap_rid: snap.then(|| rid.to_string()),
+                        cancel: None, // no stream: no Esc, no cancel
+                        procs: None, // no stream: no background
+                        todos: None, // only in the chat
+                        todo_key: None,
+                        // 5.16t: the user's door has the tasks' tools
+                        tasks: Some(&d.tasks),
+                        alerts: Some(&d.alerts),
+                        db: d.db.as_ref(),
+                        // 5.17.3: the bank's door
+                        data_dir: Some(&d.data_dir),
+                        eb_guard: Some(&d.eb_guard),
+                        // 5.18d: the ask's canvas
+                        artifact: canvas.clone(),
+                        // 5.22: the knowledge graph (the page's requirements)
+                        graph: Some(d.graph.as_ref()),
+                        notify: d.cfg.notify.as_ref(),
+                        vault: Some(d.secrets.as_ref()),
+                    };
+                    let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(AskParams {
+                        graph: &d.graph, llm: &d.llm, secrets: &d.secrets,
+                        gates: &d.gates, ops: &d.ops, core: &d.core,
+                        entities: &d.entities, cache: Some(&d.cache),
+                        embed: d.embed.as_deref(), embed_cache: &d.embed_cache,
+                        rid, client_system: None,
+                        user_text: &q, ctx_label: &ctx, errors: &[],
+                        session: Some(&session_entries),
+                        tools_defs: &d.tool_defs(), mcp: Some(&d.mcp),
+                        tool_env: Some(&env),
+                        conv_summary: conv_summary.as_deref(),
+                        lang: d.lang(),
+                        log: &|msg| append_log(&d.log_path, msg),
+                        nav_params: d.nav_params(),
+                    });
+                    // build 5.7: the continuity is STRUCTURAL (the
+                    // opencode concept): the session enters the ask
+                    // as real messages (user/assistant) inside
+                    // the tool loop — the short follow-up is the
+                    // next message of a real conversation,
+                    // not a special case. The action is in ask_once
+                    // (real messages + coverage gates
+                    // respect the conversation + grounding accepts the
+                    // conversation as a base + the tools recover what
+                    // the one-shot retrieval missed).
+                    (
+                        ans0,
+                        raw0,
+                        ok0,
+                        ids0,
+                        status0,
+                        error0,
+                        "local".to_string(),
+                    )
+                }
+            } else {
+                // build 5.4: vision (user's design, approved)
+                // 5.16u: the vision ask is part of the SAME
+                // conversation — it carries the session (before it
+                // ran with NO context at all: the model had no
+                // memory of the chat and said so, measured in the
+                // TUI: "não tenho memória entre conversas separadas")
+                let session_entries = d.session_for(cwd.as_deref());
+                let (ans, ok, ids, status, error, model) =
+                    d.ask_vision(&q, &images, rid, &session_entries);
+                if ok {
+                    d.routing_vision.fetch_add(1, Ordering::SeqCst);
+                }
+                (
+                    ans.clone(),
+                    ans,
+                    ok,
+                    ids,
+                    status,
+                    error,
+                    crate::lang::tf1(d.lang(), "cerebro_visao", model),
+                )
+            };
+        // Trail B (h): store the exchange WITH the answer (the
+        // session in the RAW); a failed ask stays with just the
+        // question — but MARKED (status "error"): the session block
+        // shows the model the question was asked and NOT answered
+        // (5.16u: before the mark, a failed ask VANISHED from the
+        // model's context — the next follow-up only knew the last
+        // successful answer and "lost the thread", measured in the
+        // TUI: the user asked to evaluate the project, the upstream
+        // returned empty, and "continua" was answered as if the
+        // project question never happened)
+        // step 2: the answer is the WITH-TOKEN version (the value
+        // never touches the plain file, nor enters the prompt of the
+        // following sessions via the session block)
+        // 5.10 (B): a CANCELLED ask (Esc) is not stored — the user did
+        // not receive the conversation, it should not enter the session
+        let cancelled = stream
+            .map(|s| s.cancel.load(Ordering::SeqCst))
+            .unwrap_or(false);
+        // 5.12 (P2.1): the CWD in the RAW's context — the per-
+        // project session filters by it (the TUI/REPL already write "CWD: ...";
+        // a free ctx is filtered out when the ask has a CWD)
+        let ctx_raw = ctx_with_cwd(&ctx, cwd.as_deref());
+        if cancelled {
+            // nothing
+        } else if ok {
+            // 5.42e: a DEGENERATE answer (a lone "|" from a truncated
+            // upstream) is not a usable answer — storing it would put
+            // "assistant: |" in the conversation (session_messages) and
+            // the model would imitate its own broken pattern (the table
+            // stayed broken even AFTER the prompt was fixed, MEASURED).
+            // Store it LIKE A FAILED ASK (5.16u): the question with
+            // "error", no answer — the model re-answers instead of
+            // imitating the junk. The user still SEES the short answer
+            // (transparency); only the session record is corrected.
+            if is_degenerate_answer(&raw) {
+                d.log(&format!(
+                    "{rid}: session: degenerate answer ({} non-ws chars) stored as a failed ask — the model would imitate its own junk",
+                    raw.chars().filter(|c| !c.is_whitespace()).count()
+                ));
+                d.raw
+                    .append_answer("cli", Some(&ctx_raw), &raw_q, None, Some("error"))
+                    .ok();
+            } else {
+                d.raw
+                    .append_answer("cli", Some(&ctx_raw), &raw_q, Some(&raw), Some(&status))
+                    .ok();
+            }
+        } else {
+            d.raw
+                .append_answer("cli", Some(&ctx_raw), &raw_q, None, Some("error"))
+                .ok();
+        }
+        if ok {
+            (
+                // build 5.8: the TUI shows which brain answered
+                // (transparency, like in the agents' proxy)
+                // 5.18d: the canvas (the tool's artifact: the report's
+                // pointer) — Null when the ask rendered nothing
+                json!({
+                    "resposta": ans,
+                    // the chat's Markdown as sanitized HTML (the web
+                    // shows this; the TUI keeps the text)
+                    "resposta_html": crate::markdown::to_html(&ans),
+                    "status": status,
+                    "claim_ids": ids,
+                    "cerebro": brain,
+                    "canvas": canvas.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(J::Null)
+                }),
+                200,
+            )
+        } else {
+            (
+                json!({"error": error.unwrap_or_else(|| crate::lang::t(d.lang(), "falha_no_ask").to_string())}),
+                500,
+            )
+        }
+}
