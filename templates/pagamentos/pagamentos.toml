@@ -1,0 +1,35 @@
+title = "Pagamentos"
+
+# the payments made TO someone (a read-only SQL over
+# fin_transaction). A "payment" is an outflow (montante < 0).
+# The page's query parameters:
+#   quem - who it is paid to (a substring of the description,
+#          empty = everyone)
+#   mes  - the month YYYY-MM (empty = every month)
+#   conta- the account's id (empty = every account)
+
+[[data]]
+name = "pagamentos"
+source = "sql"
+sql = """
+SELECT t.id, t.data, t.descricao, t.montante, t.categoria,
+       COALESCE(a.nome, t.conta) AS conta
+FROM fin_transaction t
+LEFT JOIN fin_account a ON a.id = t.conta
+WHERE t.montante < 0
+  AND (:mes = '' OR t.mes = :mes)
+  AND (:conta = '' OR t.conta = :conta)
+  AND (:quem = '' OR LOWER(t.descricao) LIKE '%' || LOWER(:quem) || '%')
+ORDER BY t.data DESC, t.id DESC
+LIMIT 500
+"""
+
+[[data]]
+name = "contas"
+source = "sql"
+sql = "SELECT id, nome FROM fin_account ORDER BY nome"
+
+[[data]]
+name = "meses"
+source = "sql"
+sql = "SELECT DISTINCT mes FROM fin_transaction WHERE montante < 0 ORDER BY mes DESC"

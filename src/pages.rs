@@ -17,6 +17,10 @@
 //!   name = "contas"
 //!   source = "sql"          # a READ-ONLY query on nous.db
 //!   sql = "SELECT id, nome FROM fin_account WHERE tipo = :tipo"
+//!   [[data]]
+//!   name = "casa"
+//!   source = "house.stats"  # the daemon's live state (the weekly
+//!                           # report's data; only the daemon passes it)
 //!   ```
 //!
 //! The template's context: the sources by name, `params` (the page's
@@ -50,6 +54,42 @@ const DEFAULTS: &[(&str, &str, &str)] = &[(
     "relatorio_financeiro",
     "toml",
     include_str!("../templates/relatorio_financeiro/relatorio_financeiro.toml"),
+), (
+    "extrato",
+    "html",
+    include_str!("../templates/extrato/extrato.html"),
+), (
+    "extrato",
+    "md",
+    include_str!("../templates/extrato/extrato.md"),
+), (
+    "extrato",
+    "toml",
+    include_str!("../templates/extrato/extrato.toml"),
+), (
+    "pagamentos",
+    "html",
+    include_str!("../templates/pagamentos/pagamentos.html"),
+), (
+    "pagamentos",
+    "md",
+    include_str!("../templates/pagamentos/pagamentos.md"),
+), (
+    "pagamentos",
+    "toml",
+    include_str!("../templates/pagamentos/pagamentos.toml"),
+), (
+    "relatorio_semanal",
+    "html",
+    include_str!("../templates/relatorio_semanal/relatorio_semanal.html"),
+), (
+    "relatorio_semanal",
+    "md",
+    include_str!("../templates/relatorio_semanal/relatorio_semanal.md"),
+), (
+    "relatorio_semanal",
+    "toml",
+    include_str!("../templates/relatorio_semanal/relatorio_semanal.toml"),
 )];
 
 /// the files of a page
@@ -217,7 +257,7 @@ fn sql_source(db: Option<&crate::db::Db>, sql: &str, params: &BTreeMap<String, S
     })
 }
 
-const NAMED: &[&str] = &["fin.report", "fin.summary", "fin.credits", "fin.accounts"];
+const NAMED: &[&str] = &["fin.report", "fin.summary", "fin.credits", "fin.accounts", "house.stats"];
 
 /// a page's sources are valid: a known named source, or one read-only
 /// SQL statement that prepares on the database
@@ -274,12 +314,15 @@ pub fn schema(db: &crate::db::Db) -> Result<String> {
     })
 }
 
-/// the page's data context (the sources + params + now)
+/// the page's data context (the sources + params + now). `house` is
+/// the house's live state, or None when the caller has no daemon
+/// (a tool outside the daemon: "house.stats" is then an error)
 pub fn context(
     data_dir: &Path,
     db: Option<&crate::db::Db>,
     tipo: &str,
     params: &BTreeMap<String, String>,
+    house: Option<&J>,
 ) -> Result<J> {
     let def = page_def(data_dir, tipo)?;
     let now = chrono::Local::now().format("%Y-%m").to_string();
@@ -287,6 +330,8 @@ pub fn context(
     for d in &def.data {
         let v = if d.source == "sql" {
             sql_source(db, &d.sql, params)
+        } else if d.source == "house.stats" {
+            house_state(house)
         } else {
             named_source(&d.source, db, params, &now)
         }
@@ -299,6 +344,14 @@ pub fn context(
     Ok(J::Object(ctx))
 }
 
+/// the house's live state (the "house.stats" source). None = the
+/// caller has no daemon: an error that says so
+fn house_state(house: Option<&J>) -> Result<J> {
+    house.cloned().ok_or_else(|| {
+        anyhow!("the house's live state is not available here (no daemon)")
+    })
+}
+
 // ----- the display filters (generic) -----
 
 /// pt money: "12386.23" -> "12.386,23" (a non-decimal value passes)
@@ -308,17 +361,21 @@ pub fn eur(v: &str) -> String {
         Some(rest) => ("-", rest),
         None => ("", value),
     };
-    let Some((int, dec)) = unsigned.split_once('.') else {
-        return v.to_string();
+    let (int_raw, dec) = match unsigned.split_once('.') {
+        Some(p) => p,
+        None => (unsigned, "00"),
     };
-    if int.is_empty() || dec.len() != 2 || !int.bytes().all(|c| c.is_ascii_digit())
+    if int_raw.is_empty()
+        || !int_raw.bytes().all(|c| c.is_ascii_digit())
+        || dec.len() > 2
         || !dec.bytes().all(|c| c.is_ascii_digit())
     {
         return v.to_string();
     }
+    let dec = format!("{dec:0<2}");
     let mut out = String::new();
-    for (i, ch) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
+    for (i, ch) in int_raw.chars().enumerate() {
+        if i > 0 && (int_raw.len() - i) % 3 == 0 {
             out.push('.');
         }
         out.push(ch);
@@ -395,9 +452,21 @@ pub fn render(
     tipo: &str,
     params: &BTreeMap<String, String>,
 ) -> Result<(String, J)> {
+    render_house(data_dir, db, tipo, params, None)
+}
+
+/// the page WITH the house's live state (the weekly report: the
+/// daemon passes its `stats_payload` as `house`)
+pub fn render_house(
+    data_dir: &Path,
+    db: Option<&crate::db::Db>,
+    tipo: &str,
+    params: &BTreeMap<String, String>,
+    house: Option<&J>,
+) -> Result<(String, J)> {
     let src = read_file(data_dir, tipo, "html")
         .ok_or_else(|| anyhow!("template not found: data/templates/{tipo}/{tipo}.html"))?;
-    let ctx = context(data_dir, db, tipo, params)?;
+    let ctx = context(data_dir, db, tipo, params, house)?;
     let html = render_source(&src, &ctx)?;
     Ok((html, ctx))
 }
@@ -424,8 +493,16 @@ pub fn write_file(
         }
         "html" => {
             // the page's data must work first (MEASURED: a template
-            // was accepted while its sources were broken)
-            let ctx = context(data_dir, db, tipo, &BTreeMap::new())
+            // was accepted while its sources were broken). "house.stats"
+            // has no db: validate it renders against an empty house
+            // (the real state comes at render time, from the daemon)
+            let cur_def = page_def(data_dir, tipo)?;
+            let house = cur_def
+                .data
+                .iter()
+                .any(|d| d.source == "house.stats")
+                .then(|| json!({}));
+            let ctx = context(data_dir, db, tipo, &BTreeMap::new(), house.as_ref())
                 .context("the page's data sources fail: fix the toml first")?;
             render_source(content, &ctx).context("the template does not render")?;
         }

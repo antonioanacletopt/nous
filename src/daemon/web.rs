@@ -232,6 +232,21 @@ overflow-x:auto;white-space:pre;font-size:.8rem}
 .md img.svg{max-width:100%;height:auto;background:#fff;border-radius:8px;display:block;margin:.4rem 0}
 .err{align-self:flex-start;color:#f85149;font-size:.85rem}
 .sys{align-self:center;color:#8fa3b5;font-size:.8rem}
+/* the "thinking" indicator: something that MOVES while the brain
+works (the user's "show me it is working, like opencode's thinking").
+A small animated dot + the live status line (the tools as they run) */
+@keyframes nspin{0%{opacity:.25;transform:translateY(0)}
+45%{opacity:1;transform:translateY(-4px)}
+100%{opacity:.25;transform:translateY(0)}}
+.thinking{align-self:flex-start;display:flex;align-items:center;gap:.55rem;
+background:#161d24;border:1px solid #232b33;border-radius:12px;
+padding:.5rem .8rem;color:#8fa3b5;font-size:.85rem}
+.thinking .d{display:inline-flex;gap:.18rem}
+.thinking .d i{width:.4rem;height:.4rem;border-radius:50%;background:#58a6ff;
+display:inline-block;animation:nspin 1.1s infinite ease-in-out}
+.thinking .d i:nth-child(2){animation-delay:.18s}
+.thinking .d i:nth-child(3){animation-delay:.36s}
+.thinking .st{color:#c7d5e2}
 .card{align-self:stretch;background:#161b22;border:1px solid #30363d;
 border-radius:12px;padding:.7rem}
 .card h4{margin:0 0 .4rem;font-size:.85rem;color:#8fa3b5}
@@ -327,6 +342,17 @@ queueEl=document.getElementById("fila");
 function add(r,t){var d=document.createElement("div");
 d.className="msg "+r;d.textContent=t;msgs.appendChild(d);
 msgs.scrollTop=msgs.scrollHeight;return d}
+// the "thinking" indicator (something that MOVES while the brain
+// works). Returns {root, st}: root is the bubble, st the status span
+// the stream's events (tool, subagent, model) update as they arrive
+function addThinking(){
+var root=document.createElement("div");root.className="thinking";
+var d=document.createElement("span");d.className="d";
+d.innerHTML="<i></i><i></i><i></i>";root.appendChild(d);
+var st=document.createElement("span");st.className="st";
+st.textContent=L.pensar;root.appendChild(st);
+msgs.appendChild(root);msgs.scrollTop=msgs.scrollHeight;
+return{root:root,st:st}}
 // the answer's Markdown, already rendered AND sanitized by the daemon
 // (src/markdown.rs); the diagrams load the local Mermaid on demand
 function addHtml(r,h){var d=document.createElement("div");
@@ -602,7 +628,12 @@ q.value="";q.style.height="auto";
 var img=pend;pend=null;renderPrev();
 var a=load();a.push({r:"u",t:(img?L.img+" ":"")+t});save(a);
 addUser(t,img);
-curSt=add("nous",L.pensar);
+// the animated thinking indicator (something that MOVES): the bubble
+// lives until settle() removes it; the status line is updated by the
+// stream's events as they arrive (the tools, the sub-agents, the model)
+var th=addThinking();
+curSt={root:th.root,st:th.st,remove:function(){
+if(curSt.root){curSt.root.remove();curSt.root=null;curSt.st=null}}};
 curRid="web"+Date.now()+""+Math.floor(Math.random()*1e4);
 var rid=curRid;
 curCtrl=new AbortController();
@@ -652,11 +683,11 @@ function handle(line){
 var j;try{j=JSON.parse(line)}catch(e){return}
 if(j.t==="ping"){return}
 if(j.t==="tool"){
-if(curSt){curSt.textContent=L.ferr.replace("{}",j.name||"")}}
+if(curSt&&curSt.st){curSt.st.textContent=L.ferr.replace("{}",j.name||"")}}
 else if(j.t==="subagente"){
-if(curSt){curSt.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
+if(curSt&&curSt.st){curSt.st.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
 else if(j.t==="modelo"){
-if(curSt){curSt.textContent=L.modelo.replace("{}",j.etapa||"").replace("{}",j.modelo||"")}}
+if(curSt&&curSt.st){curSt.st.textContent=L.modelo.replace("{}",j.etapa||"").replace("{}",j.modelo||"")}}
 else if(j.t==="auth"){authCard(j)}
 else if(j.t==="revisao"){revCard(j)}
 else if(j.t==="aprovacao"){aprCard(j)}

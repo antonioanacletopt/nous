@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous — extrato</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#101418;color:#e8eef4;
+margin:0;padding:1.5rem;max-width:900px;margin-inline:auto;}
+h1{font-weight:500;font-size:1.4rem;margin:0 0 .3rem}
+h2{font-weight:500;font-size:.95rem;margin:1.6rem 0 .5rem;color:#9fb4c8;
+text-transform:uppercase;letter-spacing:.04em}
+.sub{color:#8fa3b5;margin:0 0 1rem}
+table{width:100%;border-collapse:collapse}
+th,td{padding:.45rem .5rem;text-align:left;border-bottom:1px solid #24313d;font-size:.95rem}
+th{color:#8fa3b5;font-weight:500;font-size:.82rem}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.neg{color:#e07a7a} .pos{color:#7ac48f}
+.bar{display:flex;gap:.6rem;align-items:center;margin:1rem 0;flex-wrap:wrap}
+.bar select,.bar input{background:#161d24;color:#e8eef4;border:1px solid #24313d;
+border-radius:6px;padding:.45rem .6rem;font-size:.95rem}
+.bar input{flex:1;min-width:140px}
+.bar .fechar{margin-left:auto;background:#161d24;color:#e8eef4;
+border:1px solid #24313d;border-radius:6px;padding:.45rem .9rem;font-size:.9rem;cursor:pointer}
+.nw{white-space:nowrap}
+.sem{border:1px solid #24313d;border-radius:8px;padding:.8rem;color:#8fa3b5}
+</style>
+</head>
+<body>
+<h1>Extrato</h1>
+<p class="sub">Movimentos de {{ contas|length if contas else 0 }} contas — read-only, da base ({{ mes_pt(mes) }})</p>
+
+<div class="bar">
+  <select id="fMes" onchange="go()">
+    <option value="">todos os meses</option>
+    {%- for m in meses %}
+    <option value="{{ m.mes }}" {% if params.mes == m.mes %}selected{% endif %}>{{ mes_pt(m.mes) }}</option>
+    {%- else %}{% if params.mes %}<option value="{{ params.mes }}" selected>{{ mes_pt(params.mes) }}</option>{% endif %}{% endfor %}
+  </select>
+  <select id="fConta" onchange="go()">
+    <option value="">todas as contas</option>
+    {%- for c in contas %}
+    <option value="{{ c.id }}" {% if params.conta == c.id %}selected{% endif %}>{{ c.nome }}</option>
+    {%- endfor %}
+  </select>
+  <input id="fQ" type="text" placeholder="filtro na descricao" value="{{ params.q }}" onkeydown="if(event.key==='Enter')go()">
+  <button class="fechar" onclick="fecharPg()">Fechar</button>
+</div>
+
+{% if movs %}
+<table>
+<tr><th>data</th><th>descricao</th><th>conta</th><th>categoria</th><th class="num">montante</th></tr>
+{%- for mv in movs %}
+<tr>
+  <td class="nw">{{ mv.data|data_pt }}</td>
+  <td>{{ mv.descricao }}</td>
+  <td>{{ mv.conta }}</td>
+  <td>{{ mv.categoria or '-' }}</td>
+  {%- if mv.montante < 0 %}<td class="num neg">{{ (mv.montante/100.0)|string|eur }}</td>
+  {%- else %}<td class="num pos">{{ (mv.montante/100.0)|string|eur }}</td>{% endif %}
+</tr>
+{%- endfor %}
+</table>
+<p class="sub">{{ movs|length }} movimentos (o montante e em euros, calculado em centavos pela base)</p>
+{% else %}
+<div class="sem">Sem movimentos com este filtro. Ajusta o mes, a conta ou o filtro.</div>
+{% endif %}
+
+<script>
+function go(){
+  var p=new URLSearchParams();
+  var m=document.getElementById('fMes').value;
+  var c=document.getElementById('fConta').value;
+  var q=document.getElementById('fQ').value.trim();
+  if(m)p.set('mes',m);
+  if(c)p.set('conta',c);
+  if(q)p.set('q',q);
+  var base=location.pathname.replace(/[^\/]*$/,'')+'?'+p.toString()+(p.toString()?'&':'');
+  if(base.includes('?'))base+='t='+Date.now();
+  location.href=base;
+}
+function fecharPg(){
+  if(window.parent!==window){window.parent.postMessage({t:'fechar_relatorio'},'*');}
+  else{history.back();}
+}
+</script>
+</body>
+</html>

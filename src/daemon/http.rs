@@ -479,7 +479,11 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 path.trim_start_matches("/v1/paginas/").to_string()
             };
             let params = crate::pages::parse_query(url.split('?').nth(1).unwrap_or_default());
-            match crate::pages::render(&d.data_dir, d.db.as_ref(), &tipo, &params) {
+            // the house's live state (the weekly report's data): the
+            // daemon's own stats_payload, built per request (the page
+            // is DYNAMIC — it reflects the house AS IT IS now)
+            let house = d.stats_payload_pub();
+            match crate::pages::render_house(&d.data_dir, d.db.as_ref(), &tipo, &params, Some(&house)) {
                 Ok((html, ctx)) => {
                     // 5.30: the delivery log — what the client RECEIVED
                     d.log(&format!(

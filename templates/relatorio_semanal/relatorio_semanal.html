@@ -1,0 +1,116 @@
+{%- macro k(label, value) -%}
+<tr><td style="padding:.5rem .8rem;border-bottom:1px solid #24313d;color:#8fa3b5;font-size:.85rem">{{ label }}</td><td style="padding:.5rem .8rem;border-bottom:1px solid #24313d;font-weight:600;text-align:right;font-variant-numeric:tabular-nums">{{ value }}</td></tr>
+{%- endmacro -%}
+
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Relatorio semanal — Nous</title>
+</head>
+<body style="margin:0;padding:0;background:#101418;">
+<div style="max-width:680px;margin:0 auto;padding:1.6rem 1.2rem;font-family:system-ui,sans-serif;color:#e8eef4;">
+
+  <h1 style="font-size:1.4rem;font-weight:600;margin:0 0 .2rem">Relatorio semanal</h1>
+  <p style="color:#8fa3b5;margin:0 0 1.4rem;font-size:.9rem">
+    A casa (o Nous) no fim da semana — tudo calculado pelo daemon, nao pelo modelo.
+  </p>
+
+  {#- ================== A CASA (o grafo) ================== -#}
+  <h2 style="font-size:.95rem;font-weight:600;color:#9fb4c8;text-transform:uppercase;letter-spacing:.04em;margin:1.6rem 0 .6rem">A casa (o grafo)</h2>
+  <table style="width:100%;border-collapse:collapse;background:#161d24;border:1px solid #24313d;border-radius:8px;overflow:hidden">
+    {{ k('Total de claims', casa.claims_total) }}
+    {{ k('Doxa (a verificar)', casa.by_status.doxa) }}
+    {{ k('Verified (confirmados)', casa.by_status.verified) }}
+    {{ k('Disputed (em disputa)', casa.by_status.disputed) }}
+    {{ k('False (marcados falsos)', casa.by_status['false']) }}
+    {{ k('Superseded (substituidos)', casa.by_status.superseded) }}
+    {{ k('Deprecated (obsoletos)', casa.by_status.deprecated) }}
+    {{ k('Entradas raw pendentes', casa.pending_raw) }}
+  </table>
+
+  {#- ================== SONO E APRENDIZAGEM ================== -#}
+  <h2 style="font-size:.95rem;font-weight:600;color:#9fb4c8;text-transform:uppercase;letter-spacing:.04em;margin:1.6rem 0 .6rem">Sono e aprendizagem</h2>
+  <table style="width:100%;border-collapse:collapse;background:#161d24;border:1px solid #24313d;border-radius:8px;overflow:hidden">
+    {{ k('A dormir agora', 'sim' if casa.a_dormir else 'nao') }}
+    {{ k('Execucoes de sono', casa.sleep_runs) }}
+    {{ k('Novos claims (do sono)', casa.claims_new) }}
+    {{ k('Feedback total', casa.feedback_total) }}
+    {{ k('Feedback aceitos', casa.feedback_accept) }}
+    {{ k('Feedback rejeitados', casa.feedback_reject) }}
+    {{ k('Feedback editados', casa.feedback_edit) }}
+  </table>
+
+  {#- ================== MODELOS (os cinzas) ================== -#}
+  <h2 style="font-size:.95rem;font-weight:600;color:#9fb4c8;text-transform:uppercase;letter-spacing:.04em;margin:1.6rem 0 .6rem">Modelos (os cinzas)</h2>
+  {% if casa.modelos and casa.modelos.metricas %}
+  <table style="width:100%;border-collapse:collapse;background:#161d24;border:1px solid #24313d;border-radius:8px;overflow:hidden">
+    <tr style="border-bottom:2px solid #24313d">
+      <th style="padding:.5rem .8rem;text-align:left;color:#8fa3b5;font-size:.8rem">modelo</th>
+      <th style="padding:.5rem .8rem;text-align:left;color:#8fa3b5;font-size:.8rem">tarefas com dados</th>
+      <th style="padding:.5rem .8rem;text-align:right;color:#8fa3b5;font-size:.8rem">melhor score</th>
+      <th style="padding:.5rem .8rem;text-align:right;color:#8fa3b5;font-size:.8rem">calls</th>
+      <th style="padding:.5rem .8rem;text-align:right;color:#8fa3b5;font-size:.8rem">falhas</th>
+    </tr>
+    {%- for id, ms in casa.modelos.metricas.items() %}
+    {%- set scores = ms.tarefas.values()|map(attribute="score")|list %}
+    {%- set best_score = (scores | select | max) if scores else 0 %}
+    <tr style="border-bottom:1px solid #24313d">
+      <td style="padding:.5rem .8rem">{{ id }}</td>
+      <td style="padding:.5rem .8rem;color:#c7d5e2">{{ ms.tarefas|length }}</td>
+      <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ best_score }}</td>
+      <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ ms.n }}</td>
+      <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ ms.falhas }}</td>
+    </tr>
+    {%- endfor %}
+  </table>
+  {% else %}
+  <p style="color:#8fa3b5;font-size:.9rem">(sem metricas de modelos esta semana)</p>
+  {% endif %}
+
+  {#- ================== PROVIDERS (quota e custo) ================== -#}
+  {% if casa.providers and casa.providers.providers %}
+  <h2 style="font-size:.95rem;font-weight:600;color:#9fb4c8;text-transform:uppercase;letter-spacing:.04em;margin:1.6rem 0 .6rem">Providers (quota e custo)</h2>
+  <table style="width:100%;border-collapse:collapse;background:#161d24;border:1px solid #24313d;border-radius:8px;overflow:hidden">
+    <tr style="border-bottom:2px solid #24313d">
+      <th style="padding:.5rem .8rem;text-align:left;color:#8fa3b5;font-size:.8rem">provider</th>
+      <th style="padding:.5rem .8rem;text-align:right;color:#8fa3b5;font-size:.8rem">quota rest.</th>
+      <th style="padding:.5rem .8rem;text-align:right;color:#8fa3b5;font-size:.8rem">tokens (mes)</th>
+    </tr>
+    {%- for p in casa.providers.providers %}
+    <tr style="border-bottom:1px solid #24313d">
+      <td style="padding:.5rem .8rem">{{ p.name }}{% if p.default %} (default){% endif %}</td>
+      {%- if p.quota_remaining_pct is not none %}
+      <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ p.quota_remaining_pct }}%</td>
+      {%- else %}
+      <td style="padding:.5rem .8rem;text-align:right;color:#5f7386">n/a</td>
+      {%- endif %}
+      <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ p.prompt_tokens + p.completion_tokens }}</td>
+    </tr>
+    {%- endfor %}
+  </table>
+  {% endif %}
+
+  {#- ================== INFRATRASTRUTURA ================== -#}
+  <h2 style="font-size:.95rem;font-weight:600;color:#9fb4c8;text-transform:uppercase;letter-spacing:.04em;margin:1.6rem 0 .6rem">Infraestruturas</h2>
+  <table style="width:100%;border-collapse:collapse;background:#161d24;border:1px solid #24313d;border-radius:8px;overflow:hidden">
+    {{ k('Tunel', casa.tunel.estado if casa.tunel and casa.tunel.estado else 'nao configurado') }}
+    {{ k('Vault', (casa.vault.modo + ' / ' + ('bloqueado' if casa.vault.bloqueado else 'desbloqueado'))) }}
+    {{ k('Banco (ligado)', 'sim' if casa.banco.ligado else 'nao') }}
+    {{ k('Asks activos (agora)', casa.fundo.asks) }}
+    {{ k('Processos em fundo', casa.fundo.procs|length) }}
+    {{ k('Tarefas programadas', casa.tarefas) }}
+    {{ k('Alertas na fila', casa.alertas) }}
+    {{ k('Cache de respostas', casa.cache.entries) }}
+  </table>
+
+  <p style="color:#5f7386;font-size:.78rem;margin:1.8rem 0 0">
+    Este relatorio e construido pelo daemon a partir do estado vivo da casa
+    (nada e escrito a mano). O Nous pode altera-lo (as seccoes, a ordem, o
+    formato) quando tu pedires — a alteracao fica registada no template.
+  </p>
+
+</div>
+</body>
+</html>

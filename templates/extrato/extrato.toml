@@ -1,0 +1,34 @@
+title = "Extrato"
+
+# the statement of a financial account (a read-only SQL over
+# fin_transaction, grouped by month, newest first). The page's query
+# parameters:
+#   conta  - the account's id (empty = every account)
+#   mes    - the month YYYY-MM (empty = the current month)
+#   q      - a free-text filter on the description (empty = none)
+# The money is the database's (cents); this page only presents it
+
+[[data]]
+name = "movs"
+source = "sql"
+sql = """
+SELECT t.id, t.data, t.descricao, t.montante, t.categoria,
+       COALESCE(a.nome, t.conta) AS conta
+FROM fin_transaction t
+LEFT JOIN fin_account a ON a.id = t.conta
+WHERE (:mes = '' OR t.mes = :mes)
+  AND (:conta = '' OR t.conta = :conta)
+  AND (:q = '' OR LOWER(t.descricao) LIKE '%' || LOWER(:q) || '%')
+ORDER BY t.data DESC, t.id DESC
+LIMIT 500
+"""
+
+[[data]]
+name = "contas"
+source = "sql"
+sql = "SELECT id, nome, tipo FROM fin_account ORDER BY nome"
+
+[[data]]
+name = "meses"
+source = "sql"
+sql = "SELECT DISTINCT mes FROM fin_transaction ORDER BY mes DESC"

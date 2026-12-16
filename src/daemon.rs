@@ -1241,6 +1241,15 @@ impl Daemon {
     /// signal (ui_seen) stays at the /v1/stats route: only the
     /// TUI's door signals it (the web has its own alerts' door). Every
     /// section is fail-soft (an absent field drops out)
+    /// the page engine's door to the house's live state (the
+    /// `house.stats` source of `pages::render_house`). The daemon's
+    /// OWN state: the weekly report's data. `stats_payload` is private
+    /// to the crate, so the http dispatch (a child module) and the
+    /// tick call this pub wrapper to pass it to `pages::render_house`
+    pub fn stats_payload_pub(&self) -> J {
+        self.stats_payload()
+    }
+
     fn stats_payload(&self) -> J {
         let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let pending = self
@@ -2926,9 +2935,6 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// Fail-soft: no channel = logged only; an error never blocks the
     /// tick
     fn tick_weekly_report(&self) {
-        let Some(router) = self.models.as_ref() else {
-            return;
-        };
         let now = now_ts();
         let last = self.weekly_report_ts.load(Ordering::SeqCst);
         // 7 days (the ts starts at 0: the first tick of the life of the
@@ -2936,20 +2942,41 @@ raw-archive.jsonl (buffer keeps only the pending)"
         if now - last < 7 * 24 * 3600 {
             return;
         }
-        // stamp BEFORE building (a slow summary does not re-trigger the
+        // stamp BEFORE building (a slow render does not re-trigger the
         // tick in the same window)
         self.weekly_report_ts.store(now, Ordering::SeqCst);
         let path = self.data_dir.join("weekly_report_ts");
         let _ = std::fs::write(&path, now.to_string());
-        let summary = router.weekly_summary();
-        self.log(&format!("weekly report: model metrics built ({} chars)", summary.chars().count()));
+        // 5.52: the report is a PAGE (the user's "make it DYNAMIC and
+        // professional; the nous can alter it on request"). The template
+        // is a file (data/templates/relatorio_semanal/), the data is the
+        // house's live state (stats_payload). It is rebuilt from the
+        // house AS IT IS now, every tick — never a static file. The
+        // models' metrics live INSIDE the house state (casa.modelos),
+        // so no separate router call is needed
+        let house = self.stats_payload();
+        let params = std::collections::BTreeMap::new();
+        match crate::pages::render_house(&self.data_dir, self.db.as_ref(), "relatorio_semanal", &params, Some(&house)) {
+            Ok((html, _)) => {
+                self.log(&format!("weekly report: page rendered ({} bytes)", html.len()));
+                self.send_weekly_email(&html);
+            }
+            Err(e) => {
+                // fail-soft: a broken template (or a missing house
+                // state) logs and sends the router's plain summary
+                // instead, so the user always gets SOMETHING
+                self.log(&format!("weekly report: page failed ({e:#}); falling back to the models' summary"));
+                if let Some(router) = self.models.as_ref() {
+                    self.send_weekly_email(&router.weekly_summary());
+                }
+            }
+        }
         // 5.47: the EMAIL (the user's channel of choice: the gmail
         // MCP's send_message, the recipient in [notify] email_to).
         // Fail-soft like the rest: an error never blocks the tick,
         // an approval-needed is logged (no human in the tick)
         // 5.51: the user's decision — the report goes ONLY by email
         // (the telegram carries the small alerts, not the report)
-        self.send_weekly_email(&summary);
     }
 
     /// 5.47: the weekly report's email — through the gmail MCP (the

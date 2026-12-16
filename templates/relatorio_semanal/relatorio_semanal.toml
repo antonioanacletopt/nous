@@ -1,0 +1,12 @@
+title = "Relatorio semanal"
+
+# the weekly report's data: the house's live state (the daemon's
+# stats_payload), computed by code at render time. The money and the
+# metrics are exact (the code); the template presents. The report is
+# DYNAMIC: it is rebuilt from the house's state every tick, and the
+# nous can alter this template (and the sections) on the user's
+# request — the change is registered here and kept from then on
+
+[[data]]
+name = "casa"
+source = "house.stats"

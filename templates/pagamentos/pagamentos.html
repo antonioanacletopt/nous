@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous — pagamentos</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#101418;color:#e8eef4;
+margin:0;padding:1.5rem;max-width:900px;margin-inline:auto;}
+h1{font-weight:500;font-size:1.4rem;margin:0 0 .3rem}
+.sub{color:#8fa3b5;margin:0 0 1rem}
+table{width:100%;border-collapse:collapse}
+th,td{padding:.45rem .5rem;text-align:left;border-bottom:1px solid #24313d;font-size:.95rem}
+th{color:#8fa3b5;font-weight:500;font-size:.82rem}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.neg{color:#e07a7a}
+.tot td{border-top:2px solid #24313d;border-bottom:none;font-weight:600}
+.bar{display:flex;gap:.6rem;align-items:center;margin:1rem 0;flex-wrap:wrap}
+.bar select,.bar input{background:#161d24;color:#e8eef4;border:1px solid #24313d;
+border-radius:6px;padding:.45rem .6rem;font-size:.95rem}
+.bar input{flex:1;min-width:160px}
+.bar .fechar{margin-left:auto;background:#161d24;color:#e8eef4;
+border:1px solid #24313d;border-radius:6px;padding:.45rem .9rem;font-size:.9rem;cursor:pointer}
+.nw{white-space:nowrap}
+.sem{border:1px solid #24313d;border-radius:8px;padding:.8rem;color:#8fa3b5}
+</style>
+</head>
+<body>
+<h1>Pagamentos</h1>
+<p class="sub">O que saiu para alguem (montante negativo) — read-only, da base</p>
+
+<div class="bar">
+  <select id="fMes" onchange="go()">
+    <option value="">todos os meses</option>
+    {%- for m in meses %}
+    <option value="{{ m.mes }}" {% if params.mes == m.mes %}selected{% endif %}>{{ mes_pt(m.mes) }}</option>
+    {%- endfor %}
+  </select>
+  <select id="fConta" onchange="go()">
+    <option value="">todas as contas</option>
+    {%- for c in contas %}
+    <option value="{{ c.id }}" {% if params.conta == c.id %}selected{% endif %}>{{ c.nome }}</option>
+    {%- endfor %}
+  </select>
+  <input id="fQuem" type="text" placeholder="para quem? (ex: sonya, netflix, bp)" value="{{ params.quem }}" onkeydown="if(event.key==='Enter')go()">
+  <button class="fechar" onclick="fecharPg()">Fechar</button>
+</div>
+
+{% if pagamentos %}
+<table>
+<tr><th>data</th><th>para</th><th>conta</th><th>categoria</th><th class="num">valor</th></tr>
+{%- for p in pagamentos %}
+<tr>
+  <td class="nw">{{ p.data|data_pt }}</td>
+  <td>{{ p.descricao }}</td>
+  <td>{{ p.conta }}</td>
+  <td>{{ p.categoria or '-' }}</td>
+  <td class="num neg">{{ (p.montante/100.0)|string|eur }}</td>
+</tr>
+{%- endfor %}
+</table>
+<p class="sub">{{ pagamentos|length }} pagamentos (a soma e feita pela base, nunca pelo template)</p>
+{% else %}
+<div class="sem">Sem pagamentos com este filtro. Ajusta o mes, a conta ou o nome.</div>
+{% endif %}
+
+<script>
+function go(){
+  var p=new URLSearchParams();
+  var m=document.getElementById('fMes').value;
+  var c=document.getElementById('fConta').value;
+  var q=document.getElementById('fQuem').value.trim();
+  if(m)p.set('mes',m);
+  if(c)p.set('conta',c);
+  if(q)p.set('quem',q);
+  var base=location.pathname.replace(/[^\/]*$/,'')+'?'+p.toString();
+  if(base.includes('?'))base+='&t='+Date.now();
+  location.href=base;
+}
+function fecharPg(){
+  if(window.parent!==window){window.parent.postMessage({t:'fechar_relatorio'},'*');}
+  else{history.back();}
+}
+</script>
+</body>
+</html>
