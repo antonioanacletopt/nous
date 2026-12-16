@@ -80,10 +80,13 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 ///   language
 /// - the CANVAS: when the ask's reply carries an artifact (the
 ///   report's pointer {tipo:"relatorio", mes}), the report is
-///   rendered in a <section> through an <iframe> to the daemon's
-///   own route (/v1/financas/relatorio?mes=). It is the ONLY
-///   content that is not textContent: a code-generated artifact,
-///   never the model's text (the mes is sanitized before the src)
+///   fetched from the daemon's own route (/v1/financas/relatorio?mes=)
+///   and its <body> is put IN THE DOM (the canvas's div). 5.52:
+///   the user's decision — the page is HTML inside the chat, not an
+///   iframe (HTML-in-HTML: a second document, the 440px squeeze,
+///   the scroll and the performance). It is the ONLY content that
+///   is not textContent: a code-generated artifact, never the
+///   model's text (the mes is sanitized before the fetch)
 ///   What the page does (all code, no model in the loop):
 /// - the chat: POST /v1/ask-stream {pergunta, ctx:"web", snap:true,
 ///   rid} — the TUI's door (the JSON lines). The events (the tools,
@@ -239,8 +242,11 @@ padding:.5rem;border-radius:8px;max-height:240px;overflow-y:auto;margin:0 0 .5re
 .card button{background:#21262d;color:#e8eef4;border:1px solid #30363d;
 border-radius:8px;padding:.3rem .8rem;font-size:.8rem;cursor:pointer}
 .msg.canvas{background:#101418;border:1px solid #232b33;border-radius:10px;
-padding:.75rem;margin:.5rem 0}
-.msg.canvas iframe{display:block;width:100%;height:440px;border:0}
+padding:.75rem;margin:.5rem 0;max-width:100%;width:100%}
+/* 5.52: the page in the DOM (the <body> of the document the daemon
+serves) — the page's <style> scopes its own classes (.card, .bar,
+details.catrow, ...); the table's width:100% now uses the canvas's
+full width (the iframe's 440px squeeze is gone) */
 .msg.canvas .cv-close{float:right;background:none;border:0;color:#8b949e;
 font-size:1.1rem;cursor:pointer;padding:0 .25rem}
 .msg.canvas .cv-close:hover{color:#e8eef4}
@@ -413,14 +419,14 @@ function newCanvas(){
  return c}
 function showReport(mes){
  if(!/^[0-9]{4}-[0-9]{2}$/.test(mes)){return}
- showFrame("/v1/financas/relatorio?mes="+encodeURIComponent(mes),L.relatorio+" "+mesPt(mes));}
+ showDoc("/v1/financas/relatorio?mes="+encodeURIComponent(mes));}
 // 5.38: ANY page in the canvas (the page_show tool's pointer: the
 // page's name + its query, built by the daemon; the name is checked
 // before the src)
 function showPage(nome,query){
  if(!/^[A-Za-z0-9_-]{1,64}$/.test(nome)){return}
  if(!/^[A-Za-z0-9_.~%=&-]*$/.test(query||"")){query=""}
- showFrame("/v1/paginas/"+nome+"?"+(query?query+"&":""),nome);}
+ showDoc("/v1/paginas/"+nome+"?"+(query?query+"&":""))}
 // 5.40: the SVG in the canvas (the canvas_draw tool's pointer: the
 // sanitized SVG + the message, built by the daemon; the SVG is
 // inserted as-is — it was sanitized server-side by sanitize_svg)
@@ -432,17 +438,40 @@ function showSvg(svg,msg){
  c.appendChild(p)}
  c.insertAdjacentHTML("beforeend",svg);
  c.scrollIntoView({behavior:"smooth"});}
-function showFrame(url,title){
+// 5.52: the page in the DOM (the user's decision: the page is HTML
+// inside the chat — an iframe is HTML-in-HTML for nothing, a second
+// document, the scroll, the 440px squeeze, the performance). The
+// daemon serves the FULL document (the standalone open); here we
+// keep only its <body> (the <style> too — the page's look) and put
+// it in the canvas's div. The buster (5.30) stays: the phone's
+// browser held a STALE copy (an old page, the values missing)
+function showDoc(url){
  var c=newCanvas();
- var f=document.createElement("iframe");
- // 5.30: the buster (a new URL on every load): the phone's browser
- // held a STALE copy of the report's URL (an old page, the values
- // missing). The no-store header only helps when the browser
- // actually asks again — a new URL forces the fetch, always
- f.src=url+(url.indexOf("?")<0?"?":"&")+"t="+Date.now()+"&r="+Math.random();
- f.title=title;
- c.appendChild(f);
- c.scrollIntoView({behavior:"smooth"});}
+ fetch(url+(url.indexOf("?")<0?"?":"&")+"t="+Date.now()+"&r="+Math.random())
+ .then(function(r){if(!r.ok){throw new Error("HTTP "+r.status)}return r.text()})
+ .then(function(html){
+  var doc;
+  try{doc=new DOMParser().parseFromString(html,"text/html")}catch(e){return}
+  var st=doc.querySelector("style");
+  if(st){c.appendChild(st.cloneNode(true))}
+  var bd=doc.querySelector("body");
+  if(bd){bd.querySelectorAll("script").forEach(function(s){s.remove()});
+  // the page's own scripts (the month picker, the tabs): a small
+  // eval, same-origin code only (the daemon serves the page — the
+  // user's own house, not the model's text)
+  var js=[];doc.querySelectorAll("script").forEach(function(s){
+   if(s.textContent&&s.textContent.trim()){js.push(s.textContent)}});
+  c.appendChild(bd)}
+  try{js.forEach(function(code){eval(code)})}catch(e){}
+  // the page's own close door (the template's button posts
+  // {tipo:'fechar_relatorio'}): the window's message listener
+  // removes the last canvas (5.42)
+  c.scrollIntoView({behavior:"smooth"});
+ })
+ .catch(function(e){
+  var p=document.createElement("p");
+  p.textContent=L.erro_lig+" ("+e.message+")";
+  c.appendChild(p);});}
 // 5.42: the IMAGE in the canvas (the canvas_image tool's pointer:
 // a data URL built by the daemon; the image is inserted as-is —
 // it was validated server-side (content-type / extension))
@@ -724,10 +753,14 @@ q.addEventListener("keydown",function(e){
 if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();ask()}});
 // 5.34: the report's CLOSE (the user's "if I no longer need the
 // report, how do I close it? just ask, or is there a cross?"): the
-// iframe's button posts {tipo:'fechar_relatorio'} — the chat's page
-// hides the canvas (the report is gone, the chat remains)
+// page's button posts {tipo:'fechar_relatorio'} — the chat's page
+// hides the canvas (the report is gone, the chat remains).
+// 5.52: the page lives in the DOM now (no iframe): the template's
+// button still uses window.parent.postMessage — in the DOM that is
+// a postMessage to the SAME window, so this listener receives it
+// (e.origin is the host, as before)
 window.addEventListener("message",function(e){
-// 5.38: only the house's own pages (the canvas' iframe) may close it
+// 5.38: only the house's own pages may close it
 if(e.origin!==location.protocol+"//"+location.host){return}
 try{
 var d=JSON.parse(typeof e.data==="string"?e.data:"{}");

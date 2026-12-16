@@ -2476,8 +2476,13 @@ fn web_html_has_the_chat_the_health_and_the_doors() {
     // house's announcements, e.g. the ending procs)
     assert!(h.contains("/health"), "the status dot");
     assert!(h.contains("/v1/tarefas"), "the alerts");
-    // the doors: the report (the canvas's iframe route) and the exit
+    // the doors: the report (fetched into the canvas's DOM, 5.52)
+    // and the exit
     assert!(h.contains("/v1/financas/relatorio?mes="), "the canvas's report");
+    // 5.52: the page is HTML in the DOM (no iframe): the <style>
+    // and the <body> are extracted and appended to the canvas's div
+    assert!(h.contains("DOMParser"), "the document parse (the body in the DOM)");
+    assert!(h.contains("querySelector(\"body\")"), "the body's extraction");
     // 5.30: the buster (a new URL on every load): the phone's
     // browser held a stale copy of the report's page — a new
     // URL forces the fresh fetch, always
