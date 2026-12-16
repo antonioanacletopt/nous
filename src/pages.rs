@@ -430,6 +430,44 @@ fn environment() -> minijinja::Environment<'static> {
     env.add_filter("data_pt", |v: minijinja::Value| data_pt(&text(&v)));
     env.add_filter("mes_pt", |v: minijinja::Value| mes_pt(&text(&v)));
     env.add_filter("dia", |v: minijinja::Value| dia(&text(&v)));
+    // the keys of an object (minijinja objects are indexed, not
+    // pair-iterable: `for k in obj|keys` then `obj[k]`). The weekly
+    // report's models' table needs it (metricas is a map model->stats)
+    env.add_filter("keys", |v: minijinja::Value| -> minijinja::Value {
+        v.as_object()
+            .map(|o| {
+                let mut keys = Vec::new();
+                if let Some(it) = o.try_iter() {
+                    for k in it {
+                        keys.push(k);
+                    }
+                }
+                minijinja::Value::from(keys)
+            })
+            .unwrap_or(minijinja::Value::UNDEFINED)
+    });
+    // the best score of a model: the max of its tasks' scores (0 if
+    // none). The weekly report's models' table shows the grey the user
+    // cares about — the best the model did this week, per task
+    env.add_filter("best", |v: minijinja::Value| -> minijinja::Value {
+        let mut best: Option<f64> = None;
+        if let Some(obj) = v.as_object() {
+            let keys: Vec<String> = obj
+                .try_iter()
+                .map(|it| it.map(|k| k.to_string()).collect())
+                .unwrap_or_default();
+            for k in keys {
+                if let Ok(task) = v.get_item(&minijinja::Value::from(k)) {
+                    if let Ok(score_v) = task.get_attr("score") {
+                        if let Ok(score) = f64::try_from(score_v) {
+                            best = Some(best.map_or(score, |b| b.max(score)));
+                        }
+                    }
+                }
+            }
+        }
+        minijinja::Value::from(best.unwrap_or(0.0))
+    });
     env.add_test("negative", |v: minijinja::Value| text(&v).trim_start().starts_with('-'));
     env
 }

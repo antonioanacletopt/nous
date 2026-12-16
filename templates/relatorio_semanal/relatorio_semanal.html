@@ -53,13 +53,13 @@
       <th style="padding:.5rem .8rem;text-align:right;color:#8fa3b5;font-size:.8rem">calls</th>
       <th style="padding:.5rem .8rem;text-align:right;color:#8fa3b5;font-size:.8rem">falhas</th>
     </tr>
-    {%- for id, ms in casa.modelos.metricas.items() %}
-    {%- set scores = ms.tarefas.values()|map(attribute="score")|list %}
-    {%- set best_score = (scores | select | max) if scores else 0 %}
+    {%- set m = casa.modelos.metricas %}
+    {%- for id in m|keys %}
+    {%- set ms = m[id] %}
     <tr style="border-bottom:1px solid #24313d">
       <td style="padding:.5rem .8rem">{{ id }}</td>
-      <td style="padding:.5rem .8rem;color:#c7d5e2">{{ ms.tarefas|length }}</td>
-      <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ best_score }}</td>
+      <td style="padding:.5rem .8rem;color:#c7d5e2">{{ ms.tarefas|keys|length }}</td>
+      <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ ms.tarefas|best }}</td>
       <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ ms.n }}</td>
       <td style="padding:.5rem .8rem;text-align:right;font-variant-numeric:tabular-nums">{{ ms.falhas }}</td>
     </tr>
