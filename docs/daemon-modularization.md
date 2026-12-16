@@ -6,6 +6,16 @@
 - Remaining in daemon.rs: the Daemon struct, its impl blocks,
   and ~100 free functions (pure helpers + HTTP handlers)
 
+## Status (5.52)
+
+- DONE: daemon/sessions.rs (the pure session functions)
+- DONE: daemon/prompt.rs (the prompt's pieces)
+- DONE: daemon/http.rs (the dispatch: the server loop's if/else chain;
+  the routes are byte-identical; the url_decode moved with it)
+- PENDING: daemon/ask.rs (the ask's core: handle_ask_core and its
+  helpers) and daemon/proxy.rs (the proxy's ask: the OpenAI's
+  completions and its streaming)
+
 ## Proposed extraction (safe, no behavior change)
 
 ### 1. daemon/sessions.rs (~300 lines)
