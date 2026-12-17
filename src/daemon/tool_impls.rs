@@ -2078,3 +2078,308 @@ Respond in 1 sentence confirming the index.",
         Err(e) => ToolResult::Error(format!("error: code index failed: {e}")),
     }
 }
+
+/// 5.53: the daemon's SELF-UPDATE — the user's "I only want to use the
+/// nous to improve the nous" (the last step of the auto-improvement).
+/// The tool rebuilds the daemon from the SOURCE, deploys it with a
+/// BACKUP of the running binary, and — if the new daemon does not come
+/// up healthy — ROLLS BACK to the backup automatically. The house never
+/// ends dead.
+///
+/// The design (why this shape):
+/// - the BUILD runs `cargo build --release` in the source dir (the same
+///   the developer does). It goes through the SAME shell authorization
+///   as the `run` tool: the user must approve a `cargo` outside the
+///   allowlist (s / sessao / sempre). No channel (a non-interactive
+///   path) = the tool refuses: a self-update is never silent
+/// - the source dir is the one that produced the running binary: the
+///   installed exe lives in %LOCALAPPDATA%\Programs\nous, but the
+///   SOURCE (with Cargo.toml) is elsewhere. The tool reads the source
+///   dir from the config's [self_update] src (never hardcoded; a dev
+///   machine sets it, a machine without a source dir gets a clean error)
+/// - the BACKUP is the running nous.exe (the `exe` field of the ToolEnv),
+///   copied to <data>/nous.exe.backup BEFORE the new one is written. The
+///   restore copies it back and re-launches
+/// - the RE-LAUNCH is a detached child (`nous.exe daemon`) from the
+///   install dir (the deploy script's proven pattern: the CWD must be
+///   the install dir, not the source tree — the dev config.toml has no
+///   [mcp], MEASURED 2026-12-09). The old process exits after spawning
+/// - the PROBE is /health for up to N seconds. If it never answers, the
+///   restore runs (copy the backup back + re-launch) and the tool
+///   reports the rollback
+///
+/// What the tool CANNOT do (honest limits): it rebuilds the daemon from
+/// the CURRENT source. If the user wants a NEW capability, they (or the
+/// nous, with file tools) edit the source FIRST, and then this tool
+/// rebuilds + deploys it. It does not invent code — it ships it
+pub(super) fn tool_self_update(env: Option<&ToolEnv>, _args: &J, log: &dyn Fn(&str)) -> ToolResult {
+    let Some(env) = env else {
+        return ToolResult::Error(
+            "error: the self-update needs the daemon's environment (it runs only in the daemon)".to_string(),
+        );
+    };
+    let Some(exe) = env.exe else {
+        return ToolResult::Error(
+            "error: the daemon's own executable is unknown (the self-update cannot back it up)".to_string(),
+        );
+    };
+    let Some(data_dir) = env.data_dir else {
+        return ToolResult::Error(
+            "error: the data dir is not available (the self-update cannot write the backup)".to_string(),
+        );
+    };
+    // the source dir: the config's [self_update] src (the only place
+    // the path may live; never hardcoded). Absent = a clean error that
+    // tells the user how to set it
+    let Some(cfg) = env.self_update_cfg else {
+        return ToolResult::Error(
+            "error: the self-update is not configured (set [self_update] src in the config to the \
+source dir that builds nous)".to_string(),
+        );
+    };
+    let src_dir = cfg.src.trim();
+    if src_dir.is_empty() {
+        return ToolResult::Error(
+            "error: [self_update] src is empty (point it at the source dir that builds nous)".to_string(),
+        );
+    }
+    let src_path = std::path::Path::new(src_dir);
+    if !src_path.join("Cargo.toml").exists() {
+        return ToolResult::Error(format!(
+            "error: no Cargo.toml in the self-update source dir: {}",
+            src_path.display()
+        ));
+    }
+    // the build: `cargo build --release` in the source dir. The command
+    // goes through the shell's policy exactly like the `run` tool would:
+    // a `cargo` outside the allowlist asks the user (s / sessao / sempre)
+    let cmd = "cargo build --release";
+    let session_now = env.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let decision = shell_decision(&env.allow, &env.always, &env.always_proj, &session_now, cmd);
+    let mut authorized = matches!(decision, ShellDecision::Run);
+    if !authorized {
+        match (env.auth, env.sink.as_deref()) {
+            (Some(auth), Some(sink)) => {
+                log(&format!("self_update: {cmd} outside the allowlist — asking the user"));
+                let resp = auth.ask(cmd, Some(sink));
+                let progs = shell_programs(cmd);
+                match resp.as_str() {
+                    "s" | "sim" | "y" => authorized = true,
+                    "sessao" => {
+                        let mut s = env.session.lock().unwrap_or_else(|e| e.into_inner());
+                        for p in &progs {
+                            if !s.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                                s.push(p.clone());
+                            }
+                        }
+                        log(&format!("self_update: {progs:?} authorized for the session"));
+                        authorized = true;
+                    }
+                    "projeto" => {
+                        if let Some(p) = env.always_proj_path.as_ref() {
+                            for prog in &progs {
+                                shell_always_add(p, prog, log);
+                            }
+                        }
+                        log(&format!("self_update: {progs:?} authorized for the project"));
+                        authorized = true;
+                    }
+                    "global" | "sempre" => {
+                        if let Some(p) = env.always_path.as_ref() {
+                            for prog in &progs {
+                                shell_always_add(p, prog, log);
+                            }
+                        }
+                        log(&format!("self_update: {progs:?} authorized forever (global)"));
+                        authorized = true;
+                    }
+                    _ => {}
+                }
+                if !authorized {
+                    return ToolResult::Error(
+                        "the user did not authorize the build. The self-update is aborted \
+(nothing was changed)".to_string(),
+                    );
+                }
+            }
+            _ => {
+                log("self_update: the build is outside the allowlist and no channel to ask — aborted");
+                return ToolResult::Error(
+                    "the build needs the user's authorization and there is no way to ask \
+(no interactive client). The self-update is aborted (nothing was changed)".to_string(),
+                );
+            }
+        }
+    }
+    // the build (a release build is slow: a generous timeout; the partial
+    // output comes back so the user sees where it stalled)
+    log(&format!("self_update: building in {}", src_path.display()));
+    let build_t = run_shell_t(cmd, src_dir, Some(SELF_UPDATE_BUILD_TIMEOUT_SECS), env.cancel.as_ref());
+    let build = match build_t {
+        Ok(o) if o.status.success() => {
+            log("self_update: build ok");
+            format_output(&o)
+        }
+        Ok(o) => {
+            let out = format_output(&o);
+            let code = o.status.code().unwrap_or(-1);
+            log(&format!("self_update: build FAILED (exit {code})"));
+            return ToolResult::Error(format!(
+                "the build failed (exit {code}); the running daemon is untouched.\n{out}"
+            ));
+        }
+        Err(e) => {
+            return ToolResult::Error(format!(
+                "the build could not be run: {e}; the running daemon is untouched"
+            ));
+        }
+    };
+    // the new binary: the source's target/release/nous.exe
+    let new_exe = src_path.join("target").join("release").join("nous.exe");
+    if !new_exe.exists() {
+        return ToolResult::Error(format!(
+            "the build finished but the binary is missing: {}; the running daemon is untouched",
+            new_exe.display()
+        ));
+    }
+    // the BACKUP of the running binary (the rollback's source). It is
+    // taken BEFORE the new one is written, so a failure mid-deploy still
+    // has the last-known-good to restore
+    let install_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let backup = data_dir.join("nous.exe.backup");
+    if let Err(e) = std::fs::copy(exe, &backup) {
+        return ToolResult::Error(format!(
+            "could not back up the running binary to {}: {e}; the running daemon is untouched",
+            backup.display()
+        ));
+    }
+    log(&format!("self_update: backup at {}", backup.display()));
+    // write the new binary over the running one (Windows allows copying
+    // over an in-use exe; the old process keeps the old image in memory)
+    if let Err(e) = std::fs::copy(&new_exe, exe) {
+        // the write failed: restore the backup and keep running
+        let _ = std::fs::copy(&backup, exe);
+        return ToolResult::Error(format!(
+            "could not replace the running binary: {e}; the previous binary was restored \
+and the daemon keeps running"
+        ));
+    }
+    log(&format!("self_update: new binary in place at {}", exe.display()));
+    // spawn the new daemon (detached, from the INSTALL dir — the deploy
+    // script's proven pattern; the CWD must be the install dir, not the
+    // source tree, or the dev config.toml wins and the MCPs disappear)
+    let spawn = spawn_detached_daemon(exe, install_dir, log);
+    match spawn {
+        Ok(pid) => {
+            log(&format!("self_update: new daemon spawned (pid {pid}); probing /health"));
+        }
+        Err(e) => {
+            // the spawn failed: restore the backup (the old daemon is
+            // still the one that was running; but we already overwrote
+            // the exe, so the restore puts the known-good image back)
+            let _ = std::fs::copy(&backup, exe);
+            return ToolResult::Error(format!(
+                "could not spawn the new daemon: {e}; the previous binary was restored. \
+Re-launch the daemon (it was the one that was running)"
+            ));
+        }
+    }
+    // the PROBE: /health for up to the window. The new daemon must come
+    // up healthy; if it never does, the ROLLBACK runs (restore the backup
+    // + re-launch). The probe is the public /health (no token, the
+    // house's own liveness signal)
+    let port = env.api_port; // the [api] port (the /health's)
+    let healthy = probe_health(port, SELF_UPDATE_HEALTH_WINDOW_SECS, log);
+    if healthy {
+        log("self_update: new daemon is healthy");
+        return ToolResult::Material(format!(
+            "Self-update complete: the daemon was rebuilt and is running the new version \
+(health ok). A backup of the previous binary is at {} in case a rollback is ever needed. \
+The source's last build output:\n{}",
+            backup.display(),
+            tools::truncate_result(&build)
+        ));
+    }
+    // the ROLLBACK: the new daemon did not come up healthy. Restore the
+    // backup + re-launch, so the house is never left dead
+    log(&format!(
+        "self_update: the new daemon is NOT healthy after {SELF_UPDATE_HEALTH_WINDOW_SECS}s — ROLLING BACK"
+    ));
+    let _ = std::fs::copy(&backup, exe);
+    let respawn = spawn_detached_daemon(exe, install_dir, log);
+    match respawn {
+        Ok(pid) => {
+            log(&format!("self_update: rollback — previous binary restored, daemon re-spawned (pid {pid})"));
+            ToolResult::Material(format!(
+                "The self-update FAILED: the new build did not come up healthy, so the \
+PREVIOUS binary was restored and the daemon is running it again (pid {pid}). The build's \
+output (to fix the cause):\n{}",
+                tools::truncate_result(&build)
+            ))
+        }
+        Err(e) => {
+            log(&format!("self_update: rollback re-spawn failed: {e}"));
+            ToolResult::Error(format!(
+                "the self-update failed AND the automatic rollback could not re-launch the \
+daemon ({e}). The previous binary was restored to the disk; the daemon needs a manual \
+re-launch (nous.exe daemon). The build's output:\n{}",
+                tools::truncate_result(&build)
+            ))
+        }
+    }
+}
+
+/// 5.53: the self-update's build window (a release build is slow; the
+/// partial output comes back so the user sees where it stalled)
+const SELF_UPDATE_BUILD_TIMEOUT_SECS: u64 = 900;
+/// 5.53: how long to wait for the new daemon's /health before rolling
+/// back (a cold start opens the graph + the vault + the tunnel; generous)
+const SELF_UPDATE_HEALTH_WINDOW_SECS: u64 = 90;
+
+/// 5.53: probe /health until it answers or the window is up. The probe
+/// is the public /health (no token): the question is only "is a daemon
+/// listening", the same the install's duplicate-guard asks
+fn probe_health(port: u16, window_secs: u64, log: &dyn Fn(&str)) -> bool {
+    let url = format!("http://127.0.0.1:{port}/health");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(window_secs);
+    loop {
+        if reqwest::blocking::get(&url)
+            .and_then(|r| r.error_for_status())
+            .is_ok()
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            log(&format!("self_update: /health never answered in {window_secs}s"));
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// 5.53: launch a NEW daemon (detached, from the install dir). The
+/// deploy script's proven pattern: the CWD must be the install dir
+/// (the source tree's dev config.toml has no [mcp], MEASURED 2026-12-09),
+/// and the process is detached so it outlives the calling daemon
+fn spawn_detached_daemon(
+    exe: &Path,
+    install_dir: &Path,
+    log: &dyn Fn(&str),
+) -> std::io::Result<u32> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED: u32 = 0x00000008;
+    const NEWGROUP: u32 = 0x00000200;
+    let child = std::process::Command::new(exe)
+        .arg("daemon")
+        .current_dir(install_dir)
+        .creation_flags(DETACHED | NEWGROUP)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    log(&format!("self_update: spawned a daemon child (pid {pid})"));
+    // detach it (the caller must not wait on it)
+    drop(child);
+    Ok(pid)
+}

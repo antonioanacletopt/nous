@@ -274,6 +274,9 @@ degraded={degraded})"
                         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                     let proj_always =
                         cwd_p.join(".nous").join("shell-always.json");
+                    // 5.53: the self_update's rollback path (a binding that
+                    // outlives the env)
+                    let self_exe = std::env::current_exe().ok();
                     let env = ToolEnv {
                         cwd: cwd_p,
                         allow: d.shell_allow.clone(),
@@ -302,6 +305,10 @@ degraded={degraded})"
                         graph: Some(d.graph.as_ref()),
                         notify: d.cfg.notify.as_ref(),
                         vault: Some(d.secrets.as_ref()),
+                        // 5.53: the self_update's rollback path
+                        exe: self_exe.as_deref(),
+                        self_update_cfg: Some(&d.cfg.self_update),
+                        api_port: d.cfg.api.port,
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(AskParams {
                         graph: &d.graph, llm: &d.llm, secrets: &d.secrets,

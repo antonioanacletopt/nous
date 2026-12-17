@@ -958,6 +958,24 @@ per call; call again for each distinct fact."
                 }
             }),
         },
+        // 5.53: the daemon's SELF-UPDATE — the user's "I only want to
+        // use the nous to improve the nous". Rebuilds the daemon from
+        // the source ([self_update] src), deploys it with a BACKUP of
+        // the running binary, probes /health, and ROLLS BACK
+        // automatically if the new daemon never comes up. The build
+        // goes through the SAME shell authorization as the `run` tool
+        // (the user must approve a `cargo` outside the allowlist). No
+        // arguments: the source dir and the port come from the config
+        ToolDef {
+            name: "self_update".to_string(),
+            read_only_hint: None,
+            description: "Rebuilds and RESTARTS the daemon from its own source, so the user can ask the Nous to change its own Rust code and see it live — no external editor. Steps: cargo build --release in the config's [self_update] src (the build asks the user for authorization, exactly like a shell command), back up the running binary to the data dir, deploy the new one, re-launch the daemon, probe /health. If the new daemon does not come up healthy, it ROLLS BACK to the previous binary automatically (the house never ends dead). Use when the user asks to update, rebuild, deploy, or restart the Nous after a code change ('actualiza o nous', 'recompila', 'faze o deploy do nosso novo codigo', 'reinicia com o novo binario'). It takes no arguments: the source dir and the port come from the config."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
     ]
 }
 
@@ -1160,7 +1178,8 @@ mod tests {
         // + 1 (fin_category_set — a category's month rule)
         // 5.42: +2 (canvas_image — the real image's door;
         // code_index — the deep code index's door)
-        assert_eq!(defs.len(), 39);
+        // 5.53: +1 (self_update — the daemon's rebuild + rollback)
+        assert_eq!(defs.len(), 40);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1200,6 +1219,7 @@ mod tests {
             "mail_download",
             "canvas_image",
             "code_index",
+            "self_update",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

@@ -70,6 +70,27 @@ pub struct Config {
     /// the message; the log keeps it)
     #[serde(default)]
     pub notify: Option<NotifyConfig>,
+    /// 5.53: the daemon's self-update (the `self_update` tool).
+    /// `src` = the source dir that builds the daemon (the one with
+    /// Cargo.toml). Absent / empty = the tool is not configured (a
+    /// clean error tells the user how to set it). Never hardcoded:
+    /// a dev machine points it at the working tree; a machine
+    /// without a source dir leaves it off
+    #[serde(default)]
+    pub self_update: SelfUpdateConfig,
+}
+
+/// 5.53: [self_update] — the daemon's own rebuild. `src` is the
+/// source dir (the one holding the daemon's Cargo.toml). The tool
+/// runs `cargo build --release` there, backs up the running binary,
+/// deploys the new one, probes /health, and rolls back automatically
+/// if the new daemon never comes up. `port` is the API port to probe
+/// (default = the [api] port)
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct SelfUpdateConfig {
+    pub src: String,
+    pub port: Option<u16>,
 }
 
 /// 5.41: [notify] — the webhook the daemon calls for important

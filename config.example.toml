@@ -205,3 +205,15 @@ lingua = "en"
 
 # where the data lives (graph .rl, RAW, metrics)
 data_dir = "data"
+
+# 5.53: the daemon's SELF-UPDATE (the `self_update` tool) — the user's
+# "I only want to use the nous to improve the nous". The daemon rebuilds
+# itself from `src` (the source dir that holds its Cargo.toml), backs up
+# the running binary, deploys the new one, re-launches, and probes
+# /health; if the new daemon never comes up it ROLLS BACK to the backup
+# automatically (the house never ends dead). The build asks the user for
+# authorization, exactly like a shell command. `src` is the ONLY place
+# the path may live (never in code). Absent / empty = the tool is not
+# configured (a clean error tells you how to set it).
+# [self_update]
+# src = "C:\path\to\nous\source"

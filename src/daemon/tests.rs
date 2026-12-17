@@ -79,6 +79,9 @@ fn the_page_tools_read_edit_and_show_files() {
         graph: Some(&g),
         notify: None,
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     let mat = |r: ToolResult| match r {
         ToolResult::Material(m) => m,
@@ -159,6 +162,9 @@ fn fin_report_stashes_the_canvas_pointer_and_persists_the_artifact() {
         graph: None,
         notify: None,
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     let args = json!({"mes": "2026-03"});
     let r = tool_fin_report(Some(&env), &args, &|_: &str| {});
@@ -1452,6 +1458,9 @@ fn test_toolenv<'a>(
         graph: None,
         notify: None,
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     }
 }
 
@@ -1721,6 +1730,9 @@ fn run_background_without_an_interactive_session_is_an_error() {
         graph: None,
         notify: None,
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     let args = json!({"cmd": "echo x", "background": true});
     let r = tool_run(Some(&env), &args, &|_| {});
@@ -2049,6 +2061,9 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         graph: None,
         notify: None,
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     // creates the plan
     let r = tool_todo(
@@ -2125,6 +2140,9 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         graph: None,
         notify: None,
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     let _ = tool_todo(
         Some(&mut env_b),
@@ -3945,6 +3963,9 @@ fn the_notify_tool_sends_through_the_named_channel() {
         graph: None,
         notify: Some(&cfg),
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     let r = tool_notify(
         Some(&env),
@@ -3985,6 +4006,9 @@ fn the_notify_tool_sends_through_the_named_channel() {
         graph: None,
         notify: None,
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     let r = tool_notify(
         Some(&env_none),
@@ -4023,6 +4047,9 @@ fn the_notify_tool_sends_through_the_named_channel() {
         graph: None,
         notify: Some(&cfg),
         vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
     };
     let r = tool_notify(Some(&env_panel), &json!({"mensagem": "ola"}), &|_: &str| {});
     assert!(matches!(r, ToolResult::Material(_)), "the alert goes on");

@@ -2351,6 +2351,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         // outlives the ask that built it). The env
                         // borrows the daemon (run_tool is synchronous:
                         // the borrow ends before the closure returns)
+                        // 5.53: the self_update's rollback path (a binding
+                        // that outlives the env)
+                        let self_exe = std::env::current_exe().ok();
                         let env = ToolEnv {
                             cwd: std::env::current_dir().unwrap_or_default(),
                             allow: allow.clone(),
@@ -2375,6 +2378,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             graph: Some(d.graph.as_ref()),
                             notify: d.cfg.notify.as_ref(),
                             vault: Some(d.secrets.as_ref()),
+                            // 5.53: the self_update's rollback path
+                            exe: self_exe.as_deref(),
+                            self_update_cfg: Some(&d.cfg.self_update),
+                            api_port: d.cfg.api.port,
                         };
                         let rid = format!("c{}", d.req_seq.fetch_add(1, Ordering::SeqCst));
                         match d.run_tool(&env, &name, &args, &rid) {
@@ -6167,6 +6174,9 @@ request.".to_string()
                 .and_then(rid_safe)
                 .unwrap_or_else(|| rid.to_string())
         });
+        // 5.53: the daemon's own executable (a binding that outlives the
+        // env; the temporary of current_exe() would be dropped too early)
+        let self_exe = std::env::current_exe().ok();
         let env = ToolEnv {
             cwd,
             allow: self.shell_allow.clone(),
@@ -6203,6 +6213,12 @@ request.".to_string()
             graph: Some(self.graph.as_ref()),
             notify: self.cfg.notify.as_ref(),
             vault: Some(self.secrets.as_ref()),
+            // 5.53: the daemon's own executable (the self_update's
+            // backup/restore rolls back to it)
+            exe: self_exe.as_deref(),
+            // 5.53: the [self_update] config (the source dir to rebuild)
+            self_update_cfg: Some(&self.cfg.self_update),
+            api_port: self.cfg.api.port,
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -10922,6 +10938,17 @@ pub struct ToolEnv<'a> {
     /// 5.49: the vault (the channels' secrets live in it; the
     /// notify tool resolves `{secret}` through it)
     vault: Option<&'a crate::secrets::SecretStore>,
+    /// 5.53: the daemon's OWN executable (the self_update tool's
+    /// backup/restore: the running nous.exe's path, so a failed
+    /// deploy rolls back to it). None outside the daemon's ask paths
+    exe: Option<&'a Path>,
+    /// 5.53: the [self_update] config (the source dir to rebuild).
+    /// None = the tool is not configured (a clean error tells the
+    /// user how to set it)
+    self_update_cfg: Option<&'a crate::config::SelfUpdateConfig>,
+    /// 5.53: the API port to probe after a self-update (the
+    /// [api] port). The self_update's /health probe targets it
+    api_port: u16,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
@@ -11369,6 +11396,8 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         // the file (the server's own OAuth) and the model reads it
         // with read_pdf
         "mail_download" => tool_mail_download(mcp, env, args, log),
+        // 5.53: the daemon's self-update (rebuild + deploy + rollback)
+        "self_update" => tool_self_update(env, args, log),
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>
