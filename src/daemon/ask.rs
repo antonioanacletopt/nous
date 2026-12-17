@@ -319,6 +319,9 @@ degraded={degraded})"
                         user_text: &q, ctx_label: &ctx, errors: &[],
                         session: Some(&session_entries),
                         tools_defs: &d.tool_defs(), mcp: Some(&d.mcp),
+                        // 5.53: the plugins' tools (the chat dispatches
+                        // them; the toy "hello" for now)
+                        plugins: Some(&d.plugins),
                         tool_env: Some(&env),
                         conv_summary: conv_summary.as_deref(),
                         lang: d.lang(),

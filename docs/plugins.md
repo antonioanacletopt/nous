@@ -1,5 +1,12 @@
 # Plugins de código (desenho)
 
+> **Estado (5.53):** o contrato está implementado e provado —
+> `src/plugins.rs` tem o trait `Plugin`, o trait `DbProvider` e o
+> `PluginEnv`; o `HelloPlugin` (de brinquedo) é registado no
+> arranque do daemon e a sua tool aparece na lista de tools e no
+> dispatch. O loader real (descobrir + compilar + `libloading`) é o
+> passo 2.
+
 O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
 o core fica com o que é core. O core fica pequeno e estável; as
 extensões vivem fora. O Nous pode criar/actualizar/utilizar
@@ -191,7 +198,13 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
 1. **O contrato** (`plugins.rs` + o trait `Plugin` + o trait
    `DbProvider` + o `PluginEnv`) — no core. Compila e carrega um
    plugin **de brinquedo** (um "hello" que dá uma tool) para provar
-   o mecanismo, sem tocar nas financas.
+   o mecanismo, sem tocar nas financas. **FEITO (5.53):** o contrato
+   está em `src/plugins.rs`; o `HelloPlugin` é registado no arranque
+   do daemon; as tools dos plugins entram na lista de tools e no
+   dispatch (o `exec_tool_1` tenta os plugins antes dos MCPs); o
+   `PluginRegistry` é fail-soft (um plugin que falha é logado e
+   deixado de fora). 3 testes no core (o registry, a tool hello, a
+   falha).
 2. **O loader real** (descobrir + compilar + `libloading` +
    despachar + `plugin_reload`).
 3. **O plugin de DB** (o `DbProvider` sobre o SQLite; o `meta` fica

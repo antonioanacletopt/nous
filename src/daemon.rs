@@ -1075,6 +1075,12 @@ pub struct Daemon {
     /// the versioned migrations). None = it did not open (corrupt):
     /// the daemon continues without the tabular features
     db: Option<crate::db::Db>,
+    /// 5.53: the CODE-PLUGIN registry (docs/plugins.md). The loaded
+    /// plugins (the toy "hello" for now; the dylib loader is the
+    /// next step) + the failed loads. The core dispatches the
+    /// plugins' tools and runs their ticks. Fail-soft: a failed
+    /// plugin is logged and left out (the house never falls)
+    plugins: crate::plugins::PluginRegistry,
     /// the data dir (the task CWDs + tasks.json live here)
     data_dir: PathBuf,
     /// 5.17 remote: the shared API token (data/api-token, generated on
@@ -1657,6 +1663,19 @@ impl Daemon {
                     None
                 }
             },
+            // 5.53: the CODE-PLUGIN registry (docs/plugins.md). The
+            // toy "hello" plugin is registered (it proves the
+            // contract: the traits, the env, the registry, the
+            // dispatch). The dylib loader (discover + compile +
+            // libloading) is the next step
+            plugins: {
+                let mut reg = crate::plugins::PluginRegistry::new();
+                reg.register(
+                    std::sync::Arc::new(crate::plugins::HelloPlugin),
+                    &|m| append_log(&data_dir.join("daemon.log"), m),
+                );
+                reg
+            },
             data_dir: data_dir.to_path_buf(),
             api_token: Self::load_or_new_api_token(data_dir),
             // 6.6: embed uses the Ollama root (the LLM base_url is
@@ -2035,7 +2054,7 @@ impl Daemon {
             embed: self.embed.as_deref(), embed_cache: &self.embed_cache,
             rid: &rid, client_system: None,
             user_text: question, ctx_label: ctx, errors: &[],
-            session: None, tools_defs: &[], mcp: None, tool_env: None,
+            session: None, tools_defs: &[], mcp: None, plugins: None, tool_env: None,
             conv_summary: None,
             lang: self.lang(),
             log: &|msg| append_log(&self.log_path, msg),
@@ -5599,6 +5618,12 @@ bounded probe of the catalog (max {})",
         for d in self.mcp.tools() {
             defs.push(d.to_ollama());
         }
+        // 5.53: the plugins' tools (the toy "hello" for now; the
+        // dylib loader is the next step). The core adds them to the
+        // builtin + MCP list — the model sees them like any other
+        for d in self.plugins.tools() {
+            defs.push(d.to_ollama());
+        }
         defs
     }
 
@@ -6939,6 +6964,9 @@ proceder."
         let t0 = Instant::now();
         let res = exec_tool(ExecToolParams {
             mcp: Some(&self.mcp),
+            // 5.53: the plugins' tools (the dispatch tries them before
+            // the MCPs)
+            plugins: Some(&self.plugins),
             graph: &self.graph,
             entities: &self.entities,
             embed: self.embed.as_deref(),
@@ -7331,7 +7359,7 @@ proceder."
             user_text, ctx_label,
             errors: &errors,
             session: session_entries.as_deref(),
-            tools_defs: &[], mcp: None, tool_env: None,
+            tools_defs: &[], mcp: None, plugins: None, tool_env: None,
             conv_summary: None,
             lang: self.lang(),
             log: &|msg| self.log(msg),
@@ -7551,7 +7579,7 @@ fn eval_thread(p: EvalParams) {
             rid: &rid, client_system: None,
             user_text: q, ctx_label: "eval (golden set)", errors: &[],
             session: None,
-            tools_defs: &[], mcp: None, tool_env: None,
+            tools_defs: &[], mcp: None, plugins: None, tool_env: None,
             conv_summary: None,
             lang: crate::lang::Idioma::Pt,
             log: &|msg| append_log(&log_path, msg),
@@ -9604,6 +9632,9 @@ struct AskParams<'a> {
     session: Option<&'a [crate::raw::RawEntry]>,
     tools_defs: &'a [J],
     mcp: Option<&'a mcp::McpRegistry>,
+    /// 5.53: the CODE-PLUGIN registry (the tool loop dispatches the
+    /// plugins' tools). None = no plugins (the eval path)
+    plugins: Option<&'a crate::plugins::PluginRegistry>,
     tool_env: Option<&'a ToolEnv<'a>>,
     conv_summary: Option<&'a str>,
     lang: crate::lang::Idioma,
@@ -9624,7 +9655,7 @@ fn ask_once(p: AskParams) -> (String, String, bool, Vec<String>, u64, String, Op
         graph, llm, secrets, gates, ops, core, entities,
         cache, embed, embed_cache, rid, client_system,
         user_text, ctx_label, errors, session, tools_defs,
-        mcp, tool_env, conv_summary, lang, log, nav_params,
+        mcp, plugins, tool_env, conv_summary, lang, log, nav_params,
     } = p;
     // 6.5: intent → prompt layers. Greeting = minimal layer:
     // deterministic answer, no claims, no LLM (greeting doesn't spend
@@ -10073,7 +10104,7 @@ messages):\n",
         msgs.extend(session_msgs.iter().cloned());
         msgs.push(json!({"role": "user", "content": user_r}));
         tool_loop(crate::daemon::tool_impls::ToolLoopParams {
-            llm, secrets, graph, entities, embed, embed_cache, mcp,
+            llm, secrets, graph, entities, embed, embed_cache, mcp, plugins,
             tool_env, rid, messages: &msgs, tools_defs, log,
         })
     };
@@ -11271,6 +11302,10 @@ fn shell_always_add(path: &Path, prog: &str, log: &dyn Fn(&str)) {
 /// The exec tool's parameters (5.40c: the struct replaces the 9 args)
 struct ExecToolParams<'a> {
     mcp: Option<&'a mcp::McpRegistry>,
+    /// 5.53: the CODE-PLUGIN registry (the dispatch tries the plugins'
+    /// tools before the MCPs). None = no plugins (the eval/debug
+    /// paths that never reach the plugins)
+    plugins: Option<&'a crate::plugins::PluginRegistry>,
     graph: &'a Graph,
     entities: &'a crate::entities::EntityTable,
     embed: Option<&'a crate::embed::EmbedClient>,
@@ -11295,7 +11330,28 @@ the daemon log); try again or report it"
 }
 
 fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
-    let ExecToolParams { mcp, graph, entities, embed, embed_cache, env, name, args, log } = p;
+    let ExecToolParams { mcp, plugins, graph, entities, embed, embed_cache, env, name, args, log } = p;
+    // 5.53: the plugins' tools (the dispatch tries them before the
+    // MCPs). A plugin's tool is found by name; the call is wrapped in
+    // catch_unwind (a panic does not kill the daemon). The PluginEnv
+    // is built from the ToolEnv (the data dir + the log); the db and
+    // the vault are None for now (the next steps wire them)
+    if let (Some(pl), Some(e)) = (plugins, env) {
+        if let Some(lp) = pl.find(name) {
+            let penv = crate::plugins::PluginEnv {
+                data_dir: e.data_dir.unwrap_or_else(|| std::path::Path::new(".")),
+                db: None,
+                log,
+                vault: None,
+            };
+            let res = lp.call(name, args, &penv);
+            return match res {
+                crate::plugins::PluginResult::Material(t) => ToolResult::Material(t),
+                crate::plugins::PluginResult::Empty(t) => ToolResult::Empty(t),
+                crate::plugins::PluginResult::Error(t) => ToolResult::Error(t),
+            };
+        }
+    }
     match name {
         "web_fetch" => match args
             .get("url")
