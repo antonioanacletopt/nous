@@ -1,11 +1,13 @@
 # Plugins de código (desenho)
 
-> **Estado (5.53):** o contrato está implementado e provado —
-> `src/plugins.rs` tem o trait `Plugin`, o trait `DbProvider` e o
-> `PluginEnv`; o `HelloPlugin` (de brinquedo) é registado no
-> arranque do daemon e a sua tool aparece na lista de tools e no
-> dispatch. O loader real (descobrir + compilar + `libloading`) é o
-> passo 2.
+> **Estado (5.53):** o contrato (passo 1) e o loader real (passo 2)
+> estão implementados e provados ao vivo. `src/plugins.rs` tem o
+> trait `Plugin`, o trait `DbProvider`, o `PluginEnv`, o loader
+> (descobrir + compilar + `libloading` + despachar) e a tool
+> `plugin_reload`. O plugin de brinquedo `hello` (uma crate dylib
+> em `plugins/hello/`) carrega, compila, e a sua tool aparece na
+> lista de tools (156 tools ao vivo). O passo 3 (o plugin de DB) é
+> o próximo.
 
 O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
 o core fica com o que é core. O core fica pequeno e estável; as
@@ -206,7 +208,14 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
    deixado de fora). 3 testes no core (o registry, a tool hello, a
    falha).
 2. **O loader real** (descobrir + compilar + `libloading` +
-   despachar + `plugin_reload`).
+   despachar + `plugin_reload`). **FEITO (5.53):** o loader está em
+   `src/plugins.rs` (`load_all_plugins`, `load_plugin_from_dir`,
+   `reload_plugins`); o daemon descobre os plugins em
+   `data/plugins/` no arranque e compila-os (cargo build --release);
+   a tool `plugin_reload` recarrega sem restart; o plugin de
+   brinquedo `hello` (uma crate dylib em `plugins/hello/`) carrega
+   ao vivo (a FFI funciona: o vtable é lido, a tool é despachada).
+   O dylib é procurado em `target/release/` (onde o cargo o põe).
 3. **O plugin de DB** (o `DbProvider` sobre o SQLite; o `meta` fica
    no core, as migrações financeiras vão para o plugin
    financeiro).
