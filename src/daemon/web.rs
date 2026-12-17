@@ -261,7 +261,13 @@ padding:.75rem;margin:.5rem 0;max-width:100%;width:100%}
 /* 5.52: the page in the DOM (the <body> of the document the daemon
 serves) — the page's <style> scopes its own classes (.card, .bar,
 details.catrow, ...); the table's width:100% now uses the canvas's
-full width (the iframe's 440px squeeze is gone) */
+full width (the iframe's 440px squeeze is gone). 5.53: the page's
+<style> is SCOPED to the canvas before injection (the page's
+body{...} and element rules no longer leak over the chat); the
+canvas CONTAINS the page (no max-height, no overflow): the content
+grows without limit and the #msgs's scroll shows it all — the next
+message comes AFTER the page, never over it */
+.msg.canvas{position:relative;max-height:none;overflow:visible}
 .msg.canvas .cv-close{float:right;background:none;border:0;color:#8b949e;
 font-size:1.1rem;cursor:pointer;padding:0 .25rem}
 .msg.canvas .cv-close:hover{color:#e8eef4}
@@ -471,6 +477,43 @@ function showSvg(svg,msg){
 // keep only its <body> (the <style> too — the page's look) and put
 // it in the canvas's div. The buster (5.30) stays: the phone's
 // browser held a STALE copy (an old page, the values missing)
+// 5.53: scope the page's <style> to the canvas's class. The page is a
+// FULL document (its own body{...}, h1/h2/table rules); injected into
+// the chat UNSCOPED, those rules leak over the chat (the app's body
+// picks up the page's max-width/margin — the report "cuts" the
+// container and the next message lands over it). Rewriting each
+// top-level selector to ".pg <sel>" keeps the page's look but only
+// inside the canvas. Comments are dropped; @keyframes/@font-face/
+// @charset/@import/@namespace pass through; @media/@supports keep
+// their block verbatim (the pages do not use media queries).
+function scopeCss(css,cls){
+  var out=[],i=0,n=css.length,depth=0,sel="";
+  function pushSel(){sel=sel.replace(/[{}\s]+$/,"");
+   if(sel){var p=sel.split(",");
+    out.push(p.map(function(s){return cls+" "+s.trim()}).join(", "))}
+   sel=""}
+  while(i<n){
+   var ch=css.charAt(i);
+   if(depth==0){
+    if(ch=="/"&&css.charAt(i+1)=="*"){var e=css.indexOf("*/",i+2);
+     i=e<0?n:e+2;continue}
+    if(ch=="@"){var j=i+1;
+     while(j<n&&css.charAt(j)!=="{"&&css.charAt(j)!==";"&&css.charAt(j)!=="\n")j++;
+     if(j>=n||css.charAt(j)==";"){out.push(css.slice(i,j));i=j;continue}
+     var nm=(css.slice(i,j).trim().split(/\s+/)[0]||"");
+     if(nm.indexOf("keyframes")<0&&nm.indexOf("font-face")<0
+      &&nm.indexOf("charset")<0&&nm.indexOf("import")<0
+      &&nm.indexOf("namespace")<0){depth++;out.push(css.slice(i,j+1));i=j+1;continue}
+     out.push(css.slice(i));i=n;break}
+    if(ch=="{"){pushSel();depth++;out.push("{");i++;continue}
+    if(ch=="}"){i++;continue}
+    sel+=ch;i++;continue
+   }
+   if(ch=="{"){depth++;out.push("{");i++;continue}
+   if(ch=="}"){depth--;out.push("}");i++;continue}
+   out.push(ch);i++
+  }
+  return out.join("")}
 function showDoc(url){
  var c=newCanvas();
  fetch(url+(url.indexOf("?")<0?"?":"&")+"t="+Date.now()+"&r="+Math.random())
@@ -479,7 +522,7 @@ function showDoc(url){
   var doc;
   try{doc=new DOMParser().parseFromString(html,"text/html")}catch(e){return}
   var st=doc.querySelector("style");
-  if(st){c.appendChild(st.cloneNode(true))}
+  if(st){c.classList.add("pg");var sc=scopeCss(st.textContent||"",".pg");if(sc){var ns=document.createElement("style");ns.textContent=sc;c.appendChild(ns)}}
   var bd=doc.querySelector("body");
   if(bd){bd.querySelectorAll("script").forEach(function(s){s.remove()});
   // the page's own scripts (the month picker, the tabs): a small
