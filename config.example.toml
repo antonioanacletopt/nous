@@ -214,6 +214,7 @@ data_dir = "data"
 # automatically (the house never ends dead). The build asks the user for
 # authorization, exactly like a shell command. `src` is the ONLY place
 # the path may live (never in code). Absent / empty = the tool is not
-# configured (a clean error tells you how to set it).
+# configured (a clean error tells you how to set it). The port to
+# probe is the [api] port (no separate setting).
 # [self_update]
 # src = "C:\path\to\nous\source"

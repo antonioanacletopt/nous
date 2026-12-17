@@ -83,14 +83,12 @@ pub struct Config {
 /// 5.53: [self_update] — the daemon's own rebuild. `src` is the
 /// source dir (the one holding the daemon's Cargo.toml). The tool
 /// runs `cargo build --release` there, backs up the running binary,
-/// deploys the new one, probes /health, and rolls back automatically
-/// if the new daemon never comes up. `port` is the API port to probe
-/// (default = the [api] port)
+/// deploys the new one, probes /health (the [api] port), and rolls
+/// back automatically if the new daemon never comes up
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct SelfUpdateConfig {
     pub src: String,
-    pub port: Option<u16>,
 }
 
 /// 5.41: [notify] — the webhook the daemon calls for important
