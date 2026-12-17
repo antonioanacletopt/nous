@@ -28,8 +28,9 @@ pub(super) struct ToolLoopParams<'a> {
     pub embed_cache: &'a crate::embed::EmbedCacheStore,
     pub mcp: Option<&'a mcp::McpRegistry>,
     /// 5.53: the CODE-PLUGIN registry (the tool loop dispatches the
-    /// plugins' tools). None = no plugins (the eval/debug paths)
-    pub plugins: Option<&'a crate::plugins::PluginRegistry>,
+    /// plugins' tools). None = no plugins (the eval/debug paths).
+    /// Behind a Mutex (the plugin_reload replaces the registry)
+    pub plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
     /// 5.10: the context of the new tools (files + shell). None =
     /// no context (eval/debug/fallback — paths with tools=[] that
     /// never reach the new tools; the guard is fail-soft)

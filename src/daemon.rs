@@ -1076,11 +1076,12 @@ pub struct Daemon {
     /// the daemon continues without the tabular features
     db: Option<crate::db::Db>,
     /// 5.53: the CODE-PLUGIN registry (docs/plugins.md). The loaded
-    /// plugins (the toy "hello" for now; the dylib loader is the
-    /// next step) + the failed loads. The core dispatches the
-    /// plugins' tools and runs their ticks. Fail-soft: a failed
-    /// plugin is logged and left out (the house never falls)
-    plugins: crate::plugins::PluginRegistry,
+    /// plugins + the failed loads. The core dispatches the plugins'
+    /// tools and runs their ticks. Fail-soft: a failed plugin is
+    /// logged and left out (the house never falls). Behind a Mutex:
+    /// the plugin_reload tool replaces the registry (the reload takes
+    /// the write lock; the dispatches take the read lock)
+    plugins: std::sync::Arc<std::sync::Mutex<crate::plugins::PluginRegistry>>,
     /// the data dir (the task CWDs + tasks.json live here)
     data_dir: PathBuf,
     /// 5.17 remote: the shared API token (data/api-token, generated on
@@ -1665,17 +1666,23 @@ impl Daemon {
             },
             // 5.53: the CODE-PLUGIN registry (docs/plugins.md). The
             // toy "hello" plugin is registered (it proves the
-            // contract: the traits, the env, the registry, the
-            // dispatch). The dylib loader (discover + compile +
-            // libloading) is the next step
-            plugins: {
+            // contract), then the dylib loader discovers + loads any
+            // plugins in data/plugins/ (the real loader, step 2).
+            // Fail-soft: a failed plugin is logged and left out
+            plugins: std::sync::Arc::new(std::sync::Mutex::new({
                 let mut reg = crate::plugins::PluginRegistry::new();
                 reg.register(
                     std::sync::Arc::new(crate::plugins::HelloPlugin),
                     &|m| append_log(&data_dir.join("daemon.log"), m),
                 );
+                // discover + load the dylib plugins (the real loader)
+                crate::plugins::load_all_plugins(
+                    &mut reg,
+                    data_dir,
+                    &|m| append_log(&data_dir.join("daemon.log"), m),
+                );
                 reg
-            },
+            })),
             data_dir: data_dir.to_path_buf(),
             api_token: Self::load_or_new_api_token(data_dir),
             // 6.6: embed uses the Ollama root (the LLM base_url is
@@ -5618,11 +5625,15 @@ bounded probe of the catalog (max {})",
         for d in self.mcp.tools() {
             defs.push(d.to_ollama());
         }
-        // 5.53: the plugins' tools (the toy "hello" for now; the
-        // dylib loader is the next step). The core adds them to the
-        // builtin + MCP list — the model sees them like any other
-        for d in self.plugins.tools() {
-            defs.push(d.to_ollama());
+        // 5.53: the plugins' tools (the core adds them to the
+        // builtin + MCP list — the model sees them like any other).
+        // The registry is behind a Mutex (the plugin_reload tool
+        // replaces it); the lock is released before the return
+        {
+            let reg = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            for d in reg.tools() {
+                defs.push(d.to_ollama());
+            }
         }
         defs
     }
@@ -6966,7 +6977,7 @@ proceder."
             mcp: Some(&self.mcp),
             // 5.53: the plugins' tools (the dispatch tries them before
             // the MCPs)
-            plugins: Some(&self.plugins),
+            plugins: Some(self.plugins.as_ref()),
             graph: &self.graph,
             entities: &self.entities,
             embed: self.embed.as_deref(),
@@ -9633,8 +9644,9 @@ struct AskParams<'a> {
     tools_defs: &'a [J],
     mcp: Option<&'a mcp::McpRegistry>,
     /// 5.53: the CODE-PLUGIN registry (the tool loop dispatches the
-    /// plugins' tools). None = no plugins (the eval path)
-    plugins: Option<&'a crate::plugins::PluginRegistry>,
+    /// plugins' tools). None = no plugins (the eval path). Behind a
+    /// Mutex (the plugin_reload replaces the registry)
+    plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
     tool_env: Option<&'a ToolEnv<'a>>,
     conv_summary: Option<&'a str>,
     lang: crate::lang::Idioma,
@@ -11304,8 +11316,9 @@ struct ExecToolParams<'a> {
     mcp: Option<&'a mcp::McpRegistry>,
     /// 5.53: the CODE-PLUGIN registry (the dispatch tries the plugins'
     /// tools before the MCPs). None = no plugins (the eval/debug
-    /// paths that never reach the plugins)
-    plugins: Option<&'a crate::plugins::PluginRegistry>,
+    /// paths that never reach the plugins). Behind a Mutex (the
+    /// plugin_reload replaces the registry)
+    plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
     graph: &'a Graph,
     entities: &'a crate::entities::EntityTable,
     embed: Option<&'a crate::embed::EmbedClient>,
@@ -11335,9 +11348,13 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
     // MCPs). A plugin's tool is found by name; the call is wrapped in
     // catch_unwind (a panic does not kill the daemon). The PluginEnv
     // is built from the ToolEnv (the data dir + the log); the db and
-    // the vault are None for now (the next steps wire them)
+    // the vault are None for now (the next steps wire them). The
+    // registry is behind a Mutex (the plugin_reload replaces it);
+    // the lock is held for the duration of the call (the plugin's
+    // call cannot trigger a reload, so there is no deadlock)
     if let (Some(pl), Some(e)) = (plugins, env) {
-        if let Some(lp) = pl.find(name) {
+        let reg = pl.lock().unwrap_or_else(|x| x.into_inner());
+        if let Some(lp) = reg.find(name) {
             let penv = crate::plugins::PluginEnv {
                 data_dir: e.data_dir.unwrap_or_else(|| std::path::Path::new(".")),
                 db: None,
@@ -11454,6 +11471,39 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         "mail_download" => tool_mail_download(mcp, env, args, log),
         // 5.53: the daemon's self-update (rebuild + deploy + rollback)
         "self_update" => tool_self_update(env, args, log),
+        // 5.53: the plugins' reload (re-discover + re-compile +
+        // re-load without restarting the daemon). Needs the plugins
+        // Mutex (from ExecToolParams) + the data_dir (from the
+        // ToolEnv). Fail-soft: a failed plugin is logged and left out
+        "plugin_reload" => {
+            let Some(pl) = plugins else {
+                return ToolResult::Error(
+                    "error: the plugin system is not available".to_string(),
+                );
+            };
+            let Some(dd) = env.and_then(|e| e.data_dir) else {
+                return ToolResult::Error(
+                    "error: the data dir is not available".to_string(),
+                );
+            };
+            let mut reg = pl.lock().unwrap_or_else(|x| x.into_inner());
+            let (loaded, failed) = {
+                let mut r = std::mem::take(&mut *reg);
+                let (l, f) = crate::plugins::reload_plugins(&mut r, dd, log);
+                // re-register the built-in toy (the hello plugin) —
+                // reload_plugins clears the registry, so the built-in
+                // must be added back
+                r.register(
+                    std::sync::Arc::new(crate::plugins::HelloPlugin),
+                    log,
+                );
+                *reg = r;
+                (l, f)
+            };
+            ToolResult::Material(format!(
+                "plugin_reload: {loaded} plugin(s) loaded, {failed} failed. The tools of the loaded plugins are now available (the next ask sees them)."
+            ))
+        }
         other => match mcp.and_then(|r| r.call(other, args)) {
             Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
                 if t.trim().is_empty() =>

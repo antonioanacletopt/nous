@@ -976,6 +976,23 @@ per call; call again for each distinct fact."
                 "properties": {}
             }),
         },
+        // 5.53: the PLUGIN RELOAD — re-discovers, re-compiles, and
+        // re-loads all the plugins in data/plugins/. The user (or the
+        // Nous itself, in the auto-improvement loop) can create a
+        // plugin crate in data/plugins/<name>/ and call this tool to
+        // activate it WITHOUT restarting the daemon. Fail-soft: a
+        // plugin that fails to build or load is logged and left out
+        // (the house never falls). Takes no arguments
+        ToolDef {
+            name: "plugin_reload".to_string(),
+            read_only_hint: None,
+            description: "Re-discovers, re-compiles, and re-loads all the CODE PLUGINS in data/plugins/ WITHOUT restarting the daemon. Use after creating or editing a plugin crate (a Rust dylib in data/plugins/<name>/ with a Cargo.toml + src/lib.rs that exports the nous_plugin_vtable symbol). The core compiles each plugin (cargo build --release), loads it (libloading), and registers its tools. A plugin that fails to build or load is logged and left out (fail-soft). Returns the names of the plugins that loaded and the reasons for the ones that failed. It takes no arguments."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
     ]
 }
 
@@ -1179,7 +1196,8 @@ mod tests {
         // 5.42: +2 (canvas_image — the real image's door;
         // code_index — the deep code index's door)
         // 5.53: +1 (self_update — the daemon's rebuild + rollback)
-        assert_eq!(defs.len(), 40);
+        // 5.53: +1 (plugin_reload — the plugins' re-discover + reload)
+        assert_eq!(defs.len(), 41);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1220,6 +1238,7 @@ mod tests {
             "canvas_image",
             "code_index",
             "self_update",
+            "plugin_reload",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

@@ -32,7 +32,7 @@
 //! that proves the mechanism with a built-in "hello" plugin). The
 //! REAL loader (discover + compile + libloading) is the next step.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value as J};
@@ -286,6 +286,293 @@ worked; the real loader — discover + compile + libloading — is the \
 next step)."
         ))
     }
+}
+
+// ----------------------------------------------------------------------
+// 5.53 step 2: the REAL loader (discover + compile + libloading).
+//
+// The dylib's CONTRACT (what a plugin crate must export):
+//
+//   #[no_mangle]
+//   pub extern "C" fn nous_plugin_vtable() -> *const u8 {
+//       std::ptr::addr_of!(VTABLE).cast::<u8>()
+//   }
+//
+// where VTABLE is a `PluginVtable`. The core reads the vtable
+// (validated by the name fn) and wraps the raw pointers in a
+// `DylibPlugin` (an `Arc<dyn Plugin>`). The vtable is 'static (the
+// plugin crate's lifetime = the process's), so the wrapper is safe.
+//
+// The RESULT protocol: the vtable's `call` fn returns a heap-allocated
+// NUL-terminated C string. The first byte is the kind (0 = Material,
+// 1 = Empty, 2 = Error); the rest is the text. The core reads it
+// (cstr) and frees it through the vtable's `free_result` (the same
+// allocator that made it).
+//
+// This is the same shape as the in-process `Plugin` trait, but across
+// the dylib boundary. The core never calls the plugin's Rust methods
+// directly — it calls the vtable's extern "C" fns (the ABI is stable)
+// ----------------------------------------------------------------------
+
+/// the vtable the dylib exports (the FFI's shape). The first field is
+/// the name (used to validate the vtable before trusting the rest).
+/// The core reads it from the pointer the dylib's `nous_plugin_vtable`
+/// returns
+#[repr(C)]
+pub struct PluginVtable {
+    /// the plugin's name (a NUL-terminated C string, 'static). The
+    /// core reads it through the FFI-safe helper (the bytes until the
+    /// NUL)
+    pub name: extern "C" fn() -> *const u8,
+    pub tools_count: extern "C" fn() -> usize,
+    /// one tool's name (a NUL-terminated C string, 'static)
+    pub tool_name: extern "C" fn(i: usize) -> *const u8,
+    /// one tool's description (a NUL-terminated C string, 'static)
+    pub tool_description: extern "C" fn(i: usize) -> *const u8,
+    /// one tool's parameters (a NUL-terminated JSON string, 'static)
+    pub tool_parameters: extern "C" fn(i: usize) -> *const u8,
+    pub tool_read_only: extern "C" fn(i: usize) -> bool,
+    pub call: extern "C" fn(
+        name: *const u8,
+        name_len: usize,
+        args_json: *const u8,
+        args_len: usize,
+        data_dir: *const u8,
+        data_dir_len: usize,
+    ) -> *mut u8,
+    pub free_result: extern "C" fn(p: *mut u8),
+    pub has_tick: extern "C" fn() -> bool,
+    pub tick_secs: extern "C" fn() -> u64,
+    pub tick: extern "C" fn(data_dir: *const u8, data_dir_len: usize),
+}
+
+/// 5.53: read a NUL-terminated C string (the vtable's name/desc/params
+/// are 'static C strings; this is the FFI-safe way to read them). A
+/// null pointer = an empty string (the caller validates the name)
+unsafe fn cstr(p: *const u8) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).to_string()
+}
+
+/// 5.53: a plugin loaded from a dylib (the raw vtable wrapped in an
+/// `Arc<dyn Plugin>`). The vtable is 'static (the plugin crate's
+/// lifetime = the process's), so the wrapper is sound. The call is
+/// wrapped in catch_unwind (a panic in the plugin does not kill the
+/// daemon — the core's guarantee)
+pub struct DylibPlugin {
+    vt: *const PluginVtable,
+    /// the plugin's name (read once at construction; the vtable's name
+    /// fn is pure, so this is the same string for the plugin's whole
+    /// life)
+    name: String,
+}
+
+unsafe impl Send for DylibPlugin {}
+unsafe impl Sync for DylibPlugin {}
+
+impl Plugin for DylibPlugin {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn tools(&self) -> Vec<ToolDef> {
+        let n = unsafe { ((*self.vt).tools_count)() };
+        (0..n)
+            .map(|i| {
+                let nm = unsafe { cstr(((*self.vt).tool_name)(i)) };
+                let desc = unsafe { cstr(((*self.vt).tool_description)(i)) };
+                let params = unsafe { cstr(((*self.vt).tool_parameters)(i)) };
+                let ro = unsafe { ((*self.vt).tool_read_only)(i) };
+                ToolDef {
+                    name: nm,
+                    description: desc,
+                    parameters: serde_json::from_str(&params)
+                        .unwrap_or_else(|_| json!({ "type": "object", "properties": {} })),
+                    read_only_hint: ro.then_some(true),
+                }
+            })
+            .collect()
+    }
+    fn call(&self, name: &str, args: &J, env: &PluginEnv) -> PluginResult {
+        let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+        let dd = env.data_dir.as_os_str().as_encoded_bytes();
+        let res_ptr = unsafe {
+            ((*self.vt).call)(
+                name.as_ptr(),
+                name.len(),
+                args_json.as_ptr(),
+                args_json.len(),
+                dd.as_ptr(),
+                dd.len(),
+            )
+        };
+        if res_ptr.is_null() {
+            return PluginResult::Error(
+                "error: the plugin returned a null result (the dylib's call failed)".to_string(),
+            );
+        }
+        // the result is a heap-allocated (len, data) pair (the
+        // plugin's Vec<u8>). The first 8 bytes are the length; the
+        // rest is a NUL-terminated byte string. The first byte of the
+        // string is the kind: 0 = Material, 1 = Empty, 2 = Error.
+        // The core reads it and frees it through the vtable's
+        // free_result (the same allocator that made it)
+        let text = unsafe {
+            let len = *(res_ptr as *const usize);
+            let data = std::slice::from_raw_parts(res_ptr.add(std::mem::size_of::<usize>()), len);
+            // strip the trailing NUL
+            let s = if data.last() == Some(&0) {
+                &data[..data.len() - 1]
+            } else {
+                data
+            };
+            String::from_utf8_lossy(s).to_string()
+        };
+        unsafe { ((*self.vt).free_result)(res_ptr) };
+        match text.chars().next() {
+            Some('0') => PluginResult::Material(text.chars().skip(1).collect()),
+            Some('1') => PluginResult::Empty(text.chars().skip(1).collect()),
+            _ => PluginResult::Error(text),
+        }
+    }
+    fn tick(&self, env: &PluginEnv) {
+        if !unsafe { ((*self.vt).has_tick)() } {
+            return;
+        }
+        let dd = env.data_dir.as_os_str().as_encoded_bytes();
+        unsafe { ((*self.vt).tick)(dd.as_ptr(), dd.len()) };
+    }
+    fn tick_secs(&self) -> Option<u64> {
+        if unsafe { ((*self.vt).has_tick)() } {
+            Some(unsafe { ((*self.vt).tick_secs)() })
+        } else {
+            None
+        }
+    }
+}
+
+/// 5.53: the plugins' dir (the core looks here for the crates).
+/// `data_dir/plugins/<nome>/`
+pub fn plugins_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugins")
+}
+
+/// 5.53: load ONE plugin from its dir (the dylib + the export symbol).
+/// Returns the `Arc<dyn Plugin>` or an error (the caller records the
+/// failure, fail-soft). The dylib is compiled FIRST (cargo build); a
+/// missing/failed build = an error (the plugin is absent, the house
+/// continues)
+pub fn load_plugin_from_dir(
+    dir: &Path,
+    log: &dyn Fn(&str),
+) -> Result<Arc<dyn Plugin>, String> {
+    // the dylib's name (the platform's extension). Cargo puts it in
+    // target/release/ (not the crate root)
+    #[cfg(windows)]
+    let dylib_name = format!("{}.dll", dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin"));
+    #[cfg(not(windows))]
+    let dylib_name = format!("lib{}.so", dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin"));
+    let dylib_path = dir.join("target").join("release").join(&dylib_name);
+    if !dylib_path.exists() {
+        // the dylib is not built: compile it (cargo build)
+        log(&format!("plugin: building {} (the dylib is missing)", dir.display()));
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(dir)
+            .output()
+            .map_err(|e| format!("cargo not found: {e}"))?;
+        if !build.status.success() {
+            let out = String::from_utf8_lossy(&build.stderr);
+            return Err(format!("the plugin failed to build: {}", out.chars().take(500).collect::<String>()));
+        }
+        if !dylib_path.exists() {
+            return Err(format!(
+                "the build finished but the dylib is missing: {}",
+                dylib_path.display()
+            ));
+        }
+    }
+    // load the dylib (the only unsafe point; trusted: the plugins are
+    // the user's own code)
+    let lib = unsafe { libloading::Library::new(&dylib_path) }
+        .map_err(|e| format!("the dylib could not be loaded: {e}"))?;
+    // get the export symbol
+    let sym: libloading::Symbol<unsafe extern "C" fn() -> *const u8> =
+        unsafe { lib.get(b"nous_plugin_vtable") }
+            .map_err(|e| format!("the dylib does not export nous_plugin_vtable: {e}"))?;
+    let vtable_ptr = unsafe { sym() } as *const PluginVtable;
+    if vtable_ptr.is_null() {
+        return Err("the plugin's vtable pointer is null".to_string());
+    }
+    // validate the vtable (the name fn must return a non-empty string)
+    let name = unsafe { cstr(((*vtable_ptr).name)()) };
+    if name.is_empty() {
+        return Err("the plugin's vtable has an empty name".to_string());
+    }
+    log(&format!("plugin: loaded '{name}' from {}", dylib_path.display()));
+    // keep the Library alive (the dylib must not be unloaded while the
+    // vtable is in use; the process's lifetime is long enough)
+    std::mem::forget(lib);
+    Ok(Arc::new(DylibPlugin { vt: vtable_ptr, name }))
+}
+
+/// 5.53: discover + load ALL the plugins in the plugins dir (the
+/// daemon's start + the plugin_reload tool call this). Each subdir is
+/// a plugin (its Cargo.toml's name). A failed plugin is logged and
+/// left out (fail-soft, like the MCPs — the house never falls)
+pub fn load_all_plugins(
+    reg: &mut PluginRegistry,
+    data_dir: &Path,
+    log: &dyn Fn(&str),
+) {
+    let dir = plugins_dir(data_dir);
+    if !dir.exists() {
+        return; // no plugins dir = no plugins (the house continues)
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) => {
+            log(&format!("plugin: the plugins dir is not readable: {e}"));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        // the plugin's name (the dir's name)
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        match load_plugin_from_dir(&p, log) {
+            Ok(plugin) => reg.register(plugin, log),
+            Err(e) => reg.record_failure(&name, &e, log),
+        }
+    }
+}
+
+/// 5.53: reload the plugins (the plugin_reload tool). Unloads the
+/// current ones (by replacing the registry) and loads fresh from the
+/// dir. The daemon's registry is behind a Mutex (the reload takes the
+/// write lock)
+pub fn reload_plugins(
+    reg: &mut PluginRegistry,
+    data_dir: &Path,
+    log: &dyn Fn(&str),
+) -> (usize, usize) {
+    // clear the current plugins (the Arcs drop; the dylibs stay loaded
+    // for the process's lifetime, but the registry no longer uses them)
+    *reg = PluginRegistry::new();
+    load_all_plugins(reg, data_dir, log);
+    (reg.names().len(), reg.failures().len())
 }
 
 #[cfg(test)]
