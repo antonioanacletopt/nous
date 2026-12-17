@@ -1,13 +1,13 @@
 # Plugins de código (desenho)
 
-O princípio (acordado): coisas novas, úteis ou opcionais não devem
-vir no core do Nous, mas como plugin. O core fica pequeno e estável;
-as extensões vivem fora. O Nous pode criar/actualizar/utilizar
+O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
+o core fica com o que é core. O core fica pequeno e estável; as
+extensões vivem fora. O Nous pode criar/actualizar/utilizar
 capacidades sem recompilar nem reescrever o núcleo.
 
 Este desenho assenta no que foi medido no código actual (não em
-suposições): a caixa financeira (`fin.rs`, `eb.rs`, `stmt.rs`) é o
-primeiro caso de teste porque é auto-contida.
+suposições). As financas são a primeira migração porque são
+auto-contidas.
 
 ## O que já são "plugins" (sem o nome)
 
@@ -19,60 +19,97 @@ primeiro caso de teste porque é auto-contida.
 
 ## A escolha: como é que um plugin fala com o core
 
-Duas opções foram consideradas:
-
 **A. Plugin = processo separado (MCP)**
-- Isolamento total (um plugin que morre não arrasta o daemon).
-- Mas: cada chamada é um processo + serialização (latência); e o
-  plugin NÃO tem acesso directo ao estado do core (tem de pedir tudo
-  via tools). Para capacidade de cálculo que o Nous chama no meio de
-  um raciocínio (um extrato novo, um cálculo financeiro), o MCP tem
-  estes dois custos.
+- Isolamento total. Mas: cada chamada é um processo + serialização
+  (latência); e o plugin NÃO tem acesso directo ao estado do core.
+  Para capacidade de cálculo (um extrato novo, um cálculo
+  financeiro), o MCP tem estes dois custos.
 
 **B. Plugin = crate Rust, ligada em runtime (.dll/.so)** — ESCOLHIDA
 - Fica no processo, partilha o estado, é mais rápida.
 - Um bug de segurança num plugin tem o processo inteiro: o risco é
   controlado pelo facto de o plugin ser código do próprio usuário
   (a casa, não código de terceiros — a mesma confiança que o core).
-- A auto-update continua a recompilar o core; os plugins recompilam
-  sozinhos (mais baratos) e o daemon recarrega-os.
+- A auto-update continua a recompilar o core; os plugins
+  recompilam sozinhos (mais baratos) e o daemon recarrega-os.
 
-Para capacidade de cálculo (o nosso caso: as financas), B é a certa.
+## A fronteira: o que é core e o que é plugin
 
-## O que é um plugin
+O core **orquestra**; os plugins **dão capacidade** e **guardam
+dados**. O plugin nunca é a memória nem o mecanismo genérico — é
+uma coisa que o core chama.
 
-Um plugin é uma **crate Rust** (um dylib: `.dll` no Windows, `.so`
-no Linux) que implementa um trait fino (`Plugin`). O core:
-1. Descobre os plugins numa pasta (`data/plugins/<nome>/`).
-2. Compila-o (ou recompila se mudou) — `cargo build` do dylib.
-3. Carrega-o (`libloading`) e chama o seu `init`.
-4. Regista as **tools** que o plugin declara (o Nous passa a vê-las).
-5. Regista os **ticks** que o plugin declara (o scheduler corre-os).
-6. Em runtime: uma tool `plugin_reload` recarrega sem reiniciar.
+**Fica no core (o que é core):**
+- o **grafo** (a memória — a essência do Nous; a excepção que o
+  usuário decidiu)
+- o **LLM**, o **router de modelos**, o **scheduler**, o **loader
+  de plugins**
+- o **mecanismo genérico de templates** (o engine de páginas,
+  `pages.rs`): renderiza qualquer template com qualquer fonte de
+  dados (SQL, JSON, nomeada). É um mecanismo, não uma capacidade —
+  o mesmo que renderiza a lista de compras ou o relatório
+  financeiro
+- a **auto-update** (a peça crítica que actualiza o core)
+- o **estado mínimo** do próprio daemon (`meta`: key/value)
 
-O plugin vive **fora** do core: o core não conhece o código
-financeiro; só conhece o trait e as capacidades que o plugin declara.
+**Vai para plugins (o que pode):**
+- **o repositório** (`db.rs`): o SQLite (hoje) — o trait é
+  genérico, amanhã Postgres ou qualquer outro, sempre como plugin.
+  O plugin de DB **só é coisas da DB**: abrir, migrar (as migrações
+  que ele próprio regista), query, executar. Não sabe de financas
+  nem de templates
+- **as financas** (`fin.rs`, `eb.rs`, `stmt.rs` + as tools `fin_*`
+  + o tick de sync + as migrações financeiras + as páginas
+  financeiras: extrato, pagamentos, relatório financeiro). Tudo o
+  que é financeiro. As migrações v2-v5 e v8 (as tabelas `fin_*` +
+  os triggers) passam para o plugin financeiro, que as regista no
+  plugin de DB
+- **os readers** (`pdf.rs`, `code_index.rs`, `clip.rs`) —
+  capacidades de leitura, auto-contidas
+- **as tarefas** (`tasks.rs`, `taskrules.rs`)
+- **as páginas não-financeiras** (relatório semanal, etc.) quando o
+  usuário quiser
 
-## A superfície de estado (o que o core partilha)
+A fronteira, resumida: **o core não sabe de financas, de PDFs, nem
+de tarefas. Sabe orquestrar, memorizar, e carregar plugins.**
 
-Medido: as funções da `fin.rs` são puras e operam sobre um `Db`
-(um `Mutex<Connection>` SQLite — thread-safe). O plugin precisa,
-portanto, de uma **interface** curta, não de acesso directo aos
-campos do Daemon:
+## O padrão de dados para templates (a chave da separação)
+
+O engine de templates (core) recebe os dados via **JSON**, NUNCA
+via `Db` directo. Uma página tem fontes:
+- **nomeadas** (`house.stats`, `fin.report`) — o core despacha para
+  a capacidade que as fornece (o plugin financeiro fornece
+  `fin.report`)
+- **SQL** — hoje vai directo ao `Db`; na fronteira nova, o core
+  despacha a query para o **plugin de DB** (o core não tem o `Db`
+  directo)
+- **JSON** — os dados vêm prontos (o plugin ou o core passam um
+  objecto)
+
+Isto é o que torna o mecanismo comum: o engine não sabe de SQLite,
+nem de Postgres, nem de financas. Sabe de JSON. O plugin de DB é o
+único que sabe de SQLite.
+
+## A superfície de estado (o que o core entrega ao plugin)
+
+Medido: as funções da `fin.rs` são puras e operam sobre um `Db`.
+Na fronteira nova, o plugin financeiro recebe o **plugin de DB**
+(por referência), não o `Db` directamente. O plugin NUNCA vê o
+grafo, o router, os MCP ou o ToolEnv — só o que declara que
+precisa:
 
 ```rust
 /// o que o core entrega ao plugin no init (o mínimo)
 pub struct PluginEnv<'a> {
-    pub data_dir: &'a Path,        // onde o plugin guarda o seu
-    pub db: Option<&'a crate::db::Db>,  // o SQLite (as financas)
-    pub log: &'a dyn Fn(&str),     // o log do daemon
+    pub data_dir: &'a Path,                  // onde o plugin guarda
+    pub db: Option<&'a dyn DbProvider>,      // o plugin de DB (a
+                                              // abstracção: SQLite
+                                              // hoje, Postgres
+                                              // amanhã)
+    pub log: &'a dyn Fn(&str),               // o log do daemon
     pub vault: Option<&'a crate::secrets::SecretStore>,
 }
 ```
-
-O plugin NUNCA vê o grafo, o router, os MCP ou o ToolEnv — só o que
-declara que precisa. Isto é o que torna o mecanismo seguro: a
-superfície é curta e explícita.
 
 ## O trait (o contrato)
 
@@ -88,26 +125,38 @@ pub trait Plugin {
     /// (opcional) a frequência do tick, em segundos
     fn tick_secs(&self) -> Option<u64> { None }
 }
+
+/// a abstracção do repositório (o plugin de DB implementa-a; o core
+/// despacha para ela; o plugin financeiro usa-a)
+pub trait DbProvider: Send + Sync {
+    fn query(&self, sql: &str, params: &[J]) -> Result<J>;
+    fn exec(&self, sql: &str, params: &[J]) -> Result<u64>;
+    fn migrate(&self, name: &str, sql: &str) -> Result<()>;
+    fn schema(&self) -> Result<String>;
+}
 ```
 
-O `PluginResult` é o mesmo espírito do `ToolResult` do core (Material
-/ Empty / Error) — mas definido no contrato, não no core.
+O `PluginResult` é o mesmo espírito do `ToolResult` do core
+(Material / Empty / Error) — mas definido no contrato, não no core.
 
 ## A migração das financas (o primeiro plugin)
 
 O que sai do core e vai para `plugins/financas/`:
-- `fin.rs` (as funções puras sobre o `Db`)
+- `fin.rs` (as funções puras)
 - `eb.rs` (o sync PSD2 — o JWT, o consent, a janela)
 - `stmt.rs` (a leitura dos extractos)
 - as tools `fin_*` (o `call` do plugin)
-- o tick de sync (o `tick` do plugin, a mesma lógica do
-  `tick_eb_sync` actual)
+- o tick de sync (o `tick` do plugin)
+- **as migrações financeiras** (v2-v5, v8) — o plugin regista-as no
+  plugin de DB no arranque
+- **as páginas financeiras** (extrato, pagamentos, relatório
+  financeiro) — ficam no plugin (são do financeiro)
 
-O que FICA no core (o ponto de extensão):
-- `plugins.rs` (o loader: descobrir, compilar, carregar, despachar)
-- o `Db` (o SQLite continua no core — é a casa dos dados)
-- o registo de tools (o core junta as tools dos plugins às builtin)
-- o scheduler (o core corre o `tick` de cada plugin)
+O que fica no core:
+- `pages.rs` (o engine genérico de templates — agora recebe dados
+  via JSON / via o plugin de DB, NUNCA via `Db` directo)
+- o estado `meta` (key/value do daemon)
+- o loader, o scheduler, o router, o grafo
 
 A migração é **aditiva e reversível**: o core continua a compilar
 sem o plugin (as financas ficam off, fail-soft — igual ao MCP). E o
@@ -116,37 +165,45 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
 ## O fluxo de vida (o que o Nous faz)
 
 1. O Nous (com as tools de ficheiros) escreve a crate do plugin em
-   `data/plugins/financas/` (o `Cargo.toml` + o `src/lib.rs`).
+   `data/plugins/<nome>/` (o `Cargo.toml` + o `src/lib.rs`).
 2. Chama `plugin_reload` (ou o daemon arranca e descobre).
 3. O core compila o dylib, carrega-o, e as tools aparecem.
 4. Se o plugin falha a compilar ou a correr: o core loga, e as suas
    tools não aparecem (fail-soft, igual ao MCP — a casa nunca cai).
 
-## O que o mecanismo tem de garantir (os riscos)
+## Os riscos que o mecanismo tem de garantir
 
 - **Isolamento de falha**: um panic no plugin não mata o daemon
   (o core envolve o `call` num `catch_unwind`, igual ao `exec_tool`).
 - **Compilação**: o build do plugin é separado do build do core
   (mais barato; a auto-update continua a tratar do core).
 - **Versões/ABI**: o dylib é compilado contra o MESMO rustc do core
-  (mesma toolchain; o core valida a versão do `rustc` antes de
-  carregar). Um dylib de outra versão é recusado com erro claro.
+  (mesma toolchain; o core valida a versão antes de carregar). Um
+  dylib de outra versão é recusado com erro claro.
 - **Segurança**: o plugin só vê o `PluginEnv` (a superfície curta).
   Não há `unsafe` no contrato; o `libloading` é o único ponto
   `unsafe` (confiado, por ser código do próprio usuário).
-- **Estado**: o `Db` é partilhado por referência (o `Mutex` já dá a
-  thread-safety); o plugin nunca "possui" a conexão.
+- **Estado**: o plugin de DB é partilhado por referência (o trait é
+  `Send + Sync`); o plugin financeiro nunca "possui" a conexão.
 
 ## A ordem de construção (o plano)
 
-1. **O contrato** (`plugins.rs` + o trait + o `PluginEnv`) — no core.
-   Compila e carrega um plugin **de brinquedo** (um "hello" que dá
-   uma tool) para provar o mecanismo, sem tocar nas financas.
-2. **O loader real** (descobrir + compilar + `libloading` + despachar
-   + `plugin_reload`).
-3. **A migração das financas** para `plugins/financas/` (o teste de
-   verdade: as mesmas tools, o mesmo comportamento).
-4. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
+1. **O contrato** (`plugins.rs` + o trait `Plugin` + o trait
+   `DbProvider` + o `PluginEnv`) — no core. Compila e carrega um
+   plugin **de brinquedo** (um "hello" que dá uma tool) para provar
+   o mecanismo, sem tocar nas financas.
+2. **O loader real** (descobrir + compilar + `libloading` +
+   despachar + `plugin_reload`).
+3. **O plugin de DB** (o `DbProvider` sobre o SQLite; o `meta` fica
+   no core, as migrações financeiras vão para o plugin
+   financeiro).
+4. **A migração das financas** para `plugins/financas/` (o teste de
+   verdade: as mesmas tools, o mesmo comportamento; as páginas
+   financeiras passam a receber dados via JSON / via o plugin de
+   DB).
+5. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
+   `plugins/readers/` (o segundo lote — a mesma mecânica).
+6. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
    `plugin_reload` o activa — o loop completo (igual ao
    `self_update`, mas mais barato porque não recompila o core).
 
@@ -157,5 +214,5 @@ smoke ao vivo.
 
 A auto-update é a capacidade que actualiza o core. Não pode depender
 do mecanismo de plugins, que é o que ela própria actualiza. Por isso
-fica no core — é a peça crítica. Os plugins (as financas, o resto)
-ficam fora.
+fica no core — é a peça crítica. Os plugins (as financas, os
+readers, o DB) ficam fora.
