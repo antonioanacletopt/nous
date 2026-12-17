@@ -843,7 +843,9 @@ src/tunnel.rs      the Cloudflare tunnel's supervisor (5.18):
 src/config.rs      config.toml
 docs/              the manuals: tunnel.md (the phone's door),
                     web.md (the online TUI), self-update.md (the daemon's
-                     self-rebuild + rollback)
+                     self-rebuild + rollback), plugins.md (the
+                     code-plugin design: the core stays small, the
+                     extensions live outside it)
 ```
 
 ## How to run the bench test (P5, piece 5)
