@@ -293,6 +293,42 @@ fn valid_mes(s: &str) -> bool {
     }
 }
 
+// 5.54: a category's month rule (the effective month). The core's
+// fin_category_set moved to the plugin (the financial domain lives
+// here). `mes_seguinte_dia` is the day (1-31) from which a movement
+// counts for the NEXT month (the salary that arrives at the end of
+// the month counts for the next one); absent = remove the rule (the
+// calendar month). The database's trigger recomputes the existing
+// movements' month
+fn fin_category_set(
+    db: &DbAccess,
+    categoria: &str,
+    mes_seguinte_dia: Option<i64>,
+) -> anyhow::Result<J> {
+    if let Some(d) = mes_seguinte_dia {
+        if !(1..=31).contains(&d) {
+            return Err(anyhow::anyhow!("dia invalido: {d} (1 a 31)"));
+        }
+    }
+    if categoria.trim().is_empty() {
+        return Err(anyhow::anyhow!("categoria vazia"));
+    }
+    // the category must exist (the UPDATE is a no-op on a missing one;
+    // the error is the same the core gave)
+    let rows = db.query(
+        "SELECT id FROM fin_category WHERE lower(nome) = lower(?1) OR id = ?1",
+        &json!([categoria.trim()]),
+    )?;
+    if rows.is_empty() {
+        return Err(anyhow::anyhow!("categoria nao encontrada: {categoria}"));
+    }
+    db.exec(
+        "UPDATE fin_category SET mes_seguinte_dia = ?2 WHERE lower(nome) = lower(?1) OR id = ?1",
+        &json!([categoria.trim(), mes_seguinte_dia]),
+    );
+    Ok(json!({ "ok": true, "categoria": categoria, "mes_seguinte_dia": mes_seguinte_dia }))
+}
+
 fn valid_iso_date(s: &str) -> bool {
     if s.len() != 10 {
         return false;
@@ -303,21 +339,38 @@ fn valid_iso_date(s: &str) -> bool {
     (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
 }
 
-fn fin_credit_set(
-    db: &DbAccess,
-    instituicao: &str,
-    contrato: Option<&str>,
-    produto: Option<&str>,
+/// the fin_credit_set's arguments (the clippy's too-many-args: 12
+/// params -> one struct; the dispatch builds it from the JSON args)
+struct CreditSetArgs {
+    instituicao: String,
+    contrato: Option<String>,
+    produto: Option<String>,
     saldo_cents: i64,
     prestacao_cents: i64,
-    taxa: Option<&str>,
-    vencimento: Option<&str>,
-    fim_contrato: Option<&str>,
-    data_extrato: Option<&str>,
+    taxa: Option<String>,
+    vencimento: Option<String>,
+    fim_contrato: Option<String>,
+    data_extrato: Option<String>,
     pago_cents: Option<i64>,
     amortizado_cents: Option<i64>,
-) -> anyhow::Result<J> {
-    let instituicao = instituicao.trim();
+}
+
+fn fin_credit_set(db: &DbAccess, a: &CreditSetArgs) -> anyhow::Result<J> {
+    let instituicao = a.instituicao.trim();
+    let (contrato, produto, taxa, vencimento, fim_contrato, data_extrato) = (
+        a.contrato.as_deref(),
+        a.produto.as_deref(),
+        a.taxa.as_deref(),
+        a.vencimento.as_deref(),
+        a.fim_contrato.as_deref(),
+        a.data_extrato.as_deref(),
+    );
+    let (saldo_cents, prestacao_cents, pago_cents, amortizado_cents) = (
+        a.saldo_cents,
+        a.prestacao_cents,
+        a.pago_cents,
+        a.amortizado_cents,
+    );
     if instituicao.is_empty() {
         return Err(anyhow::anyhow!("instituicao vazia"));
     }
@@ -491,7 +544,8 @@ struct PluginVtable {
 }
 
 extern "C" fn plugin_name() -> *const u8 {
-    b"financas\0".as_ptr()
+    static NAME: [u8; 9] = *b"financas\0";
+    NAME.as_ptr()
 }
 
 const TOOLS: &[(&str, &str, &str, bool)] = &[
@@ -505,17 +559,18 @@ const TOOLS: &[(&str, &str, &str, bool)] = &[
     ("fin_credit_list", "List the registered credits (the current state of each contract + the last snapshot).", r#"{"type":"object","properties":{}}"#, true),
     ("fin_budget_set", "Set the monthly PLAN (budget) of a category.", r#"{"type":"object","properties":{"mes":{"type":"string","description":"YYYY-MM"},"categoria":{"type":"string"},"valor":{"type":"integer","description":"cents"}},"required":["mes","categoria","valor"]}"#, false),
     ("fin_recorrente_set", "Set a CONTRACTED standing value (the rent, the ATL, the utilities that enter the budget automatically).", r#"{"type":"object","properties":{"nome":{"type":"string"},"categoria":{"type":"string"},"valor":{"type":"integer","description":"cents (null = follows the real)"},"desde":{"type":"string","description":"YYYY-MM"},"ate":{"type":"string","description":"YYYY-MM (null = open)"},"nota":{"type":"string"}},"required":["nome","categoria","desde"]}"#, false),
+    ("fin_category_set", "Sets a category's month rule: from which day of the month its movements count for the NEXT month (e.g. the salary that arrives at the end of the month counts for the next one: mes_seguinte_dia 25). Without mes_seguinte_dia the rule is removed (the calendar month). All the reports follow it at once.", r#"{"type":"object","properties":{"categoria":{"type":"string","description":"the category's name (e.g. 'Salario')"},"mes_seguinte_dia":{"type":"integer","description":"the day (1-31) from which a movement counts for the next month; absent = remove the rule"}},"required":["categoria"]}"#, false),
 ];
 
 extern "C" fn tools_count() -> usize { TOOLS.len() }
 
 extern "C" fn tool_name(i: usize) -> *const u8 {
-    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0", b"fin_credit_set\0", b"fin_credit_list\0", b"fin_budget_set\0", b"fin_recorrente_set\0"];
+    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0", b"fin_credit_set\0", b"fin_credit_list\0", b"fin_budget_set\0", b"fin_recorrente_set\0", b"fin_category_set\0"];
     NAMES[i.min(NAMES.len() - 1)].as_ptr()
 }
 
 extern "C" fn tool_description(i: usize) -> *const u8 {
-    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0", b"Set or update a credit (the bank contract).\0", b"List the registered credits.\0", b"Set the monthly PLAN (budget) of a category.\0", b"Set a CONTRACTED standing value (rent, ATL, utilities).\0"];
+    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0", b"Set or update a credit (the bank contract).\0", b"List the registered credits.\0", b"Set the monthly PLAN (budget) of a category.\0", b"Set a CONTRACTED standing value (rent, ATL, utilities).\0", b"Sets a category's month rule (mes_seguinte_dia).\0"];
     DESCS[i.min(DESCS.len() - 1)].as_ptr()
 }
 
@@ -531,6 +586,7 @@ extern "C" fn tool_parameters(i: usize) -> *const u8 {
         br#"{"type":"object","properties":{}}\0"#,
         br#"{"type":"object","properties":{"mes":{"type":"string"},"categoria":{"type":"string"},"valor":{"type":"integer"}},"required":["mes","categoria","valor"]}\0"#,
         br#"{"type":"object","properties":{"nome":{"type":"string"},"categoria":{"type":"string"},"valor":{"type":"integer"},"desde":{"type":"string"},"ate":{"type":"string"},"nota":{"type":"string"}},"required":["nome","categoria","desde"]}\0"#,
+        br#"{"type":"object","properties":{"categoria":{"type":"string"},"mes_seguinte_dia":{"type":"integer"}},"required":["categoria"]}\0"#,
     ];
     PARAMS[i.min(PARAMS.len() - 1)].as_ptr()
 }
@@ -577,14 +633,30 @@ extern "C" fn call(
             fin_set_category(&db, &ids, &opt("categoria").unwrap_or_default(), &opt("tipo").unwrap_or_else(|| "despesa".to_string()))
         }
         "fin_rule_add" => fin_rule_add(&db, opt("conta").as_deref(), &opt("padrao").unwrap_or_default(), &opt("categoria").unwrap_or_default()),
-        "fin_credit_set" => fin_credit_set(&db, &opt("instituicao").unwrap_or_default(), opt("contrato").as_deref(), opt("produto").as_deref(), args.get("saldo").and_then(|m| m.as_i64()).unwrap_or(0), args.get("prestacao").and_then(|m| m.as_i64()).unwrap_or(0), opt("taxa").as_deref(), opt("vencimento").as_deref(), opt("fim_contrato").as_deref(), opt("data_extrato").as_deref(), args.get("pago").and_then(|m| m.as_i64()), args.get("amortizado").and_then(|m| m.as_i64())),
+        "fin_credit_set" => {
+            let a = CreditSetArgs {
+                instituicao: opt("instituicao").unwrap_or_default(),
+                contrato: opt("contrato"),
+                produto: opt("produto"),
+                saldo_cents: args.get("saldo").and_then(|m| m.as_i64()).unwrap_or(0),
+                prestacao_cents: args.get("prestacao").and_then(|m| m.as_i64()).unwrap_or(0),
+                taxa: opt("taxa"),
+                vencimento: opt("vencimento"),
+                fim_contrato: opt("fim_contrato"),
+                data_extrato: opt("data_extrato"),
+                pago_cents: args.get("pago").and_then(|m| m.as_i64()),
+                amortizado_cents: args.get("amortizado").and_then(|m| m.as_i64()),
+            };
+            fin_credit_set(&db, &a)
+        }
         "fin_credit_list" => fin_credit_list(&db),
         "fin_budget_set" => fin_budget_set(&db, &opt("mes").unwrap_or_default(), &opt("categoria").unwrap_or_default(), args.get("valor").and_then(|m| m.as_i64()).unwrap_or(0)),
         "fin_recorrente_set" => fin_recorrente_set(&db, &opt("nome").unwrap_or_default(), &opt("categoria").unwrap_or_default(), args.get("valor").and_then(|m| m.as_i64()), &opt("desde").unwrap_or_default(), opt("ate").as_deref(), opt("nota").as_deref()),
+        "fin_category_set" => fin_category_set(&db, &opt("categoria").unwrap_or_default(), args.get("mes_seguinte_dia").and_then(|m| m.as_i64())),
         _ => Err(anyhow::anyhow!("unknown tool '{tool}'")),
     };
     match result {
-        Ok(v) => allocate_result(&format!("0{}", v.to_string())),
+        Ok(v) => allocate_result(&format!("0{v}")),
         Err(e) => allocate_result(&format!("2error: {e}")),
     }
 }

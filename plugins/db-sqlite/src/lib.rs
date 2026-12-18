@@ -300,7 +300,7 @@ pub extern "C" fn db_free(p: *mut u8) {
 // ------------------------------------------------------------------
 fn run_query(conn: &Connection, sql: &str, params: &[J]) -> anyhow::Result<Vec<J>> {
     let mut ps = conn.prepare(sql)?;
-    let col_names: Vec<String> = ps.column_names().into_iter().map(|s| s.to_string()).collect();
+    let col_names: Vec<String> = ps.column_names().map(|s| s.to_string()).collect();
     let mut rows: Vec<J> = Vec::new();
     // bind the params in order
     let bindings: Vec<Box<dyn rusqlite::ToSql>> = params
@@ -394,7 +394,8 @@ struct PluginVtable {
 }
 
 extern "C" fn plugin_name() -> *const u8 {
-    b"db-sqlite\0".as_ptr()
+    static NAME: [u8; 10] = *b"db-sqlite\0";
+    NAME.as_ptr()
 }
 
 extern "C" fn tools_count() -> usize {
@@ -402,13 +403,16 @@ extern "C" fn tools_count() -> usize {
 }
 
 extern "C" fn tool_name(_i: usize) -> *const u8 {
-    b"\0".as_ptr()
+    static E: [u8; 1] = *b"\0";
+    E.as_ptr()
 }
 extern "C" fn tool_description(_i: usize) -> *const u8 {
-    b"\0".as_ptr()
+    static E: [u8; 1] = *b"\0";
+    E.as_ptr()
 }
 extern "C" fn tool_parameters(_i: usize) -> *const u8 {
-    b"\0".as_ptr()
+    static E: [u8; 1] = *b"\0";
+    E.as_ptr()
 }
 extern "C" fn tool_read_only(_i: usize) -> bool {
     false

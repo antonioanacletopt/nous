@@ -48,7 +48,8 @@ struct PluginVtable {
 
 /// the plugin's name (a 'static NUL-terminated C string)
 extern "C" fn plugin_name() -> *const u8 {
-    b"hello\0".as_ptr()
+    static NAME: [u8; 6] = *b"hello\0";
+    NAME.as_ptr()
 }
 
 /// the number of tools the plugin gives
@@ -58,21 +59,20 @@ extern "C" fn tools_count() -> usize {
 
 /// the tool's name (a 'static NUL-terminated C string)
 extern "C" fn tool_name(_i: usize) -> *const u8 {
-    b"hello\0".as_ptr()
+    static NAME: [u8; 6] = *b"hello\0";
+    NAME.as_ptr()
 }
 
 /// the tool's description (a 'static NUL-terminated C string)
 extern "C" fn tool_description(_i: usize) -> *const u8 {
-    b"The plugin's HELLO (the toy that proves the dylib loader). \
-Returns a greeting. Use it to confirm that the plugin system is \
-alive end-to-end (docs/plugins.md, step 1+2).\0"
-        .as_ptr()
+    static DESC: &[u8] = b"The plugin's HELLO (the toy that proves the dylib loader). Returns a greeting. Use it to confirm that the plugin system is alive end-to-end (docs/plugins.md, step 1+2).\0";
+    DESC.as_ptr()
 }
 
 /// the tool's parameters (a 'static NUL-terminated JSON string)
 extern "C" fn tool_parameters(_i: usize) -> *const u8 {
-    b"{\"type\":\"object\",\"properties\":{\"nome\":{\"type\":\"string\",\"description\":\"the name to greet (optional)\"}}}\0"
-        .as_ptr()
+    static PARAMS: &[u8] = b"{\"type\":\"object\",\"properties\":{\"nome\":{\"type\":\"string\",\"description\":\"the name to greet (optional)\"}}}\0";
+    PARAMS.as_ptr()
 }
 
 /// the tool is read-only (it does not modify state)
