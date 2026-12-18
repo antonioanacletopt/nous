@@ -362,10 +362,22 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
       (a cópia do scheduler). O core `fin.rs` perdeu o
       sync_rows + o test + os helpers (slug,
       find_or_create_account, pick_rule, match_rule)
-    - Em cada sub-passo: as fns + os unit-tests (recridos no
-      plugin com o seu BD) + o ToolDef + o dispatch arm saem do
-      core. Requer decidir como o pdf/banco/vault chegam ao
-      plugin (callbacks core->plugin ou plugins leitores)
+    - **6.4b scheduler no tick do plugin (FEITO, 5.54)**: a
+      sincronização bancária periódica (o check do consent PSD2 +
+      a gate pelo sync_minutes do config) agora corre no TICK do
+      plugin financas (60s). O scheduler do core lê o RESULTADO
+      do tick (o `tick_result`: "consent_expirado" -> o alerta
+      ao user, no máximo 1x/dia). O plugin ganhou o
+      `eb::tick_sync` + o `sync_minutes_cfg` (lê
+      [financas].sync_minutes do config file) + o
+      `is_consent_error`. O core `plugins.rs` ganhou o
+      `Plugin::tick_result` + o `PluginRegistry::tick_all` + o
+      `DynamicPlugin::tick_result` + o campo `tick_result` no
+      vtable. O core `eb.rs` encolheu para o EbState (o painel
+      + o scheduler leem-no; o código vive no plugin). O core
+      `config.rs` perdeu o FinancasConfig (o plugin lê o
+      [financas] do config file directamente). O core
+      `Cargo.toml` perdeu rsa + pkcs8 (o plugin tem-as)
 
 7. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
    `plugins/readers/` (a mesma mecânica).
