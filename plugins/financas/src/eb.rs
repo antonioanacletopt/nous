@@ -747,6 +747,86 @@ pub fn link_or_sync(
     sync(db, data_dir, log)
 }
 
+/// 6.4b: the periodic tick's door (the core's scheduler runs it
+/// every 60s through the plugin's tick). The sync is gated by the
+/// config's `sync_minutes` (read from the config file — the plugin
+/// owns the config's `[financas]` section). The consent's expiry is
+/// REPORTED (the core's scheduler turns it into the user's alert,
+/// at most once a day). Fail-soft: a failure never kills the tick
+pub fn tick_sync(
+    db: &DbAccess,
+    data_dir: &Path,
+    log: &dyn Fn(&str),
+) -> Result<J> {
+    let st = EbState::load(data_dir);
+    if !st.linked() {
+        return Ok(json!({ "estado": "nao_ligado" }));
+    }
+    let now = now_ts();
+    // the config's sync_minutes (the default 720 = 12h; clamped to
+    // >= 5, the SAME rule as the core's old scheduler)
+    let min = sync_minutes_cfg(data_dir).max(5).saturating_mul(60);
+    if st.valid_until > 0 && now >= st.valid_until {
+        // the consent expired: the core's scheduler reads this flag
+        // and delivers the alert (at most once a day)
+        return Ok(json!({
+            "estado": "consent_expirado",
+            "valid_until": st.valid_until
+        }));
+    }
+    if st.last_sync > 0 && now.saturating_sub(st.last_sync) < min {
+        return Ok(json!({ "estado": "ainda_ cedo" }));
+    }
+    match sync(db, data_dir, log) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if is_consent_error(&e) {
+                Ok(json!({
+                    "estado": "consent_expirado",
+                    "valid_until": st.valid_until
+                }))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// the config's `sync_minutes` (the `[financas]` section of the
+/// config file, read from the data dir's parent — the config is
+/// BESIDE the data dir). The default 720 = 12h
+fn sync_minutes_cfg(data_dir: &Path) -> i64 {
+    // the config file is beside the data dir (the daemon's cfg dir)
+    let cfg_path = data_dir
+        .parent()
+        .unwrap_or(data_dir)
+        .join("config.toml");
+    if let Ok(s) = std::fs::read_to_string(&cfg_path) {
+        // a minimal parse: the `[financas]` section's sync_minutes
+        let mut in_fin = false;
+        for line in s.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_fin = t == "[financas]";
+                continue;
+            }
+            if in_fin && t.starts_with("sync_minutes") {
+                if let Some(v) = t.split('=').nth(1) {
+                    if let Ok(n) = v.trim().parse::<i64>() {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    720
+}
+
+/// is this a consent error (the 401/403 of the expired PSD2)?
+fn is_consent_error(e: &anyhow::Error) -> bool {
+    e.to_string().contains("o consentimento pode ter expirado")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

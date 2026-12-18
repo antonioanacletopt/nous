@@ -200,6 +200,12 @@ pub trait Plugin: Send + Sync {
     /// (optional) the periodic tick (the scheduler). The financial
     /// plugin's sync lives here. The default does nothing
     fn tick(&self, _env: &PluginEnv) {}
+    /// (optional) the tick's RESULT (the scheduler reads it: the
+    /// financas plugin reports the consent's expiry, the core
+    /// delivers the alert). The default is None
+    fn tick_result(&self, _env: &PluginEnv) -> Option<J> {
+        None
+    }
     /// (optional) the tick's frequency, in seconds. None = no tick
     fn tick_secs(&self) -> Option<u64> {
         None
@@ -249,6 +255,14 @@ the daemon log); the call did not run",
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.plugin.tick(env)
         }));
+    }
+    /// the plugin's tick's result (the scheduler reads it; a panic is
+    /// caught)
+    pub fn tick_result(&self, env: &PluginEnv) -> Option<J> {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.plugin.tick_result(env)
+        }));
+        res.ok().flatten()
     }
     pub fn tick_secs(&self) -> Option<u64> {
         self.plugin.tick_secs()
@@ -367,6 +381,20 @@ impl PluginRegistry {
     /// the plugins that have a tick (the scheduler runs them)
     pub fn with_ticks(&self) -> impl Iterator<Item = &LoadedPlugin> {
         self.plugins.iter().filter(|p| p.tick_secs().is_some())
+    }
+    /// run all the plugins' ticks (the scheduler's door). Returns
+    /// the financas plugin's tick result (the core reads the
+    /// "consent_expirado" flag and delivers the alert)
+    pub fn tick_all(&self, env: &PluginEnv) -> Option<J> {
+        let mut financas_result = None;
+        for p in self.with_ticks() {
+            if p.name() == "financas" {
+                financas_result = p.tick_result(env);
+            } else {
+                p.tick(env);
+            }
+        }
+        financas_result
     }
     /// the plugins' names (the /plugins state)
     pub fn names(&self) -> Vec<String> {
@@ -504,6 +532,17 @@ pub struct PluginVtable {
         db_free_fn: *mut u8,
         db_ptr: *mut u8,
     ),
+    /// the tick's RESULT (the same format as a tool's result: a
+    /// heap-allocated (len, data) pair; null = no result). The
+    /// financas plugin reports the consent's expiry here
+    pub tick_result: extern "C" fn(
+        data_dir: *const u8,
+        data_dir_len: usize,
+        db_query_fn: *mut u8,
+        db_exec_fn: *mut u8,
+        db_free_fn: *mut u8,
+        db_ptr: *mut u8,
+    ) -> *mut u8,
 }
 
 /// 5.53: read a NUL-terminated C string (the vtable's name/desc/params
@@ -634,6 +673,39 @@ impl Plugin for DylibPlugin {
             ),
         };
         unsafe { ((*self.vt).tick)(dd.as_ptr(), dd.len(), db_query_fn, db_exec_fn, db_free_fn, db_ptr) };
+    }
+    fn tick_result(&self, env: &PluginEnv) -> Option<J> {
+        if !unsafe { ((*self.vt).has_tick)() } {
+            return None;
+        }
+        let dd = env.data_dir.as_os_str().as_encoded_bytes();
+        let (db_query_fn, db_exec_fn, db_free_fn, db_ptr) = match env.db {
+            Some(d) => (d.query, d.exec, d.free, d.ptr),
+            None => (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+        };
+        let res_ptr =
+            unsafe { ((*self.vt).tick_result)(dd.as_ptr(), dd.len(), db_query_fn, db_exec_fn, db_free_fn, db_ptr) };
+        if res_ptr.is_null() {
+            return None;
+        }
+        let text = unsafe {
+            let len = *(res_ptr as *const usize);
+            let data = std::slice::from_raw_parts(res_ptr.add(std::mem::size_of::<usize>()), len);
+            let s = if data.last() == Some(&0) {
+                &data[..data.len() - 1]
+            } else {
+                data
+            };
+            String::from_utf8_lossy(s).to_string()
+        };
+        unsafe { ((*self.vt).free_result)(res_ptr) };
+        // the result is a JSON string (the financas tick's report)
+        serde_json::from_str(&text).ok()
     }
     fn tick_secs(&self) -> Option<u64> {
         if unsafe { ((*self.vt).has_tick)() } {

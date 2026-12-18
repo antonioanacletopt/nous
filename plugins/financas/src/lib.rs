@@ -1128,6 +1128,14 @@ struct PluginVtable {
         db_free_fn: *mut u8,
         db_ptr: *mut u8,
     ),
+    tick_result: extern "C" fn(
+        data_dir: *const u8,
+        data_dir_len: usize,
+        db_query_fn: *mut u8,
+        db_exec_fn: *mut u8,
+        db_free_fn: *mut u8,
+        db_ptr: *mut u8,
+    ) -> *mut u8,
 }
 
 extern "C" fn plugin_name() -> *const u8 {
@@ -1299,8 +1307,13 @@ extern "C" fn free_result(p: *mut u8) {
     }
 }
 
-extern "C" fn has_tick() -> bool { false }
-extern "C" fn tick_secs() -> u64 { 0 }
+// 6.4b: the periodic bank's sync (the PSD2 link's consent is
+// checked every tick; a consent's expiry is REPORTED — the core's
+// scheduler turns it into the user's alert). The tick runs every
+// 60s; the actual sync is gated by the eb.json's last_sync (the
+// config's sync_minutes, the plugin reads it from the config file)
+extern "C" fn has_tick() -> bool { true }
+extern "C" fn tick_secs() -> u64 { 60 }
 
 extern "C" fn tick(
     _data_dir: *const u8,
@@ -1309,7 +1322,38 @@ extern "C" fn tick(
     _db_exec_fn: *mut u8,
     _db_free_fn: *mut u8,
     _db_ptr: *mut u8,
-) {}
+) {
+    // the core uses tick_result (not tick): the result carries the
+    // consent's expiry report
+}
+
+/// the tick's RESULT (the core's scheduler reads it: the consent's
+/// expiry -> the alert). The sync's report is a JSON (the estado:
+/// "sincronizado", "consent_expirado", "nao_ligado", or the error)
+extern "C" fn tick_result(
+    data_dir: *const u8,
+    data_dir_len: usize,
+    db_query_fn: *mut u8,
+    db_exec_fn: *mut u8,
+    db_free_fn: *mut u8,
+    db_ptr: *mut u8,
+) -> *mut u8 {
+    let Ok(dd) = (unsafe {
+        let b = std::slice::from_raw_parts(data_dir, data_dir_len);
+        String::from_utf8(b.to_vec())
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let dd = std::path::PathBuf::from(dd);
+    let db = match DbAccess::new(db_query_fn, db_exec_fn, db_free_fn, db_ptr) {
+        Some(d) => d,
+        None => return std::ptr::null_mut(),
+    };
+    match eb::tick_sync(&db, &dd, &|_| {}) {
+        Ok(v) => allocate_result(&v.to_string()),
+        Err(e) => allocate_result(&format!("{{\"estado\":\"erro\",\"erro\":\"{e}\"}}")),
+    }
+}
 
 fn allocate_result(msg: &str) -> *mut u8 {
     use std::alloc::{alloc_zeroed, Layout};
@@ -1338,6 +1382,7 @@ static VTABLE: PluginVtable = PluginVtable {
     has_tick,
     tick_secs,
     tick,
+    tick_result,
 };
 
 #[no_mangle]

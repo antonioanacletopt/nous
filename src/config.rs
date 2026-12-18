@@ -46,11 +46,9 @@ pub struct Config {
     /// asks the user (y/n/always). Conservative default: git/cargo
     #[serde(default)]
     pub shell: ShellConfig,
-    /// 5.17.3: the finances — the Enable Banking's sync (the minutes
-    /// between the automatic syncs; the scheduler runs it, without
-    /// the model in the loop)
-    #[serde(default)]
-    pub financas: FinancasConfig,
+    /// 6.4b: the finances' config moved to the financas plugin (the
+    /// plugin reads [financas].sync_minutes from the config file
+    /// directly — the plugin owns the financial domain)
     /// 5.18: the Cloudflare tunnel (the phone's door) — the daemon
     /// manages cloudflared as a child process (cross-platform).
     /// Absent / no token file = no tunnel (the daemon continues
@@ -170,28 +168,9 @@ fn default_lingua() -> String {
     "en".to_string()
 }
 
-/// 5.17.3: [financas] — the Enable Banking's automatic sync.
-/// `sync_minutes` = the minutes between syncs (default 720 = 12h;
-/// clamped to >= 5 in the daemon). Without the link (data/eb.json)
-/// the scheduler does nothing, whatever this says
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct FinancasConfig {
-    pub sync_minutes: u64,
-}
-
-impl Default for FinancasConfig {
-    fn default() -> Self {
-        Self {
-            sync_minutes: default_sync_minutes(),
-        }
-    }
-}
-
-fn default_sync_minutes() -> u64 {
-    720
-}
-
+/// 6.4b: [financas] moved to the financas plugin (the plugin reads
+/// sync_minutes from the config file directly)
+///
 /// 5.18: [tunnel] — the Cloudflare tunnel (the phone's door). The
 /// daemon spawns cloudflared as a child process and keeps it alive
 /// (cross-platform: the same code on Windows and on Linux).

@@ -3178,43 +3178,59 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// link, due not reached, already running = it does nothing.
     /// The consent's death (401/403) warns the user ONCE A DAY
     /// (the re-link is the same flow: approve + paste the code)
+    /// 6.4b: the bank's periodic sync (the plugin's tick). The
+    /// plugin's financas tick runs the sync (gated by the config's
+    /// sync_minutes); the core reads the RESULT (the consent's
+    /// expiry -> the user's alert, at most once a day). The guard
+    /// is shared with the fin_sync tool (one sync at a time)
     fn tick_eb_sync(&self) {
-        let Some(db) = self.db.as_ref() else {
-            return;
-        };
-        let st = crate::eb::EbState::load(&self.data_dir);
-        if !st.linked() {
-            return;
-        }
-        let now = now_ts();
-        let min = self.cfg.financas.sync_minutes.max(5).saturating_mul(60);
-        if st.last_sync > 0 && now.saturating_sub(st.last_sync) < min as i64 {
-            return;
-        }
         let Ok(_guard) = self.eb_guard.try_lock() else {
             return; // the fin_sync tool is syncing
         };
-        match crate::eb::sync(db, &self.data_dir, &|m| self.log(m)) {
-            Ok(rep) => {
+        let reg = self.plugins.lock().unwrap_or_else(|x| x.into_inner());
+        let Some(db_ffi) = reg.db_ffi() else {
+            return; // no DB plugin loaded
+        };
+        let penv = crate::plugins::PluginEnv {
+            data_dir: &self.data_dir,
+            db: Some(&db_ffi),
+            log: &|s| self.log(s),
+            vault: None,
+        };
+        let Some(result) = reg.tick_all(&penv) else {
+            return; // no plugin with a tick, or the financas plugin
+            // is not loaded
+        };
+        let estado = result["estado"].as_str().unwrap_or("");
+        match estado {
+            "sincronizado" => {
                 self.log(&format!(
                     "eb sync (scheduler): {} new, {} duplicates, {} without category",
-                    rep["novas_total"].as_u64().unwrap_or(0),
-                    rep["duplicadas_total"].as_u64().unwrap_or(0),
-                    rep["sem_categoria_total"].as_u64().unwrap_or(0)
+                    result["novas_total"].as_u64().unwrap_or(0),
+                    result["duplicadas_total"].as_u64().unwrap_or(0),
+                    result["sem_categoria_total"].as_u64().unwrap_or(0)
                 ));
             }
-            Err(e) => {
-                self.log(&format!("eb sync (scheduler) failed: {e}"));
-                if crate::eb::is_consent_error(&e)
-                    && now.saturating_sub(st.last_alert) > 86_400
-                {
+            "consent_expirado" => {
+                let now = now_ts();
+                let st = crate::eb::EbState::load(&self.data_dir);
+                if now.saturating_sub(st.last_alert) > 86_400 {
                     let mut st2 = st.clone();
                     st2.last_alert = now;
                     st2.save(&self.data_dir).ok();
-                    self.alerts.lock().unwrap_or_else(|e| e.into_inner()).push(crate::tasks::Alert {
-                        ts: now,
-                        texto: crate::lang::t(self.lang(), "eb_alerta_expirado").to_string(),
-                    });
+                    self.alerts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(crate::tasks::Alert {
+                            ts: now,
+                            texto: crate::lang::t(self.lang(), "eb_alerta_expirado").to_string(),
+                        });
+                }
+            }
+            "nao_ligado" => {} // not linked: nothing to do
+            _ => {
+                if let Some(e) = result["erro"].as_str() {
+                    self.log(&format!("eb sync (scheduler) failed: {e}"));
                 }
             }
         }
