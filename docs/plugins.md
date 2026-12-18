@@ -400,6 +400,19 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
    (uma raw string com placeholders __NAME__ e __TOOL__; o
    scaffold_lib_rs faz .replace()). O loop: plugin_create ->
    file_edit -> plugin_reload -> o proximo ask ve as tools novas.
+   - **Provado por teste** (8b): o scaffold compila com 0 warnings
+     e exporta o symbol, verificado por um teste de integracao
+     (cargo test -- --ignored scaffold). A escrita do scaffold e
+     partilhada entre a tool e o teste (sem deriva)
+   - **Feedback** (8c): a tool `plugin_state` mostra as metricas
+     por plugin (calls, errors, avg/last ms) + as cargas
+     falhadas. O modelo le isto para decidir se um plugin precisa
+     de melhoria (o loop de auto-melhoria: plugin_state -> editar
+     -> plugin_reload -> plugin_state)
+   - **Unload limpo** (8c): a tool `plugin_disable` desativa um
+     plugin SEM restart (as tools desaparecem do proximo ask, o
+     tick para). O provider do DB e recusado (quebraria os
+     plugins que usam o banco). Reativar com plugin_reload
 
 Cada passo: build 0 warnings, clippy 0, testes, commit, deploy,
 smoke ao vivo.
