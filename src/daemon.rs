@@ -6272,7 +6272,7 @@ request.".to_string()
         // ([chat].rodadas, clamped) — or fixed per type in the
         // sub-agent (P1.4)
         let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let max_rounds = sub
+        let mut max_rounds = sub
             .map(|s| s.max_rounds)
             .unwrap_or(chat_rounds(self.cfg.chat.rounds) as usize);
         let mut round = 0;
@@ -6698,13 +6698,45 @@ retry failed ({e})"
             {
                 gate_add_called = true;
             }
-            if force || round >= max_rounds {
+            if force || round >= max_rounds || round >= TOOL_LOOP_HARD_CEILING {
+                // The auto-continue (the continuous task): when the round
+                // cap is reached but the model is NOT stuck (no
+                // repetition) and the hard ceiling is not hit, the
+                // daemon does NOT force the final answer — it nudges the
+                // model to CONTINUE the task (the "what is missing" the
+                // old nudge asked for is exactly the next sub-task) and
+                // keeps the loop going. The loop only stops when: the
+                // model answers without a tool call (the task is done —
+                // the `calls.is_empty()` branch above), the model
+                // repeats itself (stuck — force), or the hard ceiling
+                // (the safety net). MEASURED 2026-12-18: the old cap
+                // (12) + the "answer now, what is missing" nudge made a
+                // big task stop at every step ("para a cada passo") —
+                // the user had to say "continue" to go on. Now the
+                // daemon continues the task on its own
+                if !force && round >= max_rounds && round < TOOL_LOOP_HARD_CEILING {
+                    self.log(&format!(
+                        "{rid}: chat tools: round cap {max_rounds} reached (round {round}) — CONTINUING the task (the auto-continue)"
+                    ));
+                    if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                        ms.push(json!({
+                            "role": "user",
+                            "content": "You have reached the tool-round budget for this stretch. Do NOT stop and do NOT summarize: CONTINUE the task. Work through whatever is still pending (the next sub-task), calling tools as needed, and only give the final answer when the WHOLE task is complete. If the task is genuinely finished, answer now in plain text."
+                        }));
+                    }
+                    // raise the budget so the next check does not
+                    // immediately re-trigger (the loop keeps going until
+                    // the model finishes, gets stuck, or the ceiling)
+                    max_rounds = max_rounds.saturating_add(max_rounds).min(TOOL_LOOP_HARD_CEILING);
+                    continue;
+                }
                 // the same mechanism as 5.7 (MEASURED: the 8B repeated the
                 // same call until the cap): force the final
                 // answer with the material already obtained
                 self.log(&format!(
-                    "{rid}: chat tools: repetition 3x/cap (round {round}/\
-{max_rounds}) — final answer forced"
+                    "{rid}: chat tools: {} (round {round}/\
+{max_rounds}) — final answer forced",
+                    if force { "repetition 3x" } else { "hard ceiling" }
                 ));
                 if let Some(o) = b2.as_object_mut() {
                     o.remove("tools");
@@ -10836,10 +10868,20 @@ fn loop_decision(n_times: u32) -> LoopCall {
 }
 
 /// 5.12 (P1.3): the round cap of the coding loop (bounded like
-/// everything: 2..=12; the config only suggests)
+/// everything: 2..=40; the config only suggests). The top was raised
+/// (was 12) for the CONTINUOUS TASKS: a big task with many
+/// sub-tasks needs more rounds than 12 before the auto-continue
+/// (below) hands the wheel back to the model
 fn chat_rounds(n: u32) -> u32 {
-    n.clamp(2, 12)
+    n.clamp(2, 40)
 }
+
+/// 5.12 (P1.3): the HARD ceiling of the tool loop (the safety net that
+/// the auto-continue must never exceed — an infinite loop is still
+/// impossible, just with a much larger budget for real work). When
+/// round hits this, the final answer is forced no matter what. usize
+/// (not u32) because `round`/`max_rounds` are usize in the loop
+const TOOL_LOOP_HARD_CEILING: usize = 60;
 
 /// 5.12 (P1.3): the result of a repeated call (the nudge) — the
 /// model reads it in the tool's result and changes strategy
@@ -10968,10 +11010,10 @@ impl AskAuth for Daemon {
 /// is per project). The model sends the COMPLETE list on each
 /// call (replacement — no delta, no drift)
 #[derive(Clone)]
-struct Task {
-    text: String,
+pub(super) struct Task {
+    pub(super) text: String,
     /// "pending" | "in_progress" | "done"
-    state: String,
+    pub(super) state: String,
 }
 
 const TODO_TASKS_MAX: usize = 20;
@@ -11035,6 +11077,32 @@ fn todo_render(tasks: &[Task]) -> String {
     }
     s
 }
+
+/// the plan of a CWD (a clone, so the lock is released before the
+/// caller uses it) — `None` when the CWD has no plan
+pub(super) fn plan_for(d: &Daemon, cwd: &str) -> Option<Vec<Task>> {
+    d.todos
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(cwd)
+        .cloned()
+}
+
+/// does the plan have any sub-task that is NOT done (the auto-continue
+/// runs while this is true: the task is not finished). Pure over the
+/// plan, so it is unit-testable
+pub(super) fn plan_has_pending(tasks: &[Task]) -> bool {
+    tasks.iter().any(|t| t.state != "done")
+}
+
+/// the auto-continue's safety net (the continuous task): the maximum
+/// number of CONTINUATION steps in one user ask. The loop runs while
+/// the plan has pending sub-tasks, so a genuinely long task (hours or
+/// days) can take many steps — but an infinite loop (a plan the model
+/// never completes) must still be impossible. 200 steps is far more
+/// than any real task needs; if it is hit, the continuation stops and
+/// the answer says what is pending
+pub(super) const AUTO_CONTINUE_MAX_STEPS: usize = 200;
 
 /// 5.10: the execution context of the new tools — the caller's CWD
 /// (relative paths resolve here; the shell runs

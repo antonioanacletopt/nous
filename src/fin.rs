@@ -103,8 +103,6 @@ pub fn valid_mes(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     // 5.17d: the credit is stored (the upsert) and the snapshots are
     // the history (the comparison is the code's)
 

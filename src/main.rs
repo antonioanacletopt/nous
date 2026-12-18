@@ -1647,6 +1647,15 @@ fn ask_stream(
                         face.line(face::Tone::Meta, &s);
                     }
                 }
+                // the continuous task (the auto-continue): the daemon
+                // is advancing the plan (the user sees the daemon
+                // working between steps, without having to say
+                // "continue")
+                Some("status") => {
+                    if let Some(m) = ev.get("msg").and_then(|m| m.as_str()) {
+                        face.line(face::Tone::Meta, &format!("nous: {m}"));
+                    }
+                }
                 // 5.12 (P1.2): the conversation plan changed (the
                 // agent's tool) — the TUI's fixed block (the text
                 // face draws the lines)

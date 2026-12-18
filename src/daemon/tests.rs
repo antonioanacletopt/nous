@@ -1714,8 +1714,8 @@ fn chat_rounds_is_bounded() {
     assert_eq!(chat_rounds(0), 2); // the minimum
     assert_eq!(chat_rounds(8), 8); // the default
     assert_eq!(chat_rounds(6), 6); // the old value keeps working
-    assert_eq!(chat_rounds(12), 12); // the cap
-    assert_eq!(chat_rounds(99), 12); // the config only suggests
+    assert_eq!(chat_rounds(40), 40); // the cap (raised for the continuous task)
+    assert_eq!(chat_rounds(99), 40); // the config only suggests
 }
 
 // --- 5.12 (P1.4): the sub-agents (the task tool) ---
@@ -1910,6 +1910,50 @@ fn todo_render_markers_by_state() {
     assert!(s.contains("[>] b"), "{s}");
     assert!(s.contains("[x] c"), "{s}");
     assert!(todo_render(&[]).is_empty());
+}
+
+#[test]
+fn plan_has_pending_drives_the_auto_continue() {
+    // the continuous task: the auto-continue runs while the plan has
+    // any sub-task that is NOT done. pending/in_progress = the task is
+    // not finished (continue); all done = the task is finished (stop);
+    // empty plan = stop (no plan to continue)
+    let pending = vec![Task {
+        text: "a".into(),
+        state: "pending".into(),
+    }];
+    assert!(plan_has_pending(&pending));
+    let in_progress = vec![Task {
+        text: "a".into(),
+        state: "in_progress".into(),
+    }];
+    assert!(plan_has_pending(&in_progress));
+    // a mix (one done, one pending) = still pending
+    let mix = vec![
+        Task {
+            text: "a".into(),
+            state: "done".into(),
+        },
+        Task {
+            text: "b".into(),
+            state: "pending".into(),
+        },
+    ];
+    assert!(plan_has_pending(&mix));
+    // all done = the task is finished
+    let all_done = vec![
+        Task {
+            text: "a".into(),
+            state: "done".into(),
+        },
+        Task {
+            text: "b".into(),
+            state: "done".into(),
+        },
+    ];
+    assert!(!plan_has_pending(&all_done));
+    // no plan = stop
+    assert!(!plan_has_pending(&[]));
 }
 
 #[test]

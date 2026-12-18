@@ -3,7 +3,10 @@
 //! (the modularization, see docs/daemon-modularization.md). ZERO
 //! behavior change: the code is byte-identical except `self` -> `d`
 //! (the daemon, the same Arc the caller holds)
-use super::{append_log, ask_once, ctx_with_cwd, is_degenerate_answer, shell_always_load, AskGuard, AskParams, Daemon, ToolEnv};
+use super::{
+    append_log, ask_once, ctx_with_cwd, is_degenerate_answer, plan_for, plan_has_pending,
+    shell_always_load, AskGuard, AskParams, AUTO_CONTINUE_MAX_STEPS, Daemon, ToolEnv,
+};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use crate::raw::now_ts;
@@ -427,19 +430,96 @@ degraded={degraded})"
                 .ok();
         }
         if ok {
+            // the CONTINUOUS TASK (the user's standard: "make it to the
+            // end", even a task that runs for hours or days): when this
+            // ask finished but the plan still has sub-tasks that are not
+            // done, the daemon CONTINUES on its own — it fires the next
+            // step (a new internal ask with a continuation prompt) and
+            // repeats until the plan is complete, the user cancels (Esc),
+            // or the safety limits are hit. The user does not have to
+            // say "continue" between steps. Each step is a SHORT ask (the
+            // context never grows unbounded, a crash loses one step not
+            // the whole task, and the user sees the feedback between
+            // steps). MEASURED 2026-12-18: before this, a big task
+            // stopped at every step ("para a cada passo") — the cap of
+            // rounds forced the final answer and the user had to say
+            // "continue" to go on. Now the daemon drives the task to the
+            // end on its own.
+            let mut final_ans = ans;
+            let mut final_status = status;
+            let mut final_ids = ids;
+            let mut steps = 0usize;
+            while let Some(c) = &cwd {
+                if cancelled
+                    || steps >= AUTO_CONTINUE_MAX_STEPS
+                    || !plan_has_pending(&plan_for(d, c).unwrap_or_default())
+                {
+                    break;
+                }
+                steps += 1;
+                d.log(&format!(
+                    "{rid}: auto-continue: step {steps} (the plan still has pending sub-tasks in {c})"
+                ));
+                // the user sees the daemon advancing (the TUI's status)
+                if let Some(s) = stream {
+                    let _ = s.sink.event(json!({
+                        "t": "status",
+                        "msg": format!("a avançar o plano (passo {steps})...")
+                    }));
+                }
+                // the next step: a NEW ask (the same path as the chat:
+                // tools, routes, session, plan). The continuation prompt
+                // tells the model to keep working on the next pending
+                // sub-task and only answer when the WHOLE task is done
+                let cont_v = json!({
+                    "pergunta": "CONTINUE the task: work on the next pending sub-task of the current plan (the CURRENT PLAN in your context). Update the plan with the todo tool as you go. Only give the final answer when the WHOLE task is complete.",
+                    "ctx": ctx_raw.clone(),
+                    "cwd": c
+                });
+                let (cont_payload, cont_status) =
+                    handle_ask_core(d, &cont_v, rid, stream);
+                if cont_status != 200 {
+                    d.log(&format!(
+                        "{rid}: auto-continue: step {steps} failed ({cont_status}) — stopping the continuation"
+                    ));
+                    break;
+                }
+                // accumulate the step's answer (the user sees each step)
+                if let Some(a) = cont_payload.get("resposta").and_then(|x| x.as_str()) {
+                    final_ans = a.to_string();
+                }
+                final_status = cont_payload
+                    .get("status")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                final_ids = cont_payload
+                    .get("claim_ids")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
             (
                 // build 5.8: the TUI shows which brain answered
                 // (transparency, like in the agents' proxy)
                 // 5.18d: the canvas (the tool's artifact: the report's
                 // pointer) — Null when the ask rendered nothing
                 json!({
-                    "resposta": ans,
+                    "resposta": final_ans,
                     // the chat's Markdown as sanitized HTML (the web
                     // shows this; the TUI keeps the text)
-                    "resposta_html": crate::markdown::to_html(&ans),
-                    "status": status,
-                    "claim_ids": ids,
+                    "resposta_html": crate::markdown::to_html(&final_ans),
+                    "status": final_status,
+                    "claim_ids": final_ids,
                     "cerebro": brain,
+                    // the number of auto-continuation steps (0 = the
+                    // task finished in the first ask; the TUI/panel can
+                    // show "N steps")
+                    "passos": steps,
                     "canvas": canvas.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(J::Null)
                 }),
                 200,
