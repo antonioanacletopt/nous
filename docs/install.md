@@ -67,16 +67,50 @@ Sem token = sem tunnel (fail-soft: o daemon corre bem sem ele, só o
 telemóvel não chega à casa de fora). Os detalhes e o comportamento
 medido: [tunnel.md](tunnel.md).
 
+## O que o install NÃO faz (e o Nous ajuda)
+
+Há coisas que **um install não pode fazer pelo user** porque são
+interactivas e por conta dele: criar contas, fazer logins, autorizar
+OAuth, ligar o banco. O install deixa tudo preparado e **o user pode
+pedir ao Nous o passo-a-passo** (o Nous sabe as docs e o estado do
+config, e guia-o comando a comando). As quatro:
+
+| Coisa | O install faz | O user faz (o Nous guia) |
+|-------|--------------|--------------------------|
+| **Cloudflare** (a porta do telemóvel) | nada (a conta é dele) | conta + domínio + `cloudflared tunnel create` + o token (5 passos, acima) |
+| **Google Workspace** (tasks, gmail, calendar, drive) | nada (o OAuth é dele) | 1 projecto Google Cloud + 1 client Desktop + publicar o app + o login (o refresh token) — [authentication.md](authentication.md) |
+| **GitHub Copilot** (o provider de modelos) | nada (a licença é dele) | o token do account de licença no env (`NOUS_COPILOT_TOKEN`) — [authentication.md](authentication.md) |
+| **O banco** (as financas) | nada (o consent PSD2 é dele) | ligar o banco (o `fin_sync` abre o browser no ASPSP) — o user autoriza uma vez |
+
+A regra: **o install prepara, o user autoriza, o Nous guia**. O user
+nunca precisa de adivinhar — pergunta ao Nous ("como ligo o meu
+Gmail?", "como faço o tunnel Cloudflare?") e o Nous responde com os
+passos exatos para o SEU ambiente (o SEU projecto Google, o SEU
+domínio, a SUA conta — nunca os do teu repo, que estão gitignored).
+
+As autorizações em detalhe: [authentication.md](authentication.md)
+(Google Workspace + Copilot), [tunnel.md](tunnel.md) (Cloudflare).
+
 ## O que o colega tem de configurar no config
 
 O `config.example.toml` (copiado para o `config.toml` no install) tem
 os defaults. O colega ajusta:
 - `[api]` a porta (default 8642)
-- `[llm]` / `[[provider]]` os modelos (o Ollama local ou os providers
-  com as chaves)
+- `[llm]` / `[[provider]]` os modelos (o Ollama local **ou** os
+  providers remotos com as chaves — ver abaixo)
 - `[tunnel]` o Cloudflare (se quiser a porta do telemóvel)
 - `[self_update]` o src (o dir da fonte, para a auto-melhoria)
 - `[financas]` / o banco (se quiser as financas)
+
+**O computador não tem capacidade para correr o Ollama?** (sem GPU/
+VRAM/RAM para um modelo local) — é o caso normal, não um erro. O
+Ollama local é **opcional**: o colega simplesmente não o arranca e
+configura um provider remoto (siemens, copilot, ou qualquer endpoint
+OpenAI-compatible) em `[[provider]]`. O router cai para o provider que
+está up; o ask nunca morre por falta do modelo local. O resto da casa
+(grafo, memoria, plugins, sleep) corre igual — só muda o carácter
+"gratuito/offline". Os detalhes: [providers.md](providers.md)
+(a secção "No local model").
 
 ## O ciclo de vida (a auto-melhoria)
 

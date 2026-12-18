@@ -119,12 +119,21 @@ gh api user --jq .login
 ## Google Workspace (tasks, gmail, calendar, drive)
 
 The four Google MCP servers share one OAuth client (a "Desktop" client
-of the Google Cloud project 562401748273) and one refresh token. The
-config only names the files under `%LOCALAPPDATA%\Nous\tokens`:
-`client_id`, `client_secret_file` (`google.client_secret`),
-`refresh_file` (`google.refresh`, shared) and one `token_file` per
-server (the current access token). The daemon renews the access token
-on its own; the browser login is only needed to get a refresh token.
+of **the user's own** Google Cloud project) and one refresh token. The
+config only names the files under the tokens dir (`%LOCALAPPDATA%\Nous\tokens`
+on Windows; `~/.local/share/nous/tokens` on the rest): `client_id`,
+`client_secret_file` (`google.client_secret`), `refresh_file`
+(`google.refresh`, shared) and one `token_file` per server (the current
+access token). The daemon renews the access token on its own; the
+browser login is only needed to get a refresh token.
+
+**The install does not do this** (it is the user's Google account, a
+one-time OAuth). The user creates the project + the client + publishes
+the app + logs in — and **can ask the Nous for the exact steps** (the
+Nous knows this doc and the user's config, and guides it command by
+command, with the user's own project id, domain and account — never
+the ones of the repository). The steps below are the generic ones; the
+project id / domain / account are the user's.
 
 ### The 7-day trap
 
