@@ -1,0 +1,18 @@
+# the READERS plugin's manifest (7: the PDF reading moved to a
+# plugin). The loader reads this to resolve dependencies and
+# contracts BEFORE loading the dylib.
+
+name = "readers"
+version = "0.1.0"
+
+# the contracts this plugin PROVIDES (other plugins may require them)
+provides = ["readers"]
+
+# the contracts this plugin REQUIRES. The read_pdf tool does not
+# need a DB (it reads a file from the disk, the path is passed by
+# the core)
+requires = []
+
+# hard plugin DEPENDENCIES (by exact name). The readers plugin is
+# standalone (no deps)
+depends_on = []
