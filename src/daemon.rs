@@ -11577,41 +11577,15 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
                     name, pdir.display()
                 ));
             }
-            let tool_name = format!("{}_hello", name);
-            let cargo = format!(
-                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nserde_json = \"1\"\nanyhow = \"1\"\n"
-            );
-            let manifest = format!(
-                "name = \"{name}\"\nversion = \"0.1.0\"\nprovides = [\"{name}\"]\nrequires = []\ndepends_on = []\n"
-            );
             // the minimal plugin: one read-only tool that echoes its name.
             // The model replaces this with the real tools (the vtable shape
             // is the contract — see plugins/hello or plugins/financas for
-            // the full pattern). Built by scaffold_lib_rs (string
-            // concatenation, not format!) so the Rust code braces are not
-            // format placeholders
-            let lib = crate::plugin_scaffold::scaffold_lib_rs(name, &tool_name);
-            // write the 3 files (create the dir tree first)
-            if let Err(e) = std::fs::create_dir_all(pdir.join("src")) {
-                return ToolResult::Error(format!(
-                    "error: cannot create the plugin dir ({}): {}",
-                    e, pdir.display()
-                ));
-            }
-            let files = [
-                ("Cargo.toml", cargo),
-                ("plugin.toml", manifest),
-                ("src/lib.rs", lib),
-            ];
-            for (rel, content) in &files {
-                let fpath = pdir.join(rel);
-                if let Err(e) = std::fs::write(&fpath, content) {
-                    return ToolResult::Error(format!(
-                        "error: cannot write {} ({})",
-                        fpath.display(), e
-                    ));
-                }
-            }
+            // the full pattern). The scaffold is written by the shared
+            // write_scaffold (the SAME code the integration test uses)
+            let tool_name = match crate::plugin_scaffold::write_scaffold(&pdir) {
+                Ok(t) => t,
+                Err(e) => return ToolResult::Error(format!("error: {e}")),
+            };
             log(&format!(
                 "plugin_create: scaffolded '{}' at {} (the next plugin_reload compiles + loads it)",
                 name, pdir.display()

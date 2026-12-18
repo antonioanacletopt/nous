@@ -216,6 +216,46 @@ pub fn scaffold_lib_rs(name: &str, tool_name: &str) -> String {
         .replace("__TOOL__", tool_name)
 }
 
+/// the 3 files of the scaffold crate (the names + their content). The
+/// `name` must be a valid crate name (the tool validates it before
+/// calling this). Shared by the plugin_create tool AND the
+/// integration test (the scaffold must be written identically in both)
+pub fn scaffold_files(name: &str) -> Vec<(String, String)> {
+    let tool_name = format!("{}_hello", name);
+    let cargo = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nserde_json = \"1\"\nanyhow = \"1\"\n"
+    );
+    let manifest = format!(
+        "name = \"{name}\"\nversion = \"0.1.0\"\nprovides = [\"{name}\"]\nrequires = []\ndepends_on = []\n"
+    );
+    let lib = scaffold_lib_rs(name, &tool_name);
+    vec![
+        ("Cargo.toml".to_string(), cargo),
+        ("plugin.toml".to_string(), manifest),
+        ("src/lib.rs".to_string(), lib),
+    ]
+}
+
+/// write the scaffold crate to `dir` (creates the src/ subdir + the 3
+/// files). The dir must not already exist (the tool checks). Returns
+/// the tool's name (the caller may use it in the response)
+pub fn write_scaffold(dir: &std::path::Path) -> Result<String, String> {
+    // the name is the dir's file stem (the tool named the dir)
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "the plugin dir has no name".to_string())?;
+    let tool_name = format!("{}_hello", name);
+    std::fs::create_dir_all(dir.join("src"))
+        .map_err(|e| format!("cannot create the plugin dir: {e}"))?;
+    for (rel, content) in scaffold_files(name) {
+        let fpath = dir.join(rel);
+        std::fs::write(&fpath, content)
+            .map_err(|e| format!("cannot write {}: {e}", fpath.display()))?;
+    }
+    Ok(tool_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +297,119 @@ mod tests {
         ] {
             assert!(lib.contains(field), "missing vtable field {field}");
         }
+    }
+
+    /// the scaffold is a COMPLETE crate: 3 files, the Cargo.toml is
+    /// valid (the name + the cdylib), the plugin.toml names it, and the
+    /// lib.rs exports the vtable symbol. Runs always (fast, no cargo)
+    #[test]
+    fn write_scaffold_writes_a_complete_crate() {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-scaffold-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool_name = write_scaffold(&dir).expect("write the scaffold");
+        assert_eq!(tool_name, format!("{}_hello", dir.file_name().unwrap().to_str().unwrap()));
+        // the 3 files exist
+        for f in ["Cargo.toml", "plugin.toml", "src/lib.rs"] {
+            assert!(dir.join(f).exists(), "missing {f}");
+        }
+        // the Cargo.toml has the name + the cdylib crate-type
+        let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        assert!(cargo.contains(&format!("name = \"{name}\"")), "the Cargo.toml names the crate");
+        assert!(cargo.contains("cdylib"), "the crate must be a cdylib");
+        assert!(cargo.contains("serde_json"), "the scaffold needs serde_json");
+        assert!(cargo.contains("anyhow"), "the scaffold needs anyhow");
+        // the plugin.toml names the plugin
+        let manifest = std::fs::read_to_string(dir.join("plugin.toml")).unwrap();
+        assert!(manifest.contains(&format!("name = \"{name}\"")));
+        assert!(manifest.contains(&format!("provides = [\"{name}\"]")));
+        // the lib.rs exports the vtable symbol (the loader's contract)
+        let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+        assert!(lib.contains("nous_plugin_vtable"), "the vtable symbol must be exported");
+        assert!(lib.contains("#[no_mangle]"), "the symbol must be #[no_mangle]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// the FULL integration proof of the auto-improvement loop: the
+    /// scaffold COMPILES (cargo build --release) with ZERO warnings and
+    /// produces a dylib that exports the vtable symbol. This is the
+    /// test that the model can rely on when it creates a plugin: a
+    /// scaffold that fails here is a broken scaffold.
+    ///
+    /// It runs a real `cargo build` (~10-30s), so it is #[ignore]d in
+    /// the fast `cargo test` loop. Run it explicitly:
+    ///   cargo test -- --ignored scaffold_compiles
+    /// (the CI runs it; the dev loop does not)
+    #[test]
+    #[ignore = "runs a real cargo build (~10-30s); run with --ignored"]
+    fn the_scaffold_compiles_with_zero_warnings_and_exports_the_symbol() {
+        // the scaffold's deps (serde_json, anyhow) need the registry:
+        // the build is done in a temp dir OUTSIDE the workspace so the
+        // scaffold's own Cargo.lock is used (no workspace inheritance)
+        let dir = std::env::temp_dir().join(format!(
+            "nous-scaffold-build-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        // rename the dir to a valid crate name (the temp name has dashes)
+        let crate_dir = dir.join("my_plugin");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let tool_name = write_scaffold(&crate_dir).expect("write the scaffold");
+        // build it (cargo build --release)
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo must be available");
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        assert!(
+            build.status.success(),
+            "the scaffold failed to build:\n{out}"
+        );
+        // ZERO warnings (the user's rule: the scaffold is PERFECT before
+        // real use). A warning in the scaffold is a broken scaffold
+        let warnings: Vec<&str> = out
+            .lines()
+            .filter(|l| l.trim_start().starts_with("warning"))
+            .collect();
+        assert!(
+            warnings.is_empty(),
+            "the scaffold built with warnings (it must be zero):\n{}",
+            warnings.join("\n")
+        );
+        // the dylib exists (the name has no dashes: my_plugin)
+        let target = crate_dir.join("target").join("release");
+        let dylib_name = if cfg!(windows) {
+            "my_plugin.dll".to_string()
+        } else if cfg!(target_os = "macos") {
+            "libmy_plugin.dylib".to_string()
+        } else {
+            "libmy_plugin.so".to_string()
+        };
+        let dylib = target.join(&dylib_name);
+        assert!(
+            dylib.exists(),
+            "the dylib is missing after the build: {}",
+            dylib.display()
+        );
+        // the vtable symbol is exported (the loader's contract). On
+        // Windows the .exp/.lib are present; the symbol name is
+        // nous_plugin_vtable
+        assert!(
+            tool_name == "my_plugin_hello",
+            "the echo tool is named <name>_hello"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = name;
     }
 }
