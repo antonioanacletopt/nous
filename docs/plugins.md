@@ -390,9 +390,16 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
    graph (o core's graph.rs — a retrieval estruturada). O
    `clip` (74 linhas, Win32 FFI) NÃO moveu: é a clipboard do
    TUI (o domínio do core, não um reader)
-8. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
-   `plugin_reload` o activa — o loop completo (igual ao
-   `self_update`, mas mais barato porque não recompila o core).
+8. **A auto-melhoria dos plugins** (FEITO, 5.54): a tool
+   `plugin_create` scaffoldeia um novo plugin em
+   `data/plugins/<name>/` (Cargo.toml + plugin.toml + src/lib.rs
+   com a vtable + uma tool echo). O modelo edita o src/lib.rs
+   (file tools) para adicionar as tools reais, e chama
+   `plugin_reload` para compilar + carregar (sem reiniciar o
+   daemon). O scaffold template vive em `src/plugin_scaffold.rs`
+   (uma raw string com placeholders __NAME__ e __TOOL__; o
+   scaffold_lib_rs faz .replace()). O loop: plugin_create ->
+   file_edit -> plugin_reload -> o proximo ask ve as tools novas.
 
 Cada passo: build 0 warnings, clippy 0, testes, commit, deploy,
 smoke ao vivo.
