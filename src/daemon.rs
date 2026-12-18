@@ -7200,9 +7200,10 @@ proceder."
 
     /// 5.12 (P1.4): the round's task calls — the repeated one
     /// (n==2) receives the SAME nudge as any tool (P1.3); the rest
-    /// runs as a sub-agent in batches of 2 in parallel (the 3rd waits
-    /// — the parallelism cap). The results go into `results`
-    /// at the call's index (the order is the OpenAI protocol)
+    /// runs as a sub-agent in batches of up to SUB_PARALLEL_MAX in
+    /// parallel (the rest waits — the parallelism cap). The results
+    /// go into `results` at the call's index (the order is the
+    /// OpenAI protocol)
     fn subagents_launch(&self, p: SubagentsLaunchParams<'_>) {
         let SubagentsLaunchParams { up, parsed, sub_idx, results, model, cwd, rid, stream } = p;
         let mut fresh: Vec<usize> = Vec::new();
@@ -10891,12 +10892,19 @@ const NUDGE_REPEAT: &str = "This call is identical to a previous one and was NOT
 
 /// the cap of the summary that returns to the main conversation
 const SUB_SUMMARY_MAX: usize = 4000;
-/// 5.44: the sub-agents in parallel (the 5th waits for the previous
-/// batch). Raised from 2 to 4: with the dynamic per-sub-agent model
-/// (the cheap ones run explore tasks on free models), the cost of 4
-/// in parallel is controlled — the expensive ones (general) are the
-/// router's choice and usually fewer
-const SUB_PARALLEL_MAX: usize = 4;
+/// 5.44: the sub-agents in parallel (the 9th waits for the previous
+/// batch). Raised from 2 to 4 (5.44) and from 4 to 8 (the continuous
+/// task, 2026-12-18): a big task with many sub-tasks launches many
+/// sub-agents, and the old cap of 4 made the 5th wait for the whole
+/// previous batch (the user measured "só corre uma coisa de cada vez").
+/// 8 is a ceiling that still respects the real bottleneck: the LOCAL
+/// model's generation (the Ollama num_parallel) — when the model only
+/// generates one at a time, the 8 sub-agents queue on the HTTP call
+/// (they do not run 8 LLMs at once, they run 8 tool loops in parallel,
+/// each waiting on its own generation). The cost of 8 in parallel is
+/// controlled: the cheap ones (explore) run on free models, the
+/// expensive ones (general) are the router's choice and usually fewer
+const SUB_PARALLEL_MAX: usize = 8;
 
 /// the batching of the sub-agents (pure, testable): groups of up to
 /// SUB_PARALLEL_MAX (the rest waits — the parallelism cap)

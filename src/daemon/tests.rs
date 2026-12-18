@@ -1749,14 +1749,30 @@ fn the_fixed_subagents_are_in_the_registry() {
 }
 
 #[test]
-fn sub_batch_up_to_four_in_parallel() {
+fn sub_batch_up_to_the_cap_in_parallel() {
     assert_eq!(sub_batch(0), Vec::<Vec<usize>>::new());
     assert_eq!(sub_batch(1), vec![vec![0]]);
     assert_eq!(sub_batch(2), vec![vec![0, 1]]);
-    assert_eq!(sub_batch(4), vec![vec![0, 1, 2, 3]]);
-    // 5.44: the 5th waits (a batch of 4, then the rest)
-    assert_eq!(sub_batch(5), vec![vec![0, 1, 2, 3], vec![4]]);
-    assert_eq!(sub_batch(8), vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+    // the cap is SUB_PARALLEL_MAX (8, the continuous task): 8 fit in
+    // one batch, the 9th waits, 16 = two full batches
+    assert_eq!(
+        sub_batch(SUB_PARALLEL_MAX),
+        vec![vec![0, 1, 2, 3, 4, 5, 6, 7]]
+    );
+    assert_eq!(
+        sub_batch(SUB_PARALLEL_MAX + 1),
+        vec![
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            vec![8]
+        ]
+    );
+    assert_eq!(
+        sub_batch(SUB_PARALLEL_MAX * 2),
+        vec![
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            vec![8, 9, 10, 11, 12, 13, 14, 15]
+        ]
+    );
 }
 
 #[test]
