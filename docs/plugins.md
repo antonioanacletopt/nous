@@ -379,8 +379,17 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
       [financas] do config file directamente). O core
       `Cargo.toml` perdeu rsa + pkcs8 (o plugin tem-as)
 
-7. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
-   `plugins/readers/` (a mesma mecânica).
+7. **A migração dos readers** (FEITO, 5.54): o `pdf` (o
+   pdf-extract) moveu para `plugins/readers/` (a tool `read_pdf`
+   + o extract_pages + o extract_text + os tests). O core
+   `tool_read_pdf` é agora a PORTA: resolve o path relativo e
+   encaminha para o plugin (o resultado continua capping no
+   core, READ_PDF_CAP=20000). O core perdeu o `pdf.rs` (mod
+   pdf em main.rs) + a dep `pdf-extract` + o patch. O
+   `code_index` (704 linhas) NÃO moveu: depende do knowledge
+   graph (o core's graph.rs — a retrieval estruturada). O
+   `clip` (74 linhas, Win32 FFI) NÃO moveu: é a clipboard do
+   TUI (o domínio do core, não um reader)
 8. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
    `plugin_reload` o activa — o loop completo (igual ao
    `self_update`, mas mais barato porque não recompila o core).
