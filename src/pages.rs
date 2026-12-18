@@ -839,13 +839,31 @@ mod tests {
         let db = crate::db::Db::open(&d).unwrap();
         let now = chrono::Local::now().format("%Y-%m").to_string();
         let day = |dd: &str| format!("{now}-{dd}");
-        crate::fin::add_row(&db, "Santander", "conta", &day("01"), "Salario <Acme>", 250000, Some("Salario")).unwrap();
-        crate::fin::add_row(&db, "Santander", "conta", &day("02"), "COMPRA CONTINENTE", -4520, Some("Mercados")).unwrap();
-        crate::fin::add_row(&db, "Santander", "conta", &day("03"), "Cafe", -350, None).unwrap();
-        crate::fin::add_row(&db, "Santander", "conta", &day("04"), "TRF de Joao", 1000, None).unwrap();
-        crate::fin::budget_set(&db, &now, "Mercados", 50000).unwrap();
-        crate::fin::credit_set(&crate::fin::CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("1"), produto: Some("auto"), saldo_cents: 992116, prestacao_cents: 15381, taxa: Some("TAN 8.3%"), vencimento: Some("2026-03-09"), fim_contrato: Some("2099-12-09"), data_extrato: None, pago_cents: None, amortizado_cents: None }).unwrap();
-        crate::fin::credit_set(&crate::fin::CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("2"), produto: None, saldo_cents: 47182, prestacao_cents: 6984, taxa: None, vencimento: None, fim_contrato: Some("2099-06-20"), data_extrato: None, pago_cents: None, amortizado_cents: None }).unwrap();
+        // 5.53: the write-fns (add_row/budget_set/credit_set) moved to
+        // the financas plugin; this test only exercises the template's
+        // render, so it seeds the rows straight through SQL
+        db.with_conn(|c| {
+            use rusqlite::params;
+            c.execute("INSERT OR IGNORE INTO fin_account (id, nome, tipo) VALUES ('santander', 'Santander', 'conta')", [])?;
+            c.execute("INSERT OR IGNORE INTO fin_category (id, nome, tipo) VALUES ('salario', 'Salario', 'receita')", [])?;
+            c.execute("INSERT OR IGNORE INTO fin_category (id, nome, tipo) VALUES ('mercados', 'Mercados', 'despesa')", [])?;
+            for (dd, desc, mont, cat) in [
+                ("01", "Salario <Acme>", 250000, Some("salario")),
+                ("02", "COMPRA CONTINENTE", -4520, Some("mercados")),
+                ("03", "Cafe", -350, None),
+                ("04", "TRF de Joao", 1000, None),
+            ] {
+                c.execute(
+                    "INSERT OR IGNORE INTO fin_transaction (conta, data, descricao, montante, saldo, categoria, origem, mes)
+                     VALUES ('santander', ?1, ?2, ?3, NULL, ?4, 'manual', ?5)",
+                    params![day(dd), desc, mont, cat, now],
+                )?;
+            }
+            c.execute("INSERT INTO fin_budget (mes, categoria, valor) VALUES (?1, 'mercados', 50000) ON CONFLICT(mes, categoria) DO UPDATE SET valor = excluded.valor", params![now])?;
+            c.execute("INSERT INTO fin_credit (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato) VALUES ('credibom-1', 'Credibom', '1', 'auto', 992116, 15381, 'TAN 8.3%', '2026-03-09', '2099-12-09')", [])?;
+            c.execute("INSERT INTO fin_credit (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato) VALUES ('santander-2', 'Santander', '2', NULL, 47182, 6984, NULL, NULL, '2099-06-20')", [])?;
+            Ok(())
+        }).unwrap();
         db.with_conn(|c| {
             c.execute("UPDATE fin_credit SET vencimento = '20' WHERE instituicao = 'Santander'", [])?;
             Ok(())

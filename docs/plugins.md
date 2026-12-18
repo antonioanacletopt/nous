@@ -22,24 +22,20 @@
 > fin_credit_list, fin_budget_set, fin_recorrente_set). O plugin
 > recebe os function pointers para o DB do core (as FFI shims:
 > `nous_db_query`, `nous_db_exec`, `nous_free_str`) e usa-os para
-> fazer SQL. O LLM chamou `fin_accounts` e `fin_credit_list` ao vivo
-> e recebeu os dados do SQLite através da FFI. O core JÁ NÃO declara
-> as 9 tools `fin_*` que o plugin fornece (o dispatch e o builtin
-> list estão limpos; 32 builtin tools). Ficam no core: `fin_ingest`,
-> `fin_report`, `fin_category_set`, `fin_sync` (dependem do pdf, do
-> banco, dos templates — a migração delas é o passo 5).
->
-> **Decisão pendente (validar de manhã):** as 10 functions de
-> escrita (`add_row`, `credit_set`, `budget_set`, `recorrente_set`,
-> `set_category`, `list_rows`, `add_rule`, `find_or_create_category`,
-> `valid_iso_date`, `CreditSetParams`) estão duplicadas — no core
-> (`src/fin.rs`, agora só usadas pelos testes) e no plugin. Para
-> remover a cópia do core (zero dead code), o schema das tables
-> `fin_*` tem de viver no plugin (o user confirmou: "o schema vive
-> no plugin que o usa"). Isso exige que o plugin aplique as suas
-> próprias migrações ao DB que o core lhe passa, e que o `ingest`/
-> `report` do core garantam que o plugin já criou as tables. É uma
-> mudança de arquitectura na camada do DB — fica para validar.
+> fazer SQL. O core JÁ NÃO declara as 10 tools `fin_*` que o plugin
+> fornece (o dispatch e o builtin list estão limpos; 32 builtin
+> tools). As 10 functions de escrita (`add_row`, `credit_set`,
+> `budget_set`, `recorrente_set`, `set_category`, `list_rows`,
+> `add_rule`, `find_or_create_category`, `valid_iso_date`,
+> `CreditSetParams`) foram REMOVIDAS do core (`src/fin.rs`) — zero
+> dead code (o user confirmou: o schema e a lógica vivem no plugin
+> que os usa). Os 12 testes de unidade correspondentes foram movidos
+> (ficam para o plugin, passo 5). O teste do `pages.rs` que os usava
+> agora semeia via SQL directo (testa o render do template, não as
+> functions de escrita). Build 0 warnings, clippy 0, 643 testes.
+> Ficam no core: `fin_ingest`, `fin_report`, `fin_category_set`,
+> `fin_sync` (dependem do pdf, do banco, dos templates — a migração
+> delas, e a do schema `fin_*` para o plugin, é o passo 5).
 
 O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
 o core fica com o que é core. O core fica pequeno e estável; as

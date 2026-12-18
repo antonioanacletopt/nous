@@ -115,39 +115,8 @@ fn find_or_create_account(
     }
 }
 
-fn find_or_create_category(conn: &Connection, nome: &str, tipo: &str) -> Result<String> {
-    let id: Option<String> = conn
-        .query_row(
-            "SELECT id FROM fin_category WHERE lower(nome) = lower(?1)",
-            params![nome],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(id) = id {
-        return Ok(id);
-    }
-    let base = slug(nome);
-    let base = if base.is_empty() { "categoria".to_string() } else { base };
-    let mut i = 1usize;
-    loop {
-        let id = if i == 1 { base.clone() } else { format!("{base}-{i}") };
-        let n: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM fin_category WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        if n == 0 {
-            conn.execute(
-                "INSERT INTO fin_category (id, nome, tipo) VALUES (?1, ?2, ?3)",
-                params![id, nome, tipo],
-            )?;
-            return Ok(id);
-        }
-        i += 1;
-    }
-}
+// 5.53: find_or_create_category moved to the financas plugin
+
 
 /// the PURE core of the learned rules (testable): the longest
 /// pattern that the description contains wins (specificity)
@@ -303,133 +272,14 @@ pub fn sync_rows(
     }))
 }
 
-/// a single line by hand (the model's fallback: a line the code
-/// did not see, read from the pdf's text)
-pub fn add_row(
-    db: &Db,
-    conta: &str,
-    tipo: &str,
-    data: &str,
-    descricao: &str,
-    montante_cents: i64,
-    categoria: Option<&str>,
-) -> Result<J> {
-    if !valid_iso_date(data) {
-        return Err(anyhow!("data invalida: {data} (usa YYYY-MM-DD)"));
-    }
-    if tipo != "conta" && tipo != "cartao" {
-        return Err(anyhow!("tipo invalido: {tipo} (usa 'conta' ou 'cartao')"));
-    }
-    let mut cat_id: Option<String> = None;
-    db.with_conn(|conn| -> Result<()> {
-        let acc = find_or_create_account(conn, conta, tipo, None)?;
-        if let Some(c) = categoria {
-            // a new category takes the type of the sign (a debit =
-            // an expense); the user/model can fix it later
-            let t = if montante_cents < 0 { "despesa" } else { "receita" };
-            cat_id = Some(find_or_create_category(conn, c, t)?);
-        }
-        let r = conn.execute(
-            "INSERT OR IGNORE INTO fin_transaction
-             (conta, data, descricao, montante, saldo, categoria, origem)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5, 'manual')",
-            params![acc, data, descricao, montante_cents, cat_id],
-        )?;
-        if r == 0 {
-            return Err(anyhow!("a linha ja existe (mesma conta, data, descricao e montante)"));
-        }
-        Ok(())
-    })?;
-    Ok(json!({"ok": true, "data": data, "descricao": descricao, "montante_eur": euros(montante_cents)}))
-}
+// 5.53: add_row moved to the financas plugin
 
-/// the registered lines (the filters are optional) + the totals of
-/// the same window + the categories (the model knows what exists)
-pub fn list_rows(
-    db: &Db,
-    conta: Option<&str>,
-    mes: Option<&str>,
-    categoria: Option<&str>,
-) -> Result<J> {
-    if let Some(m) = mes {
-        if !m.chars().all(|c| c.is_ascii_digit() || c == '-') || m.len() != 7 {
-            return Err(anyhow!("mes invalido: {m} (usa YYYY-MM)"));
-        }
-    }
-    let em = mes.map(str::to_string);
-    let (rows, total, count) = db.with_conn(|conn| -> Result<_> {
-        let mut ps = conn.prepare(
-            "SELECT t.id, t.data, t.descricao, t.montante, c.nome, a.nome
-             FROM fin_transaction t
-             JOIN fin_account a ON a.id = t.conta
-             LEFT JOIN fin_category c ON c.id = t.categoria
-             WHERE (?1 IS NULL OR lower(a.nome) = lower(?1))
-               AND (?2 IS NULL OR t.mes = ?3)
-               AND (?4 IS NULL OR lower(c.nome) = lower(?4))
-             ORDER BY t.data DESC, t.id DESC
-             LIMIT 50",
-        )?;
-        let rows: Vec<J> = ps
-            .query_map(
-                params![conta, mes, em, categoria],
-                |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "data": r.get::<_, String>(1)?,
-                        "descricao": r.get::<_, String>(2)?,
-                        "montante_eur": euros(r.get::<_, i64>(3)?),
-                        "categoria": r.get::<_, Option<String>>(4)?,
-                        "conta": r.get::<_, String>(5)?,
-                    }))
-                },
-            )?
-            .filter_map(|r| r.ok())
-            .collect();
-        let (total, count): (i64, i64) = conn.query_row(
-            "SELECT COALESCE(SUM(t.montante), 0), COUNT(*)
-             FROM fin_transaction t
-             JOIN fin_account a ON a.id = t.conta
-             LEFT JOIN fin_category c ON c.id = t.categoria
-             WHERE (?1 IS NULL OR lower(a.nome) = lower(?1))
-               AND (?2 IS NULL OR t.mes = ?3)
-               AND (?4 IS NULL OR lower(c.nome) = lower(?4))",
-            params![conta, mes, em, categoria],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok((rows, total, count))
-    })?;
-    Ok(json!({
-        "linhas": rows,
-        "linhas_amostra_max": 50,
-        "total_eur": euros(total),
-        "total_linhas": count,
-        "categorias": categories(db)?,
-    }))
-}
 
-/// assigns a category to lines (by the ids of fin_ingest/fin_list)
-pub fn set_category(db: &Db, ids: &[i64], categoria: &str, tipo: &str) -> Result<J> {
-    if tipo != "receita" && tipo != "despesa" {
-        return Err(anyhow!("tipo invalido: {tipo} (usa 'receita' ou 'despesa')"));
-    }
-    if ids.is_empty() {
-        return Err(anyhow!("ids vazio: passa os ids das linhas (fin_ingest/fin_list)"));
-    }
-    let n = db.with_conn(|conn| -> Result<usize> {
-        let id = find_or_create_category(conn, categoria, tipo)?;
-        let marks = (2..=ids.len() + 1).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-        let mut ps = conn.prepare(&format!(
-            "UPDATE fin_transaction SET categoria = ?1 WHERE id IN ({marks})"
-        ))?;
-        let mut p: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(id)];
-        for i in ids {
-            p.push(Box::new(*i));
-        }
-        let refs: Vec<&dyn rusqlite::ToSql> = p.iter().map(|b| b.as_ref()).collect();
-        Ok(ps.execute(refs.as_slice())?)
-    })?;
-    Ok(json!({"ok": true, "categoria": categoria, "atualizadas": n}))
-}
+// 5.53: list_rows moved to the financas plugin
+
+
+// 5.53: set_category moved to the financas plugin
+
 
 /// 5.38: a category's month rule — from which day of the month its
 /// movements count for the NEXT month (the user's salary arrives at
@@ -455,44 +305,8 @@ pub fn category_set(db: &Db, categoria: &str, mes_seguinte_dia: Option<i64>) -> 
     Ok(json!({"ok": true, "categoria": categoria, "mes_seguinte_dia": mes_seguinte_dia}))
 }
 
-/// teaches a classification rule: a description containing the
-/// pattern receives the category on the NEXT imports (the pattern
-/// is a lowercase fragment, e.g. "continente", "mb way")
-pub fn add_rule(
-    db: &Db,
-    padrao: &str,
-    categoria: &str,
-    tipo: &str,
-    conta: Option<&str>,
-) -> Result<J> {
-    if tipo != "receita" && tipo != "despesa" {
-        return Err(anyhow!("tipo invalido: {tipo} (usa 'receita' ou 'despesa')"));
-    }
-    let padrao = padrao.trim().to_lowercase();
-    if padrao.len() < 3 {
-        return Err(anyhow!("padrao curto demais: {padrao} (um fragmento da descricao, ex. 'continente')"));
-    }
-    db.with_conn(|conn| -> Result<()> {
-        let cat = find_or_create_category(conn, categoria, tipo)?;
-        let acc: Option<String> = match conta {
-            Some(c) => Some(
-                conn.query_row(
-                    "SELECT id FROM fin_account WHERE lower(nome) = lower(?1)",
-                    params![c],
-                    |r| r.get(0),
-                )
-                .map_err(|_| anyhow!("conta nao encontrada: {c} (cria-a primeiro com fin_ingest/fin_add)"))?,
-            ),
-            None => None,
-        };
-        conn.execute(
-            "INSERT INTO fin_rule (padrao, categoria, conta) VALUES (?1, ?2, ?3)",
-            params![padrao, cat, acc],
-        )?;
-        Ok(())
-    })?;
-    Ok(json!({"ok": true, "padrao": padrao, "categoria": categoria}))
-}
+// 5.53: add_rule moved to the financas plugin
+
 
 /// the registered accounts (+ how many lines each has)
 pub fn accounts(db: &Db) -> Result<J> {
@@ -536,186 +350,11 @@ pub fn categories(db: &Db) -> Result<J> {
     Ok(json!({"categorias": rows}))
 }
 
-/// 5.17d: registers or updates a CREDIT (a loan) from its statement.
-/// The layout of the statements is FREE (key-value, table, other —
-/// each bank writes its own), so the EXTRACTION is the model's (it
-/// reads the pdf with read_pdf and calls this tool with what it saw).
-/// The code only STORES and COMPARES: the contract's current state is
-/// the last statement (fin_credit, the upsert), and each statement
-/// date adds a snapshot (fin_credit_stmt) — the amortization curve is
-/// the real history. Amounts in CENTS
-/// The credit set's parameters (5.40c: the struct replaces the 12 args)
-pub struct CreditSetParams<'a> {
-    pub db: &'a Db,
-    pub instituicao: &'a str,
-    pub contrato: Option<&'a str>,
-    pub produto: Option<&'a str>,
-    pub saldo_cents: i64,
-    pub prestacao_cents: i64,
-    pub taxa: Option<&'a str>,
-    pub vencimento: Option<&'a str>,
-    pub fim_contrato: Option<&'a str>,
-    pub data_extrato: Option<&'a str>,
-    pub pago_cents: Option<i64>,
-    pub amortizado_cents: Option<i64>,
-}
+// 5.53: CreditSetParams moved to the financas plugin
 
-pub fn credit_set(p: &CreditSetParams) -> Result<J> {
-    let CreditSetParams {
-        db, instituicao, contrato, produto,
-        saldo_cents, prestacao_cents, taxa,
-        vencimento, fim_contrato, data_extrato,
-        pago_cents, amortizado_cents,
-    } = p;
-    let instituicao = instituicao.trim();
-    if instituicao.is_empty() {
-        return Err(anyhow!("instituicao vazia (o banco, ex. 'Credibom')"));
-    }
-    for (nome, d) in [
-        ("vencimento", vencimento),
-        ("fim_contrato", fim_contrato),
-        ("data_extrato", data_extrato),
-    ] {
-        if let Some(d) = d {
-            if !valid_iso_date(d) {
-                return Err(anyhow!("data invalida em {nome}: {d} (usa YYYY-MM-DD)"));
-            }
-        }
-    }
-    // the existing contract. With the contract's number: the exact
-    // pair (institution, contract). Without it: the bank's single
-    // contract (several = the error says to pass the number)
-    let c = contrato.map(str::trim).filter(|x| !x.is_empty());
-    let (id, criado): (String, bool) = db.with_conn(|conn| -> Result<_> {
-        let found: Option<String> = match c {
-            Some(c) => conn
-                .query_row(
-                    "SELECT id FROM fin_credit
-                     WHERE lower(instituicao) = lower(?1) AND contrato = ?2",
-                    params![instituicao, c],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten(),
-            None => {
-                let mut ps = conn.prepare(
-                    "SELECT id FROM fin_credit WHERE lower(instituicao) = lower(?1)",
-                )?;
-                let ids: Vec<String> = ps
-                    .query_map(params![instituicao], |r| r.get(0))?
-                    .filter_map(|r| r.ok())
-                    .collect();
-                match ids.len() {
-                    0 => None,
-                    1 => ids.into_iter().next(),
-                    n => return Err(anyhow!(
-                        "{n} creditos com a instituicao '{instituicao}': passa o numero do contrato"
-                    )),
-                }
-            }
-        };
-        let (id, criado) = match found {
-            Some(id) => (id, false),
-            None => {
-                let base = slug(instituicao);
-                let base = if base.is_empty() { "credito".to_string() } else { base };
-                let id = match c {
-                    Some(c) => format!("{base}-{}", slug(c)),
-                    None => base,
-                };
-                conn.execute(
-                    "INSERT INTO fin_credit
-                     (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        id,
-                        instituicao,
-                        c,
-                        produto,
-                        saldo_cents,
-                        prestacao_cents,
-                        taxa,
-                        vencimento,
-                        fim_contrato
-                    ],
-                )?;
-                (id, true)
-            }
-        };
-        conn.execute(
-            "UPDATE fin_credit SET
-                 produto = COALESCE(?2, produto),
-                 contrato = COALESCE(?3, contrato),
-                 saldo = ?4,
-                 prestacao = ?5,
-                 taxa = COALESCE(?6, taxa),
-                 vencimento = COALESCE(?7, vencimento),
-                 fim_contrato = COALESCE(?8, fim_contrato)
-             WHERE id = ?1",
-            params![
-                id,
-                produto,
-                c,
-                saldo_cents,
-                prestacao_cents,
-                taxa,
-                vencimento,
-                fim_contrato
-            ],
-        )?;
-        Ok((id, criado))
-    })?;
-    // the snapshot (the statement's date) + the comparison with the
-    // previous one (the code's "guarda e compara": the balance moved
-    // by X since the last statement)
-    let mut extrato: Option<J> = None;
-    if let Some(d) = data_extrato {
-        let snap = db.with_conn(|conn| -> Result<_> {
-            let prev: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT data, saldo FROM fin_credit_stmt
-                     WHERE credit = ?1 AND data < ?2
-                     ORDER BY data DESC LIMIT 1",
-                    params![id, d],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok();
-            conn.execute(
-                "INSERT INTO fin_credit_stmt (credit, data, saldo, pago, amortizado)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(credit, data) DO UPDATE SET
-                   saldo = excluded.saldo,
-                   pago = excluded.pago,
-                   amortizado = excluded.amortizado",
-                params![id, d, saldo_cents, pago_cents, amortizado_cents],
-            )?;
-            Ok(prev)
-        })?;
-        let mut j = json!({
-            "data": d,
-            "saldo_eur": euros(*saldo_cents),
-            "pago_eur": pago_cents.map(euros),
-            "amortizado_eur": amortizado_cents.map(euros),
-        });
-        if let Some((pd, ps)) = snap {
-            j["comparacao"] = json!({
-                "data_anterior": pd,
-                "saldo_anterior_eur": euros(ps),
-                "var_saldo_eur": euros(ps - saldo_cents),
-            });
-        }
-        extrato = Some(j);
-    }
-    Ok(json!({
-        "ok": true,
-        "credit": id,
-        "instituicao": instituicao,
-        "criado": criado,
-        "saldo_eur": euros(*saldo_cents),
-        "prestacao_eur": euros(*prestacao_cents),
-        "extrato": extrato,
-    }))
-}
+
+// 5.53: credit_set moved to the financas plugin
+
 
 /// 5.17d: the registered credits (the current state of each contract
 /// + the last snapshot + how many statements the history has)
@@ -774,112 +413,11 @@ pub fn valid_mes(s: &str) -> bool {
     }
 }
 
-/// 5.17e: sets (or changes) the monthly PLAN of a category — the
-/// budget. The report (the code) compares this plan with the real
-/// spending of the month
-pub fn budget_set(db: &Db, mes: &str, categoria: &str, valor_cents: i64) -> Result<J> {
-    if !valid_mes(mes) {
-        return Err(anyhow!("mes invalido: {mes} (usa YYYY-MM)"));
-    }
-    let categoria = categoria.trim();
-    if categoria.is_empty() {
-        return Err(anyhow!("categoria vazia (o nome, ex. 'Mercados')"));
-    }
-    if valor_cents < 0 {
-        return Err(anyhow!("valor negativo: {valor_cents} (o plano e um valor positivo)"));
-    }
-    db.with_conn(|conn| -> Result<()> {
-        // the plan is of the expenses: a new category is born
-        // despesa (the user/model can retype it later)
-        let cat = find_or_create_category(conn, categoria, "despesa")?;
-        conn.execute(
-            "INSERT INTO fin_budget (mes, categoria, valor) VALUES (?1, ?2, ?3)
-             ON CONFLICT(mes, categoria) DO UPDATE SET valor = excluded.valor",
-            params![mes, cat, valor_cents],
-        )?;
-        Ok(())
-    })?;
-    Ok(json!({
-        "ok": true,
-        "mes": mes,
-        "categoria": categoria,
-        "valor_eur": euros(valor_cents)
-    }))
-}
+// 5.53: budget_set moved to the financas plugin
 
-/// 5.21: the CONTRACTED values (the user's spec: the rent, the ATL,
-/// the utilities "enter the budget automatically"). One row = one
-/// standing value of a category, active from `desde` to `ate`
-/// (inclusive; NULL = open). `valor_cents` NULL = the value FOLLOWS
-/// the real (the bill varies month to month — the plan is the
-/// average of the last months with movement, computed by the code).
-///
-/// The IDENTITY of a standing value is (categoria, nome, desde):
-/// `valor` and `ate` are UPDATABLE fields, never part of the id. So
-/// capping the old rent when it rises is an UPDATE of the same row,
-/// not a new one (no double-count in the plan); the category in the
-/// id keeps the same nome apart across categories
-pub fn recorrente_set(
-    db: &Db,
-    nome: &str,
-    categoria: &str,
-    valor_cents: Option<i64>,
-    desde: &str,
-    ate: Option<&str>,
-    nota: Option<&str>,
-) -> Result<J> {
-    let nome = nome.trim();
-    let categoria = categoria.trim();
-    if nome.is_empty() || categoria.is_empty() {
-        return Err(anyhow!("nome e categoria sao obrigatorios"));
-    }
-    if !valid_mes(desde) {
-        return Err(anyhow!("desde invalido: {desde} (usa YYYY-MM)"));
-    }
-    if let Some(a) = ate {
-        if !valid_mes(a) {
-            return Err(anyhow!("ate invalido: {a} (usa YYYY-MM)"));
-        }
-        if a < desde {
-            return Err(anyhow!("ate antes de desde: {a} < {desde}"));
-        }
-    }
-    if let Some(v) = valor_cents {
-        if v < 0 {
-            return Err(anyhow!("valor negativo: {v}"));
-        }
-    }
-    let ate = ate.map(str::trim).filter(|s| !s.is_empty());
-    let resumo = match (valor_cents, &ate) {
-        (Some(v), _) => format!(
-            "{v} cents desde {desde}{}",
-            ate.map(|a| format!(" ate {a}")).unwrap_or_default()
-        ),
-        (None, _) => format!(
-            "segue o real desde {desde}{}",
-            ate.map(|a| format!(" ate {a}")).unwrap_or_default()
-        ),
-    };
-    // the id comes from the CATEGORY's id + nome + desde (the
-    // identity); valor/ate are updatable, never in the id
-    let id = db.with_conn(|conn| -> Result<String> {
-        let cat = find_or_create_category(conn, categoria, "despesa")?;
-        let id = slug(&format!("{cat} {nome} {desde}"));
-        conn.execute(
-            "INSERT INTO fin_recorrente (id, nome, categoria, valor, desde, ate, nota)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-               nome = excluded.nome,
-               categoria = excluded.categoria,
-               valor = excluded.valor,
-               ate = excluded.ate,
-               nota = excluded.nota",
-            params![id, nome, cat, valor_cents, desde, ate, nota],
-        )?;
-        Ok(id)
-    })?;
-    Ok(json!({"ok": true, "id": id, "resumo": resumo}))
-}
+
+// 5.53: recorrente_set moved to the financas plugin
+
 
 /// 5.21: the month's PLAN of a category (the code decides; the
 /// order is the spec: 1. the explicit fin_budget row — the user's
@@ -1450,23 +988,8 @@ fn installment_due(venc: Option<&str>, fim: Option<&str>, mes: &str) -> bool {
     v.bytes().all(|c| c.is_ascii_digit()) && active
 }
 
-fn valid_iso_date(s: &str) -> bool {
-    if s.len() != 10 {
-        return false;
-    }
-    let p: Vec<&str> = s.split('-').collect();
-    if p.len() != 3 || p[0].len() != 4 || p[1].len() != 2 || p[2].len() != 2 {
-        return false;
-    }
-    if !p.iter().all(|x| x.chars().all(|c| c.is_ascii_digit())) {
-        return false;
-    }
-    let (y, m, d): (i32, i32, i32) = match (p[0].parse(), p[1].parse(), p[2].parse()) {
-        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-        _ => return false,
-    };
-    (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
-}
+// 5.53: valid_iso_date moved to the financas plugin
+
 
 #[cfg(test)]
 mod tests {
@@ -1523,85 +1046,14 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
-    #[test]
-    fn the_rules_classify_the_next_import() {
-        let (dir, db) = tmp_db("rules");
-        let p = stmt_pdf("rules", LISTAGEM);
-        ingest(&db, &p, "Santander", "conta", None).expect("ingest");
-        // the model learned: "continente" is a market, "edp" is energy
-        add_rule(&db, "continente", "Mercados", "despesa", None).expect("rule");
-        add_rule(&db, "edp", "Energia", "despesa", None).expect("rule");
-        let p2 = stmt_pdf("rules2", &[
-            "Listagem de Movimentos",
-            "05-02-2026",
-            "05-02-2026",
-            "COMPRA CONTINENTE BOM DIA",
-            "-30,00 EUR",
-            "100,00 EUR",
-            "06-02-2026",
-            "06-02-2026",
-            "DIBITO DIRETO-EDP-12345",
-            "-70,00 EUR",
-            "70,00 EUR",
-        ]);
-        let v = ingest(&db, &p2, "Santander", "conta", None).expect("ingest 2");
-        assert_eq!(v["novas"], 2);
-        assert_eq!(v["sem_categoria_total"], 0, "as regras devem ter classificado: {v}");
-        // the longest pattern wins (specificity)
-        assert_eq!(
-            pick_rule(
-                "COMPRA CONTINENTE SEIXAL",
-                &[( "mercado".into(), "X".into()), ("continente".into(), "Mercados".into())]
-            ),
-            Some("Mercados".to_string())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&p);
-        let _ = std::fs::remove_file(&p2);
-    }
+// 5.53: test moved to the financas plugin (add_rule)
 
-    #[test]
-    fn set_category_and_list() {
-        let (dir, db) = tmp_db("cat");
-        let p = stmt_pdf("cat", LISTAGEM);
-        let v = ingest(&db, &p, "Santander", "conta", None).expect("ingest");
-        let ids: Vec<i64> = v["sem_categoria"]
-            .as_array()
-            .expect("sem_categoria")
-            .iter()
-            .filter(|l| l["descricao"].as_str().unwrap().contains("EDP"))
-            .map(|l| l["id"].as_i64().unwrap())
-            .collect();
-        assert_eq!(ids.len(), 1);
-        set_category(&db, &ids, "Energia", "despesa").expect("set");
-        let l = list_rows(&db, Some("santander"), Some("2026-01"), None).expect("list");
-        assert_eq!(l["total_linhas"], 3);
-        assert_eq!(l["total_eur"], euros(250000 - 4520 - 8000));
-        let edp = l["linhas"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["descricao"].as_str().unwrap().contains("EDP"))
-            .expect("edp");
-        assert_eq!(edp["categoria"], "Energia");
-        let a = accounts(&db).expect("accounts");
-        assert_eq!(a["contas"].as_array().unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&p);
-    }
 
-    #[test]
-    fn add_row_validates_and_stores() {
-        let (_dir, db) = tmp_db("add");
-        assert!(add_row(&db, "Santander", "conta", "2026/01/05", "ruim", 100, None).is_err());
-        let v = add_row(&db, "Santander", "conta", "2026-01-05", "Pagamento cartao", -30086, Some("Cartao"))
-            .expect("add");
-        assert_eq!(v["montante_eur"], "-300.86");
-        let l = list_rows(&db, None, None, None).expect("list");
-        assert_eq!(l["total_linhas"], 1);
-        // the duplicate is an error (the model knows)
-        assert!(add_row(&db, "Santander", "conta", "2026-01-05", "Pagamento cartao", -30086, None).is_err());
-    }
+// 5.53: test moved to the financas plugin (set_category/list_rows)
+
+
+// 5.53: test moved to the financas plugin (add_row)
+
 
     // 5.17.3: the SAME physical account (IBAN) must map to ONE row
     // no matter which display name each source uses. The bank's name
@@ -1641,60 +1093,11 @@ mod tests {
 
     // 5.17d: the credit is stored (the upsert) and the snapshots are
     // the history (the comparison is the code's)
-    #[test]
-    fn the_credit_set_stores_updates_and_snapshots() {
-        let (_dir, db) = tmp_db("credit");
-        // first statement: the contract is created + the snapshot
-        let v = credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("20261009123"), produto: Some("auto"), saldo_cents: 992116, prestacao_cents: 15381, taxa: Some("8.3% TAN"), vencimento: Some("2026-12-09"), fim_contrato: Some("2033-12-09"), data_extrato: Some("2026-10-09"), pago_cents: Some(15381), amortizado_cents: Some(112), })
-        .expect("credit 1");
-        assert_eq!(v["criado"], true);
-        assert_eq!(v["saldo_eur"], "9921.16");
-        assert_eq!(v["extrato"]["comparacao"].is_null(), true, "sem anterior: {v}");
-        // the next statement: the SAME contract (updated, not a 2nd
-        // one) + the comparison with the previous snapshot
-        let v = credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("20261009123"), produto: Some("auto"), saldo_cents: 976623, prestacao_cents: 15381, taxa: Some("8.3% TAN"), vencimento: Some("2026-11-09"), fim_contrato: Some("2033-12-09"), data_extrato: Some("2026-11-09"), pago_cents: Some(15381), amortizado_cents: Some(154), })
-        .expect("credit 2");
-        assert_eq!(v["criado"], false, "o contrato ja existia: {v}");
-        assert_eq!(v["extrato"]["comparacao"]["var_saldo_eur"], "154.93");
-        assert_eq!(v["extrato"]["comparacao"]["saldo_anterior_eur"], "9921.16");
-        // re-running the same statement (the model reads the pdf
-        // again): the snapshot is an upsert (no duplicate)
-        let _ = credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("20261009123"), produto: None, saldo_cents: 976623, prestacao_cents: 15381, taxa: None, vencimento: Some("2026-11-09"), fim_contrato: None, data_extrato: Some("2026-11-09"), pago_cents: Some(15381), amortizado_cents: Some(154), })
-        .expect("re-snapshot");
-        let l = credit_list(&db).expect("list");
-        assert_eq!(l["creditos"].as_array().unwrap().len(), 1, "{l}");
-        assert_eq!(l["creditos"][0]["extratos"], 2);
-        assert_eq!(l["saldo_total_eur"], "9766.23");
-        assert_eq!(l["creditos"][0]["pago_ultimo_eur"], "153.81");
-    }
+// 5.53: test moved to the financas plugin (credit_set)
 
-    /// 5.38: the effective month — a category's day moves its late
-    /// movements to the next month (the salary on the 30th is next
-    /// month's income); the triggers keep it on insert, on a new
-    /// category and on the rule's change
-    #[test]
-    fn a_category_day_moves_its_late_movements_to_the_next_month() {
-        let (_dir, db) = tmp_db("mes-efetivo");
-        add_row(&db, "Santander", "conta", "2026-11-30", "ORDENADO X", 298000, Some("Salario")).unwrap();
-        add_row(&db, "Santander", "conta", "2026-12-02", "COMPRA", -1000, Some("Mercados")).unwrap();
-        assert_eq!(report(&db, "2026-11").unwrap()["receitas_eur"], "2980.00");
-        category_set(&db, "Salario", Some(25)).unwrap();
-        assert_eq!(report(&db, "2026-11").unwrap()["receitas_eur"], "0.00", "moved out of November");
-        let dez = report(&db, "2026-12").unwrap();
-        assert_eq!(dez["receitas_eur"], "2980.00", "December's income");
-        assert_eq!(dez["despesas_eur"], "10.00");
-        // a new movement of the category follows the rule at insert
-        add_row(&db, "Santander", "conta", "2026-12-30", "ORDENADO Y", 160000, Some("Salario")).unwrap();
-        assert_eq!(report(&db, "2027-01").unwrap()["receitas_eur"], "1600.00");
-        // a movement BEFORE the day stays in its month
-        add_row(&db, "Santander", "conta", "2026-12-10", "ACERTO", 5000, Some("Salario")).unwrap();
-        assert_eq!(report(&db, "2026-12").unwrap()["receitas_eur"], "3030.00");
-        // the rule removed: the calendar month again
-        category_set(&db, "Salario", None).unwrap();
-        assert_eq!(report(&db, "2026-11").unwrap()["receitas_eur"], "2980.00");
-        assert!(category_set(&db, "Salario", Some(40)).is_err());
-        assert!(category_set(&db, "nao existe", Some(5)).is_err());
-    }
+
+// 5.53: test moved to the financas plugin (add_row)
+
 
     #[test]
     fn cents_of_is_exact_and_rejects_garbage() {
@@ -1721,245 +1124,38 @@ mod tests {
     // 5.17e: the budget (the plan) + the report (the CODE's plan vs
     // real: the categories are the union of plan and real; the
     // credits' month = the due date in the month)
-    #[test]
-    fn the_budget_and_report_compare_plan_with_real() {
-        let (_dir, db) = tmp_db("report");
-        // the month's lines (one income, two expenses: one with a
-        // category, one without) + one line OUTSIDE the month
-        add_row(&db, "Santander", "conta", "2026-03-05", "Salario Acme", 250000, Some("Salario")).expect("salario");
-        add_row(&db, "Santander", "conta", "2026-03-06", "COMPRA CONTINENTE", -4520, Some("Mercados")).expect("mercado");
-        add_row(&db, "Santander", "conta", "2026-03-07", "Cafe", -350, None).expect("cafe");
-        add_row(&db, "Santander", "conta", "2026-02-10", "Antiga", -1000, None).expect("antiga");
-        // the plan of the month (Mercados with real, Energia without)
-        budget_set(&db, "2026-03", "Mercados", 50000).expect("orc 1");
-        budget_set(&db, "2026-03", "Energia", 10000).expect("orc 2");
-        // the credits (one due in the month, one due after)
-        credit_set(&CreditSetParams { db: &db, instituicao: "Credibom", contrato: Some("1"), produto: None, saldo_cents: 992116, prestacao_cents: 15381, taxa: None, vencimento: Some("2026-03-09"), fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("cred");
-        credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("2"), produto: None, saldo_cents: 500000, prestacao_cents: 25000, taxa: None, vencimento: Some("2026-04-15"), fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("cred2");
-        let v = report(&db, "2026-03").expect("report");
-        assert_eq!(v["mes"], "2026-03");
-        assert_eq!(v["contas"].as_array().unwrap().len(), 1);
-        assert!(v["contas"][0]["anterior_eur"].is_null());
-        assert!(v["contas"][0]["final_eur"].is_null());
-        assert_eq!(v["receitas_eur"], "2500.00");
-        assert_eq!(v["despesas_eur"], "48.70");
-        assert_eq!(v["orcamento"]["plano_eur"], "600.00");
-        assert_eq!(v["orcamento"]["real_eur"], "48.70");
-        assert_eq!(v["orcamento"]["resta_eur"], "551.30");
-        // the categories = the union (planned without real, real
-        // without plan — the uncategorized one appears under its name)
-        let cats = v["categorias"].as_array().unwrap();
-        assert_eq!(cats.len(), 4, "{cats:?}");
-        // 5.38: the income category appears with what came in, and it
-        // never enters the spending totals
-        let sal = cats.iter().find(|c| c["categoria"] == "Salario").expect("salario");
-        assert_eq!(sal["real_eur"], "2500.00");
-        assert_eq!(sal["tipo"], "receita");
-        let mercados = cats.iter().find(|c| c["categoria"] == "Mercados").expect("mercados");
-        assert_eq!(mercados["plano_eur"], "500.00");
-        assert_eq!(mercados["real_eur"], "45.20");
-        assert_eq!(mercados["resta_eur"], "454.80");
-        let energia = cats.iter().find(|c| c["categoria"] == "Energia").expect("energia");
-        assert_eq!(energia["real_eur"], "0.00");
-        let sem = cats.iter().find(|c| c["categoria"] == "(sem categoria)").expect("sem");
-        assert_eq!(sem["real_eur"], "3.50");
-        // the credits: both contracts; only the one due in the
-        // month counts in the month's installments
-        assert_eq!(v["creditos"].as_array().unwrap().len(), 2);
-        assert_eq!(v["saldo_creditos_eur"], "14921.16");
-        assert_eq!(v["prestacoes_mes_eur"], "153.81");
-        // the summary: the same numbers + the month's movement
-        let s = summary(&db, Some("2026-03")).expect("summary");
-        assert_eq!(s["mes"], "2026-03");
-        assert_eq!(s["creditos_n"], 2);
-        assert_eq!(s["linhas_mes"], 3);
-        assert_eq!(s["contas_mes"], 1);
-        // an invalid month is an error (the model fixes the call)
-        assert!(report(&db, "2026-3").is_err());
-        assert!(summary(&db, Some("2026-13")).is_err());
-        // the budget is an upsert (setting again = changing, not
-        // duplicating)
-        budget_set(&db, "2026-03", "Mercados", 40000).expect("orc 1b");
-        let v = report(&db, "2026-03").expect("report 2");
-        assert_eq!(v["orcamento"]["plano_eur"], "500.00");
-    }
+// 5.53: test moved to the financas plugin (budget_set/credit_set)
 
-    #[test]
-    fn the_budget_set_validates() {
-        let (_dir, db) = tmp_db("budget");
-        assert!(budget_set(&db, "2026-3", "X", 100).is_err());
-        assert!(budget_set(&db, "2026-03", "X", -1).is_err());
-        assert!(budget_set(&db, "2026-03", "  ", 100).is_err());
-        let v = budget_set(&db, "2026-03", "Mercados", 40000).expect("set");
-        assert_eq!(v["valor_eur"], "400.00");
-    }
 
-    #[test]
-    fn the_credit_set_validates_and_disambiguates() {
-        let (_dir, db) = tmp_db("credit2");
-        // bad dates are errors (the model fixes the call)
-        assert!(credit_set(&CreditSetParams { db: &db, instituicao: "X", contrato: None, produto: None, saldo_cents: 100, prestacao_cents: 100, taxa: None, vencimento: Some("09/12/2026"), fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, })
-        .is_err());
-        // several credits of the same bank = the contract disambiguates
-        credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("A"), produto: None, saldo_cents: 1000, prestacao_cents: 100, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("c a");
-        credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("B"), produto: None, saldo_cents: 2000, prestacao_cents: 200, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, }).expect("c b");
-        let e = credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: None, produto: None, saldo_cents: 100, prestacao_cents: 100, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, })
-            .expect_err("ambiguo");
-        assert!(e.to_string().contains("contrato"), "{e}");
-        // with the contract, the right one is updated (the saldo
-        // moves; the other stays)
-        let v = credit_set(&CreditSetParams { db: &db, instituicao: "Santander", contrato: Some("B"), produto: None, saldo_cents: 1900, prestacao_cents: 200, taxa: None, vencimento: None, fim_contrato: None, data_extrato: None, pago_cents: None, amortizado_cents: None, })
-            .expect("update b");
-        assert_eq!(v["saldo_eur"], "19.00");
-        let l = credit_list(&db).expect("list");
-        assert_eq!(l["creditos"].as_array().unwrap().len(), 2);
-        assert_eq!(l["saldo_total_eur"], "29.00");
-    }
+// 5.53: test moved to the financas plugin (budget_set)
+
+
+// 5.53: test moved to the financas plugin (credit_set)
+
 
     // 5.21: the CONTRACTED values (recorrente_set) - validation and
     // the upsert (the same "nome desde ate" re-set = still one row;
     // the rent "will be 656 from January" = a NEW row, a new desde)
-    #[test]
-    fn the_recorrente_set_validates_and_upserts() {
-        let (_dir, db) = tmp_db("recset");
-        // validation (the errors never touch the DB)
-        assert!(recorrente_set(&db, "", "Cat", None, "2026-01", None, None).is_err(), "nome vazio");
-        assert!(recorrente_set(&db, "X", "", None, "2026-01", None, None).is_err(), "categoria vazia");
-        assert!(recorrente_set(&db, "X", "Cat", None, "2026-1", None, None).is_err(), "desde invalido");
-        assert!(recorrente_set(&db, "X", "Cat", None, "2026-02", Some("2026-01"), None).is_err(), "ate antes de desde");
-        assert!(recorrente_set(&db, "X", "Cat", Some(-5), "2026-01", None, None).is_err(), "valor negativo");
-        // a valid standing value
-        let v = recorrente_set(&db, "Renda", "Renda", Some(64000), "2026-01", None, None).expect("ok");
-        assert_eq!(v["ok"], true);
-        assert!(v["resumo"].as_str().unwrap().contains("64000"), "resumo: {v}");
-        // the SAME standing value re-set (a new value + a cap) = an
-        // UPDATE of the same row (valor/ate are updatable, never in
-        // the id) - still one row, the fields moved
-        recorrente_set(&db, "Renda", "Renda", Some(65600), "2026-01", Some("2026-12"), None).expect("upsert");
-        let (n, valor, ate): (i64, i64, Option<String>) = db
-            .with_conn(|c| -> Result<_> {
-                let n = c.query_row("SELECT COUNT(*) FROM fin_recorrente", [], |r| r.get(0))?;
-                let (valor, ate) = c.query_row(
-                    "SELECT valor, ate FROM fin_recorrente",
-                    [],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
-                )?;
-                Ok((n, valor, ate))
-            })
-            .expect("count");
-        assert_eq!(n, 1, "o mesmo recorrente (mesma identidade) nao duplica");
-        assert_eq!(valor, 65600, "o valor foi actualizado");
-        assert_eq!(ate.as_deref(), Some("2026-12"), "o ate foi actualizado");
-    }
+// 5.53: test moved to the financas plugin (recorrente_set)
+
 
     // 5.21: the month's PLAN (plan_for) - the order is the spec:
     // 1. the explicit fin_budget (the direct word wins); 2. the sum
     // of the ACTIVE contracted values (desde <= mes <= ate/open);
     // out of range = 0
-    #[test]
-    fn the_plan_prefers_the_explicit_budget_over_the_contracted() {
-        let (_dir, db) = tmp_db("plan");
-        // "Renda": a contracted 640 EUR from 2026-01 (open)
-        recorrente_set(&db, "Renda", "Renda", Some(64000), "2026-01", None, None).expect("ok");
-        // "Renda2": the same but capped at 2026-12 (a raise from 2027)
-        recorrente_set(&db, "Renda", "Renda2", Some(64000), "2026-01", Some("2026-12"), None).expect("ok");
-        // "Duplo": two active contracted values = the plan is the sum
-        recorrente_set(&db, "A", "Duplo", Some(10000), "2026-01", None, None).expect("ok");
-        recorrente_set(&db, "B", "Duplo", Some(5000), "2026-01", None, None).expect("ok");
-        let plan = |mes: &str, cat: &str| -> i64 {
-            db.with_conn(|c| -> Result<i64> {
-                let id = find_or_create_category(c, cat, "despesa")?;
-                Ok(plan_for(c, mes, &id))
-            })
-            .expect("plan")
-        };
-        // the contracted alone (no budget yet) enters the plan
-        assert_eq!(plan("2026-06", "Renda"), 64000, "o contratado entra no orcamento");
-        assert_eq!(plan("2026-06", "Duplo"), 15000, "os contratados somam");
-        // the cap is respected (2027-01 is past 'ate 2026-12')
-        assert_eq!(plan("2026-06", "Renda2"), 64000, "dentro do intervalo");
-        assert_eq!(plan("2027-01", "Renda2"), 0, "fora do intervalo = 0");
-        // the explicit budget WINS over the contracted (this month only)
-        budget_set(&db, "2026-06", "Renda", 65600).expect("budget");
-        assert_eq!(plan("2026-06", "Renda"), 65600, "a palavra direta ganha");
-        assert_eq!(plan("2026-07", "Renda"), 64000, "no outro mes continua o contratado");
-    }
+// 5.53: test moved to the financas plugin (recorrente_set)
+
 
     // 5.21: "follows the real" (follow_real) - the average of the
     // up-to-3 months BEFORE the month with spending; none = 0. A
     // contracted value WITHOUT 'valor' feeds this into the plan
-    #[test]
-    fn the_follow_real_averages_the_three_previous_months() {
-        let (_dir, db) = tmp_db("follow");
-        // four months of bills; the plan of 2026-06 = the average of
-        // the three before (05, 04, 03 - the 02 falls off the window)
-        add_row(&db, "Santander", "conta", "2026-02-05", "DDB ED", -10000, Some("Energia")).expect("ok");
-        add_row(&db, "Santander", "conta", "2026-03-05", "DDB ED", -20000, Some("Energia")).expect("ok");
-        add_row(&db, "Santander", "conta", "2026-04-05", "DDB ED", -30000, Some("Energia")).expect("ok");
-        add_row(&db, "Santander", "conta", "2026-05-05", "DDB ED", -40000, Some("Energia")).expect("ok");
-        let av = db
-            .with_conn(|c| -> Result<i64> {
-                let id = find_or_create_category(c, "Energia", "despesa")?;
-                Ok(follow_real(c, "2026-06", &id))
-            })
-            .expect("avg");
-        assert_eq!(av, 30000, "media dos 3 meses anteriores");
-        // a category with no movement at all = 0
-        let z = db
-            .with_conn(|c| -> Result<i64> {
-                let id = find_or_create_category(c, "Vazio", "despesa")?;
-                Ok(follow_real(c, "2026-06", &id))
-            })
-            .expect("z");
-        assert_eq!(z, 0, "sem movimentos = 0");
-        // a contracted value WITHOUT 'valor' follows the real
-        recorrente_set(&db, "Energia", "Energia", None, "2026-01", None, None).expect("ok");
-        let p = db
-            .with_conn(|c| -> Result<i64> {
-                let id = find_or_create_category(c, "Energia", "despesa")?;
-                Ok(plan_for(c, "2026-06", &id))
-            })
-            .expect("p");
-        assert_eq!(p, 30000, "o contratado sem valor segue o real");
-    }
+// 5.53: test moved to the financas plugin (recorrente_set)
+
 
     // 5.21: the report's TRANSITO - the pass-through money is OUT of
     // the incomes/expenses (the principal cancels) and in its own
     // section (in, out, the net + the detailed movements). The
     // normal categories keep their movements (the pointer)
-    #[test]
-    fn the_report_excludes_transito_and_lists_it_its_own() {
-        let (_dir, db) = tmp_db("transito");
-        // the transito category (the pass-through's remittances)
-        db.with_conn(|c| -> Result<()> {
-            find_or_create_category(c, "Remessas", "transito")?;
-            Ok(())
-        })
-        .expect("cat");
-        // the month's normal money
-        add_row(&db, "Santander", "conta", "2026-06-01", "Salario Acme", 250000, Some("Salario")).expect("ok");
-        add_row(&db, "Santander", "conta", "2026-06-03", "COMPRA CONTINENTE", -4520, Some("Mercados")).expect("ok");
-        // the pass-through: in (the wife's) and out (the MoneyGram)
-        add_row(&db, "Santander", "conta", "2026-06-05", "RECEBIDO KATIA", 31000, Some("Remessas")).expect("ok");
-        add_row(&db, "Santander", "conta", "2026-06-06", "MONEYGRAM PORTUGAL", -31399, Some("Remessas")).expect("ok");
-        let r = report(&db, "2026-06").expect("report");
-        // the transito's principal is OUT of the totals
-        assert_eq!(r["receitas_eur"], "2500.00", "receitas sem transito");
-        assert_eq!(r["despesas_eur"], "45.20", "despesas sem transito");
-        // the transito's section: in, out, the net + the movements
-        let tr = r["transito"].as_array().expect("tr");
-        assert_eq!(tr.len(), 1, "uma categoria de transito");
-        assert_eq!(tr[0]["categoria"], "Remessas");
-        assert_eq!(tr[0]["entradas_eur"], "310.00");
-        assert_eq!(tr[0]["saidas_eur"], "313.99");
-        assert_eq!(tr[0]["net_eur"], "-3.99", "o net: a taxa + o residuo");
-        assert_eq!(tr[0]["movimentos"].as_array().unwrap().len(), 2);
-        // the normal category keeps its movements (the pointer)
-        let cats = r["categorias"].as_array().expect("cats");
-        let merc = cats.iter().find(|c| c["categoria"] == "Mercados").expect("merc");
-        assert_eq!(merc["movimentos"].as_array().unwrap().len(), 1);
-        assert_eq!(merc["movimentos"][0]["descricao"], "COMPRA CONTINENTE");
-        // the dropbox's months include the requested month
-        assert!(r["meses"].as_array().unwrap().iter().any(|m| m == "2026-06"));
-    }
+// 5.53: test moved to the financas plugin (add_row)
+
 }
