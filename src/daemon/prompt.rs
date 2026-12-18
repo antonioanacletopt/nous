@@ -105,12 +105,24 @@ pub fn cwd_from_context(ctx: &str) -> Option<String> {
 }
 
 /// 5.12 (P2.1): normalization to compare CWDs (case-insensitive,
-/// without trailing separators) — the same folder written in
-/// slightly different forms is the same project
+/// without trailing separators, separators unified to '/') — the same
+/// folder written in slightly different forms is the same project.
+///
+/// MEASURED 2026-12-18 (the user: "I interrupt the conversation, come
+/// back, I see it in the TUI but the model ignores it"): the same
+/// project written with backslashes (C:\a\b, the Windows
+/// current_dir().display()) and with slashes (C:/a/b, a pasted path,
+/// a symlink, another caller) did NOT match (session_matches compared
+/// the two normalized forms and they differed) — the session dropped
+/// out of the model's context while the TUI still restored it. Now the
+/// separators are unified (all to '/') before the comparison, so the
+/// two forms are the same project
 pub fn cwd_norm(c: &str) -> String {
     c.trim()
-        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/")
+        .trim_end_matches('/')
         .to_lowercase()
+        .to_string()
 }
 
 /// 5.15 (phase 4): the plain-text language few-shot (the local
@@ -260,6 +272,23 @@ mod tests {
     fn cwd_norm_is_deterministic() {
         assert_eq!(cwd_norm("C:\\a\\b\\"), cwd_norm("C:\\a\\b"));
         assert_eq!(cwd_norm("  C:\\a  "), cwd_norm("C:\\a"));
+    }
+
+    #[test]
+    fn cwd_norm_unifies_the_separators() {
+        // MEASURED 2026-12-18: the same project written with
+        // backslashes (the Windows current_dir().display()) and with
+        // slashes (a pasted path, another caller) MUST match — before
+        // this the session dropped out of the model's context when the
+        // two forms differed (the user saw the conversation in the TUI
+        // but the model ignored it)
+        assert_eq!(cwd_norm("C:\\a\\b"), cwd_norm("C:/a/b"));
+        assert_eq!(cwd_norm("C:\\a\\b\\"), cwd_norm("C:/a/b/"));
+        assert_eq!(cwd_norm("c:\\a\\b"), cwd_norm("C:/A/B"));
+        // mixed separators are also unified
+        assert_eq!(cwd_norm("C:\\a/b\\c"), cwd_norm("C:/a/b/c"));
+        // different projects stay different
+        assert_ne!(cwd_norm("C:\\a\\b"), cwd_norm("C:/a/x"));
     }
 
     #[test]
