@@ -343,9 +343,25 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
       `tool_fin_ingest` é agora a PORTA: resolve o path
       relativo e encaminha para o `fin_ingest` do plugin. O
       core `src/stmt.rs` foi removido (mod stmt em main.rs)
-    - **6.4 fin_sync (a seguir)**: a tool + o `eb.rs` (ASPSp +
-      browser + guard). O plugin ganha a dep `reqwest`/`rustls`
-      + o guard via callback core->plugin
+    - **6.4 fin_sync (FEITO, 5.54)**: a fn `sync` (o Enable
+      Banking PSD2: o link + a sincronização) + o `eb.rs`
+      (ASPSp, JWT RS256, reqwest, browser) saíram do core para
+      o plugin financas. O plugin ganhou o módulo `eb` (o
+      EbState, o jwt, o link_start, o sync, o
+      row_from_transaction, o account_from_details, o
+      eur_to_cents) + o `sync_rows` local (o insert em massa) +
+      a tool `fin_sync` (o dispatch: o link_or_sync com a
+      data_dir + o browser). O plugin ganhou as deps `reqwest`,
+      `rsa`, `sha2`, `base64`, `rand`, `serde`, `pkcs8`. O
+      core `tool_fin_sync` é agora a PORTA: mantém o GUARD
+      (uma sincronização de cada vez, partilhado com o
+      scheduler) e encaminha para o plugin. O core `eb.rs`
+      perdeu o LINK (o link_start, o list_aspsps, o
+      link_or_sync) — moveu para o plugin; mantém o SYNC (a
+      porta do scheduler) + o EbState + um sync_rows local
+      (a cópia do scheduler). O core `fin.rs` perdeu o
+      sync_rows + o test + os helpers (slug,
+      find_or_create_account, pick_rule, match_rule)
     - Em cada sub-passo: as fns + os unit-tests (recridos no
       plugin com o seu BD) + o ToolDef + o dispatch arm saem do
       core. Requer decidir como o pdf/banco/vault chegam ao
