@@ -2902,6 +2902,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // delivery: a consent's warning can be delivered in the
         // same tick)
         self.tick_eb_sync();
+        // 8d: the plugins' health (the auto-improvement's autonomous
+        // loop — a plugin with too many errors is flagged, so the user
+        // sees it and the model can improve it without being asked)
+        self.tick_plugin_health();
         // 5.17.5: the background processes' endings (the "I will
         // tell you when it finishes" promise, kept in code)
         self.tick_proc_endings();
@@ -3250,6 +3254,71 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 }
             }
         }
+    }
+
+    /// 8d: the auto-improvement's autonomous loop — the plugins'
+    /// health. A plugin that accumulated too many ERRORS is flagged
+    /// with an alert, so the user sees it in the panel (and the model,
+    /// via plugin_state, knows which plugin to improve) WITHOUT the
+    /// user having to ask. Deterministic (no model in the loop): the
+    /// threshold is fixed.
+    ///
+    /// The threshold: a plugin is "unhealthy" when it has AT LEAST
+    /// MIN_CALLS calls and AT LEAST MIN_ERRORS of them failed (a
+    /// simple, deterministic rule — a pattern, not a one-off: 1 call
+    /// with 1 error is not yet a problem; 10 calls with 3 errors is).
+    /// The alert is rate-limited to once a day per plugin (the same
+    /// rule as the eb's consent alert): a persistently failing plugin
+    /// does not spam the panel
+    fn tick_plugin_health(&self) {
+        let reg = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = reg.metrics_snapshot();
+        let unhealthy = plugin_health_unhealthy(&snapshot);
+        if unhealthy.is_empty() {
+            return;
+        }
+        // rate-limit: once a day per plugin (the same rule as the eb's
+        // consent alert). The last-alert's stamp is in the data dir
+        // (a small file, like the EbState)
+        let now = now_ts();
+        let stamp = self.data_dir.join("plugin-health.json");
+        let mut stamps: J = std::fs::read_to_string(&stamp)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        let mut changed = false;
+        let mut lines: Vec<String> = Vec::new();
+        for (name, calls, errors) in &unhealthy {
+            let last = stamps[name].as_i64().unwrap_or(0);
+            if now.saturating_sub(last) > 86_400 {
+                stamps[name] = json!(now);
+                changed = true;
+                lines.push(format!(
+                    "plugin '{}' with problems: {calls} calls, {errors} errors — the model can improve it (plugin_state + plugin_reload)",
+                    name
+                ));
+            }
+        }
+        if !changed {
+            return; // all the unhealthy plugins already alerted today
+        }
+        // persist the stamps (the rate-limit survives the restart)
+        if let Ok(s) = serde_json::to_string(&stamps) {
+            let _ = std::fs::write(&stamp, s);
+        }
+        for line in &lines {
+            self.alerts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(crate::tasks::Alert {
+                    ts: now,
+                    texto: line.clone(),
+                });
+        }
+        self.log(&format!(
+            "plugin health: {} plugin(s) flagged (the alert goes to the panel)",
+            lines.len()
+        ));
     }
 
     /// 5.17.5: the background processes' endings — a deterministic
@@ -12195,6 +12264,33 @@ impl SleepWatcher {
             }
         }
     }
+}
+
+/// 8d: the plugins' health threshold (the auto-improvement's
+/// autonomous loop). A plugin is "unhealthy" when it has AT LEAST
+/// MIN_CALLS calls and AT LEAST MIN_ERRORS of them failed (a simple,
+/// deterministic rule — a pattern, not a one-off: 1 call with 1 error
+/// is not yet a problem; 10 calls with 3 errors is). Pure (the
+/// tick_plugin_health calls it; the test checks the rule in isolation)
+pub(crate) fn plugin_health_unhealthy(snapshot: &J) -> Vec<(String, u64, u64)> {
+    const MIN_CALLS: u64 = 10; // a pattern, not a one-off
+    const MIN_ERRORS: u64 = 3; // at least 3 failures
+    snapshot
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let calls = p["calls"].as_u64().unwrap_or(0);
+                    let errors = p["errors"].as_u64().unwrap_or(0);
+                    if calls >= MIN_CALLS && errors >= MIN_ERRORS {
+                        Some((p["name"].as_str().unwrap_or("?").to_string(), calls, errors))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn append_log(path: &Path, msg: &str) {

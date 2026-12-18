@@ -3943,3 +3943,57 @@ fn the_notify_tool_sends_through_the_named_channel() {
     assert!(matches!(r, ToolResult::Material(_)), "the alert goes on");
     assert_eq!(alerts.lock().unwrap().len(), 1, "one alert enqueued");
 }
+
+// 8d: the plugins' health threshold (the auto-improvement's
+// autonomous loop). A plugin is "unhealthy" when it has AT LEAST
+// MIN_CALLS (10) calls and AT LEAST MIN_ERRORS (3) of them failed.
+// Pure function: the test checks the rule in isolation
+#[test]
+fn the_plugin_health_threshold_is_deterministic() {
+    // below the calls' threshold (9 calls, 5 errors) = healthy
+    let s1 = serde_json::json!([
+        {"name": "a", "calls": 9, "errors": 5},
+        {"name": "b", "calls": 9, "errors": 50},
+    ]);
+    assert!(plugin_health_unhealthy(&s1).is_empty(), "{s1:?}");
+
+    // below the errors' threshold (10 calls, 2 errors) = healthy
+    let s2 = serde_json::json!([
+        {"name": "c", "calls": 10, "errors": 2},
+        {"name": "d", "calls": 100, "errors": 2},
+    ]);
+    assert!(plugin_health_unhealthy(&s2).is_empty(), "{s2:?}");
+
+    // at the threshold (10 calls, 3 errors) = unhealthy
+    let s3 = serde_json::json!([
+        {"name": "e", "calls": 10, "errors": 3},
+    ]);
+    let u = plugin_health_unhealthy(&s3);
+    assert_eq!(u.len(), 1, "{s3:?}");
+    assert_eq!(u[0].0, "e");
+    assert_eq!(u[0].1, 10);
+    assert_eq!(u[0].2, 3);
+
+    // above both thresholds (50 calls, 20 errors) = unhealthy
+    let s4 = serde_json::json!([
+        {"name": "f", "calls": 50, "errors": 20},
+        {"name": "g", "calls": 3, "errors": 3},
+    ]);
+    let u4 = plugin_health_unhealthy(&s4);
+    assert_eq!(u4.len(), 1, "only f is unhealthy: {s4:?}");
+    assert_eq!(u4[0].0, "f");
+
+    // zero calls = healthy (no data)
+    let s5 = serde_json::json!([
+        {"name": "h", "calls": 0, "errors": 0},
+    ]);
+    assert!(plugin_health_unhealthy(&s5).is_empty(), "{s5:?}");
+
+    // not an array = empty (fail-soft)
+    let s6 = serde_json::json!({"x": 1});
+    assert!(plugin_health_unhealthy(&s6).is_empty(), "{s6:?}");
+
+    // empty array = empty
+    let s7 = serde_json::json!([]);
+    assert!(plugin_health_unhealthy(&s7).is_empty(), "{s7:?}");
+}
