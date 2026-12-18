@@ -1,8 +1,12 @@
 # Plugins de código (desenho)
 
-> **Estado (5.54):** passos 1-5 FEITOS + o 5.54 (subagentes
-> configuráveis + o painel de terminais) FEITO + o passo 6 em curso
-> (6.1 fin_category_set FEITO).
+> **Estado (8d):** passos 1-8 FEITOS + o emagrecimento do core
+> atingido (a regra do user: o grafo + a orquestração central
+> ficam SEMPRE no core). A auto-melhoria está completa:
+> criar (8), provar por teste (8b), medir (8c), desligar (8c),
+> e o loop autónomo (8d). O CI (GitHub Actions) corre o
+> pipeline em cada push. As métricas dos plugins são visíveis
+> no painel (9).
 >
 > - **Passo 1 (contrato):** `src/plugins.rs` tem o trait
 >   `Plugin`, o `PluginEnv`, o `PluginRegistry`, e o
@@ -413,6 +417,29 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
      plugin SEM restart (as tools desaparecem do proximo ask, o
      tick para). O provider do DB e recusado (quebraria os
      plugins que usam o banco). Reativar com plugin_reload
+    - **Loop autonomo** (8d): o scheduler verifica a SAUDE dos
+      plugins a cada tick. Um plugin com >= 10 chamadas e >= 3
+      erros e sinalizado com um alerta (no maximo 1x/dia por
+      plugin, o mesmo rate-limit do consent bancario). O user ve
+      no painel; o modelo sabe via plugin_state qual plugin
+      melhorar. Deterministico (sem modelo no loop): o limiar e
+      fixo. A funcao pura plugin_health_unhealthy e testada em
+      isolamento (+1 teste)
+ 9. **Metricas no painel** (FEITO, 9): as metricas por plugin
+    (calls, errors, avg/last ms) sao VISIVEIS no painel web e TUI,
+    nao so legiveis pelo modelo. O stats_payload ganhou o campo
+    "plugins" (PluginRegistry::metrics_snapshot + falhados); o
+    painel tem a linha "plugins: N ativos" + uma sub-linha por
+    plugin (nome, chamadas, erros) + os falhados. Linhas <= 28
+    chars (invariante do painel). Ausente (daemon antigo) = a
+    seccao cai (fail-soft); vazio = sem header (+1 teste)
+ 10. **CI (FEITO, o pipeline do perfeito)**: o GitHub Actions
+     (.github/workflows/ci.yml) corre em cada push: (1) build,
+     (2) clippy -D warnings (a regra de zero warnings no nosso
+     codigo), (3) testes completos, (4) a prova de integracao do
+     scaffold (--ignored scaffold). Nota: RUSTFLAGS=-D warnings
+     foi rejeitado (aplica-se as deps e crasha o rustc); o
+     clippy e quem aplica a regra (cap-limits as deps)
 
 Cada passo: build 0 warnings, clippy 0, testes, commit, deploy,
 smoke ao vivo.
