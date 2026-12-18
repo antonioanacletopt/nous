@@ -666,160 +666,13 @@ per call; call again for each distinct fact."
                 "required": ["caminho", "conta", "tipo"]
             }),
         },
-        ToolDef {
-            name: "fin_add".to_string(),
-            read_only_hint: None,
-            description: "Registers ONE financial line by hand (a payment the statement's parse did not see, a line you read with read_pdf, a manual entry the user asked for). Use as the fallback when fin_ingest did not capture a line. The amount is in CENTS (15.30 EUR = 1530; a debit/expense is negative)."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "conta": { "type": "string", "description": "the account's name" },
-                    "tipo": { "type": "string", "enum": ["conta", "cartao"], "description": "the account's type" },
-                    "data": { "type": "string", "description": "the line's date, YYYY-MM-DD" },
-                    "descricao": { "type": "string", "description": "what it was (as in the document)" },
-                    "montante": { "type": "integer", "description": "the amount in CENTS (negative = a debit/an expense)" },
-                    "categoria": { "type": "string", "description": "the category's name, when known (optional)" }
-                },
-                "required": ["conta", "tipo", "data", "descricao", "montante"]
-            }),
-        },
-        ToolDef {
-            name: "fin_list".to_string(),
-            read_only_hint: Some(true),
-            description: "Lists the registered financial lines (filter by account, month YYYY-MM or category — all optional) with the period's totals and the existing categories. Use when the user asks about their expenses, their month, a merchant or a category."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "conta": { "type": "string", "description": "filter by the account's name (optional)" },
-                    "mes": { "type": "string", "description": "filter by the month, YYYY-MM (optional)" },
-                    "categoria": { "type": "string", "description": "filter by the category's name (optional)" }
-                }
-            }),
-        },
-        ToolDef {
-            name: "fin_set_category".to_string(),
-            read_only_hint: None,
-            description: "Assigns a category to lines (by their ids, the ones fin_ingest and fin_list return). Use to classify the lines that arrived WITHOUT a category (fin_ingest's result lists them). One call per category group: pass ALL the ids that belong to the same category."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "ids": { "type": "array", "items": { "type": "integer" }, "description": "the lines' ids" },
-                    "categoria": { "type": "string", "description": "the category's name (created if new, e.g. 'Mercados', 'Energia', 'Salario')" },
-                    "tipo": { "type": "string", "enum": ["receita", "despesa"], "description": "the category's type" }
-                },
-                "required": ["ids", "categoria", "tipo"]
-            }),
-        },
-        ToolDef {
-            name: "fin_rule_add".to_string(),
-            read_only_hint: None,
-            description: "Teaches the system a CLASSIFICATION RULE: a description containing the pattern (a lowercase fragment, e.g. 'continente', 'mb way', 'edp') receives the category on the NEXT imports — the next statements classify themselves without your help. Use after classifying a recurring merchant, so the user does not classify it again."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "padrao": { "type": "string", "description": "a fragment of the description, lowercase (e.g. 'continente')" },
-                    "categoria": { "type": "string", "description": "the category's name" },
-                    "tipo": { "type": "string", "enum": ["receita", "despesa"], "description": "the category's type" },
-                    "conta": { "type": "string", "description": "restrict the rule to one account's name (optional; without it the rule applies to all)" }
-                },
-                "required": ["padrao", "categoria", "tipo"]
-            }),
-        },
-        ToolDef {
-            name: "fin_accounts".to_string(),
-            read_only_hint: Some(true),
-            description: "Lists the registered financial accounts (checking, credit card, loan) with how many lines each has. Use when the user asks which accounts exist, or before an import to confirm the account's name."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
-        // 5.17d: the credits (the loans). The statement's layout is
-        // FREE (key-value, table, other — each bank writes its own),
-        // so the model READS the pdf (read_pdf) and calls
-        // fin_credit_set with what it saw; the code stores the
-        // contract's state + the monthly snapshots and compares the
-        // balance with the previous statement
-        ToolDef {
-            name: "fin_credit_set".to_string(),
-            read_only_hint: None,
-            description: "Registers or updates a CREDIT (a loan: car, house, personal) from its statement. First read the statement's pdf with read_pdf, then call this with what you saw: the institution, the current balance, the monthly installment, the rate, the next due date, the contract end — and, when the statement shows them, the statement's date plus the amount paid and amortized in the period (the monthly snapshot; the history is what makes the amortization curve). Amounts are in CENTS (153.81 EUR = 15381). The same statement imported again never duplicates (upsert). If the user has several credits of the same bank, pass the contract's number."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "instituicao": { "type": "string", "description": "the bank/institution's name (e.g. 'Credibom')" },
-                    "contrato": { "type": "string", "description": "the contract's number, when the statement shows it (disambiguates several credits of the same bank)" },
-                    "produto": { "type": "string", "description": "the product, when shown (e.g. 'credito automovel', 'credito habitação')" },
-                    "saldo": { "type": "integer", "description": "the current balance (what is still owed), in CENTS" },
-                    "prestacao": { "type": "integer", "description": "the monthly installment, in CENTS" },
-                    "taxa": { "type": "string", "description": "the rate, as shown (e.g. 'TAN 8.3%')" },
-                    "vencimento": { "type": "string", "description": "the next installment's due date, YYYY-MM-DD" },
-                    "fim_contrato": { "type": "string", "description": "the contract's end date, YYYY-MM-DD" },
-                    "data_extrato": { "type": "string", "description": "the statement's date, YYYY-MM-DD (when shown: it registers the monthly snapshot)" },
-                    "pago": { "type": "integer", "description": "the amount paid in the period, in CENTS (when the statement shows it)" },
-                    "amortizado": { "type": "integer", "description": "the amount amortized in the period, in CENTS (when the statement shows it)" }
-                },
-                "required": ["instituicao", "saldo", "prestacao"]
-            }),
-        },
-        ToolDef {
-            name: "fin_credit_list".to_string(),
-            read_only_hint: Some(true),
-            description: "Lists the registered credits (loans): each contract's current balance, installment, rate, next due date, contract end, the last statement and the total owed. Use when the user asks what they owe, about a loan or an installment."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
-        // 5.17e: the budget (the monthly plan per category) + the
-        // report (the CODE computes the plan vs real, the incomes,
-        // the expenses, the credits; the daemon renders the HTML and
-        // opens it in the browser)
-        ToolDef {
-            name: "fin_budget_set".to_string(),
-            read_only_hint: None,
-            description: "Sets the MONTHLY BUDGET (the plan) of a category: how much the user wants to spend on it in a month (e.g. 'Mercados' 400 EUR). Use when the user says they want to plan/limit a monthly spending ('o meu orcamento de mercados e 400 por mes'). Setting it again changes the value (upsert). The month is YYYY-MM (when the user does not say, use the current month)."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "mes": { "type": "string", "description": "the month, YYYY-MM (default in practice: the current month)" },
-                    "categoria": { "type": "string", "description": "the category's name (created if new, e.g. 'Mercados', 'Energia')" },
-                    "valor": { "type": "integer", "description": "the planned amount for the month, in CENTS (400.00 EUR = 40000)" }
-                },
-                "required": ["mes", "categoria", "valor"]
-            }),
-        },
-        // 5.21: the CONTRACTED values — the standing monthly values
-        // that enter the budget automatically (the rent, the ATL,
-        // the utilities). A value that varies (the bill) is set
-        // WITHOUT 'valor': the plan follows the real (the code's
-        // average of the last months)
-        ToolDef {
-            name: "fin_recorrente_set".to_string(),
-            read_only_hint: None,
-            description: "Registers a CONTRACTED / recurring monthly value that enters the budget AUTOMATICALLY (the rent, the child's ATL, the utilities, the sports): from 'desde' (YYYY-MM) until 'ate' (YYYY-MM, optional = open) the category's plan includes this value. Use when the user tells you a standing value and its change ('a renda vai ser 656 a partir de janeiro' = a NEW row from 2027-01; 'o ATL passa a ser 132' = a new row from that month, and the old one should get an 'ate'). WITH 'valor' (cents): the fixed amount. WITHOUT 'valor': the value FOLLOWS the real (the bill varies — the plan is the code's average of the last months with movement). Setting the same nome+desde+ate again changes it (upsert)."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "nome": { "type": "string", "description": "a short name for the standing value (e.g. 'Renda', 'ATL', 'Luz')" },
-                    "categoria": { "type": "string", "description": "the category's name (created if new, e.g. 'Renda', 'Energia')" },
-                    "valor": { "type": "integer", "description": "the fixed amount in CENTS (656.00 EUR = 65600). ABSENT when the value follows the real (the varying bills)" },
-                    "desde": { "type": "string", "description": "the first month the value is active, YYYY-MM" },
-                    "ate": { "type": "string", "description": "the last month the value is active, YYYY-MM (absent = open)" },
-                    "nota": { "type": "string", "description": "an optional note (e.g. 'mudanca de casa')" }
-                },
-                "required": ["nome", "categoria", "desde"]
-            }),
-        },
+        // 5.53: fin_add, fin_list, fin_set_category, fin_rule_add,
+        // fin_accounts moved to the financas plugin (the dylib). The
+        // core no longer declares them; the plugin's tools appear in
+        // the list via the PluginRegistry
+        // 5.53: fin_credit_set, fin_credit_list, fin_budget_set,
+        // fin_recorrente_set moved to the financas plugin (the
+        // dylib). The core no longer declares them
         ToolDef {
             name: "fin_report".to_string(),
             read_only_hint: Some(true),
@@ -1197,7 +1050,10 @@ mod tests {
         // code_index — the deep code index's door)
         // 5.53: +1 (self_update — the daemon's rebuild + rollback)
         // 5.53: +1 (plugin_reload — the plugins' re-discover + reload)
-        assert_eq!(defs.len(), 41);
+        // 5.53: -9 (fin_add, fin_list, fin_set_category, fin_rule_add,
+        // fin_accounts, fin_credit_set, fin_credit_list, fin_budget_set,
+        // fin_recorrente_set moved to the financas plugin)
+        assert_eq!(defs.len(), 32);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1222,15 +1078,6 @@ mod tests {
             "notify",
             "read_pdf",
             "fin_ingest",
-            "fin_add",
-            "fin_list",
-            "fin_set_category",
-            "fin_rule_add",
-            "fin_accounts",
-            "fin_credit_set",
-            "fin_credit_list",
-            "fin_budget_set",
-            "fin_recorrente_set",
             "fin_report",
             "fin_sync",
             "page_requirements",
