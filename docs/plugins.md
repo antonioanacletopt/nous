@@ -332,9 +332,17 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
       `fin.summary`) e o `http.rs` resolvem via o plugin (o
       `FinSourceFn` closure + o `find_plugin`). O core
       `fin.rs` encolheu ~600 linhas
-    - **6.3 fin_ingest (a seguir)**: a tool + a fn `ingest`
-      (depende do `pdf::extract_pages` + `stmt::parse`). O
-      plugin ganha a dep `lopdf` + o `stmt` (copiar o parser)
+    - **6.3 fin_ingest (FEITO, 5.54)**: a fn `ingest` + o
+      parser `stmt` (o state machine dos 3 layouts dos
+      extratos do Santander) saíram do core para o plugin
+      financas. O plugin ganhou a dep `pdf-extract` (a MESMA
+      fork vendorizada do core, path absolute porque o plugin
+      é compilado a partir do seu próprio dir) + o `stmt.rs`
+      (copiado, os MESMOS tests). O `DbAccess::exec` agora
+      devolve as linhas afectadas (o i64 do FFI). O core
+      `tool_fin_ingest` é agora a PORTA: resolve o path
+      relativo e encaminha para o `fin_ingest` do plugin. O
+      core `src/stmt.rs` foi removido (mod stmt em main.rs)
     - **6.4 fin_sync (a seguir)**: a tool + o `eb.rs` (ASPSp +
       browser + guard). O plugin ganha a dep `reqwest`/`rustls`
       + o guard via callback core->plugin
