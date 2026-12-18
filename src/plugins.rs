@@ -483,6 +483,29 @@ impl PluginRegistry {
     pub fn metrics_for(&self, name: &str) -> Option<J> {
         self.find_plugin(name).map(|p| p.metrics())
     }
+    /// 8c: ALL the loaded plugins' metrics as a JSON array (the panel's
+    /// /v1/stats + /v1/painel read it). One object per plugin: the name,
+    /// the number of tools, the contracts it provides, and the metrics
+    /// (calls, errors, avg_ms, last_ms)
+    pub fn metrics_snapshot(&self) -> J {
+        let arr: Vec<J> = self
+            .plugins
+            .iter()
+            .map(|p| {
+                let m = p.metrics();
+                json!({
+                    "name": p.name(),
+                    "tools": p.tools().len(),
+                    "provides": p.provides(),
+                    "calls": m["calls"],
+                    "errors": m["errors"],
+                    "avg_ms": m["avg_ms"],
+                    "last_ms": m["last_ms"],
+                })
+            })
+            .collect();
+        json!(arr)
+    }
     /// 8c: DISABLE a plugin (the plugin_disable tool). Removes it from
     /// the registry WITHOUT a daemon restart: its tools disappear from
     /// the next ask, its tick stops. The dylib stays loaded for the

@@ -536,6 +536,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("pn_embed", "embed: {} {}", "embed: {} {}"),
     ("pn_ok", "ok", "ok"),
     ("pn_fora", "fora", "down"),
+    // 8c: the plugins' metrics in the panel (the auto-improvement's
+    // feedback). The header line + one sub-line per plugin (the name,
+    // the calls, the errors). A plugin with errors is the one the
+    // model should improve
+    ("pn_plugins", "plugins: {} ativos", "plugins: {} active"),
+    ("pn_plugin", "  {}: {} cham, {} err", "  {}: {} calls, {} err"),
+    ("pn_plugin_falha", "  {} FALHOU", "  {} FAILED"),
     ("pn_grafo", "grafo: {} claims", "graph: {} claims"),
     ("pn_pendentes", "  {} pendentes", "  {} pending"),
     ("pn_sono_dormir", "sono: a dormir", "sleep: sleeping"),

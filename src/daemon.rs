@@ -1265,6 +1265,19 @@ impl Daemon {
         self.stats_payload()
     }
 
+    /// 8c: the plugins' metrics for the panel (/v1/stats + /v1/painel).
+    /// One lock, one snapshot: the loaded plugins' metrics (the
+    /// auto-improvement's feedback) + the failed loads (the reason).
+    fn plugins_payload(&self) -> J {
+        let reg = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
+        let carregados = reg.metrics_snapshot();
+        let falhados = reg.failures().to_vec();
+        json!({
+            "carregados": carregados,
+            "falhados": falhados
+        })
+    }
+
     fn stats_payload(&self) -> J {
         let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let pending = self
@@ -1371,6 +1384,9 @@ impl Daemon {
                 "valid_until": banco_st.valid_until,
                 "obs": banco_st.last_sync_obs
             },
+            // 8c: the plugins' METRICS (the auto-improvement's feedback,
+            // visible in the panel)
+            "plugins": self.plugins_payload(),
             // 5.18: the tunnel (the phone's door) — the state
             // file the tunnel's thread writes (Null = not
             // configured: no token file)

@@ -2194,6 +2194,39 @@ pub fn info_lines_from_data(
             l.push(crate::lang::ct("pn_tunel_fora").to_string());
         }
     }
+    // 8c: the plugins' metrics (the auto-improvement's feedback). One
+    // header line (the number active) + one sub-line per plugin (the
+    // name, the calls, the errors). A plugin with errors is the one
+    // the model should improve. The failed loads are flagged. Absent
+    // field (an old daemon) = the section drops out (fail-soft)
+    if let Some(p) = stats["plugins"].as_object() {
+        let carregados = p["carregados"].as_array();
+        if let Some(arr) = carregados {
+            if !arr.is_empty() {
+                l.push(crate::lang::cf1("pn_plugins", arr.len().to_string()));
+                for pl in arr {
+                    let name = pl["name"].as_str().unwrap_or("?");
+                    let calls = pl["calls"].as_u64().unwrap_or(0);
+                    let errors = pl["errors"].as_u64().unwrap_or(0);
+                    l.push(crate::lang::cf3(
+                        "pn_plugin",
+                        name,
+                        calls.to_string(),
+                        errors.to_string(),
+                    ));
+                }
+                // the failed loads (the user sees the missing crate, the
+                // compile error — the house never hides)
+                if let Some(fails) = p["falhados"].as_array() {
+                    for f in fails {
+                        if let Some(n) = f["name"].as_str() {
+                            l.push(crate::lang::cf1("pn_plugin_falha", n));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // 5.16t: the scheduled tasks (only when non-zero: the panel
     // is for the state that matters; the details are in `tarefas`).
     // Absent field = the line drops out (the same fail-soft as the
@@ -3780,6 +3813,43 @@ mod tests {
         // absent (an old daemon): no line
         let s4 = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c").join("\n");
         assert!(!s4.contains("banco:"), "{s4}");
+    }
+
+    // 8c: the plugins' metrics in the panel (the auto-improvement's
+    // feedback). The header (the number active) + one sub-line per
+    // plugin (the name, the calls, the errors) + the failed loads.
+    // Absent field (an old daemon) = no section (fail-soft)
+    #[test]
+    fn info_lines_from_data_shows_the_plugins_line() {
+        // two loaded plugins (one with errors) + one failed load
+        let stats = serde_json::json!({
+            "plugins": {
+                "carregados": [
+                    {"name": "financas", "tools": 15, "provides": ["financas"], "calls": 10, "errors": 0, "avg_ms": 12, "last_ms": 8},
+                    {"name": "readers", "tools": 1, "provides": ["readers"], "calls": 3, "errors": 1, "avg_ms": 40, "last_ms": 90}
+                ],
+                "falhados": [{"name": "quebrado", "reason": "compile error"}]
+            }
+        });
+        let l = info_lines_from_data(&stats, &serde_json::json!({}), "p", "c");
+        let s = l.join("\n");
+        assert!(s.contains("plugins: 2"), "{s}");
+        assert!(s.contains("financas"), "{s}");
+        assert!(s.contains("readers"), "{s}");
+        // the failed load is flagged
+        assert!(s.contains("quebrado"), "{s}");
+        // the lines never grow past 28 chars
+        assert!(
+            l.iter().all(|x| x.chars().count() <= 28),
+            "uma linha passa de 28: {s}"
+        );
+        // absent (an old daemon): no section
+        let s2 = info_lines_from_data(&serde_json::json!({}), &serde_json::json!({}), "p", "c").join("\n");
+        assert!(!s2.contains("plugins:"), "{s2}");
+        // empty (no plugins loaded): no header (the section drops out)
+        let stats_empty = serde_json::json!({"plugins": {"carregados": [], "falhados": []}});
+        let s3 = info_lines_from_data(&stats_empty, &serde_json::json!({}), "p", "c").join("\n");
+        assert!(!s3.contains("plugins:"), "{s3}");
     }
 
     // 5.17.2: the compact durations (the panel's lines never grow)
