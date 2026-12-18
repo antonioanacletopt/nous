@@ -454,15 +454,38 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 .find_map(|kv| kv.strip_prefix("mes="))
                 .map(str::to_string)
                 .filter(|m| !m.is_empty());
-            let (payload, status) = match &d.db {
-                Some(db) => match crate::fin::summary(db, mes.as_deref()) {
-                    Ok(v) => (v, 200),
-                    Err(e) => (json!({"error": e.to_string()}), 400),
-                },
-                None => (
-                    json!({"error": "the financial database is not available (nous.db did not open)"}),
-                    503,
-                ),
+            // 6.2: the summary lives in the financas plugin
+            let (payload, status) = {
+                let reg = d.plugins.lock().unwrap_or_else(|x| x.into_inner());
+                match reg.find("financas") {
+                    Some(lp) => {
+                        let db_ffi = reg.db_ffi();
+                        let penv = crate::plugins::PluginEnv {
+                            data_dir: &d.data_dir,
+                            db: db_ffi.as_ref(),
+                            log: &|s| d.log(s),
+                            vault: None,
+                        };
+                        let mut a = serde_json::Map::new();
+                        if let Some(m) = &mes {
+                            a.insert("mes".to_string(), json!(m));
+                        }
+                        let res = lp.call("fin_summary", &serde_json::Value::Object(a), &penv);
+                        match res {
+                            crate::plugins::PluginResult::Material(t) | crate::plugins::PluginResult::Empty(t) => {
+                                match serde_json::from_str::<serde_json::Value>(&t) {
+                                    Ok(v) => (v, 200),
+                                    Err(e) => (json!({"error": format!("plugin parse: {e}")}), 500),
+                                }
+                            }
+                            crate::plugins::PluginResult::Error(t) => (json!({"error": t}), 400),
+                        }
+                    }
+                    None => (
+                        json!({"error": "the financas plugin is not loaded"}),
+                        503,
+                    ),
+                }
             };
             Daemon::respond_json(request, payload, status);
         } else if !is_post
@@ -483,7 +506,39 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             // daemon's own stats_payload, built per request (the page
             // is DYNAMIC — it reflects the house AS IT IS now)
             let house = d.stats_payload_pub();
-            match crate::pages::render_house(&d.data_dir, d.db.as_ref(), &tipo, &params, Some(&house)) {
+            // 6.2: the fin.report/fin.summary sources resolve through the plugin
+            let fin_source: Option<Box<crate::pages::FinSourceFn<'_>>> = {
+                let f: Box<crate::pages::FinSourceFn<'_>> =
+                    Box::new(|source: &str, p: &std::collections::BTreeMap<String, String>, now: &str| -> anyhow::Result<serde_json::Value> {
+                    let reg = d.plugins.lock().unwrap_or_else(|x| x.into_inner());
+                    let lp = reg.find("financas")
+                        .ok_or_else(|| anyhow::anyhow!("the financas plugin is not loaded"))?;
+                    let db_ffi = reg.db_ffi();
+                    let penv = crate::plugins::PluginEnv {
+                        data_dir: &d.data_dir,
+                        db: db_ffi.as_ref(),
+                        log: &|s| d.log(s),
+                        vault: None,
+                    };
+                    let tool = if source == "fin.report" { "fin_report_data" } else { "fin_summary" };
+                    let mut a = serde_json::Map::new();
+                    if let Some(m) = p.get("mes").filter(|m| !m.is_empty()) {
+                        a.insert("mes".to_string(), serde_json::json!(m));
+                    }
+                    if source == "fin.report" {
+                        a.insert("now".to_string(), serde_json::json!(now));
+                    }
+                    let res = lp.call(tool, &serde_json::Value::Object(a), &penv);
+                    match res {
+                        crate::plugins::PluginResult::Material(t) | crate::plugins::PluginResult::Empty(t) => {
+                            serde_json::from_str(&t).map_err(|e| anyhow::anyhow!("plugin parse: {e}"))
+                        }
+                        crate::plugins::PluginResult::Error(t) => Err(anyhow::anyhow!("{t}")),
+                    }
+                    });
+                Some(f)
+            };
+            match crate::pages::render_house(&d.data_dir, d.db.as_ref(), &tipo, &params, Some(&house), fin_source.as_deref()) {
                 Ok((html, ctx)) => {
                     // 5.30: the delivery log — what the client RECEIVED
                     d.log(&format!(

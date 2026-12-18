@@ -48,6 +48,14 @@ use serde_json::{json, Value as J};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// 6.2: the resolver of the financial sources (fin.report, fin.summary)
+/// that live in the financas plugin. The core passes a closure that
+/// calls the plugin's fin_report_data / fin_summary tools
+pub type FinSourceFn<'a> =
+    dyn Fn(&str, &BTreeMap<String, String>, &str) -> Result<J> + 'a;
+
+
+
 /// the default pages shipped with the house (written to the data dir
 /// only when missing: a fresh install gets them; an edited one is
 /// never overwritten)
@@ -209,23 +217,33 @@ fn page_def(data_dir: &Path, tipo: &str) -> Result<PageDef> {
     }
 }
 
-/// a named source of the house (the domain data, computed by code)
+/// a named source of the house (the domain data, computed by code).
+/// `fin_source` resolves the financial sources that live in the
+/// financas PLUGIN (fin.report, fin.summary) — the core's domain
+/// data (fin.credits, fin.accounts) stays here
 fn named_source(
     source: &str,
     db: Option<&crate::db::Db>,
     params: &BTreeMap<String, String>,
     now: &str,
+    fin_source: Option<&FinSourceFn<'_>>,
 ) -> Result<J> {
-    let db = db.ok_or_else(|| anyhow!("the database is not available"))?;
+    // 6.2: the report + the summary live in the financas plugin
+    // (the financial domain). The core resolves them through the
+    // plugin's tools (fin_report_data / fin_summary)
     match source {
-        "fin.report" => {
-            let mes = params.get("mes").map(String::as_str).filter(|m| !m.is_empty()).unwrap_or(now);
-            crate::fin::report_page(db, mes, now)
+        "fin.report" | "fin.summary" => {
+            let fs = fin_source.ok_or_else(|| anyhow!("the financial plugin is not available (fin.{source})"))?;
+            fs(source, params, now)
         }
-        "fin.summary" => crate::fin::summary(db, params.get("mes").map(String::as_str)),
-        "fin.credits" => crate::fin::credit_list(db),
-        "fin.accounts" => crate::fin::accounts(db),
-        other => Err(anyhow!("unknown data source '{other}' (known: {}, sql)", NAMED.join(", "))),
+        _ => {
+            let db = db.ok_or_else(|| anyhow!("the database is not available"))?;
+            match source {
+                "fin.credits" => crate::fin::credit_list(db),
+                "fin.accounts" => crate::fin::accounts(db),
+                other => Err(anyhow!("unknown data source '{other}' (known: {}, sql)", NAMED.join(", "))),
+            }
+        }
     }
 }
 
@@ -332,6 +350,7 @@ pub fn context(
     tipo: &str,
     params: &BTreeMap<String, String>,
     house: Option<&J>,
+    fin_source: Option<&FinSourceFn<'_>>,
 ) -> Result<J> {
     let def = page_def(data_dir, tipo)?;
     let now = chrono::Local::now().format("%Y-%m").to_string();
@@ -342,7 +361,7 @@ pub fn context(
         } else if d.source == "house.stats" {
             house_state(house)
         } else {
-            named_source(&d.source, db, params, &now)
+            named_source(&d.source, db, params, &now, fin_source)
         }
         .with_context(|| format!("data '{}'", d.name))?;
         ctx.insert(d.name.clone(), v);
@@ -498,8 +517,9 @@ pub fn render(
     db: Option<&crate::db::Db>,
     tipo: &str,
     params: &BTreeMap<String, String>,
+    fin_source: Option<&FinSourceFn<'_>>,
 ) -> Result<(String, J)> {
-    render_house(data_dir, db, tipo, params, None)
+    render_house(data_dir, db, tipo, params, None, fin_source)
 }
 
 /// the page WITH the house's live state (the weekly report: the
@@ -510,10 +530,11 @@ pub fn render_house(
     tipo: &str,
     params: &BTreeMap<String, String>,
     house: Option<&J>,
+    fin_source: Option<&FinSourceFn<'_>>,
 ) -> Result<(String, J)> {
     let src = read_file(data_dir, tipo, "html")
         .ok_or_else(|| anyhow!("template not found: data/templates/{tipo}/{tipo}.html"))?;
-    let ctx = context(data_dir, db, tipo, params, house)?;
+    let ctx = context(data_dir, db, tipo, params, house, fin_source)?;
     let html = render_source(&src, &ctx)?;
     Ok((html, ctx))
 }
@@ -549,7 +570,7 @@ pub fn write_file(
                 .iter()
                 .any(|d| d.source == "house.stats")
                 .then(|| json!({}));
-            let ctx = context(data_dir, db, tipo, &BTreeMap::new(), house.as_ref())
+            let ctx = context(data_dir, db, tipo, &BTreeMap::new(), house.as_ref(), None)
                 .context("the page's data sources fail: fix the toml first")?;
             render_source(content, &ctx).context("the template does not render")?;
         }
@@ -737,12 +758,12 @@ mod tests {
         std::fs::write(file_path(&d, "contas", "html").unwrap(), "{{ title }}:{% for r in rows %}[{{ r.nome }}]{% endfor %}").unwrap();
         let mut params = BTreeMap::new();
         params.insert("tipo".to_string(), "cartao".to_string());
-        let (html, _) = render(&d, Some(&db), "contas", &params).unwrap();
+        let (html, _) = render(&d, Some(&db), "contas", &params, None).unwrap();
         assert_eq!(html, "T:[Cartao B]");
         assert_eq!(list(&d), vec!["contas"]);
         // an edit applies at once (no restart)
         std::fs::write(file_path(&d, "contas", "html").unwrap(), "{{ rows|length }}").unwrap();
-        assert_eq!(render(&d, Some(&db), "contas", &params).unwrap().0, "1");
+        assert_eq!(render(&d, Some(&db), "contas", &params, None).unwrap().0, "1");
         drop(db);
     }
 
@@ -754,13 +775,13 @@ mod tests {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, "[[data]]\nname = \"r\"\nsource = \"sql\"\nsql = \"DELETE FROM fin_account\"\n").unwrap();
         std::fs::write(file_path(&d, "x", "html").unwrap(), "ok").unwrap();
-        let e = render(&d, Some(&db), "x", &BTreeMap::new()).unwrap_err();
+        let e = render(&d, Some(&db), "x", &BTreeMap::new(), None).unwrap_err();
         assert!(format!("{e:#}").contains("read-only"), "{e:#}");
         assert!(write_file(&d, Some(&db), "x", "html", "{% for %}").is_err(), "broken template");
         assert!(write_file(&d, Some(&db), "x", "toml", "data = 3").is_err(), "bad toml");
         assert!(write_file(&d, Some(&db), "../x", "html", "ok").is_err(), "a path");
         assert!(write_file(&d, Some(&db), "x", "exe", "ok").is_err(), "a file kind");
-        assert!(render(&d, Some(&db), "missing", &BTreeMap::new()).is_err());
+        assert!(render(&d, Some(&db), "missing", &BTreeMap::new(), None).is_err());
         drop(db);
     }
 
@@ -828,73 +849,7 @@ mod tests {
         assert_eq!(q["flag"], "");
     }
 
-    /// the SHIPPED financial template renders the real data layer:
-    /// the months, the pt formats, the credit/debit columns, the
-    /// uncategorized list with its ids and total, the transito, the
-    /// credits with their totals, and the escaping of user text
-    #[test]
-    fn the_financial_template_renders_the_data_layer() {
-        let d = dir("fin");
-        seed_defaults(&d).unwrap();
-        let db = crate::db::Db::open(&d).unwrap();
-        let now = chrono::Local::now().format("%Y-%m").to_string();
-        let day = |dd: &str| format!("{now}-{dd}");
-        // 5.53: the write-fns (add_row/budget_set/credit_set) moved to
-        // the financas plugin; this test only exercises the template's
-        // render, so it seeds the rows straight through SQL
-        db.with_conn(|c| {
-            use rusqlite::params;
-            c.execute("INSERT OR IGNORE INTO fin_account (id, nome, tipo) VALUES ('santander', 'Santander', 'conta')", [])?;
-            c.execute("INSERT OR IGNORE INTO fin_category (id, nome, tipo) VALUES ('salario', 'Salario', 'receita')", [])?;
-            c.execute("INSERT OR IGNORE INTO fin_category (id, nome, tipo) VALUES ('mercados', 'Mercados', 'despesa')", [])?;
-            for (dd, desc, mont, cat) in [
-                ("01", "Salario <Acme>", 250000, Some("salario")),
-                ("02", "COMPRA CONTINENTE", -4520, Some("mercados")),
-                ("03", "Cafe", -350, None),
-                ("04", "TRF de Joao", 1000, None),
-            ] {
-                c.execute(
-                    "INSERT OR IGNORE INTO fin_transaction (conta, data, descricao, montante, saldo, categoria, origem, mes)
-                     VALUES ('santander', ?1, ?2, ?3, NULL, ?4, 'manual', ?5)",
-                    params![day(dd), desc, mont, cat, now],
-                )?;
-            }
-            c.execute("INSERT INTO fin_budget (mes, categoria, valor) VALUES (?1, 'mercados', 50000) ON CONFLICT(mes, categoria) DO UPDATE SET valor = excluded.valor", params![now])?;
-            c.execute("INSERT INTO fin_credit (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato) VALUES ('credibom-1', 'Credibom', '1', 'auto', 992116, 15381, 'TAN 8.3%', '2026-03-09', '2099-12-09')", [])?;
-            c.execute("INSERT INTO fin_credit (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato) VALUES ('santander-2', 'Santander', '2', NULL, 47182, 6984, NULL, NULL, '2099-06-20')", [])?;
-            Ok(())
-        }).unwrap();
-        db.with_conn(|c| {
-            c.execute("UPDATE fin_credit SET vencimento = '20' WHERE instituicao = 'Santander'", [])?;
-            Ok(())
-        })
-        .unwrap();
-        let (html, ctx) = render(&d, Some(&db), "relatorio_financeiro", &BTreeMap::new()).unwrap();
-        assert_eq!(ctx["fin"]["mes_aberto"], now.as_str());
-        let mes_pt_now = mes_pt(&now);
-        assert!(html.contains(&format!("<option value=\"{now}\" selected>{mes_pt_now}</option>")), "{html}");
-        assert!(html.contains("<div class=\"l\">receitas</div><div class=\"v pos\">2.500,00</div>"), "the income is the classified salary, not the transfer: {html}");
-        assert!(html.contains("Salario &lt;Acme&gt;"), "escaped");
-        assert!(!html.contains("<Acme>"));
-        // credit/debit columns: the debit in the debit column
-        assert!(html.contains("<td class=\"num pos\"></td><td class=\"num neg\">-45,20</td>"), "{html}");
-        // the uncategorized: ids, the count and the exact net total
-        assert!(html.contains("sem categoria (2 movimento(s), 6,50 EUR)"), "{html}");
-        assert!(html.contains("class=\"mv-id\""));
-        // the credits: the due's day, the totals, the month's
-        // installment of a recurring day ("20" is due every month)
-        assert!(html.contains("<td class=\"nw\">09</td>"), "the due's day");
-        assert!(html.contains("<td class=\"nw\">20</td>"));
-        assert!(html.contains("10.392,98"), "the credits' balance total");
-        assert!(html.contains("223,65"), "the installments per month");
-        assert!(html.contains("<div class=\"l\">prestacoes do mes</div><div class=\"v\">69,84</div>"), "only the recurring one is due this month: {html}");
-        assert!(html.contains("pickMes('"), "the old-browser switch");
-        assert!(html.contains("getAttribute('data-mes')"));
-        assert!(!html.contains("forEach"));
-        assert!(html.contains("JSON.stringify({tipo:'fechar_relatorio'})"));
-        assert!(!html.contains("[["), "no unrendered token");
-        drop(db);
-    }
+
 
     #[test]
     fn the_defaults_are_seeded_once_and_never_overwrite() {

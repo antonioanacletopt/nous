@@ -2426,6 +2426,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             exe: self_exe.as_deref(),
                             self_update_cfg: Some(&d.cfg.self_update),
                             api_port: d.cfg.api.port,
+                            plugins: Some(d.plugins.as_ref()),
                         };
                         let rid = format!("c{}", d.req_seq.fetch_add(1, Ordering::SeqCst));
                         match d.run_tool(&env, &name, &args, &rid) {
@@ -3007,7 +3008,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // so no separate router call is needed
         let house = self.stats_payload();
         let params = std::collections::BTreeMap::new();
-        match crate::pages::render_house(&self.data_dir, self.db.as_ref(), "relatorio_semanal", &params, Some(&house)) {
+        match crate::pages::render_house(&self.data_dir, self.db.as_ref(), "relatorio_semanal", &params, Some(&house), None) {
             Ok((html, _)) => {
                 self.log(&format!("weekly report: page rendered ({} bytes)", html.len()));
                 self.send_weekly_email(&html);
@@ -6273,6 +6274,9 @@ request.".to_string()
             // 5.53: the [self_update] config (the source dir to rebuild)
             self_update_cfg: Some(&self.cfg.self_update),
             api_port: self.cfg.api.port,
+            // 6.2: the plugins (the fin_report's fin.report/fin.summary
+            // sources resolve through the financas plugin)
+            plugins: Some(self.plugins.as_ref()),
         };
         loop {
             // 5.10 (B): Esc in the TUI = stop now (without a new call);
@@ -11004,6 +11008,10 @@ pub struct ToolEnv<'a> {
     /// 5.53: the API port to probe after a self-update (the
     /// [api] port). The self_update's /health probe targets it
     api_port: u16,
+    /// 6.2: the plugins' registry (the fin_report tool resolves the
+    /// 'fin.report'/'fin.summary' sources through the financas
+    /// plugin). None outside the daemon's ask paths
+    plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
 }
 
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the

@@ -1265,7 +1265,42 @@ pub(super) fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str
     // FILES (data/templates/relatorio_financeiro/); no HTML in code
     let mut params = BTreeMap::new();
     params.insert("mes".to_string(), mes.clone());
-    match crate::pages::render(data_dir, Some(db), "relatorio_financeiro", &params) {
+    // 6.2: the 'fin.report'/'fin.summary' sources resolve through the
+    // financas PLUGIN (the financial domain). The closure calls the
+    // plugin's fin_report_data / fin_summary tools
+    let fin_source: Option<Box<crate::pages::FinSourceFn<'_>>> =
+        env.and_then(|e| e.plugins).map(|plugins| {
+            let f: Box<crate::pages::FinSourceFn<'_>> =
+                Box::new(move |source: &str, p: &BTreeMap<String, String>, now: &str| -> anyhow::Result<J> {
+                let reg = plugins.lock().unwrap_or_else(|x| x.into_inner());
+                let lp = reg.find("financas")
+                    .ok_or_else(|| anyhow::anyhow!("the financas plugin is not loaded"))?;
+                let db_ffi = reg.db_ffi();
+                let penv = crate::plugins::PluginEnv {
+                    data_dir,
+                    db: db_ffi.as_ref(),
+                    log: &|s| log(s),
+                    vault: None,
+                };
+                let tool = if source == "fin.report" { "fin_report_data" } else { "fin_summary" };
+                let mut a = serde_json::Map::new();
+                if let Some(m) = p.get("mes").filter(|m| !m.is_empty()) {
+                    a.insert("mes".to_string(), json!(m));
+                }
+                if source == "fin.report" {
+                    a.insert("now".to_string(), json!(now));
+                }
+                let res = lp.call(tool, &J::Object(a), &penv);
+                match res {
+                    crate::plugins::PluginResult::Material(t) | crate::plugins::PluginResult::Empty(t) => {
+                        serde_json::from_str(&t).map_err(|e| anyhow::anyhow!("plugin parse: {e}"))
+                    }
+                    crate::plugins::PluginResult::Error(t) => Err(anyhow::anyhow!("{t}")),
+                }
+            });
+            f
+        });
+        match crate::pages::render(data_dir, Some(db), "relatorio_financeiro", &params, fin_source.as_deref()) {
         Ok((html, ctx)) => {
             let fin = &ctx["fin"];
             let aberto = fin["mes_aberto"].as_str().unwrap_or(&mes).to_string();
@@ -1419,7 +1454,40 @@ pub(super) fn tool_page_show(env: Option<&ToolEnv>, args: &J) -> ToolResult {
                 .collect()
         })
         .unwrap_or_default();
-    match crate::pages::render(data_dir, env.db, &tipo, &params) {
+    // 6.2: the fin.report/fin.summary sources resolve through the plugin
+    let fin_source: Option<Box<crate::pages::FinSourceFn<'_>>> =
+        env.plugins.map(|plugins| {
+            let f: Box<crate::pages::FinSourceFn<'_>> =
+                Box::new(move |source: &str, p: &BTreeMap<String, String>, now: &str| -> anyhow::Result<J> {
+                let reg = plugins.lock().unwrap_or_else(|x| x.into_inner());
+                let lp = reg.find("financas")
+                    .ok_or_else(|| anyhow::anyhow!("the financas plugin is not loaded"))?;
+                let db_ffi = reg.db_ffi();
+                let penv = crate::plugins::PluginEnv {
+                    data_dir,
+                    db: db_ffi.as_ref(),
+                    log: &|_| {},
+                    vault: None,
+                };
+                let tool = if source == "fin.report" { "fin_report_data" } else { "fin_summary" };
+                let mut a = serde_json::Map::new();
+                if let Some(m) = p.get("mes").filter(|m| !m.is_empty()) {
+                    a.insert("mes".to_string(), json!(m));
+                }
+                if source == "fin.report" {
+                    a.insert("now".to_string(), json!(now));
+                }
+                let res = lp.call(tool, &J::Object(a), &penv);
+                match res {
+                    crate::plugins::PluginResult::Material(t) | crate::plugins::PluginResult::Empty(t) => {
+                        serde_json::from_str(&t).map_err(|e| anyhow::anyhow!("plugin parse: {e}"))
+                    }
+                    crate::plugins::PluginResult::Error(t) => Err(anyhow::anyhow!("{t}")),
+                }
+            });
+            f
+        });
+        match crate::pages::render(data_dir, env.db, &tipo, &params, fin_source.as_deref()) {
         Ok((html, _)) => {
             let query = params
                 .iter()

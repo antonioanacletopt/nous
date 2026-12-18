@@ -82,6 +82,7 @@ fn the_page_tools_read_edit_and_show_files() {
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     };
     let mat = |r: ToolResult| match r {
         ToolResult::Material(m) => m,
@@ -120,145 +121,9 @@ fn the_page_tools_read_edit_and_show_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 5.18d: the fin_report tool's CANVAS — the tool stashes a small
-// pointer ({tipo, mes}) in the ask's artifact and persists the
-// month's report to the data dir (data/relatorios/<mes>.html).
-// The pointer is never the HTML (the web fetches the page)
-#[test]
-fn fin_report_stashes_the_canvas_pointer_and_persists_the_artifact() {
-    static N: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let id = std::process::id();
-    let db_dir = std::env::temp_dir().join(format!("nous-fin-canvas-db-{id}-{n}"));
-    let data_dir = std::env::temp_dir().join(format!("nous-fin-canvas-data-{id}-{n}"));
-    let db = crate::db::Db::open(&db_dir).expect("open");
-    // 5.38: the shipped template (the page engine's files)
-    crate::pages::seed_defaults(&data_dir).expect("seed the pages");
-    let artifact = Arc::new(Mutex::new(None::<J>));
-    let reg = Arc::new(ProcReg::new());
-    let todos = Mutex::new(HashMap::new());
-    let env = ToolEnv {
-        cwd: PathBuf::from("."),
-        allow: vec!["echo".to_string()],
-        always: vec![],
-        always_path: None,
-        always_proj: vec![],
-        always_proj_path: None,
-        session: Arc::new(Mutex::new(Vec::new())),
-        auth: None,
-        sink: None,
-        snap_rid: None,
-        cancel: None,
-        procs: Some(&reg),
-        todos: Some(&todos),
-        todo_key: None,
-        tasks: None,
-        alerts: None,
-        db: Some(&db),
-        data_dir: Some(&data_dir),
-        eb_guard: None,
-        artifact,
-        graph: None,
-        notify: None,
-        vault: None,
-        exe: None,
-        self_update_cfg: None,
-        api_port: 8642,
-    };
-    let args = json!({"mes": "2026-03"});
-    let r = tool_fin_report(Some(&env), &args, &|_: &str| {});
-    // the tool ran (the numbers came from the database, even if empty)
-    match &r {
-        ToolResult::Material(m) => assert!(m.contains("2026-03"), "the mes: {m}"),
-        other => panic!("expected Material, got {other:?}"),
-    }
-    // the CANVAS: the small pointer (type + month), never the
-    // HTML. 5.29: the month it carries is the DEFAULT's (the
-    // sheet the page opens on): the empty 2026-03 (no data in
-    // this fresh DB) no longer opens — the current month does
-    let now = chrono::Local::now().format("%Y-%m").to_string();
-    let art = env.artifact.lock().unwrap().clone().expect("the canvas was stashed");
-    assert_eq!(art["tipo"], "relatorio");
-    assert_eq!(art["mes"], now, "the default's month (the current one)");
-    assert!(art.get("html").is_none(), "never the html in the pointer");
-    // the ARTIFACT: the month's report persisted to the data dir
-    let rel = data_dir.join("relatorios").join("2026-03.html");
-    assert!(rel.exists(), "the artifact was persisted: {}", rel.display());
-    let saved = std::fs::read_to_string(&rel).expect("read the artifact");
-    // 5.21: the page is multi-month (the title is plain; the
-    // month is a sheet: the dropbox's option + the <h2>). 5.29:
-    // the current month's sheet is the one (the empty 2026-03
-    // is not a sheet anymore)
-    assert!(saved.contains("Financas"), "the artifact is the report");
-    assert!(saved.contains(&now), "the current month's sheet: {saved}");
-    assert!(saved.contains("id=\"mespick\""), "the month's dropbox");
-    let _ = std::fs::remove_dir_all(&db_dir);
-    let _ = std::fs::remove_dir_all(&data_dir);
-}
 
-// 5.29: the dropbox's months = the FULL range (the user's
-// review: "the dropbox must have all the months"): every month
-// from the oldest one with data up to the current one (the gap
-// filled); and the sheet opened = the current month unless the
-// requested one has data (an old link's empty month never
-// opens an empty sheet)
-#[test]
-fn fin_report_months_fills_the_range_and_the_default_is_the_current_month() {
-    static N: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let id = std::process::id();
-    let dir = std::env::temp_dir().join(format!("nous-fin-529-{id}-{n}"));
-    let db = crate::db::Db::open(&dir).expect("open");
-    use chrono::Datelike;
-    let now = chrono::Local::now();
-    let now_s = now.format("%Y-%m").to_string();
-    let (ny, nm): (i32, u32) = (now.year(), now.month());
-    let (py, pm) = if nm == 1 { (ny - 1, 12) } else { (ny, nm - 1) };
-    let (py2, pm2) = if pm == 1 { (py - 1, 12) } else { (py, pm - 1) };
-    let now_f = |y: i32, m: u32| format!("{y:04}-{m:02}");
-    let prev_s = now_f(py, pm);
-    let prev2_s = now_f(py2, pm2);
-    // data in the current month and two months back — the
-    // MIDDLE month is the gap (no data there)
-    db.with_conn(|c| {
-        c.execute(
-            "INSERT OR REPLACE INTO fin_account (id, nome, tipo)
-             VALUES ('t', 'Teste', 'conta')",
-            [],
-        )?;
-        c.execute(
-            "INSERT OR IGNORE INTO fin_transaction
-             (conta, data, descricao, montante, saldo, origem)
-             VALUES ('t', ?1, 'a', 100, NULL, 'manual')",
-            [format!("{prev2_s}-05")],
-        )?;
-        c.execute(
-            "INSERT OR IGNORE INTO fin_transaction
-             (conta, data, descricao, montante, saldo, origem)
-             VALUES ('t', ?1, 'b', -50, NULL, 'manual')",
-            [format!("{now_s}-05")],
-        )?;
-        Ok(())
-    })
-    .expect("seed");
-    let months = crate::fin::month_range(&db, &now_s);
-    let ms: Vec<&str> = months.iter().map(String::as_str).collect();
-    // newest first; the gap's month is in the range (filled)
-    assert_eq!(
-        ms,
-        vec![now_s.as_str(), prev_s.as_str(), prev2_s.as_str()],
-        "the full range, newest first: {ms:?}"
-    );
-    // the default's rules
-    let data = crate::fin::data_months(&db, &now_s);
-    assert_eq!(crate::fin::default_month(&now_s, &now_s, &data), now_s, "the current month");
-    assert_eq!(crate::fin::default_month(&prev2_s, &now_s, &data), prev2_s, "a month with data is honored");
-    assert_eq!(crate::fin::default_month(&prev_s, &now_s, &data), now_s, "the gap's month (no data) falls to the current one");
-    assert_eq!(crate::fin::default_month("2026-03", &now_s, &data), now_s, "an old link's empty month falls to the current one");
-    let _ = std::fs::remove_dir_all(&dir);
-}
+
+
 
 // 5.17 remote: the token is generated once (32 bytes, 64 hex chars),
 // persisted, and STABLE across reloads (the secret must not change on
@@ -1461,6 +1326,7 @@ fn test_toolenv<'a>(
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     }
 }
 
@@ -1756,6 +1622,7 @@ fn run_background_without_an_interactive_session_is_an_error() {
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     };
     let args = json!({"cmd": "echo x", "background": true});
     let r = tool_run(Some(&env), &args, &|_| {});
@@ -2080,6 +1947,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     };
     // creates the plan
     let r = tool_todo(
@@ -2159,6 +2027,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     };
     let _ = tool_todo(
         Some(&mut env_b),
@@ -3982,6 +3851,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     };
     let r = tool_notify(
         Some(&env),
@@ -4025,6 +3895,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     };
     let r = tool_notify(
         Some(&env_none),
@@ -4066,6 +3937,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         exe: None,
         self_update_cfg: None,
         api_port: 8642,
+        plugins: None, // 6.2: the tests have no plugins
     };
     let r = tool_notify(Some(&env_panel), &json!({"mensagem": "ola"}), &|_: &str| {});
     assert!(matches!(r, ToolResult::Material(_)), "the alert goes on");

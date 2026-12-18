@@ -309,6 +309,8 @@ degraded={degraded})"
                         exe: self_exe.as_deref(),
                         self_update_cfg: Some(&d.cfg.self_update),
                         api_port: d.cfg.api.port,
+                        // 6.2: the plugins (the fin_report's sources)
+                        plugins: Some(d.plugins.as_ref()),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(AskParams {
                         graph: &d.graph, llm: &d.llm, secrets: &d.secrets,
