@@ -1973,6 +1973,46 @@ fn plan_has_pending_drives_the_auto_continue() {
 }
 
 #[test]
+fn plan_next_task_and_done_count_feed_the_progress() {
+    // the next sub-task the auto-continue announces: the first
+    // in_progress, else the first pending, else None (complete/empty)
+    let plan = vec![
+        Task {
+            text: "feito".into(),
+            state: "done".into(),
+        },
+        Task {
+            text: "a fazer".into(),
+            state: "pending".into(),
+        },
+        Task {
+            text: "em curso".into(),
+            state: "in_progress".into(),
+        },
+    ];
+    // in_progress wins over pending
+    assert_eq!(plan_next_task(&plan), Some("em curso"));
+    // only pending (no in_progress) = the first pending
+    let only_pending = vec![Task {
+        text: "a fazer".into(),
+        state: "pending".into(),
+    }];
+    assert_eq!(plan_next_task(&only_pending), Some("a fazer"));
+    // all done = None (the task is finished)
+    let all_done = vec![Task {
+        text: "x".into(),
+        state: "done".into(),
+    }];
+    assert_eq!(plan_next_task(&all_done), None);
+    // empty plan = None
+    assert_eq!(plan_next_task(&[]), None);
+    // the progress: how many are done
+    assert_eq!(plan_done_count(&plan), 1);
+    assert_eq!(plan_done_count(&all_done), 1);
+    assert_eq!(plan_done_count(&[]), 0);
+}
+
+#[test]
 fn tool_todo_saves_replaces_clears_and_emits_event() {
     let reg = Arc::new(ProcReg::new());
     let todos = Mutex::new(HashMap::new());

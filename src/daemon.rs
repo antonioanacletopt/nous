@@ -11103,6 +11103,23 @@ pub(super) fn plan_has_pending(tasks: &[Task]) -> bool {
     tasks.iter().any(|t| t.state != "done")
 }
 
+/// the NEXT sub-task to work on (the one the auto-continue announces to
+/// the user): the first `in_progress`, else the first `pending`, else
+/// `None` (the plan is complete or empty). Pure, unit-testable
+pub(super) fn plan_next_task(tasks: &[Task]) -> Option<&str> {
+    tasks
+        .iter()
+        .find(|t| t.state == "in_progress")
+        .or_else(|| tasks.iter().find(|t| t.state == "pending"))
+        .map(|t| t.text.as_str())
+}
+
+/// how many sub-tasks are done (the progress the user sees between
+/// steps: "3/7 done"). Pure, unit-testable
+pub(super) fn plan_done_count(tasks: &[Task]) -> usize {
+    tasks.iter().filter(|t| t.state == "done").count()
+}
+
 /// the auto-continue's safety net (the continuous task): the maximum
 /// number of CONTINUATION steps in one user ask. The loop runs while
 /// the plan has pending sub-tasks, so a genuinely long task (hours or

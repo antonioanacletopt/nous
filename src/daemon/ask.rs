@@ -4,8 +4,9 @@
 //! behavior change: the code is byte-identical except `self` -> `d`
 //! (the daemon, the same Arc the caller holds)
 use super::{
-    append_log, ask_once, ctx_with_cwd, is_degenerate_answer, plan_for, plan_has_pending,
-    shell_always_load, AskGuard, AskParams, AUTO_CONTINUE_MAX_STEPS, Daemon, ToolEnv,
+    append_log, ask_once, ctx_with_cwd, is_degenerate_answer, plan_done_count, plan_for,
+    plan_has_pending, plan_next_task, shell_always_load, AskGuard, AskParams,
+    AUTO_CONTINUE_MAX_STEPS, Daemon, ToolEnv,
 };
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -449,30 +450,57 @@ degraded={degraded})"
             let mut final_status = status;
             let mut final_ids = ids;
             let mut steps = 0usize;
+            // the NO-PROGRESS guard (the continuous task's safety net
+            // against a model that "mols"): the plan's signature before
+            // each step. If a step finishes and the plan is UNCHANGED
+            // (the model did not update it — no sub-task moved to done,
+            // no text changed), the model is not making real progress.
+            // Two such steps in a row = the continuation STOPS and the
+            // answer says the task is stuck (the user decides what to
+            // do). This prevents a local model (the 8B) from burning
+            // 200 steps without moving the plan
+            let mut prev_sig: Option<String> = None;
+            let mut no_progress = 0usize;
             while let Some(c) = &cwd {
+                // read the plan ONCE (the progress + the next sub-task
+                // the user sees in the feedback)
+                let plan = plan_for(d, c).unwrap_or_default();
                 if cancelled
                     || steps >= AUTO_CONTINUE_MAX_STEPS
-                    || !plan_has_pending(&plan_for(d, c).unwrap_or_default())
+                    || !plan_has_pending(&plan)
                 {
                     break;
                 }
                 steps += 1;
+                // the user sees WHAT the daemon is doing (the sub-task)
+                // and the PROGRESS (done/total), not just "passo N"
+                let done = plan_done_count(&plan);
+                let total = plan.len();
+                let next = plan_next_task(&plan).unwrap_or("?");
                 d.log(&format!(
-                    "{rid}: auto-continue: step {steps} (the plan still has pending sub-tasks in {c})"
+                    "{rid}: auto-continue: step {steps} — {next} ({done}/{total} done, {c})"
                 ));
-                // the user sees the daemon advancing (the TUI's status)
                 if let Some(s) = stream {
                     let _ = s.sink.event(json!({
                         "t": "status",
-                        "msg": format!("a avançar o plano (passo {steps})...")
+                        "msg": format!("passo {steps}: {next}  ({done}/{total})")
                     }));
                 }
                 // the next step: a NEW ask (the same path as the chat:
                 // tools, routes, session, plan). The continuation prompt
                 // tells the model to keep working on the next pending
-                // sub-task and only answer when the WHOLE task is done
+                // sub-task and only answer when the WHOLE task is done.
+                //
+                // IMPORTANT (the continuous task, option 1): the prompt
+                // is written to be classified as COMPLEX by the router
+                // (is_complex_question: >300 chars + keywords like
+                // "analisar", "plano", "arquitetura"). With auto_model
+                // ON, a SIMPLE prompt would be routed to the FAST model
+                // (the cheap one) — which cannot carry a big task. The
+                // continuation step MUST go to the preferred (the
+                // remote, in the user's normal case), not the fast one.
                 let cont_v = json!({
-                    "pergunta": "CONTINUE the task: work on the next pending sub-task of the current plan (the CURRENT PLAN in your context). Update the plan with the todo tool as you go. Only give the final answer when the WHOLE task is complete.",
+                    "pergunta": "CONTINUE the task: analisar e executar a próxima sub-tarefa pendente do CURRENT PLAN (no teu contexto). Atualiza o plano com a tool todo a cada passo (marca in_progress ao começar, done só depois de verificado com uma tool). Esta é uma tarefa complexa multi-passo com arquitetura definida pelo plano: continua o trabalho, não resumas, e só dá a resposta final quando a tarefa INTEIRA estiver completa. Verifica o progresso: o que já foi feito, o que falta, e executa o próximo passo pendente.",
                     "ctx": ctx_raw.clone(),
                     "cwd": c
                 });
@@ -484,6 +512,45 @@ degraded={degraded})"
                     ));
                     break;
                 }
+                // the NO-PROGRESS check: did the step change the plan?
+                // (the model updated a sub-task, or at least touched the
+                // plan). If the plan is byte-for-byte the same as before
+                // the step, the model did not make real progress
+                let plan_after = plan_for(d, c).unwrap_or_default();
+                let sig: String = plan_after
+                    .iter()
+                    .map(|t| format!("{:?}|{:?}", t.text, t.state))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if Some(sig.as_str()) == prev_sig.as_deref() {
+                    no_progress += 1;
+                    d.log(&format!(
+                        "{rid}: auto-continue: step {steps} — NO PLAN PROGRESS ({no_progress} in a row)"
+                    ));
+                    if no_progress >= 2 {
+                        // the model is moling: two steps in a row with
+                        // the plan unchanged. Stop and say so (the user
+                        // decides: give more context, change the model,
+                        // or stop)
+                        d.log(&format!(
+                            "{rid}: auto-continue: STUCK (2 steps, no plan progress) — stopping the continuation, the user decides"
+                        ));
+                        if let Some(s) = stream {
+                            let _ = s.sink.event(json!({
+                                "t": "status",
+                                "msg": "sem progresso no plano (2 passos seguidos) — parei. Diz-me como continuar (mais contexto, outro modelo, ou parar)"
+                            }));
+                        }
+                        final_ans = format!(
+                            "{}\n\n[O Nous parou a continuação automática: 2 passos seguidos sem progresso no plano. O modelo não actualizou as subtarefas. Diz-me como quer continuar — mais contexto, outro modelo, ou parar.]",
+                            final_ans
+                        );
+                        break;
+                    }
+                } else {
+                    no_progress = 0;
+                }
+                prev_sig = Some(sig);
                 // accumulate the step's answer (the user sees each step)
                 if let Some(a) = cont_payload.get("resposta").and_then(|x| x.as_str()) {
                     final_ans = a.to_string();
