@@ -281,29 +281,8 @@ pub fn sync_rows(
 // 5.53: set_category moved to the financas plugin
 
 
-/// 5.38: a category's month rule — from which day of the month its
-/// movements count for the NEXT month (the user's salary arrives at
-/// the end of the previous month). None = never (the calendar month).
-/// The effective month of the existing movements is recomputed by the
-/// database's trigger
-pub fn category_set(db: &Db, categoria: &str, mes_seguinte_dia: Option<i64>) -> Result<J> {
-    if let Some(d) = mes_seguinte_dia {
-        if !(1..=31).contains(&d) {
-            return Err(anyhow!("dia invalido: {d} (1 a 31)"));
-        }
-    }
-    let n = db.with_conn(|conn| -> Result<usize> {
-        Ok(conn.execute(
-            "UPDATE fin_category SET mes_seguinte_dia = ?2
-             WHERE lower(nome) = lower(?1) OR id = ?1",
-            params![categoria.trim(), mes_seguinte_dia],
-        )?)
-    })?;
-    if n == 0 {
-        return Err(anyhow!("categoria nao encontrada: {categoria}"));
-    }
-    Ok(json!({"ok": true, "categoria": categoria, "mes_seguinte_dia": mes_seguinte_dia}))
-}
+// 5.54: category_set moved to the financas plugin (the dylib) — the
+// financial domain lives there. The core no longer has it
 
 // 5.53: add_rule moved to the financas plugin
 

@@ -722,20 +722,9 @@ per call; call again for each distinct fact."
         // template, the data sources, the instructions). These tools
         // let the assistant read, change, create and show them on the
         // user's request — no code change, no restart
-        // 5.38: a category's month rule (the effective month)
-        ToolDef {
-            name: "fin_category_set".to_string(),
-            read_only_hint: None,
-            description: "Sets a category's month rule: from which day of the month its movements count for the NEXT month (e.g. the salary that arrives at the end of the month counts for the next one: mes_seguinte_dia 25). Without mes_seguinte_dia the rule is removed (the calendar month). All the reports follow it at once.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "categoria": { "type": "string", "description": "the category's name (e.g. 'Salario')" },
-                    "mes_seguinte_dia": { "type": "integer", "description": "the day (1-31) from which a movement counts for the next month; absent = remove the rule" }
-                },
-                "required": ["categoria"]
-            }),
-        },
+        // 5.54: fin_category_set moved to the financas plugin (the
+        // dylib) — the core no longer declares it; the plugin's tools
+        // appear in the list via the PluginRegistry
         ToolDef {
             name: "page_get".to_string(),
             read_only_hint: Some(true),
@@ -1070,7 +1059,8 @@ mod tests {
         // fin_accounts, fin_credit_set, fin_credit_list, fin_budget_set,
         // fin_recorrente_set moved to the financas plugin)
         // 5.54: +1 (subagent_reload — the sub-agents' re-read)
-        assert_eq!(defs.len(), 33);
+        // 5.54: -1 (fin_category_set moved to the financas plugin)
+        assert_eq!(defs.len(), 32);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");

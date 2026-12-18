@@ -11460,17 +11460,9 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         // (the house's knowledge of the spec, in the graph)
         "page_requirements" => tool_page_requirements(env, args, log),
         "page_get" => tool_page_get(env, args),
-        "fin_category_set" => {
-            let Some(db) = fin_db(env) else {
-                return ToolResult::Error("error: the financial database is not available".to_string());
-            };
-            let cat = args.get("categoria").and_then(|c| c.as_str()).unwrap_or_default();
-            let dia = args.get("mes_seguinte_dia").and_then(|d| d.as_i64());
-            match crate::fin::category_set(db, cat, dia) {
-                Ok(v) => ToolResult::Material(v.to_string()),
-                Err(e) => ToolResult::Error(format!("error: {e}")),
-            }
-        }
+        // 5.54: fin_category_set moved to the financas plugin (the
+        // dylib) — the dispatch's plugin branch handles it before the
+        // core's tools
         "page_set" => tool_page_write(env, args, log, false),
         "page_edit" => tool_page_write(env, args, log, true),
         "page_show" => tool_page_show(env, args),

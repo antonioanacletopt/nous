@@ -309,11 +309,31 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
      registry, que passa aos plugins dependentes
    - 5 testes novos no core (manifesto, topo order, ciclo,
      contrato do core, dependência dura)
-6. **As financas completas** (passo a seguir): fin_ingest,
-   fin_report, fin_category_set, fin_sync + as migrações
-   `fin_*` (do core para o plugin) + os 12 testes (recridos no
-   plugin com o seu BD). Requer decidir como o pdf/banco/vault
-   chegam ao plugin (callbacks core->plugin ou plugins leitores)
+6. **As financas completas** (passo a passo):
+    - **6.1 fin_category_set (FEITO, 5.54)**: a tool + a fn
+      `category_set` saíram do core para o plugin financas (só
+      precisa do BD, que o plugin já tem). O core já não declara
+      a tool nem a fn (zero dead code); o dispatch do plugin a
+      trata antes do core. A migração `fin_*` já vive no plugin
+      `db-sqlite` (o schema do domínio)
+    - **6.2 fin_report (a seguir)**: a tool + as fns `report`,
+      `report_page`, `summary` + as helpers (`plan_for`,
+      `follow_real`, `mov_row`, `movs_total`, `installment_due`,
+      `data_months`, `month_range`, `default_month`). O core
+      `pages.rs` (os sources `fin.report`/`fin.summary`) e o
+      `http.rs` (o summary) passam a resolver via o plugin. O
+      report_page precisa do `chrono` (o plugin ganha a dep)
+    - **6.3 fin_ingest (a seguir)**: a tool + a fn `ingest`
+      (depende do `pdf::extract_pages` + `stmt::parse`). O
+      plugin ganha a dep `lopdf` + o `stmt` (copiar o parser)
+    - **6.4 fin_sync (a seguir)**: a tool + o `eb.rs` (ASPSp +
+      browser + guard). O plugin ganha a dep `reqwest`/`rustls`
+      + o guard via callback core->plugin
+    - Em cada sub-passo: as fns + os unit-tests (recridos no
+      plugin com o seu BD) + o ToolDef + o dispatch arm saem do
+      core. Requer decidir como o pdf/banco/vault chegam ao
+      plugin (callbacks core->plugin ou plugins leitores)
+
 7. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
    `plugins/readers/` (a mesma mecânica).
 8. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
