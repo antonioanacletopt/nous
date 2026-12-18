@@ -322,6 +322,97 @@ impl Db {
     }
 }
 
+/// 5.53: the `Db` implements the `DbProvider` trait (the plugin
+/// contract). The core's `Db` IS the DB provider (the SQLite
+/// implementation). A future Postgres plugin would implement the
+/// same trait. The core dispatches SQL to `&dyn DbProvider`; the
+/// financial plugin uses it
+impl crate::plugins::DbProvider for Db {
+    fn query(&self, sql: &str, params: &[serde_json::Value]) -> anyhow::Result<serde_json::Value> {
+        use serde_json::Value as J;
+        self.with_conn(|c| {
+            let mut ps = c.prepare(sql).context("sql prepare")?;
+            if !ps.readonly() {
+                return Err(anyhow::anyhow!("a DbProvider query must be read-only"));
+            }
+            let names: Vec<String> = ps.column_names().map(|s| s.to_string()).collect();
+            for (i, p) in params.iter().enumerate() {
+                let v = match p {
+                    J::Null => rusqlite::types::Value::Null,
+                    J::String(s) => rusqlite::types::Value::Text(s.clone()),
+                    J::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            rusqlite::types::Value::Integer(i)
+                        } else {
+                            rusqlite::types::Value::Real(n.as_f64().unwrap_or(0.0))
+                        }
+                    }
+                    J::Bool(b) => rusqlite::types::Value::Integer(i64::from(*b)),
+                    _ => rusqlite::types::Value::Null,
+                };
+                ps.raw_bind_parameter(i + 1, v)?;
+            }
+            let mut rows = ps.raw_query();
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let mut o = serde_json::Map::new();
+                for (i, n) in names.iter().enumerate() {
+                    let v = match r.get_ref(i)? {
+                        rusqlite::types::ValueRef::Null => J::Null,
+                        rusqlite::types::ValueRef::Integer(i) => J::from(i),
+                        rusqlite::types::ValueRef::Real(f) => J::from(f),
+                        rusqlite::types::ValueRef::Text(t) => J::String(String::from_utf8_lossy(t).to_string()),
+                        rusqlite::types::ValueRef::Blob(b) => J::String(format!("blob({} bytes)", b.len())),
+                    };
+                    o.insert(n.clone(), v);
+                }
+                out.push(J::Object(o));
+            }
+            Ok(J::Array(out))
+        })
+    }
+    fn exec(&self, sql: &str, params: &[serde_json::Value]) -> anyhow::Result<u64> {
+        use serde_json::Value as J;
+        self.with_conn(|c| {
+            let mut ps = c.prepare(sql).context("sql prepare")?;
+            let mut bound = 0;
+            for p in params.iter() {
+                bound += 1;
+                let v = match p {
+                    J::Null => rusqlite::types::Value::Null,
+                    J::String(s) => rusqlite::types::Value::Text(s.clone()),
+                    J::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            rusqlite::types::Value::Integer(i)
+                        } else {
+                            rusqlite::types::Value::Real(n.as_f64().unwrap_or(0.0))
+                        }
+                    }
+                    J::Bool(b) => rusqlite::types::Value::Integer(i64::from(*b)),
+                    _ => rusqlite::types::Value::Null,
+                };
+                ps.raw_bind_parameter(bound, v)?;
+            }
+            let n = ps.execute([])?;
+            Ok(n as u64)
+        })
+    }
+    fn schema(&self) -> anyhow::Result<String> {
+        self.with_conn(|c| {
+            let mut ps = c.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")?;
+            let mut rows = ps.raw_query();
+            let mut out = String::new();
+            while let Some(r) = rows.next()? {
+                if let rusqlite::types::ValueRef::Text(t) = r.get_ref(0)? {
+                    out.push_str(&String::from_utf8_lossy(t));
+                    out.push_str(";\n");
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2061,7 +2061,7 @@ impl Daemon {
             embed: self.embed.as_deref(), embed_cache: &self.embed_cache,
             rid: &rid, client_system: None,
             user_text: question, ctx_label: ctx, errors: &[],
-            session: None, tools_defs: &[], mcp: None, plugins: None, tool_env: None,
+            session: None, tools_defs: &[], mcp: None, plugins: None, db: None, tool_env: None,
             conv_summary: None,
             lang: self.lang(),
             log: &|msg| append_log(&self.log_path, msg),
@@ -6978,6 +6978,8 @@ proceder."
             // 5.53: the plugins' tools (the dispatch tries them before
             // the MCPs)
             plugins: Some(self.plugins.as_ref()),
+            // 5.53: the DB provider (the plugins get the SQLite)
+            db: self.db.as_ref(),
             graph: &self.graph,
             entities: &self.entities,
             embed: self.embed.as_deref(),
@@ -7370,7 +7372,7 @@ proceder."
             user_text, ctx_label,
             errors: &errors,
             session: session_entries.as_deref(),
-            tools_defs: &[], mcp: None, plugins: None, tool_env: None,
+            tools_defs: &[], mcp: None, plugins: None, db: None, tool_env: None,
             conv_summary: None,
             lang: self.lang(),
             log: &|msg| self.log(msg),
@@ -7590,7 +7592,7 @@ fn eval_thread(p: EvalParams) {
             rid: &rid, client_system: None,
             user_text: q, ctx_label: "eval (golden set)", errors: &[],
             session: None,
-            tools_defs: &[], mcp: None, plugins: None, tool_env: None,
+            tools_defs: &[], mcp: None, plugins: None, db: None, tool_env: None,
             conv_summary: None,
             lang: crate::lang::Idioma::Pt,
             log: &|msg| append_log(&log_path, msg),
@@ -9647,6 +9649,8 @@ struct AskParams<'a> {
     /// plugins' tools). None = no plugins (the eval path). Behind a
     /// Mutex (the plugin_reload replaces the registry)
     plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
+    /// 5.53: the DB provider (the `Db` implements `DbProvider`)
+    db: Option<&'a crate::db::Db>,
     tool_env: Option<&'a ToolEnv<'a>>,
     conv_summary: Option<&'a str>,
     lang: crate::lang::Idioma,
@@ -9667,7 +9671,7 @@ fn ask_once(p: AskParams) -> (String, String, bool, Vec<String>, u64, String, Op
         graph, llm, secrets, gates, ops, core, entities,
         cache, embed, embed_cache, rid, client_system,
         user_text, ctx_label, errors, session, tools_defs,
-        mcp, plugins, tool_env, conv_summary, lang, log, nav_params,
+        mcp, plugins, db, tool_env, conv_summary, lang, log, nav_params,
     } = p;
     // 6.5: intent → prompt layers. Greeting = minimal layer:
     // deterministic answer, no claims, no LLM (greeting doesn't spend
@@ -10116,7 +10120,7 @@ messages):\n",
         msgs.extend(session_msgs.iter().cloned());
         msgs.push(json!({"role": "user", "content": user_r}));
         tool_loop(crate::daemon::tool_impls::ToolLoopParams {
-            llm, secrets, graph, entities, embed, embed_cache, mcp, plugins,
+            llm, secrets, graph, entities, embed, embed_cache, mcp, plugins, db,
             tool_env, rid, messages: &msgs, tools_defs, log,
         })
     };
@@ -11319,6 +11323,10 @@ struct ExecToolParams<'a> {
     /// paths that never reach the plugins). Behind a Mutex (the
     /// plugin_reload replaces the registry)
     plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
+    /// 5.53: the DB provider (the `Db` implements `DbProvider`).
+    /// Passed to the `PluginEnv` when building it for a plugin call.
+    /// None = the DB is not available (the plugin degrades)
+    db: Option<&'a crate::db::Db>,
     graph: &'a Graph,
     entities: &'a crate::entities::EntityTable,
     embed: Option<&'a crate::embed::EmbedClient>,
@@ -11343,7 +11351,7 @@ the daemon log); try again or report it"
 }
 
 fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
-    let ExecToolParams { mcp, plugins, graph, entities, embed, embed_cache, env, name, args, log } = p;
+    let ExecToolParams { mcp, plugins, db, graph, entities, embed, embed_cache, env, name, args, log } = p;
     // 5.53: the plugins' tools (the dispatch tries them before the
     // MCPs). A plugin's tool is found by name; the call is wrapped in
     // catch_unwind (a panic does not kill the daemon). The PluginEnv
@@ -11357,7 +11365,7 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         if let Some(lp) = reg.find(name) {
             let penv = crate::plugins::PluginEnv {
                 data_dir: e.data_dir.unwrap_or_else(|| std::path::Path::new(".")),
-                db: None,
+                db: db.map(|d| d as &dyn crate::plugins::DbProvider),
                 log,
                 vault: None,
             };

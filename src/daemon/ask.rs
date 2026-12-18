@@ -320,8 +320,9 @@ degraded={degraded})"
                         session: Some(&session_entries),
                         tools_defs: &d.tool_defs(), mcp: Some(&d.mcp),
                         // 5.53: the plugins' tools (the chat dispatches
-                        // them)
+                        // them) + the DB provider
                         plugins: Some(d.plugins.as_ref()),
+                        db: d.db.as_ref(),
                         tool_env: Some(&env),
                         conv_summary: conv_summary.as_deref(),
                         lang: d.lang(),

@@ -903,7 +903,7 @@ has no tools; the route passes to {m} (coding agent)"
                     user_text: &user_text, ctx_label: &ctx.label,
                     errors: &d.error_log.recent(feedback::ERRORS_RECENT),
                     session: Some(&session_entries),
-                    tools_defs: &[], mcp: None, plugins: None, tool_env: None,
+                    tools_defs: &[], mcp: None, plugins: None, db: None, tool_env: None,
                     conv_summary: None,
                     lang: d.lang(),
                     log: &|s| d.log(s),

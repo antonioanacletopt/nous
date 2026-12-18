@@ -31,6 +31,9 @@ pub(super) struct ToolLoopParams<'a> {
     /// plugins' tools). None = no plugins (the eval/debug paths).
     /// Behind a Mutex (the plugin_reload replaces the registry)
     pub plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
+    /// 5.53: the DB provider (the `Db` implements `DbProvider`).
+    /// Passed to the `PluginEnv` when building it for a plugin call
+    pub db: Option<&'a crate::db::Db>,
     /// 5.10: the context of the new tools (files + shell). None =
     /// no context (eval/debug/fallback — paths with tools=[] that
     /// never reach the new tools; the guard is fail-soft)
@@ -42,7 +45,7 @@ pub(super) struct ToolLoopParams<'a> {
 }
 
 pub(super) fn tool_loop(p: ToolLoopParams<'_>) -> Result<(String, bool), String> {
-    let ToolLoopParams { llm, secrets, graph, entities, embed, embed_cache, mcp, plugins, tool_env, rid, messages, tools_defs, log } = p;
+    let ToolLoopParams { llm, secrets, graph, entities, embed, embed_cache, mcp, plugins, db, tool_env, rid, messages, tools_defs, log } = p;
     let mut messages: Vec<J> = messages.to_vec();
     let mut used = 0usize;
     // build 5.7 (MEASURED): the call of the previous round (name +
@@ -119,7 +122,7 @@ force final answer with the material already obtained",
         for tc in &out.tool_calls {
             let t0 = Instant::now();
             let res = exec_tool(ExecToolParams {
-                mcp, plugins, graph, entities, embed, embed_cache, env: tool_env,
+                mcp, plugins, db, graph, entities, embed, embed_cache, env: tool_env,
                 name: &tc.name, args: &tc.arguments, log,
             });
             let ms = t0.elapsed().as_millis();
