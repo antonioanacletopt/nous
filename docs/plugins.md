@@ -15,12 +15,16 @@
 >   `&dyn DbProvider` no `PluginEnv` — as tools dos plugins têm
 >   acesso ao SQLite através da abstracção.
 >
-> **Passo 4 (migração das financas):** EM CURSO. As functions
-> financeiras (`fin.rs`, 1911 linhas) usam `Db::with_conn` (acesso
-> directo à `Connection`). A migração para o plugin requer
-> adaptá-las a usar `DbProvider::query/exec` (a abstracção). É uma
-> refactoring grande mas mecânica. O mecanismo está pronto; a
-> refactoring do código financeiro é o próximo trabalho.
+> **Passo 4 (migração das financas):** FEITO (5.53, parcial). O
+> plugin `financas` (uma crate dylib em `plugins/financas/`)
+> carrega ao vivo: 6 tools `fin_*` (fin_add, fin_list, fin_accounts,
+> fin_categories, fin_set_category, fin_rule_add). O plugin recebe
+> os function pointers para o DB do core (as FFI shims:
+> `nous_db_query`, `nous_db_exec`, `nous_free_str`) e usa-os para
+> fazer SQL. O LLM chamou `fin_accounts` ao vivo e recebeu os dados
+> do SQLite através da FFI. O core mantém as tools `fin_*` antigas
+> (a migração completa — remover as do core e deixar só as do
+> plugin — é o próximo passo).
 
 O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
 o core fica com o que é core. O core fica pequeno e estável; as
@@ -240,13 +244,12 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
 4. **A migração das financas** para `plugins/financas/` (o teste de
    verdade: as mesmas tools, o mesmo comportamento; as páginas
    financeiras passam a receber dados via JSON / via o plugin de
-   DB). **EM ANÁLISE (5.53):** as tools `fin_*` estão
-   profundamente acopladas ao estado interno do daemon (`ToolEnv`,
-   `eb_guard`, vault, templates). A migração requer uma
-   refactoring das funções financeiras em funções puras sobre
-   `DbProvider` + contexto mínimo, antes de as mover para o
-   plugin. O mecanismo está pronto; a refactoring do código
-   financeiro é o próximo trabalho.
+   DB). **FEITO PARCIAL (5.53):** o plugin `financas` (6 tools
+   `fin_*`) carrega ao vivo e faz SQL através das FFI shims. O core
+   mantém as tools `fin_*` antigas (a remoção das do core + a
+   migração das tools mais complexas — fin_ingest, fin_sync,
+   fin_report, fin_credit_*, fin_budget_set, fin_recorrente_set —
+   para o plugin é o próximo passo).
 5. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
    `plugins/readers/` (o segundo lote — a mesma mecânica).
 6. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
