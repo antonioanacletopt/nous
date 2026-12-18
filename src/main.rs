@@ -56,6 +56,7 @@ mod retrieval_tuning;
 mod secrets;
 mod sleep;
 mod summaries;
+mod subagents;
 mod sysmon;
 mod telemetry;
 mod tasks;

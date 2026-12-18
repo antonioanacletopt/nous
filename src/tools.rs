@@ -465,18 +465,19 @@ isolated from the main conversation, that executes the request and returns \
 a concise summary. Use when the task would spend a lot of context \
 (exploring a large repo, mapping/searching across various \
 files/modules) or when the sub-task is isolated (testing \
-something, summarizing a module). Types: 'explore' (read-only: \
-file_read, file_search, file_glob, web_fetch; \
-fast) and 'general' (coding: read, write, edit, run only \
-the allowed commands, web, memory). Up to 4 in parallel. The \
-request must be AUTONOMOUS: the sub-agent does NOT see the \
-main conversation — give it everything it needs (paths, context, what to \
-return). The 'model' argument is OPTIONAL: when you have a clear reason a \
-specific model fits this sub-task (e.g. a free fast model for a simple \
-search, a strong one for heavy reasoning), set it; otherwise LEAVE IT \
-OUT and the router picks the best model for the sub-agent type from the \
-measured metrics (free first, quality/cost, the user's verdicts) — never \
-guess a model id you do not know".to_string(),
+something, summarizing a module). The 'type' is the sub-agent's name: \
+the two built-in are 'explore' (read-only: file_read, file_search, \
+file_glob, web_fetch; fast) and 'general' (coding: read, write, edit, \
+run only the allowed commands, web, memory); the user may define MORE in \
+data/subagents/<name>.toml (a 'type' error lists the valid names). Up to \
+4 in parallel. The request must be AUTONOMOUS: the sub-agent does NOT \
+see the main conversation — give it everything it needs (paths, context, \
+what to return). The 'model' argument is OPTIONAL: when you have a clear \
+reason a specific model fits this sub-task (e.g. a free fast model for a \
+simple search, a strong one for heavy reasoning), set it; otherwise \
+LEAVE IT OUT and the router picks the best model for the sub-agent type \
+from the measured metrics (free first, quality/cost, the user's verdicts) \
+— never guess a model id you do not know".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -486,8 +487,7 @@ guess a model id you do not know".to_string(),
                     },
                     "type": {
                         "type": "string",
-                        "enum": ["explore", "general"],
-                        "description": "explore = read-only (search/map); general = coding (read/edit/run the allowed)"
+                        "description": "the sub-agent's name: 'explore' (read-only) or 'general' (coding) by default; the user may define more in data/subagents/<name>.toml (a type error lists the valid names)"
                     },
                     "model": {
                         "type": "string",
@@ -495,6 +495,22 @@ guess a model id you do not know".to_string(),
                     }
                 },
                 "required": ["request", "type"]
+            }),
+        },
+        // 5.54: re-read the configurable sub-agents (data/subagents/).
+        // The model calls it after the user (or the model) adds/edits a
+        // sub-agent's toml, so the next task call sees it
+        ToolDef {
+            name: "subagent_reload".to_string(),
+            read_only_hint: Some(true),
+            description: "Re-reads the configurable sub-agents from \
+data/subagents/*.toml (the two built-in, explore + general, are always \
+kept). Call it after a sub-agent's toml is added or edited, so the next \
+task call sees the new/changed sub-agent. Returns the total number of \
+sub-agents loaded".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
             }),
         },
         // 5.16n: the model registers the BEHAVIOR RULE the user
@@ -1053,7 +1069,8 @@ mod tests {
         // 5.53: -9 (fin_add, fin_list, fin_set_category, fin_rule_add,
         // fin_accounts, fin_credit_set, fin_credit_list, fin_budget_set,
         // fin_recorrente_set moved to the financas plugin)
-        assert_eq!(defs.len(), 32);
+        // 5.54: +1 (subagent_reload — the sub-agents' re-read)
+        assert_eq!(defs.len(), 33);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1086,6 +1103,7 @@ mod tests {
             "code_index",
             "self_update",
             "plugin_reload",
+            "subagent_reload",
         ] {
             assert!(names.contains(&n), "missing tool {n}");
         }

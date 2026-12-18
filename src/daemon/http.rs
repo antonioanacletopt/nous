@@ -1032,6 +1032,25 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             // 5.19c: the MCP's servers' state (the web's /mcp) —
             // the same data as /v1/tools (the user's door, shorter)
             Daemon::respond_json(request, json!({"mcp": d.mcp.server_status()}), 200);
+        } else if !is_post && url == "/v1/subagents" {
+            // 5.54: the sub-agents (the 2 fixed + the configurable from
+            // data/subagents/). The web's /subagents panel lists them
+            let reg = d.subagents.lock();
+            let subs: Vec<J> = reg
+                .all()
+                .iter()
+                .map(|s| {
+                    json!({
+                        "nome": s.name,
+                        "descricao": s.description,
+                        "ferramentas": s.tools,
+                        "fixo": s.fixed,
+                        "rodadas": s.max_rounds,
+                        "modelo": s.model,
+                    })
+                })
+                .collect();
+            Daemon::respond_json(request, json!({"subagents": subs}), 200);
         } else if is_post && url == "/v1/mcp" {
             // 5.19c: the runtime switch (the web's /mcp on|off)
             let (payload, status) = match Daemon::read_body(&mut request) {

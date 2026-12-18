@@ -1082,6 +1082,11 @@ pub struct Daemon {
     /// the plugin_reload tool replaces the registry (the reload takes
     /// the write lock; the dispatches take the read lock)
     plugins: std::sync::Arc<std::sync::Mutex<crate::plugins::PluginRegistry>>,
+    /// 5.54: the configurable sub-agents (data/subagents/*.toml) + the
+    /// two fixed (explore, general). The `task` tool's `type` resolves
+    /// against this; the panel lists it. Behind a Mutex (the
+    /// subagent_reload tool rebuilds it)
+    subagents: std::sync::Arc<crate::subagents::Subagents>,
     /// the data dir (the task CWDs + tasks.json live here)
     data_dir: PathBuf,
     /// 5.17 remote: the shared API token (data/api-token, generated on
@@ -1231,7 +1236,10 @@ struct SubagentsLaunchParams<'a> {
 struct SubagentLoopParams<'a> {
     up: &'a Upstream,
     model: &'a str, cwd: &'a str,
-    kind: SubTipo,
+    /// 5.54: the resolved sub-agent's definition (the fixed one OR a
+    /// configurable from data/subagents/). The loop uses its tools,
+    /// system, max_rounds, task, and optional model
+    def: &'a crate::subagents::SubagentDef,
     request: &'a str, rid: &'a str,
     stream: Option<&'a StreamCtx>,
     /// 5.44: the orchestrator's explicit model choice (the task tool's
@@ -1687,6 +1695,12 @@ impl Daemon {
                 );
                 reg
             })),
+            // 5.54: the configurable sub-agents (data/subagents/*.toml)
+            // + the two fixed. Fail-soft: a corrupt toml is skipped
+            subagents: crate::subagents::Subagents::new(
+                data_dir,
+                &|m| append_log(&data_dir.join("daemon.log"), m),
+            ),
             data_dir: data_dir.to_path_buf(),
             api_token: Self::load_or_new_api_token(data_dir),
             // 6.6: embed uses the Ollama root (the LLM base_url is
@@ -6982,6 +6996,8 @@ proceder."
             // 5.53: the plugins' tools (the dispatch tries them before
             // the MCPs)
             plugins: Some(self.plugins.as_ref()),
+            // 5.54: the sub-agents (the subagent_reload tool)
+            subagents: Some(self.subagents.as_ref()),
             // 5.53: the DB provider (the plugins get the SQLite)
             db: self.db.as_ref(),
             graph: &self.graph,
@@ -7046,14 +7062,15 @@ proceder."
         for i in sub_idx {
             if parsed[*i].3 == 2 {
                 // the SAME task repeated = nudge (doesn't re-execute)
-                let t = sub_type_validate(
-                    parsed[*i]
-                        .2
-                        .get("type")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or(""),
-                );
-                let tag = t.map(sub_type_tag).unwrap_or("?");
+                let tipo_s = parsed[*i]
+                    .2
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                // 5.54: the tag comes from the registry (the fixed +
+                // the configurable names)
+                let reg = self.subagents.lock();
+                let tag = reg.find(tipo_s).map(|d| d.name.as_str()).unwrap_or("?");
                 self.log(&format!(
                     "{rid}: tool task: repeated call — nudge \
 (not executed)"
@@ -7124,14 +7141,23 @@ proceder."
             .get("type")
             .and_then(|t| t.as_str())
             .unwrap_or("");
-        let kind = match sub_type_validate(tipo_s) {
-            Some(t) => t,
+        // 5.54: the type resolves against the subagent registry (the
+        // two fixed + the configurable from data/subagents/). A name
+        // that is not a known sub-agent = an error with the list (the
+        // model sees what it CAN pick)
+        let reg = self.subagents.lock();
+        let def = match reg.find(tipo_s) {
+            Some(d) => d,
             None => {
+                let valid = reg.names().join(", ");
                 return format!(
-                    "error: invalid type '{tipo_s}' (valid: explore, general)"
-                )
+                    "error: unknown sub-agent '{tipo_s}' (valid: {valid})"
+                );
             }
         };
+        // the def must outlive the call (the registry's guard is held
+        // for the whole run — the reload takes the write lock, but a
+        // sub-agent run cannot trigger a reload, so no deadlock)
         if request.is_empty() {
             return "error: missing 'request' argument (autonomous: the sub-agent does not see the main conversation — give it the paths and the context)".to_string();
         }
@@ -7150,22 +7176,20 @@ proceder."
             None if !model_arg.trim().is_empty() => Some(model_arg.trim().to_string()),
             None => None,
         };
+        let tag = def.name.as_str();
         if model_arg.trim().is_empty() {
             // no override: the router picks (select_sub inside
             // subagent_loop)
         } else if model_override.is_none() {
             self.log(&format!(
-                "{rid}: sub-agent {kind}: the orchestrator's model '{model_arg}' is unknown (not in the catalog) — the router picks instead",
-                kind = sub_type_tag(kind)
+                "{rid}: sub-agent {tag}: the orchestrator's model '{model_arg}' is unknown (not in the catalog) — the router picks instead"
             ));
         } else {
             self.log(&format!(
-                "{rid}: sub-agent {kind}: the orchestrator chose model '{}' (honored)",
-                model_arg,
-                kind = sub_type_tag(kind)
+                "{rid}: sub-agent {tag}: the orchestrator chose model '{}' (honored)",
+                model_arg
             ));
         }
-        let tag = sub_type_tag(kind);
         self.log(&format!(
             "{rid}: sub-agent {tag}: started (request {} chars)",
             request.chars().count()
@@ -7183,10 +7207,15 @@ proceder."
         }
         let t0 = Instant::now();
         let override_s: Option<String> = model_override.clone();
+        // the configurable's optional model (the .toml's `model`) wins
+        // over the router when present (but a task-tool override wins
+        // over both — the orchestrator's explicit choice is top)
+        let cfg_model = def.model.clone();
+        let effective_override = override_s.clone().or(cfg_model);
         let summary = self.subagent_loop(SubagentLoopParams {
-            up, model, cwd, kind,
+            up, model, cwd, def,
             request: &request, rid, stream,
-            model_override: override_s.as_deref(),
+            model_override: effective_override.as_deref(),
         });
         self.log(&format!(
             "{rid}: sub-agent {tag}: {}ms, {} chars in the summary",
@@ -7208,18 +7237,15 @@ proceder."
     /// session, no parent's plan, no auth — bounded and
     /// isolated work; parent's Esc active) and the type's toolset
     fn subagent_loop(&self, p: SubagentLoopParams<'_>) -> String {
-        let SubagentLoopParams { up, model, cwd, kind, request, rid, stream, model_override } = p;
+        let SubagentLoopParams { up, model, cwd, def, request, rid, stream, model_override } = p;
         // 5.44: the sub-agent's model is DYNAMIC (the router, never a
         // fixed table — the user's principle). The task is per type
-        // (sub_explore / sub_general), so the metrics accumulate per
-        // type: the router learns the best model to EXPLORE and the
-        // best to WORK independently, and a model that measures badly
-        // on one demotes only for that one. No router = the parent's
-        // model (the pre-5.44 behavior, byte for byte)
-        let task = match kind {
-            SubTipo::Explore => crate::modelrouter::TASK_SUB_EXPLORE,
-            SubTipo::General => crate::modelrouter::TASK_SUB_GENERAL,
-        };
+        // (sub_explore / sub_general / a configurable's own), so the
+        // metrics accumulate per type: the router learns the best
+        // model to EXPLORE and the best to WORK independently. A
+        // configurable uses its own task (TASK_SUB_GENERAL today).
+        // No router = the parent's model (the pre-5.44 behavior)
+        let task = def.task;
         // 5.44: the model choice — the orchestrator's explicit model
         // (the task tool's `model` arg, validated against the catalog)
         // wins when present; otherwise the router picks dynamically
@@ -7241,9 +7267,13 @@ proceder."
         // describes the changes in the summary (the parent applies them, and the
         // review is what asks for them)
         let review_on = self.cfg.chat.edit_review;
+        // 5.54: the system prompt + the toolset come from the
+        // sub-agent's DEFINITION (the fixed ones have the same as the
+        // old sub_system/sub_toolset; the configurables have their
+        // own, from the .toml)
         let mut sys = format!(
             "{}{}",
-            sub_system(kind),
+            def.system,
             env_block(if cwd.is_empty() { None } else { Some(cwd) })
         );
         if review_on {
@@ -7251,15 +7281,14 @@ proceder."
                 "\n\n- You CANNOT write or edit files (the user's review only exists in the main conversation): describe in the summary the exact changes (file + content or diff) for the parent to apply.",
             );
         }
-        // only the type's toolset (no MCP, no plan, no canvas —
-        // bounded)
-        let mut names = sub_toolset(kind);
+        // only the def's toolset (no MCP, no plan, no canvas — bounded)
+        let mut names: Vec<String> = def.tools.clone();
         if review_on {
-            names.retain(|n| *n != "file_write" && *n != "file_edit");
+            names.retain(|n| n != "file_write" && n != "file_edit");
         }
         let tools: Vec<J> = tools::builtin_defs()
             .iter()
-            .filter(|d| names.iter().any(|n| *n == d.name))
+            .filter(|d| names.iter().any(|n| n == &d.name))
             .map(|d| d.to_ollama())
             .collect();
         let mut b2 = json!({
@@ -7276,10 +7305,7 @@ proceder."
         // of the type's rounds + the parent's Esc
         let todos_local: Mutex<HashMap<String, Vec<Task>>> = Mutex::new(HashMap::new());
         let sub = SubCtx {
-            max_rounds: match kind {
-                SubTipo::Explore => SUB_EXPLORE_ROUNDS,
-                SubTipo::General => SUB_GENERAL_ROUNDS,
-            },
+            max_rounds: def.max_rounds,
             cancel: stream.map(|sc| &sc.cancel),
             todos: &todos_local,
             task,
@@ -10665,61 +10691,8 @@ fn chat_rounds(n: u32) -> u32 {
 /// model reads it in the tool's result and changes strategy
 const NUDGE_REPEAT: &str = "This call is identical to a previous one and was NOT executed. Change strategy (another tool, other arguments, another way to search) or, if the repetition is really necessary, say why in the final answer.";
 
-/// 5.12 (P1.4): the type of sub-agent (opencode's task tool) —
-/// explore = read-only (explore the repo without polluting the
-/// main conversation); geral = the coding tools of the chat (bounded)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubTipo {
-    Explore,
-    General,
-}
 
-/// the validation of the 'tipo' argument (pure, testable)
-fn sub_type_validate(s: &str) -> Option<SubTipo> {
-    match s.trim().to_lowercase().as_str() {
-        "explore" => Some(SubTipo::Explore),
-        // "geral" = the old name (robustness for models that remember it)
-        "general" | "geral" => Some(SubTipo::General),
-        _ => None,
-    }
-}
 
-/// the tag in the logs and in the TUI's events
-fn sub_type_tag(t: SubTipo) -> &'static str {
-    match t {
-        SubTipo::Explore => "explore",
-        SubTipo::General => "geral",
-    }
-}
-
-/// the toolset by type (names of the builtins). geral does NOT have: todo (the
-/// plan is the parent's — isolated), canvas (side effect in the
-/// browser), consultar/process_kill (they only exist in the chat with
-/// stream), MCP (bounded work, no external servers)
-fn sub_toolset(t: SubTipo) -> Vec<&'static str> {
-    match t {
-        SubTipo::Explore => vec![
-            "file_read",
-            "file_search",
-            "file_glob",
-            "web_fetch",
-        ],
-        SubTipo::General => vec![
-            "file_read",
-            "file_search",
-            "file_glob",
-            "file_write",
-            "file_edit",
-            "run",
-            "web_fetch",
-            "memory_search",
-        ],
-    }
-}
-
-/// the sub-agent's round cap by type (bounded like everything)
-const SUB_EXPLORE_ROUNDS: usize = 4;
-const SUB_GENERAL_ROUNDS: usize = 8;
 /// the cap of the summary that returns to the main conversation
 const SUB_SUMMARY_MAX: usize = 4000;
 /// 5.44: the sub-agents in parallel (the 5th waits for the previous
@@ -10750,14 +10723,6 @@ fn sub_summary_cut(s: &str) -> String {
     out
 }
 
-/// the sub-agent's system (short and autonomous: the user does NOT see it —
-/// only the final summary reaches them; the main conversation is not visible)
-fn sub_system(t: SubTipo) -> &'static str {
-    match t {
-        SubTipo::Explore => "You ARE an exploration sub-agent: you do the requested search and return a concise summary (file paths + line numbers + the conclusion in a few sentences). You have read-only access: do NOT change anything. You do NOT see the main conversation: the request is autonomous — execute the search and answer directly, no questions.",
-        SubTipo::General => "You ARE a work sub-agent: you execute the requested sub-task with the coding tools and return a concise summary: what you did (file/line), how you verified (build/test/re-read) and what is left to do. You do NOT see the main conversation: the request is autonomous. You do NOT talk to the user: the final summary is what reaches them. Shell: only the allowed programs run (the others fail — do not promise them).",
-    }
-}
 
 /// 5.12 (P1.4): the sub-agent's context inside the parent's loop
 /// — the round cap (by type), the parent's cancel (Esc stops
@@ -11327,6 +11292,10 @@ struct ExecToolParams<'a> {
     /// paths that never reach the plugins). Behind a Mutex (the
     /// plugin_reload replaces the registry)
     plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
+    /// 5.54: the configurable sub-agents (the subagent_reload tool
+    /// re-reads them). None = the eval/debug paths that never reach
+    /// the sub-agents
+    subagents: Option<&'a crate::subagents::Subagents>,
     /// 5.53: the DB provider (the `Db` implements `DbProvider`).
     /// Passed to the `PluginEnv` when building it for a plugin call.
     /// None = the DB is not available (the plugin degrades)
@@ -11355,7 +11324,7 @@ the daemon log); try again or report it"
 }
 
 fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
-    let ExecToolParams { mcp, plugins, db: _db, graph, entities, embed, embed_cache, env, name, args, log } = p;
+    let ExecToolParams { mcp, plugins, subagents, db: _db, graph, entities, embed, embed_cache, env, name, args, log } = p;
     // 5.53: the plugins' tools (the dispatch tries them before the
     // MCPs). A plugin's tool is found by name; the call is wrapped in
     // catch_unwind (a panic does not kill the daemon). The PluginEnv
@@ -11510,6 +11479,20 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
             };
             ToolResult::Material(format!(
                 "plugin_reload: {loaded} plugin(s) loaded, {failed} failed. The tools of the loaded plugins are now available (the next ask sees them)."
+            ))
+        }
+        // 5.54: re-read the configurable sub-agents (data/subagents/*.toml).
+        // The fixed ones (explore, general) are always re-added. The next
+        // `task` call sees the new/changed/removed sub-agents
+        "subagent_reload" => {
+            let Some(su) = subagents else {
+                return ToolResult::Error(
+                    "error: the sub-agent system is not available".to_string(),
+                );
+            };
+            let total = su.reload(log);
+            ToolResult::Material(format!(
+                "subagent_reload: {total} sub-agent(s) loaded (the 2 fixed + the configurable from data/subagents/). The next task call sees them."
             ))
         }
         other => match mcp.and_then(|r| r.call(other, args)) {

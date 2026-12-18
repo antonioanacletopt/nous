@@ -122,7 +122,7 @@ force final answer with the material already obtained",
         for tc in &out.tool_calls {
             let t0 = Instant::now();
             let res = exec_tool(ExecToolParams {
-                mcp, plugins, db, graph, entities, embed, embed_cache, env: tool_env,
+                mcp, plugins, subagents: None, db, graph, entities, embed, embed_cache, env: tool_env,
                 name: &tc.name, args: &tc.arguments, log,
             });
             let ms = t0.elapsed().as_millis();

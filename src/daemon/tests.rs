@@ -1830,39 +1830,32 @@ fn chat_rounds_is_bounded() {
 
 // --- 5.12 (P1.4): the sub-agents (the task tool) ---
 
-#[test]
-fn sub_type_validates_explore_and_general() {
-    assert_eq!(sub_type_validate("explore"), Some(SubTipo::Explore));
-    assert_eq!(sub_type_validate("  explore  "), Some(SubTipo::Explore));
-    assert_eq!(sub_type_validate("GENERAL"), Some(SubTipo::General));
-    assert_eq!(sub_type_validate("geral"), Some(SubTipo::General));
-    assert_eq!(sub_type_validate("x"), None);
-    assert_eq!(sub_type_validate(""), None);
-}
+// 5.54: the sub_type_validate/sub_toolset/SubTipo tests were removed
+// with those functions (the dispatch now uses the SubagentDef from the
+// subagents registry). The registry's own tests (src/subagents.rs)
+// cover the new path: the fixed defs (explore + general) have the same
+// tools/system as the old sub_toolset/sub_system; a configurable from
+// a toml loads; a corrupt toml is skipped; a name cannot shadow a
+// fixed one
 
 #[test]
-fn sub_toolset_by_type_is_bounded() {
-    let e = sub_toolset(SubTipo::Explore);
-    // explore: read-only (and the web)
-    assert!(e.contains(&"file_read"));
-    assert!(e.contains(&"file_search"));
-    assert!(e.contains(&"file_glob"));
-    assert!(e.contains(&"web_fetch"));
-    assert!(!e.contains(&"file_write"));
-    assert!(!e.contains(&"run"));
-    // no type touches the parent's plan, the canvas or the MCP
-    assert!(!e.contains(&"todo"));
-    assert!(!e.contains(&"canvas_draw"));
-    let g = sub_toolset(SubTipo::General);
-    // geral: coding (shell only the allowed, without asking)
-    assert!(g.contains(&"file_write"));
-    assert!(g.contains(&"file_edit"));
-    assert!(g.contains(&"run"));
-    assert!(!g.contains(&"todo"));
-    assert!(!g.contains(&"canvas_draw"));
-    // processes only exist in the chat with a stream (not in the sub)
-    assert!(!g.contains(&"process_check"));
-    assert!(!g.contains(&"process_kill"));
+fn the_fixed_subagents_are_in_the_registry() {
+    use crate::subagents::fixed_defs;
+    let defs = fixed_defs();
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&"explore"));
+    assert!(names.contains(&"general"));
+    // the fixed ones are bounded (no plan, no canvas, no MCP)
+    for d in &defs {
+        assert!(!d.tools.iter().any(|t| t == "todo"));
+        assert!(!d.tools.iter().any(|t| t == "canvas_draw"));
+        assert!(!d.tools.iter().any(|t| t == "process_check"));
+    }
+    // explore is read-only; general can write
+    let e = defs.iter().find(|d| d.name == "explore").unwrap();
+    assert!(!e.tools.iter().any(|t| t == "file_write"));
+    let g = defs.iter().find(|d| d.name == "general").unwrap();
+    assert!(g.tools.iter().any(|t| t == "file_write"));
 }
 
 #[test]
