@@ -2339,6 +2339,16 @@ raw-archive.jsonl (buffer keeps only the pending)"
             .spawn(move || watcher.monitor())
             .map_err(|e| anyhow!("{}", crate::lang::tf1(self.lang(), "vigia_falha", e.to_string())))?;
 
+        // the base knowledge (the distribution's seed): a fresh install
+        // has an empty graph; the model starts with the minimum generic
+        // facts (the how-the-house-works claims, nothing personal).
+        // Idempotent (the base_seeded meta flag): a restart never re-seeds
+        match self.graph.seed_base_claims() {
+            Ok(0) => {}
+            Ok(n) => self.log(&format!("seed: {n} base claim(s) written (the house's minimum knowledge)")),
+            Err(e) => self.log(&format!("seed: the base claims were not written ({e})")),
+        }
+
         // if the loop ends (tiny_http returns None on certain
         // connection errors - e.g.: a client that dies in the middle of a
         // request), the daemon CANNOT die silently: it logs, waits

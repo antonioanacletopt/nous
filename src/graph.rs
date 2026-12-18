@@ -534,6 +534,56 @@ impl Graph {
         Ok(rows.first().and_then(|r| r[0].as_int()).unwrap_or(0))
     }
 
+    /// the house's base knowledge (the distribution's seed): a small set
+    /// of GENERIC claims (the how-the-house-works facts, nothing personal)
+    /// written ONCE on the first boot — a fresh install has an empty graph
+    /// and the model starts with the minimum to be useful. Idempotent:
+    /// the "base_seeded" meta flag is set after the first write, so a
+    /// restart never re-seeds. The claims are doxa (candidates), the same
+    /// as a memory_record — they gain weight when the user confirms them
+    pub fn seed_base_claims(&self) -> Result<usize> {
+        if self.meta_value("base_seeded").unwrap_or(0) != 0 {
+            return Ok(0);
+        }
+        let base: [(&str, &str); 4] = [
+            (
+                "O Nous e uma casa de memoria: tudo o que o user fala e guardado no grafo como claims (doxa por defeito), e as respostas saem da memoria, nao da generacao livre.",
+                "fact",
+            ),
+            (
+                "Um claim tem 5 estados (doxa, verified, disputed, false, superseded) e ganha peso quando o user o confirma; o comando para confirmar e `nous set-status <id> verified`.",
+                "fact",
+            ),
+            (
+                "O user pode pedir para gravar algo na memoria com a tool memory_record (tipos: fact, preference, decision, lesson, cost); o id do claim e devolvido na resposta.",
+                "fact",
+            ),
+            (
+                "O Nous tem plugins (financas, readers, db) que estendem a capacidade sem recompilar o core; o user ve as metricas de cada plugin no painel e o daemon avisa autonomamente se um plugin tem muitos erros.",
+                "fact",
+            ),
+        ];
+        let mut n = 0;
+        for (text, kind) in base {
+            let id = self.next_claim_id()?;
+            let draft = ClaimDraft {
+                text: text.to_string(),
+                status: "doxa".into(),
+                score: 0.5,
+                source: "seed".into(),
+                domain: "geral".into(),
+                kind: kind.to_string(),
+                sensitivity: "public".into(),
+                attrs: "{}".into(),
+                event_time: now_ts(),
+            };
+            self.create_claim(&id, &draft)?;
+            n += 1;
+        }
+        self.set_meta("base_seeded", now_ts())?;
+        Ok(n)
+    }
+
     pub fn count_by_status(&self, status: &str) -> Result<i64> {
         let rows = self.run(
             "MATCH (cl:Claim {status: $s}) RETURN count(cl) AS n",
@@ -860,6 +910,35 @@ mod tests {
         // the claim carries the kind marker (the filter reads it)
         let c = g.claim(&Graph::requisito_id("relatorio_financeiro")).unwrap().expect("claim");
         assert_eq!(c.kind, REQUISITO_KIND);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // the base knowledge (the distribution's seed): a fresh install gets
+    // the generic claims ONCE; a restart (the same graph) never re-seeds
+    // (the base_seeded meta flag). The claims are doxa, source "seed"
+    #[test]
+    fn the_base_seed_runs_once_and_never_reseeds() {
+        let (d, g) = temp_graph();
+        // a fresh graph: the seed writes the base claims
+        let n = g.seed_base_claims().unwrap();
+        assert_eq!(n, 4, "the four generic base claims");
+        assert!(g.total_claims().unwrap() >= 4, "the graph has the base claims");
+        // the meta flag is set
+        assert_ne!(g.meta_value("base_seeded").unwrap(), 0, "the seed is marked");
+        // a restart (a second call on the same graph) never re-seeds
+        let n2 = g.seed_base_claims().unwrap();
+        assert_eq!(n2, 0, "the second seed is a no-op");
+        // and it survives a reopen (a daemon restart)
+        drop(g);
+        let g2 = Graph::open(d.join("g.rl").to_str().unwrap()).expect("reopen");
+        assert_eq!(g2.seed_base_claims().unwrap(), 0, "a restart never re-seeds");
+        // the base claims are doxa + source seed (the same as a memory_record)
+        let claims = g2.list_claims(100).unwrap();
+        let seeded = claims.iter().filter(|c| c.source == "seed").count();
+        assert_eq!(seeded, 4, "the four seeded claims are there");
+        for c in claims.iter().filter(|c| c.source == "seed") {
+            assert_eq!(c.status, "doxa", "the seed claims are candidates, not truth");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
