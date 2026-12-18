@@ -17,6 +17,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # built from its OWN dir, data/plugins/financas/, and the repo's
 # vendor/ is not beside it)
 pdf-extract = { path = "C:/Users/z004zz3y/source/AI - Studies/nous/vendor/pdf-extract" }
+# 6.4: the Enable Banking sync (PSD2): the HTTP client (the bank's
+# API), the JWT's RS256 signing (the app's private key, which never
+# leaves the machine), the base64url (the JWT's segments), the
+# random (the link's state), the serde (the eb.json's state)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+rsa = { version = "0.9", features = ["pem"] }
+sha2 = { version = "0.10", features = ["oid"] }
+base64 = "0.22"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+pkcs8 = "0.10"
 
 [patch.crates-io]
 pdf-extract = { path = "C:/Users/z004zz3y/source/AI - Studies/nous/vendor/pdf-extract" }

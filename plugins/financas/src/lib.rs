@@ -11,6 +11,11 @@ use serde_json::{json, Value as J};
 // 6.3: the bank statement's parser (moved from the core's src/stmt.rs).
 // Pure (no I/O, no DB): the tests run on synthetic fixtures
 mod stmt;
+// 6.4: the Enable Banking sync (PSD2): the link (the JWT RS256, the
+// approval's URL, the code -> the session) + the sync (the accounts,
+// the transactions, the balances -> the tabular layer). Moved from
+// the core's src/eb.rs (the financial domain)
+mod eb;
 
 // ------------------------------------------------------------------
 // The DB access helpers. The function pointers are received from the
@@ -1145,17 +1150,18 @@ const TOOLS: &[(&str, &str, &str, bool)] = &[
     ("fin_report_data", "The month's financial report's DATA (one report per month, the open sheet, the credits). The page engine resolves the source 'fin.report' through this tool. Read-only.", r#"{"type":"object","properties":{"mes":{"type":"string","description":"the month, YYYY-MM (optional; without it the current month)"},"now":{"type":"string","description":"the current month, YYYY-MM (the page passes it)"}}}"#, true),
     ("fin_summary", "The month's SHORT financial summary (the totals, the budget's margin, the credits' position, how much the month moved). Read-only.", r#"{"type":"object","properties":{"mes":{"type":"string","description":"the month, YYYY-MM (optional; without it the current month)"}}}"#, true),
     ("fin_ingest", "Imports a BANK STATEMENT (a .pdf) into the financial database: the code recognizes the lines (date, description, amount, balance) and stores them; importing the same file again never creates duplicates. Use when the user gives you a statement to register (a checking account or a credit card). The result lists the lines WITHOUT a category: classify them with fin_set_category (the ids are in the result) and, for the recurring merchants, teach the system with fin_rule_add (a description's fragment, e.g. 'continente') so the NEXT statements classify themselves.", r#"{"type":"object","properties":{"caminho":{"type":"string","description":"the path of the statement's .pdf file (absolute)"},"conta":{"type":"string","description":"the account's name (created if it does not exist yet, e.g. 'Santander')"},"tipo":{"type":"string","enum":["conta","cartao"],"description":"the account's type: 'conta' (checking) or 'cartao' (credit card)"},"iban":{"type":"string","description":"the account's IBAN, when the statement shows it (optional, first import only)"}},"required":["caminho","conta","tipo"]}"#, false),
+    ("fin_sync", "SYNC the bank's accounts (Enable Banking, PSD2): the code pulls the transactions from the last sync (or 90 days for the first), stores them in the database (the learned rules classify, the UNIQUE never duplicates). Three states: no code + not linked = the LINK's step 1 (the approval's URL opens in the browser); the code = the link's step 2 (the session is created) + the first sync; no code + linked = the sync now. Use when the user asks to sync the bank, or when they give you the one-time code after approving at the bank. The result lists the lines WITHOUT a category: classify them with fin_set_category and teach the recurring ones with fin_rule_add.", r#"{"type":"object","properties":{"codigo":{"type":"string","description":"the one-time code from the bank's approval page (only for the link's step 2)"},"aspsp":{"type":"string","description":"the bank's name, when several are available (e.g. 'Santander')"}}}"#, false),
 ];
 
 extern "C" fn tools_count() -> usize { TOOLS.len() }
 
 extern "C" fn tool_name(i: usize) -> *const u8 {
-    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0", b"fin_credit_set\0", b"fin_credit_list\0", b"fin_budget_set\0", b"fin_recorrente_set\0", b"fin_category_set\0", b"fin_report_data\0", b"fin_summary\0", b"fin_ingest\0"];
+    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0", b"fin_credit_set\0", b"fin_credit_list\0", b"fin_budget_set\0", b"fin_recorrente_set\0", b"fin_category_set\0", b"fin_report_data\0", b"fin_summary\0", b"fin_ingest\0", b"fin_sync\0"];
     NAMES[i.min(NAMES.len() - 1)].as_ptr()
 }
 
 extern "C" fn tool_description(i: usize) -> *const u8 {
-    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0", b"Set or update a credit (the bank contract).\0", b"List the registered credits.\0", b"Set the monthly PLAN (budget) of a category.\0", b"Set a CONTRACTED standing value (rent, ATL, utilities).\0", b"Sets a category's month rule (mes_seguinte_dia).\0", b"The month's report DATA (one report per month, the open sheet, the credits).\0", b"The month's SHORT financial summary.\0", b"Imports a BANK STATEMENT (a .pdf) into the financial database.\0"];
+    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0", b"Set or update a credit (the bank contract).\0", b"List the registered credits.\0", b"Set the monthly PLAN (budget) of a category.\0", b"Set a CONTRACTED standing value (rent, ATL, utilities).\0", b"Sets a category's month rule (mes_seguinte_dia).\0", b"The month's report DATA (one report per month, the open sheet, the credits).\0", b"The month's SHORT financial summary.\0", b"Imports a BANK STATEMENT (a .pdf) into the financial database.\0", b"SYNC the bank's accounts (Enable Banking, PSD2).\0"];
     DESCS[i.min(DESCS.len() - 1)].as_ptr()
 }
 
@@ -1175,6 +1181,7 @@ extern "C" fn tool_parameters(i: usize) -> *const u8 {
         br#"{"type":"object","properties":{"mes":{"type":"string"},"now":{"type":"string"}}}\0"#,
         br#"{"type":"object","properties":{"mes":{"type":"string"}}}\0"#,
         br#"{"type":"object","properties":{"caminho":{"type":"string"},"conta":{"type":"string"},"tipo":{"type":"string","enum":["conta","cartao"]},"iban":{"type":"string"}},"required":["caminho","conta","tipo"]}\0"#,
+        br#"{"type":"object","properties":{"codigo":{"type":"string"},"aspsp":{"type":"string"}}}\0"#,
     ];
     PARAMS[i.min(PARAMS.len() - 1)].as_ptr()
 }
@@ -1186,8 +1193,8 @@ extern "C" fn call(
     name_len: usize,
     args_json: *const u8,
     args_len: usize,
-    _data_dir: *const u8,
-    _data_dir_len: usize,
+    data_dir: *const u8,
+    data_dir_len: usize,
     db_query_fn: *mut u8,
     db_exec_fn: *mut u8,
     db_free_fn: *mut u8,
@@ -1248,6 +1255,31 @@ extern "C" fn call(
         }
         "fin_summary" => fin_summary(&db, opt("mes").as_deref()),
         "fin_ingest" => fin_ingest(&db, &opt("caminho").unwrap_or_default(), &opt("conta").unwrap_or_default(), &opt("tipo").unwrap_or_default(), opt("iban").as_deref()),
+        "fin_sync" => {
+            // 6.4: the data_dir (the eb.json + the PEM are there)
+            let dd = {
+                let b = unsafe { std::slice::from_raw_parts(data_dir, data_dir_len) };
+                std::path::PathBuf::from(String::from_utf8_lossy(b).as_ref())
+            };
+            let codigo = opt("codigo").unwrap_or_default();
+            let aspsp = opt("aspsp").unwrap_or_default();
+            // the browser (fail-soft: a failure does not kill the
+            // link — the URL is in the result)
+            let open_url = |url: &str| {
+                #[cfg(windows)]
+                {
+                    std::process::Command::new("rundll32")
+                        .args(["url.dll,FileProtocolHandler", url])
+                        .spawn()
+                        .ok();
+                }
+                #[cfg(not(windows))]
+                {
+                    std::process::Command::new("xdg-open").arg(url).spawn().ok();
+                }
+            };
+            eb::link_or_sync(&db, &dd, &codigo, &aspsp, &|_| {}, &open_url)
+        }
         _ => Err(anyhow::anyhow!("unknown tool '{tool}'")),
     };
     match result {

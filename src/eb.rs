@@ -22,7 +22,6 @@
 /// Everything local stays local: eb.json + the PEM in the data dir
 /// (never in git, never in the config).
 use crate::db::Db;
-use crate::fin;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -31,8 +30,6 @@ use std::path::{Path, PathBuf};
 
 /// the API's origin (the protocol's endpoint, not user data)
 pub const API: &str = "https://api.enablebanking.com";
-/// the consent we request at the link (180 days = the PSD2's maximum)
-const CONSENT_DAYS: i64 = 180;
 /// the first sync's window (90 days of history)
 const FIRST_WINDOW_DAYS: i64 = 90;
 
@@ -42,8 +39,6 @@ pub struct Aspsp {
     pub name: String,
     pub country: String,
 }
-
-
 
 /// the app's state (data/eb.json — local only, never in git).
 /// Absent or corrupt file = not linked (fail-soft: the daemon and
@@ -111,12 +106,6 @@ pub fn pem_path(data_dir: &Path) -> PathBuf {
 
 fn now_ts() -> i64 {
     chrono::Utc::now().timestamp()
-}
-
-fn iso8601(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        .unwrap_or_default()
 }
 
 fn b64url(b: &[u8]) -> String {
@@ -321,139 +310,9 @@ fn get_json(url: &str, tok: &str) -> Result<J> {
     http_json("GET", url, tok, None)
 }
 
-fn post_json(url: &str, tok: &str, body: &J) -> Result<J> {
-    http_json("POST", url, tok, Some(body))
-}
-
 /// is this a consent error (the 401/403 of the expired PSD2)?
 pub fn is_consent_error(e: &anyhow::Error) -> bool {
     e.to_string().contains("o consentimento pode ter expirado")
-}
-
-/// the link's step 1 (no code, no session): the approval's URL. It
-/// validates the JWT (the /application call), picks the bank (the
-/// configured one, or the only available — the restricted mode's
-/// common case), starts the authorization and opens the browser
-/// (fail-soft: the URL is in the reply either way)
-fn link_start(
-    st: &mut EbState,
-    data_dir: &Path,
-    tok: &str,
-    choice: &str,
-    log: &dyn Fn(&str),
-    open_url: &dyn Fn(&str),
-) -> Result<J> {
-    let app = get_json(&format!("{API}/application"), tok)
-        .with_context(|| "a leitura do app falhou (GET /application)")?;
-    let redirect = app["redirect_urls"]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string();
-    if redirect.is_empty() {
-        return Err(anyhow!(
-            "o app nao tem URL de redirect configurada (painel Enable Banking)"
-        ));
-    }
-    let aspsp = match st.aspsp.clone() {
-        Some(a) => a,
-        None => {
-            let mut list = list_aspsps(tok)?;
-            if list.len() == 1 {
-                let a = list.remove(0);
-                st.aspsp = Some(a.clone());
-                a
-            } else if list.is_empty() {
-                return Err(anyhow!(
-                    "o app nao tem bancos ligados (no painel Enable Banking: ligue as suas contas)"
-                ));
-            } else if !choice.is_empty() {
-                // the user's choice (the model passes it when several
-                // banks are available)
-                let low = choice.to_lowercase();
-                let Some(pos) = list.iter().position(|a| {
-                    a.name.to_lowercase().contains(&low)
-                        || low.contains(&a.name.to_lowercase())
-                }) else {
-                    let nomes: Vec<String> = list
-                        .iter()
-                        .map(|a| format!("{} ({})", a.name, a.country))
-                        .collect();
-                    return Err(anyhow!(
-                        "o banco '{}' nao consta na lista: {}. Pergunta a qual ligar",
-                        choice,
-                        nomes.join(", ")
-                    ));
-                };
-                let a = list.remove(pos);
-                st.aspsp = Some(a.clone());
-                a
-            } else {
-                let nomes: Vec<String> = list
-                    .iter()
-                    .map(|a| format!("{} ({})", a.name, a.country))
-                    .collect();
-                return Err(anyhow!(
-                    "vários bancos disponiveis: {}. Pergunta a qual ligar; quando o utilizador escolher, chama fin_sync de novo com o argumento 'aspsp' (o nome do banco)",
-                    nomes.join(", ")
-                ));
-            }
-        }
-    };
-    // persist the choice now (if the /auth fails, the next call does
-    // not ask the bank again)
-    st.aspsp = Some(aspsp.clone());
-    st.save(data_dir).ok();
-    let valid_until = now_ts() + CONSENT_DAYS * 86_400;
-    use rand::RngCore as _;
-    let mut rng = rand::thread_rng();
-    let mut state_bytes = [0u8; 16];
-    rng.fill_bytes(&mut state_bytes);
-    let state: String = state_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let resp = post_json(
-        &format!("{API}/auth"),
-        tok,
-        &json!({
-            "access": {"valid_until": iso8601(valid_until)},
-            "aspsp": {"name": aspsp.name, "country": aspsp.country},
-            "state": state,
-            "redirect_url": redirect,
-            "psu_type": "personal"
-        }),
-    )
-    .with_context(|| "a autorizacao falhou (POST /auth)")?;
-    let url = resp["url"].as_str().unwrap_or("").to_string();
-    if url.is_empty() {
-        return Err(anyhow!("o banco nao devolveu a URL de aprovacao"));
-    }
-    st.valid_until = valid_until;
-    st.save(data_dir).ok();
-    log(&format!("eb: ligacao iniciada ({} — a pagina de aprovacao)", aspsp.name));
-    open_url(&url);
-    Ok(json!({
-        "estado": "ligar",
-        "banco": format!("{} ({})", aspsp.name, aspsp.country),
-        "url": url,
-        "instrucao": "Abre a URL (o browser deve ter aberto): fazes login no banco e autorizas o partilhamento. O browser cai depois numa pagina com um CODIGO one-time (ela copia-o para a clipboard). Quando tiveres o codigo, chama a tool fin_sync de novo com o argumento 'codigo'."
-    }))
-}
-
-fn list_aspsps(tok: &str) -> Result<Vec<Aspsp>> {
-    let v = get_json(&format!("{API}/aspsps"), tok)
-        .with_context(|| "a lista de bancos falhou (GET /aspsps)")?;
-    Ok(v["aspsps"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|a| {
-            Some(Aspsp {
-                name: a["name"].as_str()?.to_string(),
-                country: a["country"].as_str()?.to_string(),
-            })
-        })
-        .collect())
 }
 
 /// one transaction of the API (the REAL schema, measured with
@@ -506,6 +365,132 @@ fn row_from_transaction(t: &J) -> Option<(String, String, i64, Option<i64>)> {
 /// UNIQUE of fin_transaction): a re-sync never duplicates.
 /// A debit card is SKIPPED: its movements post to the account
 /// itself (syncing both would double-count the same expense)
+///
+/// 6.4: the bulk insert (the learned rules classify, the UNIQUE
+/// never duplicates). The SCHEDULER's door (the plugin's fin_sync
+/// tool has its OWN copy in the plugin's eb.rs; this one is the
+/// core's scheduler's, which still lives in the core until the
+/// scheduler moves to the plugin's tick)
+fn sync_rows(
+    db: &Db,
+    conta: &str,
+    tipo: &str,
+    iban: Option<&str>,
+    rows: &[(String, String, i64, Option<i64>)],
+) -> Result<J> {
+    if tipo != "conta" && tipo != "cartao" {
+        return Err(anyhow!("tipo invalido: {tipo} (usa 'conta' ou 'cartao')"));
+    }
+    let mut novo = 0usize;
+    let mut dup = 0usize;
+    let mut sem_cat: Vec<J> = Vec::new();
+    db.with_conn(|conn| -> Result<()> {
+        // the canonical identity (IBAN or name)
+        let acc = {
+            let mut id: Option<String> = None;
+            if let Some(ident) = iban.map(str::trim).filter(|s| !s.is_empty()) {
+                id = conn
+                    .query_row(
+                        "SELECT id FROM fin_account WHERE iban = ?1",
+                        rusqlite::params![ident],
+                        |r| r.get(0),
+                    )
+                    .ok();
+            }
+            if id.is_none() {
+                id = conn
+                    .query_row(
+                        "SELECT id FROM fin_account WHERE lower(nome) = lower(?1)",
+                        rusqlite::params![conta],
+                        |r| r.get(0),
+                    )
+                    .ok();
+            }
+            if let Some(id) = id {
+                id
+            } else {
+                let slug: String = conta
+                    .to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                let base = slug.trim_matches('-').to_string();
+                let base = if base.is_empty() { "conta".to_string() } else { base };
+                let mut i = 1usize;
+                loop {
+                    let new_id = if i == 1 { base.clone() } else { format!("{base}-{i}") };
+                    let n: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM fin_account WHERE id = ?1",
+                            rusqlite::params![new_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(1);
+                    if n == 0 {
+                        conn.execute(
+                            "INSERT INTO fin_account (id, nome, tipo, iban) VALUES (?1, ?2, ?3, ?4)",
+                            rusqlite::params![new_id, conta, tipo, iban],
+                        )?;
+                        break new_id;
+                    }
+                    i += 1;
+                }
+            }
+        };
+        // the learned rules
+        for (data, descricao, montante, saldo) in rows {
+            let cat = {
+                let mut ps = conn.prepare(
+                    "SELECT padrao, categoria FROM fin_rule
+                     WHERE conta IS NULL OR conta = ?1
+                     ORDER BY length(padrao) DESC",
+                )?;
+                let rules: Vec<(String, String)> = ps
+                    .query_map(rusqlite::params![acc], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                let low = descricao.to_lowercase();
+                rules
+                    .iter()
+                    .find(|(p, _)| !p.is_empty() && low.contains(&p.to_lowercase()))
+                    .map(|(_, c)| c.clone())
+            };
+            let r = conn.execute(
+                "INSERT OR IGNORE INTO fin_transaction
+                 (conta, data, descricao, montante, saldo, categoria, origem)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'eb')",
+                rusqlite::params![acc, data, descricao, montante, saldo, cat],
+            )?;
+            if r > 0 {
+                novo += 1;
+                if cat.is_none() {
+                    let id: i64 = conn
+                        .query_row("SELECT last_insert_rowid()", [], |r| r.get(0))?;
+                    sem_cat.push(json!({
+                        "id": id,
+                        "data": data,
+                        "descricao": descricao,
+                        "montante_eur": format!("{:.2}", *montante as f64 / 100.0)
+                    }));
+                }
+            } else {
+                dup += 1;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(json!({
+        "conta": conta,
+        "linhas": rows.len(),
+        "novas": novo,
+        "duplicadas": dup,
+        "sem_categoria_total": sem_cat.len(),
+        "sem_categoria": sem_cat.into_iter().take(15).collect::<Vec<_>>()
+    }))
+}
+
 pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
     let st = EbState::load(data_dir);
     if !st.linked() {
@@ -582,7 +567,7 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
                 None => ignoradas += 1,
             }
         }
-        let r = fin::sync_rows(db, &nome, tipo, ident.as_deref(), &rows)
+        let r = sync_rows(db, &nome, tipo, ident.as_deref(), &rows)
             .with_context(|| format!("o import falhou na conta {nome}"))?;
         novas += r["novas"].as_u64().unwrap_or(0);
         dups += r["duplicadas"].as_u64().unwrap_or(0);
@@ -646,51 +631,6 @@ pub fn sync(db: &Db, data_dir: &Path, log: &dyn Fn(&str)) -> Result<J> {
 /// a YYYY-MM-DD check (the pure part of the conversion)
 fn valid_date(s: &str) -> bool {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
-}
-
-/// the model's door (the fin_sync tool) — the three states:
-///
-/// - no code, no session: the link's step 1 (the approval's URL)
-/// - the code: the link's step 2 (the session) + the first sync
-/// - no code, session: the sync now
-pub fn link_or_sync(
-    db: &Db,
-    data_dir: &Path,
-    codigo: &str,
-    aspsp_choice: &str,
-    log: &dyn Fn(&str),
-    open_url: &dyn Fn(&str),
-) -> Result<J> {
-    let mut st = EbState::load(data_dir);
-    if st.app_id.is_empty() {
-        return Err(anyhow!(
-            "o id do app nao esta configurado (data/eb.json: 'app_id' — ver enable-banking.md)"
-        ));
-    }
-    let pem = std::fs::read_to_string(pem_path(data_dir))
-        .with_context(|| format!("a chave privada nao foi encontrada: {}", pem_path(data_dir).display()))?;
-    let tok = jwt(&st.app_id, &pem)?;
-    if codigo.is_empty() {
-        if st.linked() {
-            return sync(db, data_dir, log);
-        }
-        return link_start(&mut st, data_dir, &tok, aspsp_choice, log, open_url);
-    }
-    // the link's step 2: the code -> the session
-    let session = post_json(&format!("{API}/sessions"), &tok, &json!({"code": codigo}))
-        .with_context(|| "a troca do codigo falhou (POST /sessions — o codigo pode estar usado ou invalido)")?;
-    let sid = session["session_id"].as_str().unwrap_or("").to_string();
-    if sid.is_empty() {
-        return Err(anyhow!("o banco nao devolveu a sessao (o codigo pode estar usado ou invalido)"));
-    }
-    st.session_id = Some(sid);
-    st.linked_at = now_ts();
-    if st.valid_until <= 0 {
-        st.valid_until = now_ts() + CONSENT_DAYS * 86_400;
-    }
-    st.save(data_dir)?;
-    log("eb: o banco foi ligado (a sessao foi criada)");
-    sync(db, data_dir, log)
 }
 
 #[cfg(test)]

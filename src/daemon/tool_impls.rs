@@ -1522,29 +1522,18 @@ Its visible text (describe ONLY what is here; never add or rename items):\n{}",
     }
 }
 
-/// 5.17.3: the fin_sync tool — the bank's automatic door (Enable
-/// Banking, PSD2). Three states: no code + no link = the link's
-/// step 1 (the approval's URL, the browser opens); the code = the
-/// link's step 2 (the session) + the first sync; no code + link =
-/// the sync now. The sync is the SAME code the scheduler runs
-/// (deterministic; the model only decides WHEN to call it)
+/// 6.4: the fin_sync tool's DOOR — the CODE (the link + the sync:
+/// the Enable Banking PSD2) lives in the financas PLUGIN (the
+/// financial domain). The core only keeps the GUARD (the one-sync-
+/// at-a-time, shared with the scheduler) and forwards to the
+/// plugin's fin_sync tool
 pub(super) fn tool_fin_sync(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
-    let Some(env) = env else {
+    let Some(e) = env else {
         return ToolResult::Error(
             "error: the bank's sync needs the daemon's environment (it runs only in the daemon)".to_string(),
         );
     };
-    let Some(db) = env.db else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let Some(data_dir) = env.data_dir else {
-        return ToolResult::Error(
-            "error: the bank's data dir is not available (it runs only in the daemon)".to_string(),
-        );
-    };
-    let Some(guard) = env.eb_guard else {
+    let Some(guard) = e.eb_guard else {
         return ToolResult::Error(
             "error: the bank's guard is not available (it runs only in the daemon)".to_string(),
         );
@@ -1555,24 +1544,28 @@ pub(super) fn tool_fin_sync(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str))
             "error: another sync is in progress (the scheduler; wait a minute and call fin_sync again)".to_string(),
         );
     };
-    let codigo = args
-        .get("codigo")
-        .and_then(|c| c.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let aspsp_choice = args
-        .get("aspsp")
-        .and_then(|c| c.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    match crate::eb::link_or_sync(db, data_dir, codigo, aspsp_choice, log, &|url| {
-        // fail-soft: a browser failure does not kill the link — the
-        // URL is in the reply (the user opens it where they are)
-        if let Err(e) = open_in_browser(url) {
-            log(&format!("eb: could not open the browser: {e} (the URL is in the tool's reply)"));
-        }
-    }) {
-        Ok(v) => {
+    let Some(plugins) = e.plugins else {
+        return ToolResult::Error(
+            "error: the plugins' registry is not available".to_string(),
+        );
+    };
+    let reg = plugins.lock().unwrap_or_else(|x| x.into_inner());
+    let Some(lp) = reg.find("fin_sync") else {
+        return ToolResult::Error(
+            "error: the financas plugin is not loaded (fin_sync)".to_string(),
+        );
+    };
+    let db_ffi = reg.db_ffi();
+    let penv = crate::plugins::PluginEnv {
+        data_dir: e.data_dir.unwrap_or_else(|| std::path::Path::new(".")),
+        db: db_ffi.as_ref(),
+        log,
+        vault: None,
+    };
+    let res = lp.call("fin_sync", args, &penv);
+    match res {
+        crate::plugins::PluginResult::Material(t) => {
+            let v: J = serde_json::from_str(&t).unwrap_or_else(|_| json!({}));
             if v["estado"].as_str() == Some("sincronizado") {
                 log(&format!(
                     "fin: bank sync {} new, {} duplicates, {} without category",
@@ -1581,9 +1574,10 @@ pub(super) fn tool_fin_sync(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str))
                     v["sem_categoria_total"].as_u64().unwrap_or(0)
                 ));
             }
-            ToolResult::Material(v.to_string())
+            ToolResult::Material(t)
         }
-        Err(e) => ToolResult::Error(format!("error: {e}")),
+        crate::plugins::PluginResult::Empty(t) => ToolResult::Empty(t),
+        crate::plugins::PluginResult::Error(t) => ToolResult::Error(t),
     }
 }
 
