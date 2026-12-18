@@ -58,6 +58,6 @@ As outras extensões novas vivem fora (plugins), por princípio.
 
 ## Testes
 
-`cargo test` cobre a definição da tool (a lista de tools tem 40,
+`cargo test` cobre a definição da tool (a lista de tools tem 35,
 incluindo `self_update`). O caminho real (build + deploy +
 rollback) é verificado ao vivo após o deploy.

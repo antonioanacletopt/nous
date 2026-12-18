@@ -2218,17 +2218,25 @@ fn spawn_detached_daemon(
     install_dir: &Path,
     log: &dyn Fn(&str),
 ) -> std::io::Result<u32> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED: u32 = 0x00000008;
-    const NEWGROUP: u32 = 0x00000200;
-    let child = std::process::Command::new(exe)
-        .arg("daemon")
-        .current_dir(install_dir)
-        .creation_flags(DETACHED | NEWGROUP)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let mut c = std::process::Command::new(exe);
+    c.arg("daemon");
+    c.current_dir(install_dir);
+    c.stdin(std::process::Stdio::null());
+    c.stdout(std::process::Stdio::null());
+    c.stderr(std::process::Stdio::null());
+    // cross-platform detach: Windows uses the creation flags; the
+    // other platforms have no detached flag in std (the daemon is
+    // re-spawned from a short-lived tool call, so the child outlives
+    // the tool but not the daemon — the self_update's rollback keeps
+    // the house alive; a full daemonize on Unix is a follow-up)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED: u32 = 0x00000008;
+        const NEWGROUP: u32 = 0x00000200;
+        c.creation_flags(DETACHED | NEWGROUP);
+    }
+    let child = c.spawn()?;
     let pid = child.id();
     log(&format!("self_update: spawned a daemon child (pid {pid})"));
     // detach it (the caller must not wait on it)

@@ -2,8 +2,10 @@
 # build (zero warnings), clippy (zero warnings), the full test suite,
 # and the SCAFFOLD INTEGRATION PROOF (the auto-improvement's test —
 # the scaffold compiles with zero warnings and exports the vtable
-# symbol). The user's rule: zero warnings in build AND clippy, and
-# the auto-improvement must be proven by test, not by smoke.
+# symbol) on BOTH platforms (Windows + Linux): the distribution is
+# cross-platform, so the CI must prove it on every push. The user's
+# rule: zero warnings in build AND clippy, and the auto-improvement
+# must be proven by test, not by smoke.
 name: ci
 
 on:
@@ -13,8 +15,12 @@ on:
 
 jobs:
   test:
-    name: build + clippy + tests + scaffold proof
-    runs-on: ubuntu-latest
+    name: build + clippy + tests + scaffold proof (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -24,6 +30,16 @@ jobs:
         run: |
           rustup update stable
           rustup default stable
+
+      # the OpenSSL dev headers (a dep — via native-tls on the unix
+      # path — needs them to compile). ubuntu-latest usually has them,
+      # but installing is the guarantee (the Windows runner uses
+      # schannel, no OpenSSL needed)
+      - name: Install OpenSSL (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
 
       # the build (the core must compile). Plain cargo build: it must
       # not fail on the third-party deps' internal warnings (the rule
