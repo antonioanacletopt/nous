@@ -1214,295 +1214,32 @@ pub(super) fn tool_fin_ingest(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str
     }
 }
 
-/// 5.17: the fin_add tool — one line by hand (the model's fallback
-/// for a line the parse did not see)
-pub(super) fn tool_fin_add(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let conta = args.get("conta").and_then(|c| c.as_str()).unwrap_or("");
-    let tipo = args.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
-    let data = args.get("data").and_then(|d| d.as_str()).unwrap_or("");
-    let descricao = args.get("descricao").and_then(|d| d.as_str()).unwrap_or("");
-    let montante = args.get("montante").and_then(|m| m.as_i64());
-    if conta.is_empty() || data.is_empty() || descricao.is_empty() || montante.is_none() {
-        return ToolResult::Error(
-            "error: missing 'conta', 'data' (YYYY-MM-DD), 'descricao' or 'montante' (cents)".to_string(),
-        );
-    }
-    let categoria = args
-        .get("categoria")
-        .and_then(|c| c.as_str())
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(str::to_string);
-    match crate::fin::add_row(
-        db,
-        conta,
-        tipo,
-        data,
-        descricao,
-        montante.unwrap(),
-        categoria.as_deref(),
-    ) {
-        Ok(v) => ToolResult::Material(v.to_string()),
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
+// 5.53: tool_fin_add moved to the financas plugin
 
-/// 5.17: the fin_list tool — the registered lines (the filters are
-/// optional) + the totals + the categories
-pub(super) fn tool_fin_list(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let opt = |k: &str| -> Option<String> {
-        args.get(k)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
-    let (conta, mes, categoria) = (opt("conta"), opt("mes"), opt("categoria"));
-    match crate::fin::list_rows(db, conta.as_deref(), mes.as_deref(), categoria.as_deref()) {
-        Ok(v) => ToolResult::Material(v.to_string()),
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
 
-/// 5.17: the fin_set_category tool — assigns a category to the
-/// lines (by the ids of fin_ingest/fin_list)
-pub(super) fn tool_fin_set_category(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let ids: Vec<i64> = args
-        .get("ids")
-        .and_then(|i| i.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-        .unwrap_or_default();
-    let categoria = args
-        .get("categoria")
-        .and_then(|c| c.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let tipo = args.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
-    if ids.is_empty() || categoria.is_empty() {
-        return ToolResult::Error(
-            "error: missing 'ids' (the lines' ids) or 'categoria'".to_string(),
-        );
-    }
-    match crate::fin::set_category(db, &ids, categoria, tipo) {
-        Ok(v) => ToolResult::Material(v.to_string()),
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
+// 5.53: tool_fin_list moved to the financas plugin
 
-/// 5.17: the fin_rule_add tool — teaches a classification rule (a
-/// description's fragment -> the category): the next imports
-/// classify themselves
-pub(super) fn tool_fin_rule_add(env: Option<&ToolEnv>, args: &J, _log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let padrao = args.get("padrao").and_then(|p| p.as_str()).unwrap_or("");
-    let categoria = args
-        .get("categoria")
-        .and_then(|c| c.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let tipo = args.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
-    if padrao.is_empty() || categoria.is_empty() {
-        return ToolResult::Error(
-            "error: missing 'padrao' (a fragment of the description) or 'categoria'".to_string(),
-        );
-    }
-    let conta = args
-        .get("conta")
-        .and_then(|c| c.as_str())
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(str::to_string);
-    match crate::fin::add_rule(db, padrao, categoria, tipo, conta.as_deref()) {
-        Ok(v) => ToolResult::Material(v.to_string()),
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
 
-/// 5.17: the fin_accounts tool — the registered accounts
-pub(super) fn tool_fin_accounts(env: Option<&ToolEnv>, _args: &J, _log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    match crate::fin::accounts(db) {
-        Ok(v) => ToolResult::Material(v.to_string()),
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
+// 5.53: tool_fin_set_category moved to the financas plugin
 
-/// 5.17d: the fin_credit_set tool — the model's registration of a
-/// credit from its statement (it read the pdf with read_pdf). The
-/// amounts arrive in CENTS; the dates in ISO (the validation is the
-/// code's)
-pub(super) fn tool_fin_credit_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let opt_s = |k: &str| -> Option<String> {
-        args.get(k)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
-    let instituicao = args
-        .get("instituicao")
-        .and_then(|i| i.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let saldo = args.get("saldo").and_then(|s| s.as_i64());
-    let prestacao = args.get("prestacao").and_then(|s| s.as_i64());
-    if instituicao.is_empty() || saldo.is_none() || prestacao.is_none() {
-        return ToolResult::Error(
-            "error: missing 'instituicao', 'saldo' or 'prestacao' (the amounts, in cents)".to_string(),
-        );
-    }
-    let v = crate::fin::credit_set(&crate::fin::CreditSetParams {
-        db,
-        instituicao,
-        contrato: opt_s("contrato").as_deref(),
-        produto: opt_s("produto").as_deref(),
-        saldo_cents: saldo.unwrap(),
-        prestacao_cents: prestacao.unwrap(),
-        taxa: opt_s("taxa").as_deref(),
-        vencimento: opt_s("vencimento").as_deref(),
-        fim_contrato: opt_s("fim_contrato").as_deref(),
-        data_extrato: opt_s("data_extrato").as_deref(),
-        pago_cents: args.get("pago").and_then(|p| p.as_i64()),
-        amortizado_cents: args.get("amortizado").and_then(|p| p.as_i64()),
-    });
-    match v {
-        Ok(j) => {
-            log(&format!(
-                "fin: credit {} ({}), saldo {} EUR",
-                j["instituicao"].as_str().unwrap_or("?"),
-                if j["criado"].as_bool().unwrap_or(false) {
-                    "criado"
-                } else {
-                    "atualizado"
-                },
-                j["saldo_eur"].as_str().unwrap_or("?")
-            ));
-            ToolResult::Material(j.to_string())
-        }
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
 
-/// 5.17d: the fin_credit_list tool — the registered credits
-pub(super) fn tool_fin_credit_list(env: Option<&ToolEnv>, _args: &J, _log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    match crate::fin::credit_list(db) {
-        Ok(v) => ToolResult::Material(v.to_string()),
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
+// 5.53: tool_fin_rule_add moved to the financas plugin
 
-/// 5.17e: the fin_budget_set tool — the monthly plan of a category
-/// (the budget; the report compares it with the real spending)
-pub(super) fn tool_fin_budget_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let mes = args.get("mes").and_then(|m| m.as_str()).map(str::trim).unwrap_or("");
-    let categoria = args.get("categoria").and_then(|c| c.as_str()).map(str::trim).unwrap_or("");
-    let valor = args.get("valor").and_then(|v| v.as_i64());
-    if mes.is_empty() || categoria.is_empty() || valor.is_none() {
-        return ToolResult::Error(
-            "error: missing 'mes' (YYYY-MM), 'categoria' or 'valor' (the plan, in cents)".to_string(),
-        );
-    }
-    match crate::fin::budget_set(db, mes, categoria, valor.unwrap()) {
-        Ok(v) => {
-            log(&format!(
-                "fin: budget {} {} = {} EUR",
-                v["mes"].as_str().unwrap_or("?"),
-                v["categoria"].as_str().unwrap_or("?"),
-                v["valor_eur"].as_str().unwrap_or("?")
-            ));
-            ToolResult::Material(v.to_string())
-        }
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
 
-/// 5.21: the fin_recorrente_set tool — the CONTRACTED values that
-/// enter the plan automatically (the rent, the ATL, the utilities).
-/// A value WITHOUT 'valor' follows the real (the varying bill)
-pub(super) fn tool_fin_recorrente_set(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
-        return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
-        );
-    };
-    let nome = args.get("nome").and_then(|m| m.as_str()).map(str::trim).unwrap_or("");
-    let categoria = args.get("categoria").and_then(|c| c.as_str()).map(str::trim).unwrap_or("");
-    let desde = args.get("desde").and_then(|m| m.as_str()).map(str::trim).unwrap_or("");
-    let ate = args
-        .get("ate")
-        .and_then(|m| m.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let valor = args.get("valor").and_then(|v| v.as_i64());
-    let nota = args
-        .get("nota")
-        .and_then(|m| m.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if nome.is_empty() || categoria.is_empty() || desde.is_empty() {
-        return ToolResult::Error(
-            "error: missing 'nome', 'categoria' or 'desde' (YYYY-MM)".to_string(),
-        );
-    }
-    match crate::fin::recorrente_set(
-        db,
-        nome,
-        categoria,
-        valor,
-        desde,
-        ate,
-        nota,
-    ) {
-        Ok(v) => {
-            log(&format!(
-                "fin: recorrente {} -> {} ({})",
-                v["id"].as_str().unwrap_or("?"),
-                categoria,
-                v["resumo"].as_str().unwrap_or("?")
-            ));
-            ToolResult::Material(v.to_string())
-        }
-        Err(e) => ToolResult::Error(format!("error: {e}")),
-    }
-}
+// 5.53: tool_fin_accounts moved to the financas plugin
+
+
+// 5.53: tool_fin_credit_set moved to the financas plugin
+
+
+// 5.53: tool_fin_credit_list moved to the financas plugin
+
+
+// 5.53: tool_fin_budget_set moved to the financas plugin
+
+
+// 5.53: tool_fin_recorrente_set moved to the financas plugin
+
 
 /// 5.17e: the fin_report tool — the CODE computes the month (plan
 /// vs real per category, incomes, expenses, the credits); the

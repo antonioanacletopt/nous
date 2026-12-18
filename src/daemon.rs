@@ -11434,22 +11434,10 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         // rules)
         "read_pdf" => tool_read_pdf(env, args, log),
         "fin_ingest" => tool_fin_ingest(env, args, log),
-        "fin_add" => tool_fin_add(env, args, log),
-        "fin_list" => tool_fin_list(env, args, log),
-        "fin_set_category" => tool_fin_set_category(env, args, log),
-        "fin_rule_add" => tool_fin_rule_add(env, args, log),
-        "fin_accounts" => tool_fin_accounts(env, args, log),
-        // 5.17d: the credits — the model reads the statement's pdf
-        // (read_pdf) and stores what it saw (the layout is free; the
-        // code only stores and compares)
-        "fin_credit_set" => tool_fin_credit_set(env, args, log),
-        "fin_credit_list" => tool_fin_credit_list(env, args, log),
-        // 5.17e: the budget (the monthly plan) + the report (the code
-        // computes; the daemon renders the HTML and opens the browser)
-        "fin_budget_set" => tool_fin_budget_set(env, args, log),
-        // 5.21: the contracted values (the rent, the ATL, the
-        // utilities — they enter the plan automatically)
-        "fin_recorrente_set" => tool_fin_recorrente_set(env, args, log),
+        // 5.53: fin_add, fin_list, fin_set_category, fin_rule_add,
+        // fin_accounts, fin_credit_set, fin_credit_list,
+        // fin_budget_set, fin_recorrente_set moved to the financas
+        // plugin (the dylib). The plugin's dispatch handles them
         "fin_report" => tool_fin_report(env, args, log),
         // 5.22 (the generic page builder): the page's requirements
         // (the house's knowledge of the spec, in the graph)

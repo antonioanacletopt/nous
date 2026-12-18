@@ -15,16 +15,31 @@
 >   `&dyn DbProvider` no `PluginEnv` — as tools dos plugins têm
 >   acesso ao SQLite através da abstracção.
 >
-> **Passo 4 (migração das financas):** FEITO (5.53, parcial). O
-> plugin `financas` (uma crate dylib em `plugins/financas/`)
-> carrega ao vivo: 6 tools `fin_*` (fin_add, fin_list, fin_accounts,
-> fin_categories, fin_set_category, fin_rule_add). O plugin recebe
-> os function pointers para o DB do core (as FFI shims:
+> **Passo 4 (migração das financas):** FEITO (5.53). O plugin
+> `financas` (uma crate dylib em `plugins/financas/`) carrega ao
+> vivo: 10 tools `fin_*` (fin_add, fin_list, fin_accounts,
+> fin_categories, fin_set_category, fin_rule_add, fin_credit_set,
+> fin_credit_list, fin_budget_set, fin_recorrente_set). O plugin
+> recebe os function pointers para o DB do core (as FFI shims:
 > `nous_db_query`, `nous_db_exec`, `nous_free_str`) e usa-os para
-> fazer SQL. O LLM chamou `fin_accounts` ao vivo e recebeu os dados
-> do SQLite através da FFI. O core mantém as tools `fin_*` antigas
-> (a migração completa — remover as do core e deixar só as do
-> plugin — é o próximo passo).
+> fazer SQL. O LLM chamou `fin_accounts` e `fin_credit_list` ao vivo
+> e recebeu os dados do SQLite através da FFI. O core JÁ NÃO declara
+> as 9 tools `fin_*` que o plugin fornece (o dispatch e o builtin
+> list estão limpos; 32 builtin tools). Ficam no core: `fin_ingest`,
+> `fin_report`, `fin_category_set`, `fin_sync` (dependem do pdf, do
+> banco, dos templates — a migração delas é o passo 5).
+>
+> **Decisão pendente (validar de manhã):** as 10 functions de
+> escrita (`add_row`, `credit_set`, `budget_set`, `recorrente_set`,
+> `set_category`, `list_rows`, `add_rule`, `find_or_create_category`,
+> `valid_iso_date`, `CreditSetParams`) estão duplicadas — no core
+> (`src/fin.rs`, agora só usadas pelos testes) e no plugin. Para
+> remover a cópia do core (zero dead code), o schema das tables
+> `fin_*` tem de viver no plugin (o user confirmou: "o schema vive
+> no plugin que o usa"). Isso exige que o plugin aplique as suas
+> próprias migrações ao DB que o core lhe passa, e que o `ingest`/
+> `report` do core garantam que o plugin já criou as tables. É uma
+> mudança de arquitectura na camada do DB — fica para validar.
 
 O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
 o core fica com o que é core. O core fica pequeno e estável; as
