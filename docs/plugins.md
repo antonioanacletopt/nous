@@ -218,11 +218,22 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
    O dylib é procurado em `target/release/` (onde o cargo o põe).
 3. **O plugin de DB** (o `DbProvider` sobre o SQLite; o `meta` fica
    no core, as migrações financeiras vão para o plugin
-   financeiro).
+   financeiro). **FEITO (5.53):** o `Db` implementa o trait
+   `DbProvider` (query, exec, schema); o core passa o `Db` como
+   `&dyn DbProvider` no `PluginEnv` (as tools dos plugins têm
+   acesso ao SQLite). O `meta` (key/value do daemon) fica no core;
+   as migrações financeiras ainda estão no core (vão para o plugin
+   financeiro no passo 4).
 4. **A migração das financas** para `plugins/financas/` (o teste de
    verdade: as mesmas tools, o mesmo comportamento; as páginas
    financeiras passam a receber dados via JSON / via o plugin de
-   DB).
+   DB). **EM ANÁLISE (5.53):** as tools `fin_*` estão
+   profundamente acopladas ao estado interno do daemon (`ToolEnv`,
+   `eb_guard`, vault, templates). A migração requer uma
+   refactoring das funções financeiras em funções puras sobre
+   `DbProvider` + contexto mínimo, antes de as mover para o
+   plugin. O mecanismo está pronto; a refactoring do código
+   financeiro é o próximo trabalho.
 5. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
    `plugins/readers/` (o segundo lote — a mesma mecânica).
 6. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
