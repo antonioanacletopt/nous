@@ -1499,6 +1499,29 @@ fn proc_launch_finishes_saves_state_and_output() {
     assert!(reg.query("proc-99").is_none());
 }
 
+// 5.54: the terminal's panel (read-only) — the list() gives a snapshot
+// of every process (id, cmd, state, code, elapsed, output)
+#[test]
+fn proc_list_gives_the_terminal_snapshot() {
+    let reg = Arc::new(ProcReg::new());
+    // empty table = empty panel
+    assert!(reg.list().is_empty(), "no processes, no terminals");
+    let (id, _pid) = reg
+        .launch("echo saida-terminais", "", None, &|_| {})
+        .unwrap();
+    let snap = reg.list();
+    assert_eq!(snap.len(), 1, "one process, one terminal line");
+    let t = &snap[0];
+    assert_eq!(t["id"], id);
+    assert!(t["cmd"].as_str().unwrap().contains("saida-terminais"));
+    assert!(t["estado"].as_str().is_some(), "the state is a string");
+    assert!(t["output"].as_str().is_some(), "the output is carried");
+    // the pid is a number
+    assert!(t["pid"].is_u64());
+    // the elapsed is a number (ms)
+    assert!(t["ms"].is_u64());
+}
+
 #[test]
 fn proc_kill_a_running_process() {
     let reg = Arc::new(ProcReg::new());

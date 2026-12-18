@@ -1,9 +1,14 @@
-# Subagentes configuráveis (5.54)
+# Subagentes configuráveis + o painel de terminais (5.54)
 
-> **Estado (5.54):** FEITO. Os dois subagentes fixos (explore, general)
-> continuam no core; o user (ou o próprio Nous, via as tools) define
-> MAIS em `data/subagents/<nome>.toml`. O painel web lista-os
+> **Estado (5.54):** FEITO. (a) Os dois subagentes fixos (explore,
+> general) continuam no core; o user (ou o próprio Nous, via as tools)
+> define MAIS em `data/subagents/<nome>.toml`. O painel web lista-os
 > (`/subagents`); a tool `subagent_reload` recarrega-os sem restart.
+> (b) O painel de **terminais** é READ-ONLY: o user vê os processos em
+> curso (o comando, o output em directo, o estado, a duração) via
+> `/terminais` — como o OpenCode mostra nos "Terminais". Não mata nem
+> interage (mais simples e mais seguro: um bug no painel não mata
+> processos)
 
 ## O princípio
 
@@ -86,3 +91,18 @@ sub_toolset, sub_system, SUB_EXPLORE_ROUNDS, SUB_GENERAL_ROUNDS, o
 enum SubTipo, sub_type_tag) foram removidas do core: o dispatch usa
 agora o `SubagentDef` do registry (os fixos têm o mesmo conteúdo que
 as funções antigas; os configuráveis têm o seu próprio, do `.toml`)
+
+## O painel de terminais (read-only)
+
+O comando `/terminais` (ou `/terminal`) na web mostra o que está a
+correr — os processos de fundo (o `run` em background): o comando, o
+output em directo (as últimas 12 linhas), o estado (a-correu /
+terminado / matado / perdido), o código de saída, e a duração. O
+endpoint `/v1/terminais` devolve o snapshot (o método `ProcReg::list`,
+read-only).
+
+**READ-ONLY:** o painel VÊ, não mata nem interage. O `process_kill`
+continua a ser a tool (o user pede ao Nous, ou o `run` com kill) — o
+painel é só a janela. A decisão (5.54): mais simples e mais seguro
+(um bug no painel não mata processos). Os processos em curso aparecem
+primeiro, depois os recentes, por id.

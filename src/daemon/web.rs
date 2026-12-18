@@ -154,6 +154,7 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__CMD_MCP__", &l("wb_cmd_mcp"))
         .replace("__CMD_SESSOES__", &l("wb_cmd_sessoes"))
         .replace("__SUBAGENTS_LISTA__", &l("wb_subagents_lista"))
+        .replace("__TERMINAIS_LISTA__", &l("wb_terminais_lista"))
         .replace("__SESSOES_LISTA__", &l("wb_sessoes_lista"))
         .replace("__SESSAO_ATUAL__", &l("wb_sessao_atual"))
         .replace("__SESSAO_REABERTA__", &l("wb_sessao_reaberta"))
@@ -336,6 +337,7 @@ img:"__IMG__",img_err:"__IMG_ERR__",ficheiro:"__FICHEIRO__",
 ajuda:"__AJUDA__",cmd_novo:"__CMD_NOVO__",cmd_cancelar:"__CMD_CANCELAR__",
 cmd_mcp:"__CMD_MCP__",cmd_sessoes:"__CMD_SESSOES__",
 subagents_lista:"__SUBAGENTS_LISTA__",
+terminais_lista:"__TERMINAIS_LISTA__",
 sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
 sessao_reaberta:"__SESSAO_REABERTA__",cmd_erro:"__CMD_ERRO__",
 mcp_pausado:"__MCP_PAUSADO__",mcp_fora:"__MCP_FORA__",
@@ -597,6 +599,7 @@ add("sys",L.cmd_novo);
 add("sys",L.cmd_cancelar);
 add("sys",L.cmd_mcp);
 add("sys","/subagents - lista (fixo + user)");
+add("sys","/terminais - processos em curso (so leitura)");
 add("sys",L.cmd_sessoes)}
 function mcpLine(s){
 var st=s.pausado?L.mcp_pausado:(s.ativo?L.ok:L.mcp_fora);
@@ -634,6 +637,20 @@ var msg=L.sessao_reaberta.replace("{}",String(n));
 a.push({r:"sys",t:msg});save(a);add("sys",msg)}
 else{add("err",((d&&d.error)||L.sem_resp))}})
 .catch(function(){add("err",L.erro_lig)})}
+function terminaisList(){
+fetch("/v1/terminais").then(function(r){return r.json()}).then(function(d){
+add("sys",L.terminais_lista);
+(d.terminais||[]).forEach(function(t){
+var st=t.estado;
+var line=t.id+": ["+st+"] "+t.cmd;
+if(t.codigo!=="")line+=" (codigo "+t.codigo+")";
+add("sys",line);
+if(t.output){
+var o=t.output.trim();
+if(o){var lines=o.split("\n");
+lines.slice(-12).forEach(function(l){add("sys","   "+l)})}}});
+if(!(d.terminais||[]).length){add("sys","terminais: -")}})
+.catch(function(){add("err",L.erro_lig)})}
 function subagentsList(){
 fetch("/v1/subagents").then(function(r){return r.json()}).then(function(d){
 add("sys",L.subagents_lista);
@@ -659,6 +676,7 @@ mcpToggle(p.slice(2).join(" "),p[1]==="on");return}
 if(p.length>1){add("sys",L.cmd_mcp);return}
 mcpList();return}
 if(c==="/subagents"||c==="/subagentes"){subagentsList();return}
+if(c==="/terminais"||c==="/terminal"){terminaisList();return}
 if(c==="/sessoes"||c==="/sessions"){sessoesList();return}
 if(c==="/sessao"||c==="/session"){
 var n=parseInt(p[1],10);

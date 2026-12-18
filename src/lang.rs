@@ -641,6 +641,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_cmd_mcp", "/mcp — estados | /mcp on <nome> | /mcp off <nome> (ate o proximo arranque)", "/mcp — states | /mcp on <name> | /mcp off <name> (until the next start)"),
     ("wb_cmd_sessoes", "/sessoes — lista as conversas | /sessao <n> — reabre a conversa n", "/sessions — list the conversations | /session <n> — reopen conversation n"),
     ("wb_subagents_lista", "subagentes (fixo = core, user = data/subagents/):", "sub-agents (fixed = core, user = data/subagents/):"),
+    ("wb_terminais_lista", "terminais (processos em curso e recentes — so leitura):", "terminals (running and recent processes — read-only):"),
     ("wb_sessoes_lista", "conversas:", "conversations:"),
     ("wb_sessao_atual", "(atual)", "(current)"),
     ("wb_sessao_reaberta", "conversa {} reaberta", "conversation {} reopened"),

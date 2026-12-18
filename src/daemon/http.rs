@@ -1051,6 +1051,14 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 })
                 .collect();
             Daemon::respond_json(request, json!({"subagents": subs}), 200);
+        } else if !is_post && url == "/v1/terminais" {
+            // 5.54: the terminal's panel (READ-ONLY). The user SEES
+            // what is running (the background processes: the command,
+            // the live output, the state, the elapsed) — like the
+            // OpenCode's "Terminals". No kill, no interact: the panel
+            // is read-only (a bug there cannot kill a process)
+            let procs = d.procs.list();
+            Daemon::respond_json(request, json!({"terminais": procs}), 200);
         } else if is_post && url == "/v1/mcp" {
             // 5.19c: the runtime switch (the web's /mcp on|off)
             let (payload, status) = match Daemon::read_body(&mut request) {

@@ -8312,7 +8312,7 @@ struct Proc {
 
 /// 5.12 (P1.1): the table of background processes (a field of the
 /// Daemon — the processes survive the ask that launched them)
-struct ProcReg {
+pub struct ProcReg {
     map: Mutex<HashMap<String, Arc<Proc>>>,
     seq: AtomicU32,
     /// 5.17.5: the persistence file (data/procs.json) — the table
@@ -8692,6 +8692,45 @@ impl ProcReg {
             p.code.load(Ordering::SeqCst),
             output,
         ))
+    }
+
+    /// 5.54: the terminal's panel (READ-ONLY). A snapshot of every
+    /// process in the table (id, cmd, pid, the state, the code, the
+    /// elapsed ms, and the retained output). The web's /terminais
+    /// polls it (the user SEES what is running — like the OpenCode's
+    /// "Terminals" — but never kills or interacts: the panel is
+    /// read-only, a bug there cannot kill a process)
+    pub fn list(&self) -> Vec<J> {
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<J> = m
+            .values()
+            .map(|p| {
+                let st = p.state.load(Ordering::SeqCst);
+                let state = match st {
+                    0 => "a-correu",
+                    1 => "terminado",
+                    2 => "matado",
+                    _ => "perdido",
+                };
+                let output = p.out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                json!({
+                    "id": p.id,
+                    "cmd": p.cmd,
+                    "pid": p.pid,
+                    "estado": state,
+                    "codigo": p.code.load(Ordering::SeqCst),
+                    "ms": p.created.elapsed().as_millis() as u64,
+                    "output": output,
+                })
+            })
+            .collect();
+        // the running ones first, then by id (stable)
+        out.sort_by(|a, b| {
+            let ar = a["estado"] == "a-correu";
+            let br = b["estado"] == "a-correu";
+            br.cmp(&ar).then_with(|| a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or("")))
+        });
+        out
     }
 
     /// kill the process (only the running ones; the reap confirms the state)
