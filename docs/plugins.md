@@ -320,13 +320,18 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
       a tool nem a fn (zero dead code); o dispatch do plugin a
       trata antes do core. A migração `fin_*` já vive no plugin
       `db-sqlite` (o schema do domínio)
-    - **6.2 fin_report (a seguir)**: a tool + as fns `report`,
+    - **6.2 fin_report (FEITO, 5.54)**: as fns `report`,
       `report_page`, `summary` + as helpers (`plan_for`,
       `follow_real`, `mov_row`, `movs_total`, `installment_due`,
-      `data_months`, `month_range`, `default_month`). O core
-      `pages.rs` (os sources `fin.report`/`fin.summary`) e o
-      `http.rs` (o summary) passam a resolver via o plugin. O
-      report_page precisa do `chrono` (o plugin ganha a dep)
+      `data_months`, `month_range`, `default_month`, `cents_of`)
+      saíram do core (fin.rs) para o plugin financas. O plugin
+      ganhou 2 tools: `fin_report_data` (a data da pagina: um
+      report por mes, a folha aberta, os creditos) e
+      `fin_summary` (o resumo curto). O plugin ganhou a dep
+      `chrono`. O core `pages.rs` (os sources `fin.report`/
+      `fin.summary`) e o `http.rs` resolvem via o plugin (o
+      `FinSourceFn` closure + o `find_plugin`). O core
+      `fin.rs` encolheu ~600 linhas
     - **6.3 fin_ingest (a seguir)**: a tool + a fn `ingest`
       (depende do `pdf::extract_pages` + `stmt::parse`). O
       plugin ganha a dep `lopdf` + o `stmt` (copiar o parser)
