@@ -380,6 +380,11 @@ impl PluginRegistry {
     pub fn plugin_for(&self, tool: &str) -> Option<&LoadedPlugin> {
         self.find(tool)
     }
+    /// 6.2: the plugin by its NAME (not tool name): the core's
+    /// fin_source closures find the financas plugin by name
+    pub fn find_plugin(&self, name: &str) -> Option<&LoadedPlugin> {
+        self.plugins.iter().find(|p| p.name() == name)
+    }
 }
 
 impl Default for PluginRegistry {

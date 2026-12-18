@@ -457,7 +457,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             // 6.2: the summary lives in the financas plugin
             let (payload, status) = {
                 let reg = d.plugins.lock().unwrap_or_else(|x| x.into_inner());
-                match reg.find("financas") {
+                match reg.find_plugin("financas") {
                     Some(lp) => {
                         let db_ffi = reg.db_ffi();
                         let penv = crate::plugins::PluginEnv {
@@ -511,7 +511,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 let f: Box<crate::pages::FinSourceFn<'_>> =
                     Box::new(|source: &str, p: &std::collections::BTreeMap<String, String>, now: &str| -> anyhow::Result<serde_json::Value> {
                     let reg = d.plugins.lock().unwrap_or_else(|x| x.into_inner());
-                    let lp = reg.find("financas")
+                    let lp = reg.find_plugin("financas")
                         .ok_or_else(|| anyhow::anyhow!("the financas plugin is not loaded"))?;
                     let db_ffi = reg.db_ffi();
                     let penv = crate::plugins::PluginEnv {

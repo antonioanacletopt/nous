@@ -1273,7 +1273,7 @@ pub(super) fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str
             let f: Box<crate::pages::FinSourceFn<'_>> =
                 Box::new(move |source: &str, p: &BTreeMap<String, String>, now: &str| -> anyhow::Result<J> {
                 let reg = plugins.lock().unwrap_or_else(|x| x.into_inner());
-                let lp = reg.find("financas")
+                let lp = reg.find_plugin("financas")
                     .ok_or_else(|| anyhow::anyhow!("the financas plugin is not loaded"))?;
                 let db_ffi = reg.db_ffi();
                 let penv = crate::plugins::PluginEnv {
@@ -1460,7 +1460,7 @@ pub(super) fn tool_page_show(env: Option<&ToolEnv>, args: &J) -> ToolResult {
             let f: Box<crate::pages::FinSourceFn<'_>> =
                 Box::new(move |source: &str, p: &BTreeMap<String, String>, now: &str| -> anyhow::Result<J> {
                 let reg = plugins.lock().unwrap_or_else(|x| x.into_inner());
-                let lp = reg.find("financas")
+                let lp = reg.find_plugin("financas")
                     .ok_or_else(|| anyhow::anyhow!("the financas plugin is not loaded"))?;
                 let db_ffi = reg.db_ffi();
                 let penv = crate::plugins::PluginEnv {
