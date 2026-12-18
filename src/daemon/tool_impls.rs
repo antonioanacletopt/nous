@@ -1113,9 +1113,12 @@ pub(super) fn tool_notify(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -
     )
 }
 
-/// 5.17: the read_pdf tool — the model's eyes on any PDF (the
-/// statements, the contracts). The result is capped (the prompt is
-/// not a dump): for the IMPORT use fin_ingest
+/// 7: the read_pdf tool's DOOR — the CODE (the pdf-extract) lives in
+/// the readers PLUGIN (the reader domain). The core only resolves
+/// the relative path (the model may give a path relative to the
+/// working dir) and forwards to the plugin's read_pdf tool. The
+/// result is capped (the prompt is not a dump): for the IMPORT use
+/// fin_ingest
 pub(super) fn tool_read_pdf(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
     let path = args
         .get("path")
@@ -1131,30 +1134,60 @@ pub(super) fn tool_read_pdf(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str))
     } else {
         env.map(|e| e.cwd.join(&p)).unwrap_or(p)
     };
-    match crate::pdf::extract_text(&p) {
-        Ok(t) if t.trim().is_empty() => {
-            ToolResult::Empty("(the pdf returned no text)".to_string())
-        }
-        Ok(t) => {
-            let cap = tools::READ_PDF_CAP;
-            let (t, cut) = if t.len() > cap {
-                (t.chars().take(cap).collect::<String>(), true)
+    let Some(e) = env else {
+        return ToolResult::Error(
+            "error: the daemon's environment is not available".to_string(),
+        );
+    };
+    let Some(plugins) = e.plugins else {
+        return ToolResult::Error(
+            "error: the plugins' registry is not available".to_string(),
+        );
+    };
+    let reg = plugins.lock().unwrap_or_else(|x| x.into_inner());
+    let Some(lp) = reg.find("read_pdf") else {
+        return ToolResult::Error(
+            "error: the readers plugin is not loaded (read_pdf)".to_string(),
+        );
+    };
+    let db_ffi = reg.db_ffi();
+    let penv = crate::plugins::PluginEnv {
+        data_dir: e.data_dir.unwrap_or_else(|| std::path::Path::new(".")),
+        db: db_ffi.as_ref(),
+        log,
+        vault: None,
+    };
+    let mut a = args.clone();
+    a["path"] = json!(p.to_string_lossy().to_string());
+    let res = lp.call("read_pdf", &a, &penv);
+    match res {
+        crate::plugins::PluginResult::Material(t) => {
+            let v: J = serde_json::from_str(&t).unwrap_or_else(|_| json!({}));
+            let text = v["text"].as_str().unwrap_or("").to_string();
+            if text.trim().is_empty() {
+                ToolResult::Empty("(the pdf returned no text)".to_string())
             } else {
-                (t, false)
-            };
-            log(&format!(
-                "read_pdf: {} ({} chars{})",
-                p.display(),
-                t.len(),
-                if cut { ", cut at the cap" } else { "" }
-            ));
-            ToolResult::Material(if cut {
-                format!("{t}\n...(the text was cut at {cap} chars; for the import use fin_ingest)")
-            } else {
-                t
-            })
+                let cap = tools::READ_PDF_CAP;
+                let (t, cut) = if text.len() > cap {
+                    (text.chars().take(cap).collect::<String>(), true)
+                } else {
+                    (text, false)
+                };
+                log(&format!(
+                    "read_pdf: {} ({} chars{})",
+                    p.display(),
+                    t.len(),
+                    if cut { ", cut at the cap" } else { "" }
+                ));
+                ToolResult::Material(if cut {
+                    format!("{t}\n...(the text was cut at {cap} chars; for the import use fin_ingest)")
+                } else {
+                    t
+                })
+            }
         }
-        Err(e) => ToolResult::Error(format!("error: {e}")),
+        crate::plugins::PluginResult::Empty(t) => ToolResult::Empty(t),
+        crate::plugins::PluginResult::Error(t) => ToolResult::Error(t),
     }
 }
 

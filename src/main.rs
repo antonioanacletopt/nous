@@ -20,7 +20,6 @@ mod db;
 mod diff;
 mod eb;
 mod fin;
-mod pdf;
 pub mod plugins;
 mod arbitration;
 mod dedupe;

@@ -1,0 +1,21 @@
+[package]
+name = "readers"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1"
+anyhow = "1"
+# 7: PDF reading (the read_pdf tool's door + the financas plugin's
+# fin_ingest). The SAME vendored pdf-extract as the core (the
+# upstream 0.12.1 panics on the legacy StandardEncoding of the real
+# bank statements — the vendored fork maps the well-known encodings;
+# the absolute path: the plugin is built from its OWN dir,
+# data/plugins/readers/, and the repo's vendor/ is not beside it)
+pdf-extract = { path = "C:/Users/z004zz3y/source/AI - Studies/nous/vendor/pdf-extract" }
+
+[patch.crates-io]
+pdf-extract = { path = "C:/Users/z004zz3y/source/AI - Studies/nous/vendor/pdf-extract" }

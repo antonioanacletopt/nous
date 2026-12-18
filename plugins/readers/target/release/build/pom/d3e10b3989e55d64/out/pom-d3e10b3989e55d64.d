@@ -1,0 +1,12 @@
+C:\Users\z004zz3y\source\AI - Studies\nous\target\release\build\pom/d3e10b3989e55d64\out\pom-d3e10b3989e55d64.d: C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\lib.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\input.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\result.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\train.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\range.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\set.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\parser.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\char_class.rs
+
+C:\Users\z004zz3y\source\AI - Studies\nous\target\release\build\pom/d3e10b3989e55d64\out\libpom-d3e10b3989e55d64.rmeta: C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\lib.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\input.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\result.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\train.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\range.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\set.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\parser.rs C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\char_class.rs
+
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\lib.rs:
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\input.rs:
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\result.rs:
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\train.rs:
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\range.rs:
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\set.rs:
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\parser.rs:
+C:\Users\z004zz3y\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\pom-1.1.0\src\char_class.rs:
