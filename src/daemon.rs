@@ -1673,12 +1673,16 @@ impl Daemon {
                 let mut reg = crate::plugins::PluginRegistry::new();
                 reg.register(
                     std::sync::Arc::new(crate::plugins::HelloPlugin),
+                    crate::plugins::PluginManifest::default(),
                     &|m| append_log(&data_dir.join("daemon.log"), m),
                 );
-                // discover + load the dylib plugins (the real loader)
+                // discover + load the dylib plugins (the real loader).
+                // step 5: the core provides the "db" contract (the
+                // built-in SQLite) until the DB becomes a plugin
                 crate::plugins::load_all_plugins(
                     &mut reg,
                     data_dir,
+                    &["db"],
                     &|m| append_log(&data_dir.join("daemon.log"), m),
                 );
                 reg
@@ -11351,7 +11355,7 @@ the daemon log); try again or report it"
 }
 
 fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
-    let ExecToolParams { mcp, plugins, db, graph, entities, embed, embed_cache, env, name, args, log } = p;
+    let ExecToolParams { mcp, plugins, db: _db, graph, entities, embed, embed_cache, env, name, args, log } = p;
     // 5.53: the plugins' tools (the dispatch tries them before the
     // MCPs). A plugin's tool is found by name; the call is wrapped in
     // catch_unwind (a panic does not kill the daemon). The PluginEnv
@@ -11363,9 +11367,14 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
     if let (Some(pl), Some(e)) = (plugins, env) {
         let reg = pl.lock().unwrap_or_else(|x| x.into_inner());
         if let Some(lp) = reg.find(name) {
+            // step 5: the DB for the plugin's call comes from the DB
+            // plugin (the registry's DbFfi), not from the core's Db.
+            // The core's Db stays for the core's own functions
+            // (fin_ingest, fin_report); the plugins use the DB plugin
+            let db_ffi = reg.db_ffi();
             let penv = crate::plugins::PluginEnv {
                 data_dir: e.data_dir.unwrap_or_else(|| std::path::Path::new(".")),
-                db: db.map(|d| d as &dyn crate::plugins::DbProvider),
+                db: db_ffi.as_ref(),
                 log,
                 vault: None,
             };
@@ -11485,12 +11494,15 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
             let mut reg = pl.lock().unwrap_or_else(|x| x.into_inner());
             let (loaded, failed) = {
                 let mut r = std::mem::take(&mut *reg);
-                let (l, f) = crate::plugins::reload_plugins(&mut r, dd, log);
+                // step 5: the core provides the "db" contract (the
+                // built-in SQLite) until the DB becomes a plugin
+                let (l, f) = crate::plugins::reload_plugins(&mut r, dd, &["db"], log);
                 // re-register the built-in toy (the hello plugin) —
                 // reload_plugins clears the registry, so the built-in
                 // must be added back
                 r.register(
                     std::sync::Arc::new(crate::plugins::HelloPlugin),
+                    crate::plugins::PluginManifest::default(),
                     log,
                 );
                 *reg = r;

@@ -1,0 +1,32 @@
+# the FINANCAS plugin's manifest (5.53 step 5: dependencies + contracts).
+#
+# This file is the plugin's DECLARATION to the core's loader. The
+# Cargo.toml is for the build (cargo); this is for the RUNTIME (the
+# loader reads it to resolve dependencies and contracts BEFORE loading
+# the dylib).
+#
+# The model (the user's rule):
+# - a plugin may DEPEND on another plugin (by name) — the loader
+#   installs/loads the dependency first (topological order)
+# - a plugin may REQUIRE a CONTRACT (a protocol) — the loader satisfies
+#   it with ANY plugin that PROVIDES that contract. The contract, not
+#   the plugin, is the dependency: a sqlite DB plugin and a postgres
+#   DB plugin both provide "db", so the financial plugin requires
+#   "db" and works with either.
+
+name = "financas"
+version = "0.1.0"
+
+# the contracts this plugin PROVIDES (other plugins may require them)
+provides = ["financas"]
+
+# the contracts this plugin REQUIRES. Each is satisfied by any loaded
+# (or loadable) plugin that lists it in its `provides`. The loader
+# resolves them in topological order BEFORE this plugin loads
+requires = ["db"]
+
+# hard plugin DEPENDENCIES (by exact name). A dependency that is only
+# a contract goes in `requires`; a dependency on a SPECIFIC plugin
+# (you need ITS tools, not just its contract) goes here. The loader
+# loads them first
+depends_on = []

@@ -1,0 +1,15 @@
+# the DB (SQLite) plugin — provides the "db" contract (5.53 step 5).
+#
+# The model (the user's rule): the DB is a plugin, like the pdf reader.
+# The core does NOT hold the Db directly; it loads THIS plugin, which
+# owns the SQLite connection, and hands its query/exec/free function
+# pointers to the plugins that REQUIRE the "db" contract (the financial
+# plugin). A postgres DB plugin would provide the SAME "db" contract
+# with a different engine — the financial plugin works with either
+# (the contract, not the plugin, is the dependency)
+name = "db-sqlite"
+version = "0.1.0"
+
+provides = ["db"]
+requires = []
+depends_on = []

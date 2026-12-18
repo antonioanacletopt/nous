@@ -39,6 +39,66 @@ use serde_json::{json, Value as J};
 
 use crate::tools::ToolDef;
 
+// ----------------------------------------------------------------------
+// 5.53 step 5: the plugin's MANIFEST (plugin.toml) + the dependency
+// and CONTRACT resolution.
+//
+// The model (the user's rule):
+// - a plugin DEPENDS on another plugin (by exact name) when it needs
+//   that plugin's TOOLS. The loader loads the dependency first
+//   (topological order)
+// - a plugin REQUIRES a CONTRACT (a protocol) when it needs a
+//   CAPABILITY, not a specific plugin. Any loaded plugin that PROVIDES
+//   that contract satisfies it. A sqlite DB plugin and a postgres DB
+//   plugin both provide "db"; the financial plugin requires "db" and
+//   works with either. The contract, not the plugin, is the dependency
+// - the CORE can also provide contracts (today it provides "db", the
+//   built-in SQLite). A plugin that requires "db" is satisfied by the
+//   core's Db even before a dedicated DB plugin exists
+//
+// The manifest is SEPARATE from the Cargo.toml: the Cargo.toml is for
+// the build (cargo); the plugin.toml is for the RUNTIME (the loader
+// reads it to resolve dependencies + contracts before loading the
+// dylib). A missing plugin.toml = a self-contained plugin (no deps,
+// no contracts) — backward compatible with the hello/financas of
+// step 4
+// ----------------------------------------------------------------------
+
+/// the plugin.toml's parsed form (the loader reads it before loading)
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginManifest {
+    /// the plugin's name (should match the dir's name; the dir wins)
+    pub name: String,
+    /// the plugin's version (the manifest's own, not the crate's)
+    pub version: String,
+    /// the contracts this plugin PROVIDES (other plugins' `requires`
+    /// may be satisfied by them)
+    pub provides: Vec<String>,
+    /// the contracts this plugin REQUIRES (satisfied by any loaded
+    /// plugin that provides them, or by the core)
+    pub requires: Vec<String>,
+    /// the exact plugin names this plugin DEPENDS on (loaded first)
+    pub depends_on: Vec<String>,
+}
+
+impl PluginManifest {
+    /// read <dir>/plugin.toml. A missing file = a self-contained
+    /// manifest (no deps, no contracts) — the plugin still loads. A
+    /// corrupt file = an Err (the loader records the failure)
+    pub fn read(dir: &Path) -> Result<Self, String> {
+        let p = dir.join("plugin.toml");
+        if !p.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&p)
+            .map_err(|e| format!("plugin.toml not readable: {e}"))?;
+        let m: PluginManifest = toml::from_str(&text)
+            .map_err(|e| format!("plugin.toml is not valid TOML: {e}"))?;
+        Ok(m)
+    }
+}
+
 /// 5.53: the result of ONE plugin tool call. The same spirit as the
 /// core's ToolResult (Material / Empty / Error) — but defined in the
 /// contract, not in the core (a plugin must not depend on the
@@ -79,6 +139,32 @@ pub trait DbProvider: Send + Sync {
     fn schema(&self) -> anyhow::Result<String>;
 }
 
+/// 5.53 step 5: the DB's FFI function pointers, as the DB plugin
+/// (the one that PROVIDES the "db" contract) exported them. The core
+/// reads them from the loaded DB plugin's dylib and hands them to the
+/// plugins that REQUIRE "db". A postgres DB plugin exports the SAME
+/// signatures — the callers (the financial plugin) do not change.
+/// `None` = no DB plugin is loaded (the dependent plugin degrades)
+#[derive(Clone, Copy)]
+pub struct DbFfi {
+    /// the `db_query` export of the DB plugin
+    pub query: *mut u8,
+    /// the `db_exec` export of the DB plugin
+    pub exec: *mut u8,
+    /// the `db_free` export of the DB plugin
+    pub free: *mut u8,
+    /// the opaque DB pointer the DB plugin hands out (the core passes
+    /// it back to query/exec; the DB plugin owns it)
+    pub ptr: *mut u8,
+}
+
+// SAFETY: the function pointers are the DB plugin's exports, valid for
+// the process's lifetime (the dylib is never unloaded). The daemon's
+// threads (the ask, the scheduler) share them behind the registry's
+// Mutex, so Send + Sync is sound
+unsafe impl Send for DbFfi {}
+unsafe impl Sync for DbFfi {}
+
 /// 5.53: the SHORT surface the core hands to a plugin. The plugin
 /// NEVER sees the graph, the router, the MCPs, or the ToolEnv — only
 /// what it declares it needs. This is what makes the mechanism safe:
@@ -88,8 +174,10 @@ pub struct PluginEnv<'a> {
     /// cache)
     pub data_dir: &'a Path,
     /// the repository (the plugin that provides it). None = the
-    /// repository is not available (the plugin degrades, fail-soft)
-    pub db: Option<&'a dyn DbProvider>,
+    /// repository is not available (the plugin degrades, fail-soft).
+    /// Step 5: this is now the DB's FFI function pointers (read from
+    /// the DB plugin), not the core's Db
+    pub db: Option<&'a DbFfi>,
     /// the daemon's log (the plugin's messages go to daemon.log)
     pub log: &'a dyn Fn(&str),
     /// the vault (the plugin's secrets live in it)
@@ -123,11 +211,18 @@ pub trait Plugin: Send + Sync {
 /// thread) without cloning the plugin
 pub struct LoadedPlugin {
     pub plugin: Arc<dyn Plugin>,
+    /// 5.53 step 5: the manifest (the contracts it provides, its deps).
+    /// The registry uses it to satisfy another plugin's `requires`
+    pub manifest: PluginManifest,
 }
 
 impl LoadedPlugin {
-    pub fn new(plugin: Arc<dyn Plugin>) -> Self {
-        Self { plugin }
+    pub fn new(plugin: Arc<dyn Plugin>, manifest: PluginManifest) -> Self {
+        Self { plugin, manifest }
+    }
+    /// the contracts this plugin provides (step 5)
+    pub fn provides(&self) -> &[String] {
+        &self.manifest.provides
     }
     /// the tools the plugin declared (the core adds them to the list)
     pub fn tools(&self) -> Vec<ToolDef> {
@@ -173,6 +268,11 @@ pub struct PluginRegistry {
     /// them with the reason — the user sees the missing crate, the
     /// compile error; the house never falls and never hides)
     failed: Vec<J>,
+    /// 5.53 step 5: the DB plugin's FFI function pointers (the plugin
+    /// that PROVIDES the "db" contract). The loader sets this when it
+    /// loads the DB plugin; the dispatch reads it to build the
+    /// PluginEnv for the plugins that REQUIRE "db"
+    db_ffi: Option<DbFfi>,
 }
 
 impl PluginRegistry {
@@ -180,19 +280,63 @@ impl PluginRegistry {
         Self {
             plugins: Vec::new(),
             failed: Vec::new(),
+            db_ffi: None,
         }
+    }
+    /// step 5: set the DB plugin's FFI function pointers (the loader
+    /// calls this after a successful `db_init`)
+    pub fn set_db_ffi(&mut self, ffi: DbFfi) {
+        self.db_ffi = Some(ffi);
+    }
+    /// step 5: the DB plugin's FFI function pointers (None = no DB
+    /// plugin loaded). The dispatch reads this to build the PluginEnv
+    pub fn db_ffi(&self) -> Option<DbFfi> {
+        self.db_ffi
     }
     /// register a plugin (the loader calls this after a successful
     /// load). A duplicate name is refused (the first wins, the
     /// second is logged)
-    pub fn register(&mut self, plugin: Arc<dyn Plugin>, log: &dyn Fn(&str)) {
+    pub fn register(
+        &mut self,
+        plugin: Arc<dyn Plugin>,
+        manifest: PluginManifest,
+        log: &dyn Fn(&str),
+    ) {
         let name = plugin.name().to_string();
         if self.plugins.iter().any(|p| p.name() == name) {
             log(&format!("plugin: '{name}' already registered — the new one is refused"));
             return;
         }
-        log(&format!("plugin: '{name}' loaded ({} tools)", plugin.tools().len()));
-        self.plugins.push(LoadedPlugin::new(plugin));
+        let provided = if manifest.provides.is_empty() {
+            String::new()
+        } else {
+            format!(" provides {}", manifest.provides.join(", "))
+        };
+        log(&format!(
+            "plugin: '{name}' loaded ({} tools){provided}",
+            plugin.tools().len()
+        ));
+        self.plugins.push(LoadedPlugin::new(plugin, manifest));
+    }
+    /// step 5: the contracts provided by the LOADED plugins (the set
+    /// the loader matches a plugin's `requires` against)
+    pub fn provided_contracts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.plugins {
+            for c in p.provides() {
+                if !out.contains(c) {
+                    out.push(c.clone());
+                }
+            }
+        }
+        out
+    }
+    /// step 5: is a contract satisfied by a loaded plugin OR by the
+    /// core's built-in providers? `core_contracts` is the set the core
+    /// provides (today: "db", the built-in SQLite). The loader calls
+    /// this to resolve a plugin's `requires` before loading it
+    pub fn contract_satisfied(&self, contract: &str, core_contracts: &[&str]) -> bool {
+        core_contracts.contains(&contract) || self.provided_contracts().contains(&contract.to_string())
     }
     /// record a failed load (the /plugins state shows it)
     pub fn record_failure(&mut self, name: &str, reason: &str, log: &dyn Fn(&str)) {
@@ -412,30 +556,18 @@ impl Plugin for DylibPlugin {
     fn call(&self, name: &str, args: &J, env: &PluginEnv) -> PluginResult {
         let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
         let dd = env.data_dir.as_os_str().as_encoded_bytes();
-        // the DB function pointers + the db pointer (the core's FFI
-        // shims). The plugin receives them and calls them to run SQL.
-        // Null = the DB is not available (the plugin degrades)
-        let db_ptr: *mut u8 = env
-            .db
-            .map(|d| {
-                let db_ref = d as *const dyn DbProvider as *const crate::db::Db;
-                db_ref as *mut u8
-            })
-            .unwrap_or(std::ptr::null_mut());
-        let db_query_fn = if db_ptr.is_null() {
-            std::ptr::null_mut()
-        } else {
-            crate::plugins::nous_db_query as *mut u8
-        };
-        let db_exec_fn = if db_ptr.is_null() {
-            std::ptr::null_mut()
-        } else {
-            crate::plugins::nous_db_exec as *mut u8
-        };
-        let db_free_fn = if db_ptr.is_null() {
-            std::ptr::null_mut()
-        } else {
-            crate::plugins::nous_free_str as *mut u8
+        // step 5: the DB function pointers come from the DB plugin (the
+        // one that PROVIDES the "db" contract), not from the core. The
+        // core read them from the loaded DB plugin's dylib and put them
+        // in the PluginEnv. Null = no DB plugin (the plugin degrades)
+        let (db_query_fn, db_exec_fn, db_free_fn, db_ptr) = match env.db {
+            Some(d) => (d.query, d.exec, d.free, d.ptr),
+            None => (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
         };
         let res_ptr = unsafe {
             ((*self.vt).call)(
@@ -485,16 +617,17 @@ impl Plugin for DylibPlugin {
             return;
         }
         let dd = env.data_dir.as_os_str().as_encoded_bytes();
-        let db_ptr: *mut u8 = env
-            .db
-            .map(|d| {
-                let db_ref = d as *const dyn DbProvider as *const crate::db::Db;
-                db_ref as *mut u8
-            })
-            .unwrap_or(std::ptr::null_mut());
-        let db_query_fn = if db_ptr.is_null() { std::ptr::null_mut() } else { crate::plugins::nous_db_query as *mut u8 };
-        let db_exec_fn = if db_ptr.is_null() { std::ptr::null_mut() } else { crate::plugins::nous_db_exec as *mut u8 };
-        let db_free_fn = if db_ptr.is_null() { std::ptr::null_mut() } else { crate::plugins::nous_free_str as *mut u8 };
+        // step 5: the DB function pointers come from the DB plugin
+        // (the PluginEnv), not from the core
+        let (db_query_fn, db_exec_fn, db_free_fn, db_ptr) = match env.db {
+            Some(d) => (d.query, d.exec, d.free, d.ptr),
+            None => (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+        };
         unsafe { ((*self.vt).tick)(dd.as_ptr(), dd.len(), db_query_fn, db_exec_fn, db_free_fn, db_ptr) };
     }
     fn tick_secs(&self) -> Option<u64> {
@@ -636,6 +769,23 @@ fn allocate_ffi_str(s: &str) -> *mut u8 {
     ptr
 }
 
+/// 5.53 step 5: the dylib's FILE name. Cargo names the cdylib after
+/// the crate's name with HYPHENS turned into UNDERSCORES (db-sqlite
+/// -> db_sqlite.dll); the plugin's DIR keeps the hyphen. So the file
+/// name is derived from the dir name by replacing '-' with '_'
+fn dylib_file_name(dir: &Path) -> String {
+    let base = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("plugin");
+    let crate_name = base.replace('-', "_");
+    #[cfg(windows)]
+    let name = format!("{}.dll", crate_name);
+    #[cfg(not(windows))]
+    let name = format!("lib{}.so", crate_name);
+    name
+}
+
 /// 5.53: load ONE plugin from its dir (the dylib + the export symbol).
 /// Returns the `Arc<dyn Plugin>` or an error (the caller records the
 /// failure, fail-soft). The dylib is compiled FIRST (cargo build); a
@@ -644,13 +794,13 @@ fn allocate_ffi_str(s: &str) -> *mut u8 {
 pub fn load_plugin_from_dir(
     dir: &Path,
     log: &dyn Fn(&str),
-) -> Result<Arc<dyn Plugin>, String> {
+) -> Result<(Arc<dyn Plugin>, PluginManifest), String> {
+    // step 5: read the manifest FIRST (the deps/contracts are known
+    // before the dylib loads; a missing manifest = self-contained)
+    let manifest = PluginManifest::read(dir)?;
     // the dylib's name (the platform's extension). Cargo puts it in
     // target/release/ (not the crate root)
-    #[cfg(windows)]
-    let dylib_name = format!("{}.dll", dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin"));
-    #[cfg(not(windows))]
-    let dylib_name = format!("lib{}.so", dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin"));
+    let dylib_name = dylib_file_name(dir);
     let dylib_path = dir.join("target").join("release").join(&dylib_name);
     if !dylib_path.exists() {
         // the dylib is not built: compile it (cargo build)
@@ -692,16 +842,113 @@ pub fn load_plugin_from_dir(
     // keep the Library alive (the dylib must not be unloaded while the
     // vtable is in use; the process's lifetime is long enough)
     std::mem::forget(lib);
-    Ok(Arc::new(DylibPlugin { vt: vtable_ptr, name }))
+    Ok((Arc::new(DylibPlugin { vt: vtable_ptr, name }), manifest))
+}
+
+/// 5.53 step 5: the discovered plugins (dir + manifest), BEFORE the
+/// topological sort. The loader reads every subdir's manifest (a
+/// missing manifest = self-contained) and keeps the list for the sort
+#[derive(Clone)]
+struct DiscoveredPlugin {
+    dir: PathBuf,
+    name: String,
+    manifest: PluginManifest,
+}
+
+/// 5.53 step 5: topologically order the plugins so that a plugin's
+/// DEPENDENCIES (depends_on by name, and the plugins that satisfy its
+/// `requires` contracts) come BEFORE it. A cycle = the plugins in it
+/// are left out (the house never falls). Returns the ordered names;
+/// the caller loads them in that order. A plugin whose contract
+/// cannot be satisfied (by any discovered plugin or the core) is left
+/// out too (fail-soft)
+fn topo_order_plugins(
+    discovered: &[DiscoveredPlugin],
+    core_contracts: &[&str],
+    log: &dyn Fn(&str),
+) -> Vec<String> {
+    let n = discovered.len();
+    // index by name
+    let idx: std::collections::HashMap<&str, usize> = discovered
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.name.as_str(), i))
+        .collect();
+    // the provided contracts of each discovered plugin
+    let provides: Vec<Vec<&str>> = discovered
+        .iter()
+        .map(|d| d.manifest.provides.iter().map(String::as_str).collect())
+        .collect();
+    // for each plugin, the SET of plugins it depends on (by index):
+    // depends_on (exact name) + the providers of each required
+    // contract. A contract satisfied by the core is NOT an edge (the
+    // core is always "loaded")
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let m = &discovered[i].manifest;
+        // depends_on: exact plugin names
+        for dep in &m.depends_on {
+            if let Some(&j) = idx.get(dep.as_str()) {
+                deps[i].push(j);
+            }
+        }
+        // requires: contracts -> any provider
+        for req in &m.requires {
+            if core_contracts.contains(&req.as_str()) {
+                continue; // the core provides it; no edge
+            }
+            for (j, prov) in provides.iter().enumerate() {
+                if prov.contains(&req.as_str()) && j != i {
+                    deps[i].push(j);
+                }
+            }
+        }
+    }
+    // Kahn's algorithm (a topological sort). `indeg[i]` = how many of
+    // i's deps are not yet ordered. A stack (`ready`) gives a valid
+    // topological order (the deps before the dependents)
+    let mut indeg: Vec<usize> = deps.iter().map(|d| d.len()).collect();
+    let mut order: Vec<usize> = Vec::new();
+    let mut ready: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    while let Some(i) = ready.pop() {
+        order.push(i);
+        // decrement the indegree of every plugin that depends on i
+        for j in 0..n {
+            if deps[j].contains(&i) {
+                indeg[j] -= 1;
+                if indeg[j] == 0 && !order.contains(&j) && !ready.contains(&j) {
+                    ready.push(j);
+                }
+            }
+        }
+    }
+    // a plugin not in `order` is in a cycle (or depends on a cycle):
+    // leave it out, log it
+    for (i, d) in discovered.iter().enumerate() {
+        if !order.contains(&i) {
+            log(&format!(
+                "plugin: '{}' not loaded (a dependency cycle or an unsatisfied contract)",
+                d.name
+            ));
+        }
+    }
+    order
+        .into_iter()
+        .map(|i| discovered[i].name.clone())
+        .collect()
 }
 
 /// 5.53: discover + load ALL the plugins in the plugins dir (the
 /// daemon's start + the plugin_reload tool call this). Each subdir is
-/// a plugin (its Cargo.toml's name). A failed plugin is logged and
-/// left out (fail-soft, like the MCPs — the house never falls)
+/// a plugin. Step 5: the manifests are read first, the plugins are
+/// ordered topologically (dependencies + contracts first), and each
+/// is loaded in that order. A failed plugin is logged and left out
+/// (fail-soft, like the MCPs — the house never falls). `core_contracts`
+/// is the set of contracts the CORE provides (today: "db")
 pub fn load_all_plugins(
     reg: &mut PluginRegistry,
     data_dir: &Path,
+    core_contracts: &[&str],
     log: &dyn Fn(&str),
 ) {
     let dir = plugins_dir(data_dir);
@@ -715,22 +962,113 @@ pub fn load_all_plugins(
             return;
         }
     };
+    // discover: read every subdir's manifest (a missing/corrupt
+    // manifest is a failure for that plugin, fail-soft)
+    let mut discovered: Vec<DiscoveredPlugin> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         if !p.is_dir() {
             continue;
         }
-        // the plugin's name (the dir's name)
         let name = p
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown")
             .to_string();
-        match load_plugin_from_dir(&p, log) {
-            Ok(plugin) => reg.register(plugin, log),
+        match PluginManifest::read(&p) {
+            Ok(manifest) => discovered.push(DiscoveredPlugin { dir: p, name, manifest }),
             Err(e) => reg.record_failure(&name, &e, log),
         }
     }
+    // order: dependencies + contracts first (the topological sort)
+    let order = topo_order_plugins(&discovered, core_contracts, log);
+    // load in the order (the deps are already in the registry, so a
+    // plugin's `requires` is satisfied by then)
+    for name in &order {
+        let d = discovered.iter().find(|d| &d.name == name).unwrap();
+        match load_plugin_from_dir(&d.dir, log) {
+            Ok((plugin, manifest)) => {
+                let provides_db = manifest.provides.iter().any(|c| c == "db");
+                reg.register(plugin, manifest, log);
+                // step 5: if this plugin PROVIDES the "db" contract,
+                // open its DB (db_init) and keep its FFI function
+                // pointers for the plugins that require "db"
+                if provides_db {
+                    match init_db_plugin(&d.dir, data_dir, log) {
+                        Ok(ffi) => {
+                            reg.set_db_ffi(ffi);
+                            log(&format!(
+                                "plugin: '{name}' provides the db contract (the DB is open)"
+                            ));
+                        }
+                        Err(e) => {
+                            log(&format!("plugin: '{name}' db_init failed: {e}"));
+                        }
+                    }
+                }
+            }
+            Err(e) => reg.record_failure(name.as_str(), e.as_str(), log),
+        }
+    }
+}
+
+/// 5.53 step 5: open the DB plugin's database + read its FFI function
+/// pointers. The DB plugin exports `db_init` (open the DB + run the
+/// migrations), `db_query`, `db_exec`, `db_free` (the same signatures
+/// a postgres DB plugin would — the contract, not the plugin, is the
+/// dependency). The core calls `db_init` ONCE (with the data dir) and
+/// keeps the function pointers in the registry (the PluginEnv for the
+/// dependent plugins)
+fn init_db_plugin(dir: &Path, data_dir: &Path, log: &dyn Fn(&str)) -> Result<DbFfi, String> {
+    // the dylib's name (the same convention as load_plugin_from_dir)
+    let dylib_name = dylib_file_name(dir);
+    let dylib_path = dir.join("target").join("release").join(&dylib_name);
+    let lib = unsafe { libloading::Library::new(&dylib_path) }
+        .map_err(|e| format!("the db dylib could not be loaded: {e}"))?;
+    // db_init(data_dir_ptr, data_dir_len) -> i32
+    type DbInitFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+    let db_init: libloading::Symbol<DbInitFn> =
+        unsafe { lib.get(b"db_init") }
+            .map_err(|e| format!("the db dylib does not export db_init: {e}"))?;
+    // db_query / db_exec / db_free (the contract's signatures)
+    type DbQueryFn = unsafe extern "C" fn(
+        *mut u8,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+    ) -> *mut u8;
+    type DbExecFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> i64;
+    type DbFreeFn = unsafe extern "C" fn(*mut u8);
+    let db_query: libloading::Symbol<DbQueryFn> =
+        unsafe { lib.get(b"db_query") }
+            .map_err(|e| format!("the db dylib does not export db_query: {e}"))?;
+    let db_exec: libloading::Symbol<DbExecFn> =
+        unsafe { lib.get(b"db_exec") }
+            .map_err(|e| format!("the db dylib does not export db_exec: {e}"))?;
+    let db_free: libloading::Symbol<DbFreeFn> =
+        unsafe { lib.get(b"db_free") }
+            .map_err(|e| format!("the db dylib does not export db_free: {e}"))?;
+    // open the DB (the migrations run here, ONCE)
+    let dd = data_dir.as_os_str().as_encoded_bytes();
+    let rc = unsafe { (*db_init)(dd.as_ptr(), dd.len()) };
+    if rc != 0 {
+        return Err("db_init returned non-zero (the DB did not open)".to_string());
+    }
+    // the opaque DB pointer: the DB plugin owns its connection; the
+    // core passes a null pointer (the DB plugin's query/exec use its
+    // own static connection, so the `db` arg is opaque/ignored)
+    let ffi = DbFfi {
+        query: *db_query as *mut u8,
+        exec: *db_exec as *mut u8,
+        free: *db_free as *mut u8,
+        ptr: std::ptr::null_mut(),
+    };
+    // keep the Library alive (the dylib must not be unloaded while its
+    // function pointers are in use)
+    std::mem::forget(lib);
+    log(&format!("plugin: db initialized from {}", dylib_path.display()));
+    Ok(ffi)
 }
 
 /// 5.53: reload the plugins (the plugin_reload tool). Unloads the
@@ -740,12 +1078,13 @@ pub fn load_all_plugins(
 pub fn reload_plugins(
     reg: &mut PluginRegistry,
     data_dir: &Path,
+    core_contracts: &[&str],
     log: &dyn Fn(&str),
 ) -> (usize, usize) {
     // clear the current plugins (the Arcs drop; the dylibs stay loaded
     // for the process's lifetime, but the registry no longer uses them)
     *reg = PluginRegistry::new();
-    load_all_plugins(reg, data_dir, log);
+    load_all_plugins(reg, data_dir, core_contracts, log);
     (reg.names().len(), reg.failures().len())
 }
 
@@ -780,7 +1119,7 @@ mod tests {
         let tools = reg.tools();
         assert!(tools.is_empty(), "an empty registry has no tools");
         let mut reg = PluginRegistry::new();
-        reg.register(Arc::new(HelloPlugin), &|_: &str| {});
+        reg.register(Arc::new(HelloPlugin), PluginManifest::default(), &|_: &str| {});
         let tools = reg.tools();
         assert_eq!(tools.len(), 1, "the hello plugin gives one tool");
         assert_eq!(tools[0].name, "hello");
@@ -790,7 +1129,7 @@ mod tests {
     fn the_toy_plugin_calls_hello() {
         let dir = tmp_data_dir("hello");
         let mut reg = PluginRegistry::new();
-        reg.register(Arc::new(HelloPlugin), &|_: &str| {});
+        reg.register(Arc::new(HelloPlugin), PluginManifest::default(), &|_: &str| {});
         let env = env_with(&dir);
         let res = reg.plugin_for("hello").unwrap().call("hello", &json!({"nome": "nos"}), &env);
         assert!(res.is_material(), "hello is a material result");
@@ -809,6 +1148,147 @@ mod tests {
         // the house keeps running: the registry is still usable
         let tools = reg.tools();
         assert!(tools.is_empty(), "no tools from a failed plugin");
+    }
+
+    /// step 5: a manifest reads its provides/requires/depends_on
+    #[test]
+    fn the_manifest_reads_provides_requires_depends() {
+        let dir = tmp_data_dir("manifest");
+        std::fs::write(
+            dir.join("plugin.toml"),
+            "name = \"x\"\nversion = \"1\"\nprovides = [\"a\", \"b\"]\nrequires = [\"db\"]\ndepends_on = [\"y\"]\n",
+        )
+        .unwrap();
+        let m = PluginManifest::read(&dir).unwrap();
+        assert_eq!(m.name, "x");
+        assert_eq!(m.provides, vec!["a", "b"]);
+        assert_eq!(m.requires, vec!["db"]);
+        assert_eq!(m.depends_on, vec!["y"]);
+    }
+
+    /// step 5: a missing manifest = a self-contained plugin (no deps)
+    #[test]
+    fn a_missing_manifest_is_self_contained() {
+        let dir = tmp_data_dir("manifest-empty");
+        let m = PluginManifest::read(&dir).unwrap();
+        assert!(m.provides.is_empty());
+        assert!(m.requires.is_empty());
+        assert!(m.depends_on.is_empty());
+    }
+
+    /// step 5: the topological order puts the dependency BEFORE its
+    /// dependent (by name, and by contract)
+    #[test]
+    fn the_topo_order_puts_dependencies_first() {
+        let db = DiscoveredPlugin {
+            dir: PathBuf::from("db"),
+            name: "db-sqlite".to_string(),
+            manifest: PluginManifest {
+                name: "db-sqlite".into(),
+                version: "1".into(),
+                provides: vec!["db".into()],
+                requires: vec![],
+                depends_on: vec![],
+            },
+        };
+        let fin = DiscoveredPlugin {
+            dir: PathBuf::from("fin"),
+            name: "financas".to_string(),
+            manifest: PluginManifest {
+                name: "financas".into(),
+                version: "1".into(),
+                provides: vec!["financas".into()],
+                requires: vec!["db".into()],
+                depends_on: vec![],
+            },
+        };
+        // the financial plugin comes FIRST in the list, but the DB
+        // must load first (it satisfies the "db" contract)
+        let discovered = vec![fin.clone(), db.clone()];
+        let order = topo_order_plugins(&discovered, &[], &|_: &str| {});
+        assert_eq!(order, vec!["db-sqlite", "financas"], "the DB (the contract's provider) loads before the financial plugin: {order:?}");
+    }
+
+    /// step 5: a contract satisfied by the CORE is not an edge (the
+    /// plugin loads even with no DB plugin)
+    #[test]
+    fn a_core_contract_is_not_a_dependency_edge() {
+        let fin = DiscoveredPlugin {
+            dir: PathBuf::from("fin"),
+            name: "financas".to_string(),
+            manifest: PluginManifest {
+                name: "financas".into(),
+                version: "1".into(),
+                provides: vec!["financas".into()],
+                requires: vec!["db".into()],
+                depends_on: vec![],
+            },
+        };
+        // the core provides "db": the financial plugin loads alone
+        let discovered = vec![fin];
+        let order = topo_order_plugins(&discovered, &["db"], &|_: &str| {});
+        assert_eq!(order, vec!["financas"], "a core-satisfied contract is not an edge: {order:?}");
+    }
+
+    /// step 5: a dependency cycle leaves the plugins in it out (the
+    /// house never falls)
+    #[test]
+    fn a_dependency_cycle_is_left_out() {
+        let a = DiscoveredPlugin {
+            dir: PathBuf::from("a"),
+            name: "a".to_string(),
+            manifest: PluginManifest {
+                name: "a".into(),
+                version: "1".into(),
+                provides: vec![],
+                requires: vec![],
+                depends_on: vec!["b".into()],
+            },
+        };
+        let b = DiscoveredPlugin {
+            dir: PathBuf::from("b"),
+            name: "b".to_string(),
+            manifest: PluginManifest {
+                name: "b".into(),
+                version: "1".into(),
+                provides: vec![],
+                requires: vec![],
+                depends_on: vec!["a".into()],
+            },
+        };
+        let discovered = vec![a, b];
+        let order = topo_order_plugins(&discovered, &[], &|_: &str| {});
+        assert!(order.is_empty(), "a cycle is left out (the house never falls): {order:?}");
+    }
+
+    /// step 5: a hard dependency (depends_on by name) loads first
+    #[test]
+    fn a_hard_dependency_loads_first() {
+        let base = DiscoveredPlugin {
+            dir: PathBuf::from("base"),
+            name: "base".to_string(),
+            manifest: PluginManifest {
+                name: "base".into(),
+                version: "1".into(),
+                provides: vec![],
+                requires: vec![],
+                depends_on: vec![],
+            },
+        };
+        let app = DiscoveredPlugin {
+            dir: PathBuf::from("app"),
+            name: "app".to_string(),
+            manifest: PluginManifest {
+                name: "app".into(),
+                version: "1".into(),
+                provides: vec![],
+                requires: vec![],
+                depends_on: vec!["base".into()],
+            },
+        };
+        let discovered = vec![app.clone(), base.clone()];
+        let order = topo_order_plugins(&discovered, &[], &|_: &str| {});
+        assert_eq!(order, vec!["base", "app"], "a hard dependency loads first: {order:?}");
     }
 
 }

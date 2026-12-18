@@ -1,0 +1,9 @@
+# the HELLO plugin's manifest (5.53 step 5). The toy that proves the
+# plugin mechanism. It provides no contracts and requires none (it is
+# self-contained)
+name = "hello"
+version = "0.1.0"
+
+provides = ["hello"]
+requires = []
+depends_on = []

@@ -1,41 +1,53 @@
 # Plugins de código (desenho)
 
-> **Estado (5.53):** passos 1-3 FEITOS e provados ao vivo.
+> **Estado (5.53):** passos 1-5 FEITOS e provados ao vivo.
 >
-> - **Passo 1 (contrato):** `src/plugins.rs` tem o trait `Plugin`,
->   o trait `DbProvider`, o `PluginEnv`, o `PluginRegistry`, e o
+> - **Passo 1 (contrato):** `src/plugins.rs` tem o trait
+>   `Plugin`, o `PluginEnv`, o `PluginRegistry`, e o
 >   `HelloPlugin` (de brinquedo, in-process).
 > - **Passo 2 (loader real):** o loader (descobrir + compilar +
->   `libloading` + despachar + `plugin_reload`) está no core. O
->   plugin de brinquedo `hello` (uma crate dylib em
->   `plugins/hello/`) carrega ao vivo: o vtable é lido, a tool é
->   despachada, a FFI funciona. 156 tools ao vivo.
-> - **Passo 3 (DB provider):** o `Db` (SQLite) implementa o trait
->   `DbProvider` (query, exec, schema). O core passa o `Db` como
->   `&dyn DbProvider` no `PluginEnv` — as tools dos plugins têm
->   acesso ao SQLite através da abstracção.
+>   `libloading` + despachar + `plugin_reload`) está no core.
+> - **Passo 3 (DB provider):** o `Db` (SQLite) implementa o
+>   trait `DbProvider` (as functions do core — `fin_ingest`,
+>   `fin_report` — têm acesso ao SQLite).
+> - **Passo 4 (migração das financas):** o plugin `financas`
+>   (uma crate dylib) carrega ao vivo: 10 tools `fin_*`. O core
+>   JÁ NÃO declara essas tools (32 builtin; as 10 fns de
+>   escrita + 12 testes removidos do core — zero dead code).
+> - **Passo 5 (dependências + o DB como plugin):**
+>   - o **manifesto** `plugin.toml` (o `provides`/`requires`/
+>     `depends_on`) + a **resolução topológica** no loader
+>     (as dependências carregam ANTES dos dependentes; um
+>     ciclo é deixado de fora, fail-soft). Um plugin pode
+>     depender de OUTRO PLUGIN (por nome, `depends_on`) ou de um
+>     CONTRATO (`requires`): qualquer plugin que forneça o
+>     contrato satisfaz. O contrato, não o plugin, é a
+>     dependência.
+>   - o **DB é um plugin** (`plugins/db-sqlite/`): fornece o
+>     contrato `db`. O core NÃO o carrega directamente nos
+>     plugins — carrega o plugin de DB, chama `db_init` (abrir +
+>     migrar), e guarda os seus function pointers
+>     (`db_query`/`db_exec`/`db_free`) no `DbFfi`, que passa aos
+>     plugins que `requires` `db` (as financas). Um plugin
+>     `db-postgres` com a MESMA assinatura forneceria o mesmo
+>     contrato — o plugin financeiro não mudaria
+> - **Ficam no core (passo 6):** `fin_ingest`, `fin_report`,
+>   `fin_category_set`, `fin_sync` (dependem do pdf, do banco,
+>   dos templates) + as migrações `fin_*` (passam para o
+>   plugin quando essas functions saírem do core) + os 12
+>   testes de unidade (recridos no plugin com o seu BD)
 >
-> **Passo 4 (migração das financas):** FEITO (5.53). O plugin
-> `financas` (uma crate dylib em `plugins/financas/`) carrega ao
-> vivo: 10 tools `fin_*` (fin_add, fin_list, fin_accounts,
-> fin_categories, fin_set_category, fin_rule_add, fin_credit_set,
-> fin_credit_list, fin_budget_set, fin_recorrente_set). O plugin
-> recebe os function pointers para o DB do core (as FFI shims:
-> `nous_db_query`, `nous_db_exec`, `nous_free_str`) e usa-os para
-> fazer SQL. O core JÁ NÃO declara as 10 tools `fin_*` que o plugin
-> fornece (o dispatch e o builtin list estão limpos; 32 builtin
-> tools). As 10 functions de escrita (`add_row`, `credit_set`,
-> `budget_set`, `recorrente_set`, `set_category`, `list_rows`,
-> `add_rule`, `find_or_create_category`, `valid_iso_date`,
-> `CreditSetParams`) foram REMOVIDAS do core (`src/fin.rs`) — zero
-> dead code (o user confirmou: o schema e a lógica vivem no plugin
-> que os usa). Os 12 testes de unidade correspondentes foram movidos
-> (ficam para o plugin, passo 5). O teste do `pages.rs` que os usava
-> agora semeia via SQL directo (testa o render do template, não as
-> functions de escrita). Build 0 warnings, clippy 0, 643 testes.
-> Ficam no core: `fin_ingest`, `fin_report`, `fin_category_set`,
-> `fin_sync` (dependem do pdf, do banco, dos templates — a migração
-> delas, e a do schema `fin_*` para o plugin, é o passo 5).
+> **5.54 (a seguir):** subagentes configuráveis + o painel de
+> terminais (read-only). Cada subagente vive num
+> `data/subagents/<nome>.toml` (nome, modelo, descrição, tools,
+> system prompt) — o mesmo espírito dos plugins: a capacidade vive
+> fora do core, em ficheiro. O painel web mostra-os (como o
+> "Subagents" do OpenCode) e permite criar/editar/remover via a
+> tool `subagent_*`. O core mantém os 2 fixos (explore, general)
+> para o sistema. O painel de **terminais** é READ-ONLY: o user
+> vê cada processo/subagente em curso (o comando, o output em
+> directo, o estado, a duração) — não mata nem interage (mais
+> simples e mais seguro: um bug no painel não mata processos)
 
 O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
 o core fica com o que é core. O core fica pequeno e estável; as
@@ -136,17 +148,37 @@ grafo, o router, os MCP ou o ToolEnv — só o que declara que
 precisa:
 
 ```rust
-/// o que o core entrega ao plugin no init (o mínimo)
+/// os function pointers de DB, tal como o plugin de DB
+/// (o que FORNECE o contrato `db`) os exportou. Um plugin
+/// db-postgres exportaria a MESMA assinatura
+#[derive(Clone, Copy)]
+pub struct DbFfi {
+    pub query: *mut u8,   // db_query(db, sql, sql_len, params, params_len) -> *mut u8
+    pub exec:  *mut u8,   // db_exec(db, sql, sql_len, params, params_len) -> i64
+    pub free:  *mut u8,   // db_free(p)
+    pub ptr:   *mut u8,   // o ponteiro opaco que o plugin de DB dá
+}
+
+/// o que o core entrega ao plugin (o mínimo)
 pub struct PluginEnv<'a> {
     pub data_dir: &'a Path,                  // onde o plugin guarda
-    pub db: Option<&'a dyn DbProvider>,      // o plugin de DB (a
-                                              // abstracção: SQLite
-                                              // hoje, Postgres
-                                              // amanhã)
+    pub db: Option<&'a DbFfi>,               // o plugin de DB (via
+                                             // os seus function
+                                             // pointers; SQLite
+                                             // hoje, Postgres
+                                             // amanhã)
     pub log: &'a dyn Fn(&str),               // o log do daemon
     pub vault: Option<&'a crate::secrets::SecretStore>,
 }
 ```
+
+O `DbFfi` vem do plugin de DB: o loader, ao carregar o plugin
+que fornece o contrato `db`, chama `db_init` (uma vez, com a
+data dir) e guarda os function pointers no registry. O dispatch
+passa-os no `PluginEnv` dos plugins que os precisam. O core não
+passa o `Db` directamente aos plugins — ele é dono do `Db`
+apenas para as suas próprias functions de transição
+(`fin_ingest`, `fin_report`).
 
 ## O trait (o contrato)
 
@@ -252,18 +284,39 @@ plugin, uma vez carregado, dá exactamente as mesmas tools de hoje.
    acesso ao SQLite). O `meta` (key/value do daemon) fica no core;
    as migrações financeiras ainda estão no core (vão para o plugin
    financeiro no passo 4).
-4. **A migração das financas** para `plugins/financas/` (o teste de
-   verdade: as mesmas tools, o mesmo comportamento; as páginas
-   financeiras passam a receber dados via JSON / via o plugin de
-   DB). **FEITO PARCIAL (5.53):** o plugin `financas` (6 tools
-   `fin_*`) carrega ao vivo e faz SQL através das FFI shims. O core
-   mantém as tools `fin_*` antigas (a remoção das do core + a
-   migração das tools mais complexas — fin_ingest, fin_sync,
-   fin_report, fin_credit_*, fin_budget_set, fin_recorrente_set —
-   para o plugin é o próximo passo).
-5. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
-   `plugins/readers/` (o segundo lote — a mesma mecânica).
-6. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
+4. **A migração das financas** para `plugins/financas/`. **FEITO
+   (5.53):** o plugin `financas` carrega ao vivo com 10 tools
+   `fin_*` (fin_add, fin_list, fin_accounts, fin_categories,
+   fin_set_category, fin_rule_add, fin_credit_set, fin_credit_list,
+   fin_budget_set, fin_recorrente_set). O core JÁ NÃO as declara
+   (32 builtin tools); as 10 fns de escrita + 12 testes foram
+   removidos do core (zero dead code). Ficam no core: fin_ingest,
+   fin_report, fin_category_set, fin_sync (passo 6).
+5. **Dependências + contratos + o DB como plugin**. **FEITO
+   (5.53):**
+   - o manifesto `plugin.toml` (name, version, provides,
+     requires, depends_on). Ausente = plugin auto-contido
+   - a resolução topológica no loader (Kahn): as dependências
+     (por nome e por contrato) carregam primeiro; um ciclo é
+     deixado de fora (fail-soft)
+   - o contrato, não o plugin, é a dependência: um plugin
+     `requires = ["db"]` é satisfeito por QUALQUER plugin
+     que forneça `db` (sqlite hoje, postgres amanhã)
+   - o plugin `db-sqlite` (em `plugins/db-sqlite/`): fornece o
+     contrato `db`. Exporta `db_init` (abrir + migrar),
+     `db_query`, `db_exec`, `db_free`. O loader chama `db_init`
+     uma vez e guarda os function pointers no `DbFfi` do
+     registry, que passa aos plugins dependentes
+   - 5 testes novos no core (manifesto, topo order, ciclo,
+     contrato do core, dependência dura)
+6. **As financas completas** (passo a seguir): fin_ingest,
+   fin_report, fin_category_set, fin_sync + as migrações
+   `fin_*` (do core para o plugin) + os 12 testes (recridos no
+   plugin com o seu BD). Requer decidir como o pdf/banco/vault
+   chegam ao plugin (callbacks core->plugin ou plugins leitores)
+7. **A migração dos readers** (`pdf`, `code_index`, `clip`) para
+   `plugins/readers/` (a mesma mecânica).
+8. **A auto-melhoria dos plugins**: o Nous cria/edita um plugin e o
    `plugin_reload` o activa — o loop completo (igual ao
    `self_update`, mas mais barato porque não recompila o core).
 

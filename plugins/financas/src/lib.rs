@@ -49,11 +49,15 @@ impl DbAccess {
         free_fn: *mut u8,
         ptr: *mut u8,
     ) -> Option<Self> {
-        if ptr.is_null() {
+        // 5.53 step 5: the DB is a PLUGIN (the one that provides the
+        // 'db' contract), not the core. Its connection is static
+        // inside the plugin, so the `ptr` arg is opaque/ignored —
+        // the pointers existing is the signal that a DB is available
+        if query_fn.is_null() || exec_fn.is_null() || free_fn.is_null() {
             return None;
         }
-        // SAFETY: the function pointers are the core's FFI shims (the
-        // same rustc, the same ABI)
+        // SAFETY: the function pointers are the DB plugin's exports
+        // (the same rustc, the same ABI)
         let query = unsafe { std::mem::transmute::<*mut u8, DbQueryFn>(query_fn) };
         let exec = unsafe { std::mem::transmute::<*mut u8, DbExecFn>(exec_fn) };
         let free = unsafe { std::mem::transmute::<*mut u8, DbFreeFn>(free_fn) };
