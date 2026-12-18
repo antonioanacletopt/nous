@@ -1,6 +1,8 @@
 # Plugins de código (desenho)
 
-> **Estado (5.53):** passos 1-5 FEITOS e provados ao vivo.
+> **Estado (5.54):** passos 1-5 FEITOS + o 5.54 (subagentes
+> configuráveis + o painel de terminais) FEITO + o passo 6 em curso
+> (6.1 fin_category_set FEITO).
 >
 > - **Passo 1 (contrato):** `src/plugins.rs` tem o trait
 >   `Plugin`, o `PluginEnv`, o `PluginRegistry`, e o
@@ -32,17 +34,19 @@
 >     `db-postgres` com a MESMA assinatura forneceria o mesmo
 >     contrato — o plugin financeiro não mudaria
 > - **Ficam no core (passo 6):** `fin_ingest`, `fin_report`,
->   `fin_category_set`, `fin_sync` (dependem do pdf, do banco,
->   dos templates) + as migrações `fin_*` (passam para o
->   plugin quando essas functions saírem do core) + os 12
->   testes de unidade (recridos no plugin com o seu BD)
+>   `fin_sync` (dependem do pdf, do banco, dos templates). O
+>   `fin_category_set` já saiu (6.1). As migrações `fin_*` já
+>   vivem no plugin `db-sqlite` (o schema do domínio)
 >
-> **5.54 (a seguir):** subagentes configuráveis + o painel de
-> terminais (read-only). Cada subagente vive num
-> `data/subagents/<nome>.toml` (nome, modelo, descrição, tools,
-> system prompt) — o mesmo espírito dos plugins: a capacidade vive
-> fora do core, em ficheiro. O painel web mostra-os (como o
-> "Subagents" do OpenCode) e permite criar/editar/remover via a
+> **5.54 (FEITO):** (a) subagentes configuráveis — cada
+> subagente vive num `data/subagents/<nome>.toml` (nome, modelo,
+> descrição, tools, system prompt) + os fixos no core (`src/
+> subagents.rs`). O painel web lista-os (`/subagents`); a tool
+> `subagent_reload` recarrega sem restart. (b) o painel de
+> **terminais** (READ-ONLY): o user vê os processos em curso
+> (o comando, o output em directo, o estado, a duração) via
+> `/terminais` — como o OpenCode. Não mata nem interage (um bug
+> no painel não mata processos)
 > tool `subagent_*`. O core mantém os 2 fixos (explore, general)
 > para o sistema. O painel de **terminais** é READ-ONLY: o user
 > vê cada processo/subagente em curso (o comando, o output em
