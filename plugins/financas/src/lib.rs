@@ -279,6 +279,176 @@ fn fin_rule_add(
     Ok(json!({ "ok": true, "padrao": padrao, "categoria": categoria }))
 }
 
+fn valid_mes(s: &str) -> bool {
+    if s.len() != 7 || s.as_bytes().get(4) != Some(&b'-') {
+        return false;
+    }
+    match (s[..4].parse::<i32>(), s[5..].parse::<i32>()) {
+        (Ok(y), Ok(m)) => (1900..=2100).contains(&y) && (1..=12).contains(&m),
+        _ => false,
+    }
+}
+
+fn valid_iso_date(s: &str) -> bool {
+    if s.len() != 10 {
+        return false;
+    }
+    let y: i32 = match s[..4].parse() { Ok(y) => y, Err(_) => return false };
+    let m: i32 = match s[5..7].parse() { Ok(m) => m, Err(_) => return false };
+    let d: i32 = match s[8..10].parse() { Ok(d) => d, Err(_) => return false };
+    (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
+}
+
+fn fin_credit_set(
+    db: &DbAccess,
+    instituicao: &str,
+    contrato: Option<&str>,
+    produto: Option<&str>,
+    saldo_cents: i64,
+    prestacao_cents: i64,
+    taxa: Option<&str>,
+    vencimento: Option<&str>,
+    fim_contrato: Option<&str>,
+    data_extrato: Option<&str>,
+    pago_cents: Option<i64>,
+    amortizado_cents: Option<i64>,
+) -> anyhow::Result<J> {
+    let instituicao = instituicao.trim();
+    if instituicao.is_empty() {
+        return Err(anyhow::anyhow!("instituicao vazia"));
+    }
+    for (nome, d) in [("vencimento", vencimento), ("fim_contrato", fim_contrato), ("data_extrato", data_extrato)] {
+        if let Some(d) = d {
+            if !valid_iso_date(d) {
+                return Err(anyhow::anyhow!("data invalida em {nome}: {d} (usa YYYY-MM-DD)"));
+            }
+        }
+    }
+    let c = contrato.map(str::trim).filter(|x| !x.is_empty());
+    let (id, criado): (String, bool) = if let Some(c) = c {
+        let rows = db.query("SELECT id FROM fin_credit WHERE lower(instituicao) = lower(?1) AND contrato = ?2", &json!([instituicao, c]))?;
+        match rows.first().and_then(|r| r.get("id")).and_then(|v| v.as_str()) {
+            Some(id) => (id.to_string(), false),
+            None => {
+                let base = slug(instituicao);
+                let base = if base.is_empty() { "credito".to_string() } else { base };
+                let id = format!("{base}-{}", slug(c));
+                db.exec("INSERT INTO fin_credit (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", &json!([id, instituicao, c, produto, saldo_cents, prestacao_cents, taxa, vencimento, fim_contrato]));
+                (id, true)
+            }
+        }
+    } else {
+        let rows = db.query("SELECT id FROM fin_credit WHERE lower(instituicao) = lower(?1)", &json!([instituicao]))?;
+        match rows.len() {
+            0 => {
+                let base = slug(instituicao);
+                let base = if base.is_empty() { "credito".to_string() } else { base };
+                db.exec("INSERT INTO fin_credit (id, instituicao, contrato, produto, saldo, prestacao, taxa, vencimento, fim_contrato) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", &json!([base, instituicao, c, produto, saldo_cents, prestacao_cents, taxa, vencimento, fim_contrato]));
+                (base, true)
+            }
+            1 => {
+                let id = rows[0].get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                (id, false)
+            }
+            n => return Err(anyhow::anyhow!("{n} creditos com a instituicao '{instituicao}': passa o numero do contrato")),
+        }
+    };
+    db.exec("UPDATE fin_credit SET produto = COALESCE(?2, produto), contrato = COALESCE(?3, contrato), saldo = ?4, prestacao = ?5, taxa = COALESCE(?6, taxa), vencimento = COALESCE(?7, vencimento), fim_contrato = COALESCE(?8, fim_contrato) WHERE id = ?1", &json!([id, produto, c, saldo_cents, prestacao_cents, taxa, vencimento, fim_contrato]));
+    let mut extrato: Option<J> = None;
+    if let Some(d) = data_extrato {
+        let prev_rows = db.query("SELECT data, saldo FROM fin_credit_stmt WHERE credit = ?1 AND data < ?2 ORDER BY data DESC LIMIT 1", &json!([id, d]))?;
+        db.exec("INSERT INTO fin_credit_stmt (credit, data, saldo, pago, amortizado) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(credit, data) DO UPDATE SET saldo = excluded.saldo, pago = excluded.pago, amortizado = excluded.amortizado", &json!([id, d, saldo_cents, pago_cents, amortizado_cents]));
+        let mut j = json!({ "data": d, "saldo_eur": euros(saldo_cents), "pago_eur": pago_cents.map(euros), "amortizado_eur": amortizado_cents.map(euros) });
+        if let Some(prev) = prev_rows.first() {
+            let pd = prev.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            let ps = prev.get("saldo").and_then(|v| v.as_i64()).unwrap_or(0);
+            j["comparacao"] = json!({ "data_anterior": pd, "saldo_anterior_eur": euros(ps), "var_saldo_eur": euros(ps - saldo_cents) });
+        }
+        extrato = Some(j);
+    }
+    Ok(json!({ "ok": true, "credit": id, "instituicao": instituicao, "criado": criado, "saldo_eur": euros(saldo_cents), "prestacao_eur": euros(prestacao_cents), "extrato": extrato }))
+}
+
+fn fin_credit_list(db: &DbAccess) -> anyhow::Result<J> {
+    let rows = db.query("SELECT c.id, c.instituicao, c.contrato, c.produto, c.saldo, c.prestacao, c.taxa, c.vencimento, c.fim_contrato, s.data, s.pago, (SELECT COUNT(*) FROM fin_credit_stmt t WHERE t.credit = c.id) as extratos FROM fin_credit c LEFT JOIN fin_credit_stmt s ON s.credit = c.id AND s.data = (SELECT MAX(data) FROM fin_credit_stmt t WHERE t.credit = c.id) ORDER BY c.instituicao", &json!([]))?;
+    let out: Vec<J> = rows.iter().map(|r| {
+        json!({
+            "id": r.get("id").cloned().unwrap_or_default(),
+            "instituicao": r.get("instituicao").cloned().unwrap_or_default(),
+            "contrato": r.get("contrato").cloned().unwrap_or_default(),
+            "produto": r.get("produto").cloned().unwrap_or_default(),
+            "saldo_eur": euros(r.get("saldo").and_then(|v| v.as_i64()).unwrap_or(0)),
+            "prestacao_eur": euros(r.get("prestacao").and_then(|v| v.as_i64()).unwrap_or(0)),
+            "taxa": r.get("taxa").cloned().unwrap_or_default(),
+            "vencimento": r.get("vencimento").cloned().unwrap_or_default(),
+            "fim_contrato": r.get("fim_contrato").cloned().unwrap_or_default(),
+            "ultimo_extrato": r.get("data").cloned().unwrap_or_default(),
+            "pago_ultimo_eur": r.get("pago").and_then(|v| v.as_i64()).map(euros),
+            "extratos": r.get("extratos").and_then(|v| v.as_i64()).unwrap_or(0),
+        })
+    }).collect();
+    let total_rows = db.query("SELECT COALESCE(SUM(saldo), 0) as total FROM fin_credit", &json!([]))?;
+    let total = total_rows.first().and_then(|r| r.get("total")).and_then(|v| v.as_i64()).unwrap_or(0);
+    Ok(json!({ "creditos": out, "saldo_total_eur": euros(total) }))
+}
+
+fn fin_budget_set(db: &DbAccess, mes: &str, categoria: &str, valor_cents: i64) -> anyhow::Result<J> {
+    if !valid_mes(mes) {
+        return Err(anyhow::anyhow!("mes invalido: {mes} (usa YYYY-MM)"));
+    }
+    let categoria = categoria.trim();
+    if categoria.is_empty() {
+        return Err(anyhow::anyhow!("categoria vazia"));
+    }
+    if valor_cents < 0 {
+        return Err(anyhow::anyhow!("valor negativo: {valor_cents}"));
+    }
+    let cat = find_or_create_category(db, categoria, "despesa")?;
+    db.exec("INSERT INTO fin_budget (mes, categoria, valor) VALUES (?1, ?2, ?3) ON CONFLICT(mes, categoria) DO UPDATE SET valor = excluded.valor", &json!([mes, cat, valor_cents]));
+    Ok(json!({ "ok": true, "mes": mes, "categoria": categoria, "valor_eur": euros(valor_cents) }))
+}
+
+fn fin_recorrente_set(
+    db: &DbAccess,
+    nome: &str,
+    categoria: &str,
+    valor_cents: Option<i64>,
+    desde: &str,
+    ate: Option<&str>,
+    nota: Option<&str>,
+) -> anyhow::Result<J> {
+    let nome = nome.trim();
+    let categoria = categoria.trim();
+    if nome.is_empty() || categoria.is_empty() {
+        return Err(anyhow::anyhow!("nome e categoria sao obrigatorios"));
+    }
+    if !valid_mes(desde) {
+        return Err(anyhow::anyhow!("desde invalido: {desde} (usa YYYY-MM)"));
+    }
+    if let Some(a) = ate {
+        if !valid_mes(a) {
+            return Err(anyhow::anyhow!("ate invalido: {a} (usa YYYY-MM)"));
+        }
+        if a < desde {
+            return Err(anyhow::anyhow!("ate antes de desde: {a} < {desde}"));
+        }
+    }
+    if let Some(v) = valor_cents {
+        if v < 0 {
+            return Err(anyhow::anyhow!("valor negativo: {v}"));
+        }
+    }
+    let ate = ate.map(str::trim).filter(|s| !s.is_empty());
+    let resumo = match (valor_cents, &ate) {
+        (Some(v), _) => format!("{v} cents desde {desde}{}", ate.map(|a| format!(" ate {a}")).unwrap_or_default()),
+        (None, _) => format!("segue o real desde {desde}{}", ate.map(|a| format!(" ate {a}")).unwrap_or_default()),
+    };
+    let cat = find_or_create_category(db, categoria, "despesa")?;
+    let id = slug(&format!("{cat} {nome} {desde}"));
+    db.exec("INSERT INTO fin_recorrente (id, nome, categoria, valor, desde, ate, nota) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET nome = excluded.nome, categoria = excluded.categoria, valor = excluded.valor, ate = excluded.ate, nota = excluded.nota", &json!([id, nome, cat, valor_cents, desde, ate, nota]));
+    Ok(json!({ "ok": true, "id": id, "resumo": resumo }))
+}
+
 // ------------------------------------------------------------------
 // The vtable
 // ------------------------------------------------------------------
@@ -327,17 +497,21 @@ const TOOLS: &[(&str, &str, &str, bool)] = &[
     ("fin_categories", "List the financial categories.", r#"{"type":"object","properties":{}}"#, true),
     ("fin_set_category", "Assign a category to the financial lines.", r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"categoria":{"type":"string"},"tipo":{"type":"string"}},"required":["ids","categoria"]}"#, false),
     ("fin_rule_add", "Teach a learned rule (auto-classification).", r#"{"type":"object","properties":{"conta":{"type":"string"},"padrao":{"type":"string"},"categoria":{"type":"string"}},"required":["padrao","categoria"]}"#, false),
+    ("fin_credit_set", "Set or update a credit (the bank contract: institution, balance, installment, rate, dates).", r#"{"type":"object","properties":{"instituicao":{"type":"string"},"contrato":{"type":"string"},"produto":{"type":"string"},"saldo":{"type":"integer","description":"cents"},"prestacao":{"type":"integer","description":"cents"},"taxa":{"type":"string"},"vencimento":{"type":"string"},"fim_contrato":{"type":"string"},"data_extrato":{"type":"string"},"pago":{"type":"integer"},"amortizado":{"type":"integer"}},"required":["instituicao","saldo","prestacao"]}"#, false),
+    ("fin_credit_list", "List the registered credits (the current state of each contract + the last snapshot).", r#"{"type":"object","properties":{}}"#, true),
+    ("fin_budget_set", "Set the monthly PLAN (budget) of a category.", r#"{"type":"object","properties":{"mes":{"type":"string","description":"YYYY-MM"},"categoria":{"type":"string"},"valor":{"type":"integer","description":"cents"}},"required":["mes","categoria","valor"]}"#, false),
+    ("fin_recorrente_set", "Set a CONTRACTED standing value (the rent, the ATL, the utilities that enter the budget automatically).", r#"{"type":"object","properties":{"nome":{"type":"string"},"categoria":{"type":"string"},"valor":{"type":"integer","description":"cents (null = follows the real)"},"desde":{"type":"string","description":"YYYY-MM"},"ate":{"type":"string","description":"YYYY-MM (null = open)"},"nota":{"type":"string"}},"required":["nome","categoria","desde"]}"#, false),
 ];
 
 extern "C" fn tools_count() -> usize { TOOLS.len() }
 
 extern "C" fn tool_name(i: usize) -> *const u8 {
-    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0"];
+    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0", b"fin_credit_set\0", b"fin_credit_list\0", b"fin_budget_set\0", b"fin_recorrente_set\0"];
     NAMES[i.min(NAMES.len() - 1)].as_ptr()
 }
 
 extern "C" fn tool_description(i: usize) -> *const u8 {
-    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0"];
+    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0", b"Set or update a credit (the bank contract).\0", b"List the registered credits.\0", b"Set the monthly PLAN (budget) of a category.\0", b"Set a CONTRACTED standing value (rent, ATL, utilities).\0"];
     DESCS[i.min(DESCS.len() - 1)].as_ptr()
 }
 
@@ -349,6 +523,10 @@ extern "C" fn tool_parameters(i: usize) -> *const u8 {
         br#"{"type":"object","properties":{}}\0"#,
         br#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"categoria":{"type":"string"},"tipo":{"type":"string"}},"required":["ids","categoria"]}\0"#,
         br#"{"type":"object","properties":{"conta":{"type":"string"},"padrao":{"type":"string"},"categoria":{"type":"string"}},"required":["padrao","categoria"]}\0"#,
+        br#"{"type":"object","properties":{"instituicao":{"type":"string"},"contrato":{"type":"string"},"produto":{"type":"string"},"saldo":{"type":"integer"},"prestacao":{"type":"integer"},"taxa":{"type":"string"},"vencimento":{"type":"string"},"fim_contrato":{"type":"string"},"data_extrato":{"type":"string"},"pago":{"type":"integer"},"amortizado":{"type":"integer"}},"required":["instituicao","saldo","prestacao"]}\0"#,
+        br#"{"type":"object","properties":{}}\0"#,
+        br#"{"type":"object","properties":{"mes":{"type":"string"},"categoria":{"type":"string"},"valor":{"type":"integer"}},"required":["mes","categoria","valor"]}\0"#,
+        br#"{"type":"object","properties":{"nome":{"type":"string"},"categoria":{"type":"string"},"valor":{"type":"integer"},"desde":{"type":"string"},"ate":{"type":"string"},"nota":{"type":"string"}},"required":["nome","categoria","desde"]}\0"#,
     ];
     PARAMS[i.min(PARAMS.len() - 1)].as_ptr()
 }
@@ -395,6 +573,10 @@ extern "C" fn call(
             fin_set_category(&db, &ids, &opt("categoria").unwrap_or_default(), &opt("tipo").unwrap_or_else(|| "despesa".to_string()))
         }
         "fin_rule_add" => fin_rule_add(&db, opt("conta").as_deref(), &opt("padrao").unwrap_or_default(), &opt("categoria").unwrap_or_default()),
+        "fin_credit_set" => fin_credit_set(&db, &opt("instituicao").unwrap_or_default(), opt("contrato").as_deref(), opt("produto").as_deref(), args.get("saldo").and_then(|m| m.as_i64()).unwrap_or(0), args.get("prestacao").and_then(|m| m.as_i64()).unwrap_or(0), opt("taxa").as_deref(), opt("vencimento").as_deref(), opt("fim_contrato").as_deref(), opt("data_extrato").as_deref(), args.get("pago").and_then(|m| m.as_i64()), args.get("amortizado").and_then(|m| m.as_i64())),
+        "fin_credit_list" => fin_credit_list(&db),
+        "fin_budget_set" => fin_budget_set(&db, &opt("mes").unwrap_or_default(), &opt("categoria").unwrap_or_default(), args.get("valor").and_then(|m| m.as_i64()).unwrap_or(0)),
+        "fin_recorrente_set" => fin_recorrente_set(&db, &opt("nome").unwrap_or_default(), &opt("categoria").unwrap_or_default(), args.get("valor").and_then(|m| m.as_i64()), &opt("desde").unwrap_or_default(), opt("ate").as_deref(), opt("nota").as_deref()),
         _ => Err(anyhow::anyhow!("unknown tool '{tool}'")),
     };
     match result {
