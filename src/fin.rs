@@ -10,13 +10,9 @@
 ///
 /// The amounts are CENTS everywhere (integer; never float).
 use crate::db::Db;
-use crate::pdf;
-use crate::stmt;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value as J};
-
-use std::path::Path;
 
 /// the id in the DB (only [a-z0-9-]: the slug keeps it safe)
 fn slug(s: &str) -> String {
@@ -34,10 +30,6 @@ fn slug(s: &str) -> String {
 fn euros(cents: i64) -> String {
     format!("{:.2}", cents as f64 / 100.0)
 }
-
-
-
-
 
 fn find_or_create_account(
     conn: &Connection,
@@ -94,12 +86,9 @@ fn find_or_create_account(
     }
 }
 
-// 5.53: find_or_create_category moved to the financas plugin
-
-
 /// the PURE core of the learned rules (testable): the longest
 /// pattern that the description contains wins (specificity)
-pub fn pick_rule(descricao: &str, rules: &[(String, String)]) -> Option<String> {
+fn pick_rule(descricao: &str, rules: &[(String, String)]) -> Option<String> {
     let low = descricao.to_lowercase();
     rules
         .iter()
@@ -120,76 +109,6 @@ fn match_rule(conn: &Connection, conta_id: &str, descricao: &str) -> Result<Opti
         .filter_map(|r| r.ok())
         .collect();
     Ok(pick_rule(descricao, &rules))
-}
-
-/// imports a statement (a PDF): the parse (code) + the idempotent
-/// insert (the UNIQUE never duplicates) + the auto-classification
-/// (the learned rules). The answer says what arrived and what is
-/// still WITHOUT a category (the model's part)
-pub fn ingest(
-    db: &Db,
-    path: &Path,
-    conta: &str,
-    tipo: &str,
-    iban: Option<&str>,
-) -> Result<J> {
-    if tipo != "conta" && tipo != "cartao" {
-        return Err(anyhow!("tipo invalido: {tipo} (usa 'conta' ou 'cartao')"));
-    }
-    let pages = pdf::extract_pages(path)
-        .with_context(|| format!("nao consegui ler o pdf: {}", path.display()))?;
-    let parsed = stmt::parse(&pages);
-    if parsed.rows.is_empty() {
-        return Err(anyhow!(
-            "nenhuma linha reconhecida no pdf ({} pagina(s)) — le o texto com read_pdf e regista as linhas com fin_add",
-            pages.len()
-        ));
-    }
-    let origem = path.to_string_lossy().to_string();
-    let mut novo = 0usize;
-    let mut dup = 0usize;
-    let mut sem_cat: Vec<J> = Vec::new();
-    db.with_conn(|conn| -> Result<()> {
-        let acc = find_or_create_account(conn, conta, tipo, iban)?;
-        for row in &parsed.rows {
-            let cat = match_rule(conn, &acc, &row.descricao)?;
-            let r = conn.execute(
-                "INSERT OR IGNORE INTO fin_transaction
-                 (conta, data, descricao, montante, saldo, categoria, origem)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![acc, row.data, row.descricao, row.montante, row.saldo, cat, origem],
-            )?;
-            if r > 0 {
-                novo += 1;
-                if cat.is_none() {
-                    let id: i64 = conn
-                        .query_row("SELECT last_insert_rowid()", [], |r| r.get(0))?;
-                    sem_cat.push(json!({
-                        "id": id,
-                        "data": row.data,
-                        "descricao": row.descricao,
-                        "montante_eur": euros(row.montante)
-                    }));
-                }
-            } else {
-                dup += 1;
-            }
-        }
-        Ok(())
-    })?;
-    let sem_total = sem_cat.len();
-    Ok(json!({
-        "conta": conta,
-        "periodo": parsed.periodo.map(|(a, b)| format!("{a} a {b}")),
-        "saldo_inicial": parsed.saldo_inicial.map(euros),
-        "saldo_final": parsed.saldo_final.map(euros),
-        "linhas_total": parsed.rows.len(),
-        "novas": novo,
-        "duplicadas": dup,
-        "sem_categoria_total": sem_total,
-        "sem_categoria": sem_cat.into_iter().take(15).collect::<Vec<_>>(),
-        "categorias": categories(db)?,
-    }))
 }
 
 /// 5.17.3: the bulk insert of the Enable Banking sync — the SAME
@@ -251,21 +170,6 @@ pub fn sync_rows(
     }))
 }
 
-// 5.53: add_row moved to the financas plugin
-
-
-// 5.53: list_rows moved to the financas plugin
-
-
-// 5.53: set_category moved to the financas plugin
-
-
-// 5.54: category_set moved to the financas plugin (the dylib) — the
-// financial domain lives there. The core no longer has it
-
-// 5.53: add_rule moved to the financas plugin
-
-
 /// the registered accounts (+ how many lines each has)
 pub fn accounts(db: &Db) -> Result<J> {
     let rows = db.with_conn(|conn| -> Result<Vec<J>> {
@@ -291,28 +195,6 @@ pub fn accounts(db: &Db) -> Result<J> {
     })?;
     Ok(json!({"contas": rows}))
 }
-
-/// the existing categories (the model knows what exists before
-/// creating)
-pub fn categories(db: &Db) -> Result<J> {
-    let rows = db.with_conn(|conn| -> Result<Vec<J>> {
-        let mut ps = conn.prepare("SELECT nome, tipo FROM fin_category ORDER BY nome")?;
-        let v: Vec<J> = ps
-            .query_map([], |r| {
-                Ok(json!({"nome": r.get::<_, String>(0)?, "tipo": r.get::<_, String>(1)?}))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(v)
-    })?;
-    Ok(json!({"categorias": rows}))
-}
-
-// 5.53: CreditSetParams moved to the financas plugin
-
-
-// 5.53: credit_set moved to the financas plugin
-
 
 /// 5.17d: the registered credits (the current state of each contract
 /// + the last snapshot + how many statements the history has)
@@ -371,35 +253,6 @@ pub fn valid_mes(s: &str) -> bool {
     }
 }
 
-// 5.53: budget_set moved to the financas plugin
-
-
-// 5.53: recorrente_set moved to the financas plugin
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// 5.53: valid_iso_date moved to the financas plugin
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,60 +262,6 @@ mod tests {
         let db = Db::open(&dir).expect("open");
         (dir, db)
     }
-
-    fn stmt_pdf(name: &str, lines: &[&str]) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("nous-fin-{name}-{}", std::process::id())).with_extension("pdf");
-        std::fs::write(&p, crate::pdf::build_pdf(lines)).expect("write");
-        p
-    }
-
-    const LISTAGEM: &[&str] = &[
-        "Listagem de Movimentos",
-        "Data Operacao",
-        "Data valor",
-        "Descricao",
-        "Montante Saldo Contabilistico",
-        "05-01-2026",
-        "05-01-2026",
-        "Salario Acme Lda",
-        "2500,00 EUR",
-        "3000,00 EUR",
-        "06-01-2026",
-        "06-01-2026",
-        "COMPRA CONTINENTE SEIXAL",
-        "-45,20 EUR",
-        "2954,80 EUR",
-        "07-01-2026",
-        "07-01-2026",
-        "DIBITO DIRETO-EDP-12345",
-        "-80,00 EUR",
-        "2874,80 EUR",
-    ];
-
-    #[test]
-    fn the_ingest_saves_and_is_idempotent() {
-        let (dir, db) = tmp_db("ingest");
-        let p = stmt_pdf("ingest", LISTAGEM);
-        let v = ingest(&db, &p, "Santander", "conta", Some("PT50001800036065833302034")).expect("ingest");
-        assert_eq!(v["novas"], 3);
-        assert_eq!(v["duplicadas"], 0);
-        assert_eq!(v["sem_categoria_total"], 3);
-        // the same file again: zero new, three duplicates
-        let v = ingest(&db, &p, "Santander", "conta", None).expect("re-ingest");
-        assert_eq!(v["novas"], 0);
-        assert_eq!(v["duplicadas"], 3);
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&p);
-    }
-
-// 5.53: test moved to the financas plugin (add_rule)
-
-
-// 5.53: test moved to the financas plugin (set_category/list_rows)
-
-
-// 5.53: test moved to the financas plugin (add_row)
-
 
     // 5.17.3: the SAME physical account (IBAN) must map to ONE row
     // no matter which display name each source uses. The bank's name
@@ -502,49 +301,29 @@ mod tests {
 
     // 5.17d: the credit is stored (the upsert) and the snapshots are
     // the history (the comparison is the code's)
-// 5.53: test moved to the financas plugin (credit_set)
-
-
-// 5.53: test moved to the financas plugin (add_row)
-
 
     // 6.2: tests moved to the financas plugin (cents_of, installment_due)
 
     // 5.17e: the budget (the plan) + the report (the CODE's plan vs
     // real: the categories are the union of plan and real; the
     // credits' month = the due date in the month)
-// 5.53: test moved to the financas plugin (budget_set/credit_set)
-
-
-// 5.53: test moved to the financas plugin (budget_set)
-
-
-// 5.53: test moved to the financas plugin (credit_set)
-
 
     // 5.21: the CONTRACTED values (recorrente_set) - validation and
     // the upsert (the same "nome desde ate" re-set = still one row;
     // the rent "will be 656 from January" = a NEW row, a new desde)
-// 5.53: test moved to the financas plugin (recorrente_set)
-
 
     // 5.21: the month's PLAN (plan_for) - the order is the spec:
     // 1. the explicit fin_budget (the direct word wins); 2. the sum
     // of the ACTIVE contracted values (desde <= mes <= ate/open);
     // out of range = 0
-// 5.53: test moved to the financas plugin (recorrente_set)
-
 
     // 5.21: "follows the real" (follow_real) - the average of the
     // up-to-3 months BEFORE the month with spending; none = 0. A
     // contracted value WITHOUT 'valor' feeds this into the plan
-// 5.53: test moved to the financas plugin (recorrente_set)
-
 
     // 5.21: the report's TRANSITO - the pass-through money is OUT of
     // the incomes/expenses (the principal cancels) and in its own
     // section (in, out, the net + the detailed movements). The
     // normal categories keep their movements (the pointer)
-// 5.53: test moved to the financas plugin (add_row)
 
 }

@@ -10,3 +10,13 @@ crate-type = ["cdylib"]
 serde_json = "1"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 6.3: the statement's PDF extraction (fin_ingest). The SAME vendored
+# pdf-extract as the core (the upstream 0.12.1 panics on the legacy
+# StandardEncoding of the real bank statements — the vendored fork
+# maps the well-known encodings; the absolute path: the plugin is
+# built from its OWN dir, data/plugins/financas/, and the repo's
+# vendor/ is not beside it)
+pdf-extract = { path = "C:/Users/z004zz3y/source/AI - Studies/nous/vendor/pdf-extract" }
+
+[patch.crates-io]
+pdf-extract = { path = "C:/Users/z004zz3y/source/AI - Studies/nous/vendor/pdf-extract" }

@@ -22,7 +22,6 @@ mod eb;
 mod fin;
 mod pdf;
 pub mod plugins;
-mod stmt;
 mod arbitration;
 mod dedupe;
 mod embed;

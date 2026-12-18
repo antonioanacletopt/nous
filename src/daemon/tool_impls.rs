@@ -1158,14 +1158,15 @@ pub(super) fn tool_read_pdf(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str))
     }
 }
 
-/// 5.17: the fin_ingest tool — imports a statement's PDF (the
-/// code's parse + the idempotent insert + the learned rules). The
-/// result says what arrived and what is still WITHOUT a category
-/// (the model's part: fin_set_category + fin_rule_add)
+/// 6.3: the fin_ingest tool's DOOR — the CODE (the parse + the
+/// idempotent insert + the learned rules) lives in the financas
+/// PLUGIN (the financial domain). The core only resolves the
+/// relative path (the model may give a path relative to the
+/// working dir) and forwards to the plugin's fin_ingest tool
 pub(super) fn tool_fin_ingest(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
-    let Some(db) = fin_db(env) else {
+    let Some(e) = env else {
         return ToolResult::Error(
-            "error: the financial database is not available (the daemon's nous.db did not open)".to_string(),
+            "error: the daemon's environment is not available".to_string(),
         );
     };
     let path = args
@@ -1178,29 +1179,40 @@ pub(super) fn tool_fin_ingest(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str
         .and_then(|c| c.as_str())
         .map(str::trim)
         .unwrap_or("");
-    let tipo = args
-        .get("tipo")
-        .and_then(|t| t.as_str())
-        .unwrap_or("");
     if path.is_empty() || conta.is_empty() {
         return ToolResult::Error(
             "error: missing 'caminho' (the .pdf) or 'conta' (the account's name)".to_string(),
         );
     }
+    // the model may give a path relative to the working dir — the
+    // plugin reads the file, so the path must be ABSOLUTE
     let p = PathBuf::from(path);
-    let p = if p.is_absolute() {
-        p
-    } else {
-        env.map(|e| e.cwd.join(&p)).unwrap_or(p)
+    let p = if p.is_absolute() { p } else { e.cwd.join(&p) };
+    let mut a = args.clone();
+    a["caminho"] = json!(p.to_string_lossy().to_string());
+    // the plugin's door (the registry's find: the tool's name)
+    let Some(plugins) = e.plugins else {
+        return ToolResult::Error(
+            "error: the plugins' registry is not available".to_string(),
+        );
     };
-    let iban = args
-        .get("iban")
-        .and_then(|i| i.as_str())
-        .map(str::trim)
-        .filter(|i| !i.is_empty())
-        .map(str::to_string);
-    match crate::fin::ingest(db, &p, conta, tipo, iban.as_deref()) {
-        Ok(v) => {
+    let reg = plugins.lock().unwrap_or_else(|x| x.into_inner());
+    let Some(lp) = reg.find("fin_ingest") else {
+        return ToolResult::Error(
+            "error: the financas plugin is not loaded (fin_ingest)".to_string(),
+        );
+    };
+    let db_ffi = reg.db_ffi();
+    let penv = crate::plugins::PluginEnv {
+        data_dir: e.data_dir.unwrap_or_else(|| std::path::Path::new(".")),
+        db: db_ffi.as_ref(),
+        log,
+        vault: None,
+    };
+    let res = lp.call("fin_ingest", &a, &penv);
+    match res {
+        crate::plugins::PluginResult::Material(t) => {
+            let v: J = serde_json::from_str(&t).unwrap_or_else(|_| json!({}));
             log(&format!(
                 "fin: ingest {}: {} new, {} duplicates, {} without category",
                 p.display(),
@@ -1208,9 +1220,10 @@ pub(super) fn tool_fin_ingest(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str
                 v["duplicadas"].as_u64().unwrap_or(0),
                 v["sem_categoria_total"].as_u64().unwrap_or(0)
             ));
-            ToolResult::Material(v.to_string())
+            ToolResult::Material(t)
         }
-        Err(e) => ToolResult::Error(format!("error: {e}")),
+        crate::plugins::PluginResult::Empty(t) => ToolResult::Empty(t),
+        crate::plugins::PluginResult::Error(t) => ToolResult::Error(t),
     }
 }
 

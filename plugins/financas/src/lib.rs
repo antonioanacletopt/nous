@@ -8,6 +8,10 @@
 
 use serde_json::{json, Value as J};
 
+// 6.3: the bank statement's parser (moved from the core's src/stmt.rs).
+// Pure (no I/O, no DB): the tests run on synthetic fixtures
+mod stmt;
+
 // ------------------------------------------------------------------
 // The DB access helpers. The function pointers are received from the
 // core (the FFI shims). The plugin casts them back to the correct
@@ -100,7 +104,10 @@ impl DbAccess {
         Ok(v.as_array().cloned().unwrap_or_default())
     }
 
-    fn exec(&self, sql: &str, params: &J) {
+    /// a write. Returns the rows affected (the FFI's i64; -1 on an
+    /// error inside the DB plugin — the SQL's error is visible in the
+    /// next query, and the ingest's insert is idempotent anyway)
+    fn exec(&self, sql: &str, params: &J) -> i64 {
         let params_json = serde_json::to_string(params).unwrap_or_else(|_| "[]".to_string());
         // SAFETY: the function pointers are the DB plugin's exports (the
         // same rustc, the same ABI); the args are valid for the call
@@ -111,7 +118,7 @@ impl DbAccess {
                 sql.len(),
                 params_json.as_ptr(),
                 params_json.len(),
-            );
+            )
         }
     }
 }
@@ -938,6 +945,150 @@ fn fin_recorrente_set(
 }
 
 // ------------------------------------------------------------------
+// 6.3: the STATEMENT'S INGEST (the core's fin::ingest moved to the
+// plugin — the financial domain). The code recognizes the lines
+// (the stmt parser, on the pdf-extract's text) + the idempotent
+// insert (the UNIQUE never duplicates) + the auto-classification
+// (the learned rules). The answer says what arrived and what is
+// still WITHOUT a category (the model's part)
+// ------------------------------------------------------------------
+
+/// the PURE core of the learned rules (testable): the longest
+/// pattern that the description contains wins (specificity)
+fn pick_rule(descricao: &str, rules: &[(String, String)]) -> Option<String> {
+    let low = descricao.to_lowercase();
+    rules
+        .iter()
+        .find(|(p, _)| !p.is_empty() && low.contains(&p.to_lowercase()))
+        .map(|(_, c)| c.clone())
+}
+
+/// the learned rules of an account (the longest pattern first: the
+/// specificity wins)
+fn match_rule(db: &DbAccess, conta_id: &str, descricao: &str) -> anyhow::Result<Option<String>> {
+    let rows = db.query(
+        "SELECT padrao, categoria FROM fin_rule
+         WHERE conta IS NULL OR conta = ?1
+         ORDER BY length(padrao) DESC",
+        &json!([conta_id]),
+    )?;
+    let rules: Vec<(String, String)> = rows
+        .into_iter()
+        .filter_map(|r| {
+            Some((
+                r.get("padrao")?.as_str()?.to_string(),
+                r.get("categoria")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    Ok(pick_rule(descricao, &rules))
+}
+
+/// 6.3: imports a statement (a PDF): the parse (code) + the
+/// idempotent insert + the auto-classification. The tool's door
+/// (the core's tool_fin_ingest) passes the .pdf's PATH; the plugin
+/// reads it (the file is on the user's disk, not the core's data
+/// dir — the path is absolute or was joined with the cwd by the
+/// core)
+fn fin_ingest(
+    db: &DbAccess,
+    path: &str,
+    conta: &str,
+    tipo: &str,
+    iban: Option<&str>,
+) -> anyhow::Result<J> {
+    if tipo != "conta" && tipo != "cartao" {
+        return Err(anyhow::anyhow!("tipo invalido: {tipo} (usa 'conta' ou 'cartao')"));
+    }
+    // 5.17 (500 fix): pdf-extract can PANIC on unusual PDFs instead of
+    // returning an error (the legacy StandardEncoding). The panic is
+    // caught and turned into a readable error: the tool reports it,
+    // the model tells the user, the ask survives
+    let pages = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_by_pages(path)
+    })) {
+        Ok(r) => r.map_err(|e| anyhow::anyhow!("nao consegui ler o pdf ({path}): {e}"))?,
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "nao consegui ler o pdf ({path}): o formato deste ficheiro e invulgar e o leitor falhou \
+sem recuperar — converte para um PDF normal e tenta de novo"
+            ))
+        }
+    };
+    let parsed = stmt::parse(&pages);
+    if parsed.rows.is_empty() {
+        return Err(anyhow::anyhow!(
+            "nenhuma linha reconhecida no pdf ({} pagina(s)) — le o texto com read_pdf e regista as linhas com fin_add",
+            pages.len()
+        ));
+    }
+    let origem = path.to_string();
+    let mut novo = 0usize;
+    let mut dup = 0usize;
+    let mut sem_cat: Vec<J> = Vec::new();
+    let acc = find_or_create_account(db, conta, tipo, iban)?;
+    for row in &parsed.rows {
+        let cat = match_rule(db, &acc, &row.descricao)?;
+        let r = db.exec(
+            "INSERT OR IGNORE INTO fin_transaction
+             (conta, data, descricao, montante, saldo, categoria, origem)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            &json!([acc, row.data, row.descricao, row.montante, row.saldo, cat, origem]),
+        );
+        // the affected rows: the insert (1) or the duplicate (0)
+        if r == 1 {
+            novo += 1;
+            if cat.is_none() {
+                // the new row's id (the model's door: fin_set_category)
+                let id_rows = db.query("SELECT last_insert_rowid() as id", &json!([]))?;
+                let id = id_rows
+                    .first()
+                    .and_then(|r| r.get("id"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                sem_cat.push(json!({
+                    "id": id,
+                    "data": row.data,
+                    "descricao": row.descricao,
+                    "montante_eur": euros(row.montante)
+                }));
+            }
+        } else {
+            dup += 1;
+        }
+    }
+    let sem_total = sem_cat.len();
+    Ok(json!({
+        "conta": conta,
+        "periodo": parsed.periodo.map(|(a, b)| format!("{a} a {b}")),
+        "saldo_inicial": parsed.saldo_inicial.map(euros),
+        "saldo_final": parsed.saldo_final.map(euros),
+        "linhas_total": parsed.rows.len(),
+        "novas": novo,
+        "duplicadas": dup,
+        "sem_categoria_total": sem_total,
+        "sem_categoria": sem_cat.into_iter().take(15).collect::<Vec<_>>(),
+        "categorias": json!({"categorias": categories_rows(db)?}),
+    }))
+}
+
+/// the categories' names (the model knows what exists before
+/// creating) — the shape of the core's fin::categories
+fn categories_rows(db: &DbAccess) -> anyhow::Result<Vec<J>> {
+    let rows = db.query("SELECT nome, tipo FROM fin_category ORDER BY nome", &json!([]))?;
+    let v = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "nome": r.get("nome").cloned().unwrap_or_default(),
+                "tipo": r.get("tipo").cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(v)
+}
+
+// ------------------------------------------------------------------
 // The vtable
 // ------------------------------------------------------------------
 
@@ -993,17 +1144,18 @@ const TOOLS: &[(&str, &str, &str, bool)] = &[
     ("fin_category_set", "Sets a category's month rule: from which day of the month its movements count for the NEXT month (e.g. the salary that arrives at the end of the month counts for the next one: mes_seguinte_dia 25). Without mes_seguinte_dia the rule is removed (the calendar month). All the reports follow it at once.", r#"{"type":"object","properties":{"categoria":{"type":"string","description":"the category's name (e.g. 'Salario')"},"mes_seguinte_dia":{"type":"integer","description":"the day (1-31) from which a movement counts for the next month; absent = remove the rule"}},"required":["categoria"]}"#, false),
     ("fin_report_data", "The month's financial report's DATA (one report per month, the open sheet, the credits). The page engine resolves the source 'fin.report' through this tool. Read-only.", r#"{"type":"object","properties":{"mes":{"type":"string","description":"the month, YYYY-MM (optional; without it the current month)"},"now":{"type":"string","description":"the current month, YYYY-MM (the page passes it)"}}}"#, true),
     ("fin_summary", "The month's SHORT financial summary (the totals, the budget's margin, the credits' position, how much the month moved). Read-only.", r#"{"type":"object","properties":{"mes":{"type":"string","description":"the month, YYYY-MM (optional; without it the current month)"}}}"#, true),
+    ("fin_ingest", "Imports a BANK STATEMENT (a .pdf) into the financial database: the code recognizes the lines (date, description, amount, balance) and stores them; importing the same file again never creates duplicates. Use when the user gives you a statement to register (a checking account or a credit card). The result lists the lines WITHOUT a category: classify them with fin_set_category (the ids are in the result) and, for the recurring merchants, teach the system with fin_rule_add (a description's fragment, e.g. 'continente') so the NEXT statements classify themselves.", r#"{"type":"object","properties":{"caminho":{"type":"string","description":"the path of the statement's .pdf file (absolute)"},"conta":{"type":"string","description":"the account's name (created if it does not exist yet, e.g. 'Santander')"},"tipo":{"type":"string","enum":["conta","cartao"],"description":"the account's type: 'conta' (checking) or 'cartao' (credit card)"},"iban":{"type":"string","description":"the account's IBAN, when the statement shows it (optional, first import only)"}},"required":["caminho","conta","tipo"]}"#, false),
 ];
 
 extern "C" fn tools_count() -> usize { TOOLS.len() }
 
 extern "C" fn tool_name(i: usize) -> *const u8 {
-    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0", b"fin_credit_set\0", b"fin_credit_list\0", b"fin_budget_set\0", b"fin_recorrente_set\0", b"fin_category_set\0", b"fin_report_data\0", b"fin_summary\0"];
+    static NAMES: &[&[u8]] = &[b"fin_add\0", b"fin_list\0", b"fin_accounts\0", b"fin_categories\0", b"fin_set_category\0", b"fin_rule_add\0", b"fin_credit_set\0", b"fin_credit_list\0", b"fin_budget_set\0", b"fin_recorrente_set\0", b"fin_category_set\0", b"fin_report_data\0", b"fin_summary\0", b"fin_ingest\0"];
     NAMES[i.min(NAMES.len() - 1)].as_ptr()
 }
 
 extern "C" fn tool_description(i: usize) -> *const u8 {
-    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0", b"Set or update a credit (the bank contract).\0", b"List the registered credits.\0", b"Set the monthly PLAN (budget) of a category.\0", b"Set a CONTRACTED standing value (rent, ATL, utilities).\0", b"Sets a category's month rule (mes_seguinte_dia).\0", b"The month's report DATA (one report per month, the open sheet, the credits).\0", b"The month's SHORT financial summary.\0"];
+    static DESCS: &[&[u8]] = &[b"Add a single financial line by hand.\0", b"List the registered financial lines.\0", b"List the registered financial accounts.\0", b"List the financial categories.\0", b"Assign a category to the financial lines.\0", b"Teach a learned rule (auto-classification).\0", b"Set or update a credit (the bank contract).\0", b"List the registered credits.\0", b"Set the monthly PLAN (budget) of a category.\0", b"Set a CONTRACTED standing value (rent, ATL, utilities).\0", b"Sets a category's month rule (mes_seguinte_dia).\0", b"The month's report DATA (one report per month, the open sheet, the credits).\0", b"The month's SHORT financial summary.\0", b"Imports a BANK STATEMENT (a .pdf) into the financial database.\0"];
     DESCS[i.min(DESCS.len() - 1)].as_ptr()
 }
 
@@ -1022,6 +1174,7 @@ extern "C" fn tool_parameters(i: usize) -> *const u8 {
         br#"{"type":"object","properties":{"categoria":{"type":"string"},"mes_seguinte_dia":{"type":"integer"}},"required":["categoria"]}\0"#,
         br#"{"type":"object","properties":{"mes":{"type":"string"},"now":{"type":"string"}}}\0"#,
         br#"{"type":"object","properties":{"mes":{"type":"string"}}}\0"#,
+        br#"{"type":"object","properties":{"caminho":{"type":"string"},"conta":{"type":"string"},"tipo":{"type":"string","enum":["conta","cartao"]},"iban":{"type":"string"}},"required":["caminho","conta","tipo"]}\0"#,
     ];
     PARAMS[i.min(PARAMS.len() - 1)].as_ptr()
 }
@@ -1094,6 +1247,7 @@ extern "C" fn call(
             fin_report_data(&db, &mes, &now)
         }
         "fin_summary" => fin_summary(&db, opt("mes").as_deref()),
+        "fin_ingest" => fin_ingest(&db, &opt("caminho").unwrap_or_default(), &opt("conta").unwrap_or_default(), &opt("tipo").unwrap_or_default(), opt("iban").as_deref()),
         _ => Err(anyhow::anyhow!("unknown tool '{tool}'")),
     };
     match result {
