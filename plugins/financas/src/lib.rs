@@ -14,8 +14,9 @@ use serde_json::{json, Value as J};
 // signatures and calls them
 // ------------------------------------------------------------------
 
-/// the DB query function's signature (the core's nous_db_query)
-type DbQueryFn = extern "C" fn(
+/// the DB query function's signature (the db-sqlite plugin's db_query).
+/// `unsafe` because it dereferences raw pointers (the FFI's contract)
+type DbQueryFn = unsafe extern "C" fn(
     db: *mut u8,
     sql: *const u8,
     sql_len: usize,
@@ -23,8 +24,8 @@ type DbQueryFn = extern "C" fn(
     params_len: usize,
 ) -> *mut u8;
 
-/// the DB exec function's signature (the core's nous_db_exec)
-type DbExecFn = extern "C" fn(
+/// the DB exec function's signature (the db-sqlite plugin's db_exec)
+type DbExecFn = unsafe extern "C" fn(
     db: *mut u8,
     sql: *const u8,
     sql_len: usize,
@@ -32,8 +33,8 @@ type DbExecFn = extern "C" fn(
     params_len: usize,
 ) -> i64;
 
-/// the DB free function's signature (the core's nous_free_str)
-type DbFreeFn = extern "C" fn(p: *mut u8);
+/// the DB free function's signature (the db-sqlite plugin's db_free)
+type DbFreeFn = unsafe extern "C" fn(p: *mut u8);
 
 struct DbAccess {
     query: DbQueryFn,
@@ -66,13 +67,17 @@ impl DbAccess {
 
     fn query(&self, sql: &str, params: &J) -> anyhow::Result<Vec<J>> {
         let params_json = serde_json::to_string(params).unwrap_or_else(|_| "[]".to_string());
-        let res = (self.query)(
-            self.ptr,
-            sql.as_ptr(),
-            sql.len(),
-            params_json.as_ptr(),
-            params_json.len(),
-        );
+        // SAFETY: the function pointers are the DB plugin's exports (the
+        // same rustc, the same ABI); the args are valid for the call
+        let res = unsafe {
+            (self.query)(
+                self.ptr,
+                sql.as_ptr(),
+                sql.len(),
+                params_json.as_ptr(),
+                params_json.len(),
+            )
+        };
         if res.is_null() {
             return Err(anyhow::anyhow!("db query returned null"));
         }
@@ -97,13 +102,17 @@ impl DbAccess {
 
     fn exec(&self, sql: &str, params: &J) {
         let params_json = serde_json::to_string(params).unwrap_or_else(|_| "[]".to_string());
-        (self.exec)(
-            self.ptr,
-            sql.as_ptr(),
-            sql.len(),
-            params_json.as_ptr(),
-            params_json.len(),
-        );
+        // SAFETY: the function pointers are the DB plugin's exports (the
+        // same rustc, the same ABI); the args are valid for the call
+        unsafe {
+            (self.exec)(
+                self.ptr,
+                sql.as_ptr(),
+                sql.len(),
+                params_json.as_ptr(),
+                params_json.len(),
+            );
+        }
     }
 }
 

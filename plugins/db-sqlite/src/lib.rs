@@ -218,9 +218,13 @@ fn open_db(data_dir: &str) -> anyhow::Result<()> {
 
 /// open the DB + run the migrations, ONCE. Returns 0 on success, 1 on
 /// failure. The core calls it right after loading the dylib
+///
+/// # Safety
+/// `data_dir` must be a valid byte slice of `data_dir_len` bytes (the
+/// core passes the data dir's path)
 #[no_mangle]
-pub extern "C" fn db_init(data_dir: *const u8, data_dir_len: usize) -> i32 {
-    let dir = unsafe { bytes_to_string(data_dir, data_dir_len) };
+pub unsafe extern "C" fn db_init(data_dir: *const u8, data_dir_len: usize) -> i32 {
+    let dir = bytes_to_string(data_dir, data_dir_len);
     match open_db(&dir) {
         Ok(()) => 0,
         Err(_) => 1,
@@ -229,16 +233,20 @@ pub extern "C" fn db_init(data_dir: *const u8, data_dir_len: usize) -> i32 {
 
 /// a read-only query. Returns a (len, data) FFI string (the JSON array
 /// of rows as objects), or null on error
+///
+/// # Safety
+/// `sql` and `params_json` must be valid byte slices of their lengths;
+/// the result (when non-null) must be freed with `db_free`
 #[no_mangle]
-pub extern "C" fn db_query(
+pub unsafe extern "C" fn db_query(
     _db: *mut u8,
     sql: *const u8,
     sql_len: usize,
     params_json: *const u8,
     params_len: usize,
 ) -> *mut u8 {
-    let sql = unsafe { bytes_to_string(sql, sql_len) };
-    let params_s = unsafe { bytes_to_string(params_json, params_len) };
+    let sql = bytes_to_string(sql, sql_len);
+    let params_s = bytes_to_string(params_json, params_len);
     let params: Vec<J> = serde_json::from_str(&params_s).unwrap_or_default();
     let guard = CONN.lock().unwrap();
     let Some(conn) = guard.as_ref() else {
@@ -258,16 +266,19 @@ pub extern "C" fn db_query(
 }
 
 /// a write. Returns the rows affected, or -1 on error
+///
+/// # Safety
+/// `sql` and `params_json` must be valid byte slices of their lengths
 #[no_mangle]
-pub extern "C" fn db_exec(
+pub unsafe extern "C" fn db_exec(
     _db: *mut u8,
     sql: *const u8,
     sql_len: usize,
     params_json: *const u8,
     params_len: usize,
 ) -> i64 {
-    let sql = unsafe { bytes_to_string(sql, sql_len) };
-    let params_s = unsafe { bytes_to_string(params_json, params_len) };
+    let sql = bytes_to_string(sql, sql_len);
+    let params_s = bytes_to_string(params_json, params_len);
     let params: Vec<J> = serde_json::from_str(&params_s).unwrap_or_default();
     let guard = CONN.lock().unwrap();
     let Some(conn) = guard.as_ref() else {
@@ -280,11 +291,17 @@ pub extern "C" fn db_exec(
 }
 
 /// free a string made by `db_query`
+///
+/// # Safety
+/// `p` must be a non-null pointer made by this plugin's `db_query`
+/// (the matching allocator), and must not be freed twice
 #[no_mangle]
-pub extern "C" fn db_free(p: *mut u8) {
+pub unsafe extern "C" fn db_free(p: *mut u8) {
     if p.is_null() {
         return;
     }
+    // SAFETY: `p` is a valid pointer from `allocate_ffi_str` (the
+    // `# Safety` contract); the deallocation is the matching one
     unsafe {
         use std::alloc::{dealloc, Layout};
         let len = *(p as *const usize);
@@ -436,7 +453,11 @@ extern "C" fn call(
 }
 
 extern "C" fn free_result(p: *mut u8) {
-    db_free(p);
+    // SAFETY: `p` is a string made by this plugin's `allocate_ffi_str`
+    // (the same allocator); `db_free` is the matching deallocator
+    unsafe {
+        db_free(p);
+    }
 }
 
 extern "C" fn has_tick() -> bool {
