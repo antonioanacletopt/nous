@@ -10,6 +10,9 @@ The name: *nous* (greek) - the mind that learns.
 The full build history in Portuguese:
 [README.pt.md](README.pt.md).
 
+**Distribution (install on Windows + Linux, the Cloudflare tunnel,
+the seed data):** [docs/install.md](docs/install.md).
+
 ## What this prototype has (P5)
 
 1. Embedded graph (Relate v1.2.0, single file `data/nous.rl`)
