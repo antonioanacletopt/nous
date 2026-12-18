@@ -851,6 +851,26 @@ per call; call again for each distinct fact."
                 "properties": {}
             }),
         },
+        // 8: the auto-improvement DOOR — create a new plugin crate (the
+        // scaffold) in data/plugins/<name>/ so that plugin_reload can
+        // compile + load it. The model then edits src/lib.rs to add the
+        // real tools and calls plugin_reload
+        ToolDef {
+            name: "plugin_create".to_string(),
+            read_only_hint: None,
+            description: "Creates a new CODE PLUGIN crate in data/plugins/<name>/ (the Cargo.toml + the plugin.toml manifest + a minimal src/lib.rs that exports the nous_plugin_vtable symbol with one echo tool). Use when the user asks to add a new plugin, a new capability, a new tool that the core does not have. After creating, EDIT the plugin's src/lib.rs (the file tools) to add the real tools, then call plugin_reload to compile + load it WITHOUT a daemon restart. Takes one argument: 'name' (a valid rust crate name: lowercase letters, digits, underscores). It fails if the plugin already exists."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "the plugin name (a valid rust crate name: lowercase letters, digits, underscores)"
+                    }
+                },
+                "required": ["name"]
+            }),
+        },
     ]
 }
 
@@ -1060,7 +1080,8 @@ mod tests {
         // fin_recorrente_set moved to the financas plugin)
         // 5.54: +1 (subagent_reload — the sub-agents' re-read)
         // 5.54: -1 (fin_category_set moved to the financas plugin)
-        assert_eq!(defs.len(), 32);
+        // 8: +1 (plugin_create — the auto-improvement's scaffold door)
+        assert_eq!(defs.len(), 33);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1093,6 +1114,7 @@ mod tests {
             "code_index",
             "self_update",
             "plugin_reload",
+            "plugin_create",
             "subagent_reload",
         ] {
             assert!(names.contains(&n), "missing tool {n}");

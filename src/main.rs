@@ -20,6 +20,7 @@ mod db;
 mod diff;
 mod eb;
 mod fin;
+pub mod plugin_scaffold;
 pub mod plugins;
 mod arbitration;
 mod dedupe;

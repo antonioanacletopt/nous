@@ -11030,6 +11030,8 @@ pub struct ToolEnv<'a> {
     plugins: Option<&'a std::sync::Mutex<crate::plugins::PluginRegistry>>,
 }
 
+
+
 /// 5.10 (B): the answer's stream to the TUI — the daemon forwards the
 /// text deltas and the events (tool, auth) AS they arrive.
 /// `false` = the client left (Esc/cancel): the daemon stops calling the
@@ -11534,6 +11536,89 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
             };
             ToolResult::Material(format!(
                 "plugin_reload: {loaded} plugin(s) loaded, {failed} failed. The tools of the loaded plugins are now available (the next ask sees them)."
+            ))
+        }
+        // 8: the auto-improvement DOOR — the model (or the user) creates a
+        // new plugin crate in data/plugins/<name>/ (the Cargo.toml + the
+        // src/lib.rs + the plugin.toml manifest) so that the next
+        // plugin_reload compiles and loads it WITHOUT a daemon restart. The
+        // scaffold is the MINIMAL working plugin (the vtable + one
+        // read-only tool that echoes its name) — the model then edits the
+        // crate's src/lib.rs (the file_write/file_edit tools) to add the
+        // real tools, and calls plugin_reload to activate. Fail-soft: a
+        // missing name or an existing crate is a clean error
+        "plugin_create" => {
+            let Some(dd) = env.and_then(|e| e.data_dir) else {
+                return ToolResult::Error(
+                    "error: the data dir is not available".to_string(),
+                );
+            };
+            let name = args
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            // a plugin name is a valid rust crate dir (lowercase, digits,
+            // underscores; no hyphens — the dylib name is derived from it)
+            let valid = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if !valid {
+                return ToolResult::Error(format!(
+                    "error: the plugin name '{}' is not a valid crate name (lowercase letters, digits, underscores)",
+                    name
+                ));
+            }
+            let pdir = crate::plugins::plugins_dir(dd).join(name);
+            if pdir.exists() {
+                return ToolResult::Error(format!(
+                    "error: the plugin '{}' already exists ({}) — edit it with the file tools instead",
+                    name, pdir.display()
+                ));
+            }
+            let tool_name = format!("{}_hello", name);
+            let cargo = format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nserde_json = \"1\"\nanyhow = \"1\"\n"
+            );
+            let manifest = format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\nprovides = [\"{name}\"]\nrequires = []\ndepends_on = []\n"
+            );
+            // the minimal plugin: one read-only tool that echoes its name.
+            // The model replaces this with the real tools (the vtable shape
+            // is the contract — see plugins/hello or plugins/financas for
+            // the full pattern). Built by scaffold_lib_rs (string
+            // concatenation, not format!) so the Rust code braces are not
+            // format placeholders
+            let lib = crate::plugin_scaffold::scaffold_lib_rs(name, &tool_name);
+            // write the 3 files (create the dir tree first)
+            if let Err(e) = std::fs::create_dir_all(pdir.join("src")) {
+                return ToolResult::Error(format!(
+                    "error: cannot create the plugin dir ({}): {}",
+                    e, pdir.display()
+                ));
+            }
+            let files = [
+                ("Cargo.toml", cargo),
+                ("plugin.toml", manifest),
+                ("src/lib.rs", lib),
+            ];
+            for (rel, content) in &files {
+                let fpath = pdir.join(rel);
+                if let Err(e) = std::fs::write(&fpath, content) {
+                    return ToolResult::Error(format!(
+                        "error: cannot write {} ({})",
+                        fpath.display(), e
+                    ));
+                }
+            }
+            log(&format!(
+                "plugin_create: scaffolded '{}' at {} (the next plugin_reload compiles + loads it)",
+                name, pdir.display()
+            ));
+            ToolResult::Material(format!(
+                "plugin_create: the plugin '{}' is scaffolded at {}. It has one echo tool ('{}'). EDIT its src/lib.rs (the file tools) to add the real tools, then call plugin_reload to compile + load it. The next ask sees the new tools.",
+                name, pdir.display(), tool_name
             ))
         }
         // 5.54: re-read the configurable sub-agents (data/subagents/*.toml).
@@ -13042,3 +13127,5 @@ fn leaf_project(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+
