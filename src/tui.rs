@@ -1115,12 +1115,192 @@ fn style_for(tone: Tone) -> Style {
 /// only what models actually write: headings, **bold**,
 /// `inline code` and ``` blocks (with the language). Pure
 // function: testable without a terminal.
+/// the table's budget (the chat's content width, minus the 2-char
+/// "nous: " prefix; the screen's width is unknown here, so a
+/// conservative constant keeps every table line on one drawn row —
+/// the draw's wrap never splits a table)
+const TABLE_MAX_W: usize = 62;
+const TABLE_PAD: usize = 2;
+
+/// is this a markdown table row (a line with at least two pipes, the
+/// GFM form: "| a | b |")?
+fn is_table_row(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with('|')
+        && t.ends_with('|')
+        && t[1..].chars().filter(|&c| c == '|').count() >= 1
+}
+
+/// is this a table separator (the GFM divider: "|---|---|", with
+/// optional colons)? Each cell (between the pipes) is only dashes,
+/// colons and spaces, and at least one dash is present
+fn is_table_sep(s: &str) -> bool {
+    let t = s.trim();
+    if !(t.starts_with('|') && t.ends_with('|') && t.len() >= 4) {
+        return false;
+    }
+    let cells: Vec<&str> = t.split('|').skip(1).collect();
+    // the trailing empty cell (the final '|') is dropped
+    let cells = &cells[..cells.len().saturating_sub(1)];
+    cells.iter().all(|c| {
+        let c = c.trim();
+        !c.is_empty()
+            && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+    }) && cells.iter().any(|c| c.contains('-'))
+}
+
+/// a table cell: the inner text, trimmed
+fn table_cell(s: &str) -> &str {
+    s.trim().trim_matches('|').trim()
+}
+
+/// render a GFM table (the header + the separator + the rows) to
+/// aligned `Line`s. The column widths are the max cell width per
+/// column, capped so the whole table fits in TABLE_MAX_W (a too-wide
+/// cell is ellipsized). Pure: testable without a terminal
+fn render_table(header: &str, rows: &[String]) -> Vec<Line<'static>> {
+    // the header's cells (the columns; the leading '|' is skipped, the
+    // trailing empty cell of the final '|' is dropped)
+    let h: Vec<String> = header
+        .split('|')
+        .skip(1)
+        .map(|c| table_cell(c).to_string())
+        .filter(|c| !c.is_empty() || header.ends_with('|'))
+        .collect();
+    let ncols = h.len();
+    if ncols == 0 {
+        return Vec::new();
+    }
+    // every row (the header + the data's rows) as cells, padded/
+    // truncated to the header's column count
+    let mut all: Vec<Vec<String>> = Vec::new();
+    for r in std::iter::once(header.to_string()).chain(rows.iter().cloned()) {
+        let v: Vec<String> = r
+            .split('|')
+            .skip(1)
+            .map(|c| table_cell(c).to_string())
+            .collect();
+        let mut v = v;
+        if v.len() < ncols {
+            v.resize(ncols, String::new());
+        } else {
+            v.truncate(ncols);
+        }
+        all.push(v);
+    }
+    // the column widths: the max cell width per column, with a floor
+    // of 3 (an empty column still shows a cell)
+    let mut widths: Vec<usize> = vec![0; ncols];
+    for r in &all {
+        for (i, c) in r.iter().enumerate() {
+            widths[i] = widths[i].max(c.chars().count());
+        }
+    }
+    for w in widths.iter_mut() {
+        *w = (*w).max(3);
+    }
+    // cap the total to the budget: shrink the widest columns by 1
+    // each round until it fits (a column never goes below 3)
+    let overhead = TABLE_PAD * (ncols + 1); // the pipes + the pads
+    while widths.iter().sum::<usize>() + overhead > TABLE_MAX_W {
+        let max = widths.iter().copied().max().unwrap_or(0);
+        if max <= 3 {
+            break;
+        }
+        for w in widths.iter_mut() {
+            if *w == max {
+                *w = max - 1;
+            }
+        }
+    }
+    // render each row: the cells padded to the column width, joined by
+    // the pad, framed by pipes. The header (row 0) is bold; a dim
+    // separator line sits under it
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for (ri, r) in all.iter().enumerate() {
+        let mut parts: Vec<String> = Vec::new();
+        for (ci, cell) in r.iter().enumerate() {
+            let w = widths[ci];
+            let s: Vec<char> = cell.chars().collect();
+            let disp: String = if s.len() > w {
+                // too wide for the column: ellipsize (the draw's wrap
+                // never splits a table because the whole row fits in
+                // TABLE_MAX_W)
+                let truncated: String = s.iter().take(w - 1).collect();
+                format!("{truncated}…")
+            } else {
+                s.into_iter().collect()
+            };
+            let pad = w - disp.chars().count();
+            parts.push(format!("{disp}{:pad$}", ""));
+        }
+        if ri == 1 {
+            // the first data row: a dim separator under the header
+            let sep: Vec<String> = parts
+                .iter()
+                .map(|p| "-".repeat(p.chars().count()))
+                .collect();
+            out.push(Line::from(Span::styled(
+                format!("|{}|", sep.join(&" ".repeat(TABLE_PAD))),
+                Style::default().add_modifier(Modifier::DIM),
+            )));
+        }
+        let st = if ri == 0 {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        out.push(Line::from(Span::styled(
+            format!("|{}|", parts.join(&" ".repeat(TABLE_PAD))),
+            st,
+        )));
+    }
+    out
+}
+
 fn render_markdown(text: &str) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_code = false;
-    for line in text.lines() {
+    let mut table: Option<(String, Vec<String>)> = None; // (header, rows)
+    let mut line_iter = text.lines().peekable();
+    while let Some(line) = line_iter.next() {
         let t = line.trim_end();
+        // a table row (outside code): collect the header + separator +
+        // rows; when the table ends, flush it as aligned lines
+        if !in_code && is_table_row(t) {
+            // the next line is the separator (the GFM form): this is the
+            // header
+            if let Some(next) = line_iter.peek() {
+                if is_table_sep(next) {
+                    table = Some((t.to_string(), Vec::new()));
+                    line_iter.next(); // consume the separator
+                    // the data's rows
+                    while let Some(r) = line_iter.peek() {
+                        if !is_table_row(r) {
+                            break;
+                        }
+                        if let Some(h) = table.as_mut() {
+                            h.1.push(r.to_string());
+                        }
+                        line_iter.next();
+                    }
+                    if let Some((h, rows)) = table.take() {
+                        out.extend(render_table(&h, &rows));
+                    }
+                    continue;
+                }
+            }
+            // a single pipe line with no separator: treat as plain text
+            out.push(Line::from(inline(t)));
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("```") {
+            // a code fence closes an open table (flush it)
+            if table.is_some() {
+                if let Some((h, rows)) = table.take() {
+                    out.extend(render_table(&h, &rows));
+                }
+            }
             if in_code {
                 in_code = false;
             } else {
@@ -1157,6 +1337,10 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
             continue;
         }
         out.push(Line::from(inline(t)));
+    }
+    // a table at the end of the text (no closing fence): flush it
+    if let Some((h, rows)) = table.take() {
+        out.extend(render_table(&h, &rows));
     }
     out
 }
@@ -2790,6 +2974,77 @@ mod tests {
         assert_eq!(l.len(), 3);
         assert_eq!(text_of(&l[0]), "Titulo");
         assert_eq!(text_of(&l[2]), "Mais");
+    }
+
+    #[test]
+    fn the_table_helpers_detect_the_gfm_form() {
+        assert!(is_table_row("| Passo | Estado |"));
+        assert!(is_table_row("| a | b |"));
+        assert!(!is_table_row("no pipes"));
+        assert!(!is_table_row("| only one"));
+        assert!(is_table_sep("| --- | --- |"));
+        assert!(is_table_sep("|:---|---:|"));
+        assert!(!is_table_sep("| a | b |"));
+    }
+
+    #[test]
+    fn markdown_makes_tables() {
+        // the user's real table (the "passos 2 a 9"): header + separator
+        // + rows. It must render as aligned lines (no raw pipes), the
+        // header bold, a dim separator under it, and every line fit in
+        // the budget (the draw's wrap never splits a table)
+        let md = "| Passo | Estado |\n| --- | --- |\n| 2. Indexacao | Nao executada |\n| 3. Ler Docs | Nao executada |\n| 9. Opinião final | Nao executada |";
+        let l = render_markdown(md);
+        // 1 header + 1 separator + 3 data rows = 5 lines
+        assert_eq!(l.len(), 5, "5 drawn lines for the table: {l:?}");
+        let all: String = l.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        // no raw pipe-run (the GFM form is gone): every '|' is a single
+        // frame char, separated by spaces (the pad)
+        assert!(!all.contains("| -"), "the separator is not raw: {all}");
+        assert!(all.contains("Passo"), "the header text is there: {all}");
+        assert!(all.contains("Indexacao"), "a data cell is there: {all}");
+        assert!(all.contains("Opini"), "the last row is there: {all}");
+        // the header is bold
+        assert!(l[0]
+            .spans
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::BOLD)));
+        // the separator (line 1) is dim
+        assert!(l[1]
+            .spans
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::DIM)));
+        // every line fits in the table's budget (the wrap never splits it)
+        for line in &l {
+            let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+            assert!(w <= TABLE_MAX_W, "a table line overflows: {w} > {TABLE_MAX_W}");
+        }
+    }
+
+    #[test]
+    fn markdown_tables_in_code_blocks_are_plain() {
+        // a pipe line INSIDE a code block is not a table (the code
+        // block takes priority)
+        let md = "```\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```";
+        let l = render_markdown(md);
+        let all: String = l.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        // the code block renders each line with the "| " dim prefix
+        assert!(all.contains("| a | b |"), "the pipe line is code, not a table: {all}");
+    }
+
+    #[test]
+    fn markdown_wide_table_is_ellipsized() {
+        // a very wide cell is ellipsized (the column is capped so the
+        // whole row fits in the budget)
+        let md = "| Col | Detalhe |\n| --- | --- |\n| A | uma descricao muito longa que nao deve caber na largura do chat |";
+        let l = render_markdown(md);
+        for line in &l {
+            let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+            assert!(w <= TABLE_MAX_W, "the wide table line overflows: {w}");
+        }
+        // the long cell is ellipsized (it has the ellipsis char)
+        let all: String = l.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(all.contains('…'), "the too-wide cell is ellipsized: {all}");
     }
 
     #[test]
