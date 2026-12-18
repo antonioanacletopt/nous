@@ -215,16 +215,69 @@ pub trait Plugin: Send + Sync {
 /// 5.53: a loaded plugin + the tools it declared (the core's table).
 /// The Arc lets the table be shared (the ask's thread, the scheduler's
 /// thread) without cloning the plugin
+/// the per-plugin METRICS (the auto-improvement's feedback). The model
+/// needs to see how a plugin performs (calls, errors, average time) to
+/// decide whether to improve it. The counters are behind a Mutex: the
+/// ask's threads (tool dispatch) and the scheduler's thread (the ticks)
+/// update them concurrently
+#[derive(Default)]
+struct PluginMetrics {
+    /// the tool calls dispatched to this plugin
+    calls: u64,
+    /// the calls that came back as an Error (a panic counts too)
+    errors: u64,
+    /// the total wall time of the calls (the average = total / calls)
+    total_nanos: u64,
+    /// the last call's wall time (the slowest-recent signal)
+    last_nanos: u64,
+}
+
+impl PluginMetrics {
+    /// record a tool call (the outcome + its wall time)
+    fn record(&mut self, was_error: bool, nanos: u64) {
+        self.calls += 1;
+        self.total_nanos += nanos;
+        self.last_nanos = nanos;
+        if was_error {
+            self.errors += 1;
+        }
+    }
+    /// the metrics as a JSON object (the plugin_state tool + the
+    /// /plugins state read it)
+    fn as_json(&self) -> J {
+        let avg = self.total_nanos.checked_div(self.calls).unwrap_or(0);
+        json!({
+            "calls": self.calls,
+            "errors": self.errors,
+            "avg_ms": avg / 1_000_000,
+            "last_ms": self.last_nanos / 1_000_000,
+        })
+    }
+}
+
 pub struct LoadedPlugin {
     pub plugin: Arc<dyn Plugin>,
     /// 5.53 step 5: the manifest (the contracts it provides, its deps).
     /// The registry uses it to satisfy another plugin's `requires`
     pub manifest: PluginManifest,
+    /// 8c: the per-plugin metrics (the auto-improvement's feedback)
+    metrics: std::sync::Mutex<PluginMetrics>,
 }
 
 impl LoadedPlugin {
     pub fn new(plugin: Arc<dyn Plugin>, manifest: PluginManifest) -> Self {
-        Self { plugin, manifest }
+        Self {
+            plugin,
+            manifest,
+            metrics: std::sync::Mutex::new(PluginMetrics::default()),
+        }
+    }
+    /// the metrics snapshot (the plugin_state tool + the /plugins state)
+    pub fn metrics(&self) -> J {
+        self.metrics
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .as_json()
     }
     /// the contracts this plugin provides (step 5)
     pub fn provides(&self) -> &[String] {
@@ -235,12 +288,15 @@ impl LoadedPlugin {
         self.plugin.tools()
     }
     /// dispatch a tool call to the plugin (the core wraps it in
-    /// catch_unwind: a panic does NOT kill the daemon)
+    /// catch_unwind: a panic does NOT kill the daemon). The call's
+    /// outcome + wall time are recorded in the plugin's metrics (the
+    /// auto-improvement's feedback)
     pub fn call(&self, name: &str, args: &J, env: &PluginEnv) -> PluginResult {
+        let start = std::time::Instant::now();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.plugin.call(name, args, env)
         }));
-        match res {
+        let outcome = match res {
             Ok(r) => r,
             Err(_) => PluginResult::Error(format!(
                 "error: the plugin '{}' panicked on the tool '{}' (the panic is in \
@@ -248,7 +304,16 @@ the daemon log); the call did not run",
                 self.plugin.name(),
                 name
             )),
-        }
+        };
+        // the metrics (a panic counts as an error; the wall time is
+        // measured either way)
+        let was_error = matches!(outcome, PluginResult::Error(_));
+        let nanos = start.elapsed().as_nanos() as u64;
+        self.metrics
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .record(was_error, nanos);
+        outcome
     }
     /// the plugin's tick (the scheduler calls it; a panic is caught)
     pub fn tick(&self, env: &PluginEnv) {
@@ -412,6 +477,40 @@ impl PluginRegistry {
     /// fin_source closures find the financas plugin by name
     pub fn find_plugin(&self, name: &str) -> Option<&LoadedPlugin> {
         self.plugins.iter().find(|p| p.name() == name)
+    }
+    /// 8c: the plugin's METRICS snapshot (the plugin_state tool). None
+    /// = the plugin is not loaded
+    pub fn metrics_for(&self, name: &str) -> Option<J> {
+        self.find_plugin(name).map(|p| p.metrics())
+    }
+    /// 8c: DISABLE a plugin (the plugin_disable tool). Removes it from
+    /// the registry WITHOUT a daemon restart: its tools disappear from
+    /// the next ask, its tick stops. The dylib stays loaded for the
+    /// process's lifetime (libloading cannot unload it safely), but the
+    /// registry no longer dispatches to it. A plugin that is the DB
+    /// provider (the "db" contract) is REFUSED — disabling it would
+    /// break every plugin that requires "db". Returns the number of
+    /// tools that disappeared (0 = the plugin was not loaded)
+    pub fn disable(&mut self, name: &str, log: &dyn Fn(&str)) -> Result<usize, String> {
+        let idx = self
+            .plugins
+            .iter()
+            .position(|p| p.name() == name)
+            .ok_or_else(|| format!("the plugin '{name}' is not loaded"))?;
+        // the DB provider must not be disabled (it would break the
+        // plugins that require "db")
+        if self.plugins[idx].provides().contains(&"db".to_string()) {
+            return Err(format!(
+                "the plugin '{name}' provides the 'db' contract — disabling it would break the plugins that use the database"
+            ));
+        }
+        let tools = self.plugins[idx].tools().len();
+        self.plugins.remove(idx);
+        log(&format!(
+            "plugin: '{name}' disabled ({} tools removed; the dylib stays loaded for the process's lifetime)",
+            tools
+        ));
+        Ok(tools)
     }
 }
 
@@ -1214,6 +1313,61 @@ mod tests {
         // an unknown tool is an error (the loop continues, the model adapts)
         let bad = reg.plugin_for("hello").unwrap().call("nao_existe", &json!({}), &env);
         assert!(!bad.is_material(), "an unknown tool is not material");
+    }
+
+    /// 8c: the per-plugin METRICS count the calls + the errors (the
+    /// auto-improvement's feedback). A material call is not an error;
+    /// an Error result is
+    #[test]
+    fn the_metrics_count_calls_and_errors() {
+        let dir = tmp_data_dir("metrics");
+        let mut reg = PluginRegistry::new();
+        reg.register(Arc::new(HelloPlugin), PluginManifest::default(), &|_: &str| {});
+        let env = env_with(&dir);
+        // before any call: zero
+        let m = reg.metrics_for("hello").unwrap();
+        assert_eq!(m["calls"], 0);
+        assert_eq!(m["errors"], 0);
+        // a material call (not an error)
+        reg.plugin_for("hello").unwrap().call("hello", &json!({"nome": "nos"}), &env);
+        let m = reg.metrics_for("hello").unwrap();
+        assert_eq!(m["calls"], 1, "the material call is counted");
+        assert_eq!(m["errors"], 0, "a material call is not an error");
+        // an error call (the unknown tool)
+        reg.plugin_for("hello").unwrap().call("nao_existe", &json!({}), &env);
+        let m = reg.metrics_for("hello").unwrap();
+        assert_eq!(m["calls"], 2, "the error call is counted too");
+        assert_eq!(m["errors"], 1, "the error call is an error");
+    }
+
+    /// 8c: DISABLE removes a plugin from the registry (its tools
+    /// disappear) WITHOUT a restart. The DB provider is refused
+    #[test]
+    fn disable_removes_the_plugin_and_refuses_the_db_provider() {
+        let mut reg = PluginRegistry::new();
+        reg.register(Arc::new(HelloPlugin), PluginManifest::default(), &|_: &str| {});
+        assert_eq!(reg.names().len(), 1);
+        // disabling the hello plugin removes it (1 tool)
+        let tools = reg.disable("hello", &|_: &str| {}).unwrap();
+        assert_eq!(tools, 1, "the hello plugin had one tool");
+        assert!(reg.names().is_empty(), "the plugin is gone");
+        assert!(reg.tools().is_empty(), "its tools are gone");
+        // disabling a plugin that is not loaded is a clean error
+        assert!(reg.disable("hello", &|_: &str| {}).is_err());
+        // the DB provider is refused: a plugin that provides "db"
+        // cannot be disabled (it would break the plugins that use it)
+        let mut reg2 = PluginRegistry::new();
+        let manifest = PluginManifest {
+            name: "dbfake".to_string(),
+            version: String::new(),
+            provides: vec!["db".to_string()],
+            requires: Vec::new(),
+            depends_on: Vec::new(),
+        };
+        reg2.register(Arc::new(HelloPlugin), manifest, &|_: &str| {});
+        // rename: the HelloPlugin's name is "hello", but it PROVIDES
+        // "db" — the refusal is by the provided contract, not the name
+        assert!(reg2.disable("hello", &|_: &str| {}).is_err());
     }
 
     #[test]

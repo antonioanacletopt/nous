@@ -871,6 +871,40 @@ per call; call again for each distinct fact."
                 "required": ["name"]
             }),
         },
+        // 8c: the auto-improvement's FEEDBACK — the per-plugin metrics
+        // (calls, errors, average + last time). The model reads this to
+        // decide whether a plugin needs improving. Takes no arguments
+        // (shows all loaded plugins)
+        ToolDef {
+            name: "plugin_state".to_string(),
+            read_only_hint: Some(true),
+            description: "Shows the STATE of all the CODE PLUGINS: the loaded ones (name, the number of tools, and the METRICS — how many calls it received, how many failed, the average and last call time) and the ones that FAILED to load (the reason). Use to check whether a plugin is working well or needs improving (the auto-improvement's feedback: a plugin with many errors or a high average time is a candidate for a fix). It takes no arguments."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        // 8c: DISABLE a plugin (remove it from the registry WITHOUT a
+        // restart). Its tools disappear from the next ask, its tick
+        // stops. The DB provider is refused (it would break the plugins
+        // that require "db")
+        ToolDef {
+            name: "plugin_disable".to_string(),
+            read_only_hint: None,
+            description: "DISABLES a CODE PLUGIN without restarting the daemon: its tools disappear from the next ask and its tick stops. Use to turn off a plugin that is misbehaving or that the user no longer wants, without losing the daemon. The database plugin (the one that provides the 'db' contract) CANNOT be disabled — doing so would break every plugin that uses the database. Takes one argument: 'name' (the plugin's name, as shown by plugin_state). To re-enable a disabled plugin, call plugin_reload."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "the plugin name (as shown by plugin_state)"
+                    }
+                },
+                "required": ["name"]
+            }),
+        },
     ]
 }
 
@@ -1081,7 +1115,8 @@ mod tests {
         // 5.54: +1 (subagent_reload — the sub-agents' re-read)
         // 5.54: -1 (fin_category_set moved to the financas plugin)
         // 8: +1 (plugin_create — the auto-improvement's scaffold door)
-        assert_eq!(defs.len(), 33);
+        // 8c: +2 (plugin_state — the metrics; plugin_disable — the unload)
+        assert_eq!(defs.len(), 35);
         let v = defs[0].to_ollama();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1115,6 +1150,8 @@ mod tests {
             "self_update",
             "plugin_reload",
             "plugin_create",
+            "plugin_state",
+            "plugin_disable",
             "subagent_reload",
         ] {
             assert!(names.contains(&n), "missing tool {n}");

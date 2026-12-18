@@ -11595,6 +11595,89 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
                 name, pdir.display(), tool_name
             ))
         }
+        // 8c: the auto-improvement's FEEDBACK — the per-plugin metrics
+        // (calls, errors, average + last time) + the failed loads. The
+        // model reads this to decide whether a plugin needs improving.
+        // Takes no arguments (shows all the loaded plugins)
+        "plugin_state" => {
+            let Some(pl) = plugins else {
+                return ToolResult::Error(
+                    "error: the plugin system is not available".to_string(),
+                );
+            };
+            let reg = pl.lock().unwrap_or_else(|x| x.into_inner());
+            let mut lines: Vec<String> = Vec::new();
+            for name in reg.names() {
+                let lp = match reg.find_plugin(&name) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                let m = reg.metrics_for(&name).unwrap_or_else(|| json!({}));
+                let provided = if lp.provides().is_empty() {
+                    String::new()
+                } else {
+                    format!(" provides {}", lp.provides().join(", "))
+                };
+                lines.push(format!(
+                    "{}: {} tools, calls={}, errors={}, avg={}ms, last={}ms{provided}",
+                    name,
+                    lp.tools().len(),
+                    m["calls"],
+                    m["errors"],
+                    m["avg_ms"],
+                    m["last_ms"],
+                ));
+            }
+            let failed = reg.failures();
+            if failed.is_empty() {
+                if lines.is_empty() {
+                    return ToolResult::Material(
+                        "plugin_state: no plugins are loaded".to_string(),
+                    );
+                }
+                return ToolResult::Material(format!(
+                    "plugin_state:\n{}",
+                    lines.join("\n")
+                ));
+            }
+            // the failed loads (the user sees the missing crate, the
+            // compile error — the house never hides)
+            let f: Vec<String> = failed
+                .iter()
+                .map(|f| format!("FAILED {}: {}", f["name"], f["reason"]))
+                .collect();
+            let mut all = lines;
+            all.extend(f);
+            ToolResult::Material(format!("plugin_state:\n{}", all.join("\n")))
+        }
+        // 8c: DISABLE a plugin (remove it from the registry WITHOUT a
+        // restart). Its tools disappear from the next ask, its tick
+        // stops. The DB provider is refused (it would break the plugins
+        // that require "db"). To re-enable, call plugin_reload
+        "plugin_disable" => {
+            let Some(pl) = plugins else {
+                return ToolResult::Error(
+                    "error: the plugin system is not available".to_string(),
+                );
+            };
+            let name = args
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                return ToolResult::Error(
+                    "error: missing 'name' argument (the plugin's name)".to_string(),
+                );
+            }
+            let mut reg = pl.lock().unwrap_or_else(|x| x.into_inner());
+            match reg.disable(name, log) {
+                Ok(tools) => ToolResult::Material(format!(
+                    "plugin_disable: the plugin '{name}' is disabled ({tools} tools removed; its tick stops). The next ask no longer sees its tools. To re-enable it, call plugin_reload."
+                )),
+                Err(e) => ToolResult::Error(e),
+            }
+        }
         // 5.54: re-read the configurable sub-agents (data/subagents/*.toml).
         // The fixed ones (explore, general) are always re-added. The next
         // `task` call sees the new/changed/removed sub-agents
