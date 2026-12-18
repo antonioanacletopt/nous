@@ -829,21 +829,46 @@ fn backup_dialog(
     }
 }
 
+/// 5.17 (not windows): copy a dir tree (the install's data copy on
+/// the rest of the platforms). Recursive, fail-soft on a single file
+/// (a lock on the SQLite is not fatal: the daemon re-opens it)
+#[cfg(not(windows))]
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst.join(name))?;
+        } else if ty.is_file() {
+            let _ = std::fs::copy(entry.path(), dst.join(name));
+        }
+    }
+    Ok(())
+}
+
 /// build 4: per-user installer (no administrators). The design:
-/// everything in %LOCALAPPDATA% (Windows' per-user home) — the exe
-/// in Programs\nous, the config and the data in Nous\. The auto-start
-/// is the "NousDaemon" task on logon; the daemon has its own guard
-/// (one is already listening = exit cleanly), so the task never
-/// duplicates the house
+/// everything in the per-user home — the exe in the installed dir
+/// (%LOCALAPPDATA%\Programs\nous on Windows; ~/.local/bin on the
+/// rest), the config and the data in the config home. The auto-start
+/// is the .bat in the Startup folder (Windows) or a systemd USER
+/// service (the rest); the daemon has its own guard (one is already
+/// listening = exit cleanly), so the logon start never duplicates the
+/// house
 fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
     let exe_dir = exe.parent().context(ct("exe_caminho"))?;
 
-    // 1. the exe to %LOCALAPPDATA%\Programs\nous
+    // 1. the exe to the installed dir (%LOCALAPPDATA%\Programs\nous
+    //    on Windows; ~/.local/bin on the rest). The binary name is
+    //    platform-dependent (the .exe is Windows; on the rest it is
+    //    just "nous")
     let dest_dir =
         config::installed_exe_dir().context(ct("localappdata"))?;
     std::fs::create_dir_all(&dest_dir)?;
-    let dest_exe = dest_dir.join("nous.exe");
+    let bin_name = cfg!(windows).then_some("nous.exe").unwrap_or("nous");
+    let dest_exe = dest_dir.join(bin_name);
     if dest_exe != exe {
         if dest_exe.exists() {
             // daemon running from here = locked exe: Windows allows
@@ -878,13 +903,13 @@ fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
         println!("{}", cf1("config_ja_existe", dest_cfg.display().to_string()));
     }
 
-    // 2b. the data: a JUNCTION to the real source (a single source
-    //     of truth — the graph, the RAW and the cache are never
-    //     duplicated nor orphaned; the installed daemon sees the
-    //     same graph as dev). If the installed home already has its
-    //     own data, don't touch it
-    // The junction target must be ABSOLUTE (a relative target is
-    // ambiguous; the link lives elsewhere)
+    // 2b. the data. Windows: a JUNCTION to the real source (a single
+    //     source of truth — the graph, the RAW and the cache are never
+    //     duplicated nor orphaned; the installed daemon sees the same
+    //     graph as dev). The rest: a plain copy of the existing data
+    //     (the installed daemon gets its own copy; a fresh install has
+    //     no data yet and the daemon creates the dir on the first run).
+    //     If the installed home already has its own data, don't touch it
     let data_abs = if data.is_absolute() {
         data.to_path_buf()
     } else {
@@ -892,50 +917,93 @@ fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
     };
     let data_link = home.join("data");
     if !data_link.exists() && data_abs.exists() {
-        let st = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &data_link.to_string_lossy(),
-                &data_abs.to_string_lossy(),
-            ])
-            .status()?;
-        if st.success() {
-            println!("{}", cf2("data_junction", data_link.display().to_string(), data.display().to_string()));
-        } else {
-            println!("{}", cf1("data_junction_falha", format!("{st}")));
+        #[cfg(windows)]
+        {
+            let st = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &data_link.to_string_lossy(),
+                    &data_abs.to_string_lossy(),
+                ])
+                .status()?;
+            if st.success() {
+                println!("{}", cf2("data_junction", data_link.display().to_string(), data.display().to_string()));
+            } else {
+                println!("{}", cf1("data_junction_falha", format!("{st}")));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            copy_dir_all(&data_abs, &data_link)
+                .with_context(|| cf1("copia_data", data_link.display().to_string()))?;
+            println!("{}", cf2("data_copiada", data_link.display().to_string(), data.display().to_string()));
         }
     }
 
-    // 3. the user's PATH (idempotent; valid in new terminals)
-    let dir_s = dest_dir.to_string_lossy().replace('\'', "");
-    let pwsh_cmd = format!(
-        r#"$d='{dir}'; $p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $p) {{ $p='' }}; if ($p -split ';' -notcontains $d) {{ [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $d), 'User') }}"#,
-        dir = dir_s
-    );
-    let st = std::process::Command::new("pwsh")
-        .args(["-NoProfile", "-Command", &pwsh_cmd])
-        .status()?;
-    if !st.success() {
-        anyhow::bail!("{}", cf1("path_falhou", format!("{st}")));
+    // 3. the user's PATH (idempotent; valid in new terminals).
+    //    Windows: pwsh sets the user's Path env var. The rest:
+    //    ~/.local/bin is already on the PATH for a per-user install
+    //    (the convention), so there is nothing to set — the install
+    //    only prints where the binary went
+    #[cfg(windows)]
+    {
+        let dir_s = dest_dir.to_string_lossy().replace('\'', "");
+        let pwsh_cmd = format!(
+            r#"$d='{dir}'; $p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $p) {{ $p='' }}; if ($p -split ';' -notcontains $d) {{ [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $d), 'User') }}"#,
+            dir = dir_s
+        );
+        let st = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-Command", &pwsh_cmd])
+            .status()?;
+        if !st.success() {
+            anyhow::bail!("{}", cf1("path_falhou", format!("{st}")));
+        }
+        println!("{}", cf1("path_ok", dir_s));
     }
-    println!("{}", cf1("path_ok", dir_s));
+    #[cfg(not(windows))]
+    {
+        println!("{}", cf1("path_ok", dest_dir.to_string_lossy().to_string()));
+    }
 
-    // 4. the auto-start on logon: the .bat in the user's Startup
-    //    folder (Windows' standard per-user mechanism, no
-    //    administrators — schtasks /sc onlogon requires elevation).
-    //    The .bat's CWD is the Startup folder; the config fallback
-    //    covers any CWD. The daemon has its own guard, so the logon
-    //    start never duplicates the house
-    let startup = std::env::var_os("APPDATA")
-        .map(|a| PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"))
-        .context(ct("appdata"))?;
-    std::fs::create_dir_all(&startup)?;
-    let bat = startup.join("nous-daemon.bat");
-    let content = format!("@echo off\r\n\"{}\" daemon\r\n", dest_exe.to_string_lossy());
-    std::fs::write(&bat, &content)?;
-    println!("{}", cf1("arranque_ok", bat.display().to_string()));
+    // 4. the auto-start on logon. Windows: the .bat in the user's
+    //    Startup folder (no administrators — schtasks /sc onlogon
+    //    requires elevation). The rest: a systemd USER service (the
+    //    per-user daemon manager; no root needed). The daemon has its
+    //    own guard (one is already listening = exit cleanly), so the
+    //    logon start never duplicates the house
+    #[cfg(windows)]
+    {
+        let startup = std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"))
+            .context(ct("appdata"))?;
+        std::fs::create_dir_all(&startup)?;
+        let bat = startup.join("nous-daemon.bat");
+        let content = format!("@echo off\r\n\"{}\" daemon\r\n", dest_exe.to_string_lossy());
+        std::fs::write(&bat, &content)?;
+        println!("{}", cf1("arranque_ok", bat.display().to_string()));
+    }
+    #[cfg(not(windows))]
+    {
+        let unit_dir = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".config").join("systemd").join("user"))
+            .context(ct("home"))?;
+        std::fs::create_dir_all(&unit_dir)?;
+        let unit = unit_dir.join("nous-daemon.service");
+        let content = format!(
+            "[Unit]\nDescription=Nous daemon\nAfter=network.target\n\n[Service]\nExecStart={} daemon\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+            dest_exe.to_string_lossy()
+        );
+        std::fs::write(&unit, &content)?;
+        // enable it (best-effort: if systemctl is not available — a
+        // minimal container — the install still finishes; the user can
+        // start the daemon manually)
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "enable", "nous-daemon.service"])
+            .status();
+        println!("{}", cf1("arranque_ok", unit.display().to_string()));
+    }
 
     // 5. start the daemon now, if the house is not inhabited. The probe
     // is /health (public): a liveness check, no token needed

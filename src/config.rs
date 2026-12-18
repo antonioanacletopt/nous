@@ -634,9 +634,33 @@ pub fn installed_home_from(xdg: Option<&str>, home: Option<&str>) -> Option<Path
 }
 
 /// build 4: where `nous install` drops the exe (next to the config
-/// home, in the per-user convention of Windows)
+/// home, in the per-user convention of the platform):
+/// %LOCALAPPDATA%\Programs\nous on Windows; ~/.local/bin on the rest
+/// (the XDG bin dir, already on the PATH for a per-user install)
 pub fn installed_exe_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("nous"))
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("nous"))
+    }
+    #[cfg(not(windows))]
+    {
+        installed_exe_dir_from(
+            std::env::var_os("XDG_BIN_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+    }
+}
+
+/// 5.17 (not windows): the pure core of the installed exe dir
+/// (testable without touching the process env)
+#[cfg(not(windows))]
+pub fn installed_exe_dir_from(xdg_bin: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(x) = xdg_bin {
+        if !x.is_empty() {
+            return Some(PathBuf::from(x).to_path_buf());
+        }
+    }
+    home.map(|h| PathBuf::from(h).join(".local").join("bin"))
 }
 
 impl Config {
