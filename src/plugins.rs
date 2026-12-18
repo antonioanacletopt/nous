@@ -339,11 +339,22 @@ pub struct PluginVtable {
         args_len: usize,
         data_dir: *const u8,
         data_dir_len: usize,
+        db_query_fn: *mut u8,
+        db_exec_fn: *mut u8,
+        db_free_fn: *mut u8,
+        db_ptr: *mut u8,
     ) -> *mut u8,
     pub free_result: extern "C" fn(p: *mut u8),
     pub has_tick: extern "C" fn() -> bool,
     pub tick_secs: extern "C" fn() -> u64,
-    pub tick: extern "C" fn(data_dir: *const u8, data_dir_len: usize),
+    pub tick: extern "C" fn(
+        data_dir: *const u8,
+        data_dir_len: usize,
+        db_query_fn: *mut u8,
+        db_exec_fn: *mut u8,
+        db_free_fn: *mut u8,
+        db_ptr: *mut u8,
+    ),
 }
 
 /// 5.53: read a NUL-terminated C string (the vtable's name/desc/params
@@ -401,6 +412,31 @@ impl Plugin for DylibPlugin {
     fn call(&self, name: &str, args: &J, env: &PluginEnv) -> PluginResult {
         let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
         let dd = env.data_dir.as_os_str().as_encoded_bytes();
+        // the DB function pointers + the db pointer (the core's FFI
+        // shims). The plugin receives them and calls them to run SQL.
+        // Null = the DB is not available (the plugin degrades)
+        let db_ptr: *mut u8 = env
+            .db
+            .map(|d| {
+                let db_ref = d as *const dyn DbProvider as *const crate::db::Db;
+                db_ref as *mut u8
+            })
+            .unwrap_or(std::ptr::null_mut());
+        let db_query_fn = if db_ptr.is_null() {
+            std::ptr::null_mut()
+        } else {
+            crate::plugins::nous_db_query as *mut u8
+        };
+        let db_exec_fn = if db_ptr.is_null() {
+            std::ptr::null_mut()
+        } else {
+            crate::plugins::nous_db_exec as *mut u8
+        };
+        let db_free_fn = if db_ptr.is_null() {
+            std::ptr::null_mut()
+        } else {
+            crate::plugins::nous_free_str as *mut u8
+        };
         let res_ptr = unsafe {
             ((*self.vt).call)(
                 name.as_ptr(),
@@ -409,6 +445,10 @@ impl Plugin for DylibPlugin {
                 args_json.len(),
                 dd.as_ptr(),
                 dd.len(),
+                db_query_fn,
+                db_exec_fn,
+                db_free_fn,
+                db_ptr,
             )
         };
         if res_ptr.is_null() {
@@ -445,7 +485,17 @@ impl Plugin for DylibPlugin {
             return;
         }
         let dd = env.data_dir.as_os_str().as_encoded_bytes();
-        unsafe { ((*self.vt).tick)(dd.as_ptr(), dd.len()) };
+        let db_ptr: *mut u8 = env
+            .db
+            .map(|d| {
+                let db_ref = d as *const dyn DbProvider as *const crate::db::Db;
+                db_ref as *mut u8
+            })
+            .unwrap_or(std::ptr::null_mut());
+        let db_query_fn = if db_ptr.is_null() { std::ptr::null_mut() } else { crate::plugins::nous_db_query as *mut u8 };
+        let db_exec_fn = if db_ptr.is_null() { std::ptr::null_mut() } else { crate::plugins::nous_db_exec as *mut u8 };
+        let db_free_fn = if db_ptr.is_null() { std::ptr::null_mut() } else { crate::plugins::nous_free_str as *mut u8 };
+        unsafe { ((*self.vt).tick)(dd.as_ptr(), dd.len(), db_query_fn, db_exec_fn, db_free_fn, db_ptr) };
     }
     fn tick_secs(&self) -> Option<u64> {
         if unsafe { ((*self.vt).has_tick)() } {
@@ -460,6 +510,130 @@ impl Plugin for DylibPlugin {
 /// `data_dir/plugins/<nome>/`
 pub fn plugins_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("plugins")
+}
+
+// ------------------------------------------------------------------
+// 5.53 step 4: the FFI shims (the core's export symbols that the
+// plugin crates call to access the DB). The plugin receives the Db
+// as a *mut u8 (the core's &Db cast to a pointer). These shims cast
+// it back and call the DbProvider methods
+// ------------------------------------------------------------------
+
+/// the core's export symbol: the plugin's DB query. The `db` pointer
+/// is the core's `&Db` (cast to *mut u8). The plugin calls this to
+/// run a read-only SQL query. Returns a (len, data) pair (the same
+/// format as the plugin's result allocation)
+///
+/// # Safety
+/// `db` must be a valid pointer to the core's `&Db` (the core passes
+/// it in the PluginEnv). `sql` and `params_json` must be valid
+/// pointers to NUL-terminated strings of the given lengths
+#[no_mangle]
+pub unsafe extern "C" fn nous_db_query(
+    db: *mut u8,
+    sql: *const u8,
+    sql_len: usize,
+    params_json: *const u8,
+    params_len: usize,
+) -> *mut u8 {
+    // SAFETY: db is a valid pointer to the core's &Db (the core
+    // passes it in the PluginEnv)
+    let db_ref = unsafe { &*(db as *const crate::db::Db) };
+    let sql_s = unsafe { cstr_len(sql, sql_len) };
+    let params_s = unsafe { cstr_len(params_json, params_len) };
+    let params: Vec<J> =
+        serde_json::from_str(&params_s).unwrap_or_default();
+    let res = db_ref.query(&sql_s, &params);
+    match res {
+        Ok(v) => {
+            let text = v.to_string();
+            allocate_ffi_str(&text)
+        }
+        Err(e) => {
+            let text = format!("error: {e}");
+            allocate_ffi_str(&text)
+        }
+    }
+}
+
+/// the core's export symbol: the plugin's DB exec. The `db` pointer
+/// is the core's `&Db`. The plugin calls this to run a write SQL.
+/// Returns the number of rows affected
+///
+/// # Safety
+/// `db` must be a valid pointer to the core's `&Db`. `sql` and
+/// `params_json` must be valid pointers to NUL-terminated strings
+#[no_mangle]
+pub unsafe extern "C" fn nous_db_exec(
+    db: *mut u8,
+    sql: *const u8,
+    sql_len: usize,
+    params_json: *const u8,
+    params_len: usize,
+) -> i64 {
+    let db_ref = unsafe { &*(db as *const crate::db::Db) };
+    let sql_s = unsafe { cstr_len(sql, sql_len) };
+    let params_s = unsafe { cstr_len(params_json, params_len) };
+    let params: Vec<J> = serde_json::from_str(&params_s).unwrap_or_default();
+    db_ref.exec(&sql_s, &params).unwrap_or(0) as i64
+}
+
+/// the core's export symbol: free a string allocated by the core's
+/// FFI shims (the plugin calls this after reading the string)
+///
+/// # Safety
+/// `p` must be a valid pointer to an allocation made by
+/// `allocate_ffi_str` (or null)
+#[no_mangle]
+pub unsafe extern "C" fn nous_free_str(p: *mut u8) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: p is a valid pointer to an allocation made by
+    // allocate_ffi_str
+    unsafe {
+        use std::alloc::{dealloc, Layout};
+        let len = *(p as *const usize);
+        let total = std::mem::size_of::<usize>() + len;
+        let layout = Layout::from_size_align(total, 1).unwrap();
+        dealloc(p, layout);
+    }
+}
+
+/// read a (len, data) pair from a raw pointer (the FFI's string
+/// format). The first 8 bytes are the length; the rest is the data
+/// (NUL-terminated)
+unsafe fn cstr_len(p: *const u8, _total_len: usize) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // the FFI string is NOT length-prefixed (the plugin passes raw
+    // bytes + len). Read until NUL or the given length
+    let mut len = 0;
+    while len < _total_len && *p.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).to_string()
+}
+
+/// allocate an FFI string (a (len, data) pair on the heap). The
+/// plugin reads it and frees it through nous_free_str
+fn allocate_ffi_str(s: &str) -> *mut u8 {
+    use std::alloc::{alloc_zeroed, Layout};
+    let data_len = s.len() + 1; // +1 for NUL
+    let total = std::mem::size_of::<usize>() + data_len;
+    let layout = Layout::from_size_align(total, 1).unwrap();
+    let ptr = unsafe { alloc_zeroed(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe {
+        (ptr as *mut usize).write(data_len);
+        ptr.add(std::mem::size_of::<usize>())
+            .copy_from_nonoverlapping(s.as_ptr(), s.len());
+        *ptr.add(std::mem::size_of::<usize>() + s.len()) = 0;
+    }
+    ptr
 }
 
 /// 5.53: load ONE plugin from its dir (the dylib + the export symbol).

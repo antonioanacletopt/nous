@@ -28,11 +28,22 @@ struct PluginVtable {
         args_len: usize,
         data_dir: *const u8,
         data_dir_len: usize,
+        db_query_fn: *mut u8,
+        db_exec_fn: *mut u8,
+        db_free_fn: *mut u8,
+        db_ptr: *mut u8,
     ) -> *mut u8,
     free_result: extern "C" fn(p: *mut u8),
     has_tick: extern "C" fn() -> bool,
     tick_secs: extern "C" fn() -> u64,
-    tick: extern "C" fn(data_dir: *const u8, data_dir_len: usize),
+    tick: extern "C" fn(
+        data_dir: *const u8,
+        data_dir_len: usize,
+        db_query_fn: *mut u8,
+        db_exec_fn: *mut u8,
+        db_free_fn: *mut u8,
+        db_ptr: *mut u8,
+    ),
 }
 
 /// the plugin's name (a 'static NUL-terminated C string)
@@ -79,6 +90,10 @@ extern "C" fn call(
     args_len: usize,
     _data_dir: *const u8,
     _data_dir_len: usize,
+    _db_query_fn: *mut u8,
+    _db_exec_fn: *mut u8,
+    _db_free_fn: *mut u8,
+    _db_ptr: *mut u8,
 ) -> *mut u8 {
     // read the tool's name
     let tool = unsafe {
@@ -139,7 +154,14 @@ extern "C" fn tick_secs() -> u64 {
 }
 
 /// the tick (unused: has_tick is false)
-extern "C" fn tick(_data_dir: *const u8, _data_dir_len: usize) {}
+extern "C" fn tick(
+    _data_dir: *const u8,
+    _data_dir_len: usize,
+    _db_query_fn: *mut u8,
+    _db_exec_fn: *mut u8,
+    _db_free_fn: *mut u8,
+    _db_ptr: *mut u8,
+) {}
 
 /// allocate a result string (a NUL-terminated C string on the heap).
 /// The format: a (len, data) pair where len is a usize and data is a

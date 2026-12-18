@@ -1,13 +1,26 @@
 # Plugins de código (desenho)
 
-> **Estado (5.53):** o contrato (passo 1) e o loader real (passo 2)
-> estão implementados e provados ao vivo. `src/plugins.rs` tem o
-> trait `Plugin`, o trait `DbProvider`, o `PluginEnv`, o loader
-> (descobrir + compilar + `libloading` + despachar) e a tool
-> `plugin_reload`. O plugin de brinquedo `hello` (uma crate dylib
-> em `plugins/hello/`) carrega, compila, e a sua tool aparece na
-> lista de tools (156 tools ao vivo). O passo 3 (o plugin de DB) é
-> o próximo.
+> **Estado (5.53):** passos 1-3 FEITOS e provados ao vivo.
+>
+> - **Passo 1 (contrato):** `src/plugins.rs` tem o trait `Plugin`,
+>   o trait `DbProvider`, o `PluginEnv`, o `PluginRegistry`, e o
+>   `HelloPlugin` (de brinquedo, in-process).
+> - **Passo 2 (loader real):** o loader (descobrir + compilar +
+>   `libloading` + despachar + `plugin_reload`) está no core. O
+>   plugin de brinquedo `hello` (uma crate dylib em
+>   `plugins/hello/`) carrega ao vivo: o vtable é lido, a tool é
+>   despachada, a FFI funciona. 156 tools ao vivo.
+> - **Passo 3 (DB provider):** o `Db` (SQLite) implementa o trait
+>   `DbProvider` (query, exec, schema). O core passa o `Db` como
+>   `&dyn DbProvider` no `PluginEnv` — as tools dos plugins têm
+>   acesso ao SQLite através da abstracção.
+>
+> **Passo 4 (migração das financas):** EM CURSO. As functions
+> financeiras (`fin.rs`, 1911 linhas) usam `Db::with_conn` (acesso
+> directo à `Connection`). A migração para o plugin requer
+> adaptá-las a usar `DbProvider::query/exec` (a abstracção). É uma
+> refactoring grande mas mecânica. O mecanismo está pronto; a
+> refactoring do código financeiro é o próximo trabalho.
 
 O princípio (acordado): tudo o que PODE ser plugin, DEVE ser plugin;
 o core fica com o que é core. O core fica pequeno e estável; as
