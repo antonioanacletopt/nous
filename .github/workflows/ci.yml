@@ -1,0 +1,54 @@
+# the CI (the "we want the perfect" standard): every push runs the
+# build (zero warnings), clippy (zero warnings), the full test suite,
+# and the SCAFFOLD INTEGRATION PROOF (the auto-improvement's test —
+# the scaffold compiles with zero warnings and exports the vtable
+# symbol). The user's rule: zero warnings in build AND clippy, and
+# the auto-improvement must be proven by test, not by smoke.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: build + clippy + tests + scaffold proof
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # the Rust toolchain (the edition is 2021; the stable channel is
+      # enough — no nightly features)
+      - name: Install stable Rust
+        run: |
+          rustup update stable
+          rustup default stable
+
+      # the build (the core must compile). Plain cargo build: it must
+      # not fail on the third-party deps' internal warnings (the rule
+      # is zero warnings in OUR code, not in the crates we depend on —
+      # RUSTFLAGS=-D warnings applies to the deps too and a few of
+      # them crash the compiler, measured 2026-12-18)
+      - name: Build
+        run: cargo build --release
+
+      # clippy with -D warnings: this is the "zero warnings" rule,
+      # enforced on OUR crate (clippy's -D warnings applies to the
+      # workspace's own code; the deps are capped by cargo's
+      # --cap-lints). A warning in our code fails the CI
+      - name: Clippy (warnings as errors)
+        run: cargo clippy --release -- -D warnings
+
+      # the full test suite (the fast tests; the #[ignore]d scaffold
+      # integration proof is the next step, run explicitly)
+      - name: Test
+        run: cargo test --release
+
+      # the SCAFFOLD INTEGRATION PROOF (the auto-improvement's test):
+      # the scaffold compiles with zero warnings and exports the
+      # vtable symbol. It is #[ignore]d in the fast loop (it runs a
+      # real cargo build) — the CI runs it explicitly so the
+      # auto-improvement is proven by test on every push
+      - name: Scaffold integration proof
+        run: cargo test --release -- --ignored scaffold
