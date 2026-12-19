@@ -438,10 +438,20 @@ mod tests {
 
     #[test]
     fn task_cwd_isolado_por_id_e_na_data_dir() {
-        let a = task_cwd(Path::new("C:\\data"), "t1");
-        let b = task_cwd(Path::new("C:\\data"), "t2");
+        // the base is an absolute temp path (the OS picks the
+        // separator); the old hard-coded `C:\data` was a relative
+        // path on Linux, so the cwd was NOT under `C:\data\tasks`
+        let base = std::env::temp_dir().join("nous-task-cwd");
+        let a = task_cwd(&base, "t1");
+        let b = task_cwd(&base, "t2");
         assert_ne!(a, b);
-        assert!(a.starts_with("C:\\data\\tasks"));
+        let tasks_dir = base.join("tasks");
+        assert!(
+            a.starts_with(&tasks_dir),
+            "{:?} not under {:?}",
+            a,
+            tasks_dir
+        );
         assert!(b.ends_with("t2"));
     }
 }

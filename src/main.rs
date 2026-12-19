@@ -1386,8 +1386,12 @@ fn image_candidates(input: &str) -> Vec<String> {
     // build 5.6.1: the terminal pastes the path WITHOUT quotes;
     // with spaces ("AI - Studies") the tokenization below splits it
     // into pieces that no longer look like a path. Simple rule:
-    // within each line, the suffix that starts at a drive unit (X:\)
-    // or UNC (\\) and ends in an image extension IS the whole path
+    // within each line, the suffix that starts at a drive unit (X:\),
+    // UNC (\\), or a leading / (an absolute Unix path) and ends in an
+    // image extension IS the whole path. The `/` only qualifies at the
+    // START of the line (a true absolute Unix path like /home/x/a
+    // b.png): a slash INSIDE a line (https://, a/b.png, C:/x) is NOT
+    // a unit start (it would capture URLs and split relative paths)
     for line in input.lines() {
         let l = line.trim_end();
         let c: Vec<char> = l.chars().collect();
@@ -1397,9 +1401,10 @@ fn image_candidates(input: &str) -> Vec<String> {
                 || (c[j].is_ascii_alphabetic()
                     && j + 2 < c.len()
                     && c[j + 1] == ':'
-                    && c[j + 2] == '\\');
+                    && c[j + 2] == '\\')
+                || (c[j] == '/' && j == 0);
             if is_unit {
-                let rest: String = l[j..].to_string();
+                let rest: String = c[j..].iter().collect();
                 // the path may be followed by text on the same
                 // line: the candidate is the longest prefix that
                 // ends in a known extension at a word
@@ -1415,6 +1420,8 @@ fn image_candidates(input: &str) -> Vec<String> {
                             .map(|ch| ch.is_whitespace() || ch == '"')
                             .unwrap_or(true);
                         if boundary {
+                            // end is a byte index (rfind returns bytes),
+                            // so rest[..end] is byte-safe here
                             let candidate = rest[..end].to_string();
                             if is_image_path(&candidate)
                                 && best
@@ -4238,8 +4245,11 @@ mod tests {
         assert_eq!(q2, "olha");
         assert_eq!(imgs2, vec![d.join("erro.png").to_string_lossy().to_string()]);
         // path that does NOT exist: stays in the text (we do not invent)
-        let (q3, imgs3) = images_from(&d, "ver C:\\nao\\existe.png ok");
-        assert_eq!(q3, "ver C:\\nao\\existe.png ok");
+        // (a non-existent absolute path, built with the OS separator,
+        // so the test passes on both platforms)
+        let missing = d.join("nao-existe.png");
+        let (q3, imgs3) = images_from(&d, &format!("ver {} ok", missing.to_string_lossy()));
+        assert_eq!(q3, format!("ver {} ok", missing.to_string_lossy()));
         assert!(imgs3.is_empty());
         // only the image: default question
         let (q4, _i4) = images_from(&d, &p);

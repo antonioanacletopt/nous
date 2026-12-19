@@ -1421,9 +1421,15 @@ fn proc_persist_survives_a_restart() {
     let path = dir.join("procs.json");
     let _ = std::fs::remove_file(&path);
     let reg = Arc::new(ProcReg::with_path(path.clone()));
-    let (id, _) = reg
-        .launch("echo persist-teste", "", None, &|_| {})
-        .unwrap();
+    // the command is platform-native: `echo` is a shell builtin on
+    // Unix (not an executable), so the test uses the `sh -c` wrapper
+    // there (the Windows path keeps `echo` via the .bat wrapper)
+    let cmd = if cfg!(windows) {
+        "echo persist-teste"
+    } else {
+        "sh -c 'echo persist-teste'"
+    };
+    let (id, _) = reg.launch(cmd, "", None, &|_| {}).unwrap();
     assert!(proc_wait_state(&reg, &id, 1, 15), "did not finish");
     // the entry is on disk (estado 1 = finished, code 0). The save
     // follows the state change (the reap thread): wait for it

@@ -499,11 +499,19 @@ mod tests {
 
     #[test]
     fn resolve_joins_relative_and_passes_absolute() {
-        let base = Path::new("C:\\proj");
-        assert_eq!(resolve_path(base, "src\\a.rs"), PathBuf::from("C:\\proj\\src\\a.rs"));
-        assert_eq!(resolve_path(base, "C:\\outro\\b.rs"), PathBuf::from("C:\\outro\\b.rs"));
+        // the test uses ABSOLUTE paths built with Path (the OS picks
+        // the separator), so it passes on BOTH platforms. The old
+        // hard-coded `C:\...` was never absolute on Linux, so the
+        // whole thing joined under base and the assertion failed.
+        // resolve_path's contract: absolute in = returned as-is;
+        // relative in = joined under base; empty in = base itself
+        let base = std::env::temp_dir().join("nous-resolve-test");
+        let rel = "src/a.rs";
+        assert_eq!(resolve_path(&base, rel), base.join("src").join("a.rs"));
+        let abs = std::env::temp_dir().join("outro/b.rs");
+        assert_eq!(resolve_path(&base, abs.to_str().unwrap()), abs);
         // empty = the base itself (".")
-        assert!(resolve_path(base, "").to_string_lossy().contains("proj"));
+        assert!(resolve_path(&base, "").to_string_lossy().contains("nous-resolve-test"));
     }
 
     #[test]
@@ -616,16 +624,25 @@ mod tests {
     #[test]
     fn glob_matches_patterns() {
         let d = dir();
-        std::fs::create_dir_all(d.join("src\\deeper")).unwrap();
-        std::fs::write(d.join("src\\a.rs"), "").unwrap();
-        std::fs::write(d.join("src\\deeper\\b.rs"), "").unwrap();
-        std::fs::write(d.join("src\\c.txt"), "").unwrap();
+        // the separators are platform-native: Path::join uses `\` on
+        // Windows and `/` on Unix. The old hard-coded `src\deeper`
+        // was a single literal name on Linux (no directory created).
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        let src = d.join("src");
+        let deeper = src.join("deeper");
+        std::fs::create_dir_all(&deeper).unwrap();
+        let a = src.join("a.rs");
+        let b = deeper.join("b.rs");
+        let c = src.join("c.txt");
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        std::fs::write(&c, "").unwrap();
         let out = glob_search(&d, "**/*.rs").unwrap();
-        assert!(out.contains("src\\a.rs"));
-        assert!(out.contains("src\\deeper\\b.rs"));
+        assert!(out.contains(&format!("src{sep}a.rs")), "{out}");
+        assert!(out.contains(&format!("src{sep}deeper{sep}b.rs")), "{out}");
         assert!(!out.contains("c.txt"));
         let out = glob_search(&d, "src/*.rs").unwrap();
-        assert!(out.contains("src\\a.rs"));
+        assert!(out.contains(&format!("src{sep}a.rs")), "{out}");
         assert!(!out.contains("deeper"));
         // root only; c.txt is in src = no match (the
         // "none" message echoes the pattern — the marker is the proof)
