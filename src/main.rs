@@ -1387,11 +1387,12 @@ fn image_candidates(input: &str) -> Vec<String> {
     // with spaces ("AI - Studies") the tokenization below splits it
     // into pieces that no longer look like a path. Simple rule:
     // within each line, the suffix that starts at a drive unit (X:\),
-    // UNC (\\), or a leading / (an absolute Unix path) and ends in an
-    // image extension IS the whole path. The `/` only qualifies at the
-    // START of the line (a true absolute Unix path like /home/x/a
-    // b.png): a slash INSIDE a line (https://, a/b.png, C:/x) is NOT
-    // a unit start (it would capture URLs and split relative paths)
+    // UNC (\\), or a / after a word boundary (an absolute Unix path
+    // like /home/x/a b.png, possibly preceded by "olha ") and ends in
+    // an image extension IS the whole path. The / only qualifies at
+    // the start of the line or AFTER a space: a slash INSIDE a token
+    // (https://, a/b.png, C:/x) is NOT a unit start (it would capture
+    // URLs and split relative paths)
     for line in input.lines() {
         let l = line.trim_end();
         let c: Vec<char> = l.chars().collect();
@@ -1402,7 +1403,7 @@ fn image_candidates(input: &str) -> Vec<String> {
                     && j + 2 < c.len()
                     && c[j + 1] == ':'
                     && c[j + 2] == '\\')
-                || (c[j] == '/' && j == 0);
+                || (c[j] == '/' && (j == 0 || c[j - 1].is_whitespace()));
             if is_unit {
                 let rest: String = c[j..].iter().collect();
                 // the path may be followed by text on the same
