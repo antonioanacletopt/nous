@@ -614,12 +614,14 @@ pub fn installed_home() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        installed_home_from(
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(|d| d.to_string_lossy().into_owned()),
-            std::env::var_os("HOME")
-                .map(|d| d.to_string_lossy().into_owned()),
-        )
+        // the env vars are OsString (not &str): convert to owned Strings
+        // first, then pass as Option<&str> (the .as_deref borrows the
+        // locals, which live long enough for the call)
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(|d| d.to_string_lossy().into_owned());
+        let home = std::env::var_os("HOME")
+            .map(|d| d.to_string_lossy().into_owned());
+        installed_home_from(xdg.as_deref(), home.as_deref())
     }
 }
 
@@ -646,12 +648,14 @@ pub fn installed_exe_dir() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        installed_exe_dir_from(
-            std::env::var_os("XDG_BIN_HOME")
-                .map(|d| d.to_string_lossy().into_owned()),
-            std::env::var_os("HOME")
-                .map(|d| d.to_string_lossy().into_owned()),
-        )
+        // the env vars are OsString (not &str): convert to owned Strings
+        // first, then pass as Option<&str> (the .as_deref borrows the
+        // locals, which live long enough for the call)
+        let xdg = std::env::var_os("XDG_BIN_HOME")
+            .map(|d| d.to_string_lossy().into_owned());
+        let home = std::env::var_os("HOME")
+            .map(|d| d.to_string_lossy().into_owned());
+        installed_exe_dir_from(xdg.as_deref(), home.as_deref())
     }
 }
 
