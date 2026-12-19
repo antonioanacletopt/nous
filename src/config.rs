@@ -615,8 +615,10 @@ pub fn installed_home() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         installed_home_from(
-            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-            std::env::var_os("HOME").as_deref(),
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(|d| d.to_string_lossy().into_owned()),
+            std::env::var_os("HOME")
+                .map(|d| d.to_string_lossy().into_owned()),
         )
     }
 }
@@ -645,8 +647,10 @@ pub fn installed_exe_dir() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         installed_exe_dir_from(
-            std::env::var_os("XDG_BIN_HOME").as_deref(),
-            std::env::var_os("HOME").as_deref(),
+            std::env::var_os("XDG_BIN_HOME")
+                .map(|d| d.to_string_lossy().into_owned()),
+            std::env::var_os("HOME")
+                .map(|d| d.to_string_lossy().into_owned()),
         )
     }
 }
