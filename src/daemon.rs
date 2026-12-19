@@ -8254,8 +8254,15 @@ fn copy_tree_bounded(
 /// (same pid, same sequence) and, in parallel executions, the .bat
 /// of one was overwriting the other's: one command was executing the content
 /// of the other. MEASURED in the parallel test of P1.1.
+///
+/// #[cfg(windows)]: the .bat is the Windows shell wrapper (the callers
+/// are #[cfg(windows)]). On Linux it is never compiled — without the
+/// cfg the static + fn are "never used" there and clippy's -D warnings
+/// fails the CI (the Linux job compiles what Windows does not).
+#[cfg(windows)]
 static BAT_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
 fn next_bat() -> PathBuf {
     let n = BAT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     std::env::temp_dir()
