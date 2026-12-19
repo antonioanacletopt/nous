@@ -669,6 +669,13 @@ pub fn parse_sse(body: &str, id: u64) -> Result<J, String> {
 
 /// the transport of a server (5.16: stdio is the original,
 /// streamable HTTP is the one for the official hosted servers)
+///
+/// the Http variant is boxed: it is far larger than the Stdio one
+/// (the url, the OAuth fields, the token cache, the headers, the
+/// session), and an inline variant would bloat the whole enum (the
+/// clippy large_enum_variant lint fails the CI on Linux). The Box
+/// keeps the enum small (a pointer) and the auto-deref makes every
+/// `match &transport { Transport::Http(http) => ... }` unchanged.
 enum Transport {
     Stdio {
         /// the process (stdout was already handed to the reading
@@ -681,7 +688,7 @@ enum Transport {
         /// requests 5.6.2)
         rx: Mutex<mpsc::Receiver<String>>,
     },
-    Http(HttpTransport),
+    Http(Box<HttpTransport>),
 }
 
 pub struct McpServer {
@@ -719,7 +726,7 @@ impl McpServer {
             } else {
                 Some(std::path::PathBuf::from(&cfg.refresh_file))
             };
-            Transport::Http(HttpTransport {
+            Transport::Http(Box::new(HttpTransport {
                 url: cfg.url.clone(),
                 token_file,
                 client_id: cfg.client_id.clone(),
@@ -740,7 +747,7 @@ impl McpServer {
                 headers: cfg.headers.clone(),
                 protocol_version: cfg.protocol_version.clone(),
                 accept_language: accept_language.to_string(),
-            })
+            }))
         } else {
             
             Self::start_stdio(&cfg)?

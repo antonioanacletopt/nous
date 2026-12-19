@@ -964,7 +964,7 @@ fn run_install(cfg: &config::Config, data: &Path) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        println!("{}", cf1("path_ok", dest_dir.to_string_lossy().to_string()));
+        println!("{}", cf1("path_ok", dest_dir.to_string_lossy()));
     }
 
     // 4. the auto-start on logon. Windows: the .bat in the user's
