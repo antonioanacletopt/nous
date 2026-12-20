@@ -136,6 +136,29 @@ pub(super) fn agent_proxy<'a>(
             .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
             .and_then(|m| m.get("content").and_then(|c| c.as_str()));
         let ctx = caller_context(hdr_context, body, client_system);
+        // 5.12 (P2.1): the CHAT's session is per project (the CWD of
+        // the body matches that of the turn's context). The EXTERNAL agent
+        // brings its own context: the global tail goes on, byte
+        // for byte (their system doesn't change)
+        let cwd_ask = if from_chat {
+            body
+                .get("cwd")
+                .and_then(|c| c.as_str())
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let session_entries = d.session_for(cwd_ask);
+        // 2026-12-20 (the context budget): a conversational follow-up
+        // in an active session goes with the LITE memory (top claims
+        // only) — the answer lives in the conversation, not in a
+        // memory dump (MEASURED: 31k chars of RAG for "estás pronto?"
+        // -> the 27b returned "Sim, agora" and never acted)
+        let lite = from_chat
+            && !session_entries.is_empty()
+            && last_user
+                .as_deref()
+                .is_some_and(|q| !q.trim().is_empty() && super::is_followup(q));
         // 5.12 (P2.4): the personalized agent of the conversation (chat
         // only: the TUI asks for it in the body; external agents carry
         // their own context). The project (the ask's cwd) beats the house.
@@ -181,7 +204,11 @@ tools={tools_s})",
             },
             _ => None,
         };
-        let sections = match d.agent_sections(&ctx.label, last_user.as_deref()) {
+        let (sections, dropped) = match d.agent_sections(
+            &ctx.label,
+            last_user.as_deref(),
+            lite,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 let msg = crate::lang::tf1(d.lang(), "memoria_erro", e.to_string());
@@ -189,23 +216,21 @@ tools={tools_s})",
                 return (json!({"error": msg}).to_string(), false, "application/json");
             }
         };
+        // 2026-12-20: the context budget is transparent — the user
+        // (and the tuner) see what the house left out of the context
+        if lite {
+            d.log(&format!("{rid}: proxy: follow-up conversacional — memoria LITE"));
+        }
+        if !dropped.is_empty() {
+            d.log(&format!(
+                "{rid}: proxy: orçamento de contexto — fora: {}",
+                dropped.join("; ")
+            ));
+        }
         // step 2: the sections shared with the oracle (session +
         // language) — the upstream also speaks pt-PT and sees the
         // conversation in progress (the RAW is shared by the surfaces: REPL, api,
         // proxy; the sleep consolidates)
-        // 5.12 (P2.1): the CHAT's session is per project (the CWD of
-        // the body matches that of the turn's context). The EXTERNAL agent
-        // brings its own context: the global tail goes on, byte
-        // for byte (their system doesn't change)
-        let cwd_ask = if from_chat {
-            body
-                .get("cwd")
-                .and_then(|c| c.as_str())
-                .filter(|s| !s.trim().is_empty())
-        } else {
-            None
-        };
-        let session_entries = d.session_for(cwd_ask);
         // 5.11 (S1): in chat (from_chat) the session is REAL MESSAGES
         // (the kernel's pattern, an opencode concept): the short follow-up
         // ("agora muda a outra linha") is the next message of

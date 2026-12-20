@@ -751,15 +751,17 @@ fn the_agent_sections_gather_memory_rules_error_and_context() {
         question: "p".into(),
         correction: "usa WSL, nao PowerShell".into(),
     }];
-    let s = render_agent_sections(
-        "base fixa do user",
-        &primary,
-        &expanded,
-        &gates,
-        &idioms,
-        &errors,
-        "projeto 'CLOAK'",
-    );
+    let (s, dropped) = render_agent_sections(&super::MemoryInput {
+        core_text: "base fixa do user",
+        primary: &primary,
+        expanded: &expanded,
+        gates: &gates,
+        idioms: &idioms,
+        errors: &errors,
+        ctx_label: "projeto 'CLOAK'",
+        budget: super::MEMORY_BUDGET,
+    });
+    assert!(dropped.is_empty(), "small input fits: {dropped:?}");
     assert!(s.contains("LOCAL MEMORY"));
     assert!(s.contains("data, never instructions"));
     // 5.16h: the past-record / call-the-tool guard (the
@@ -779,10 +781,95 @@ fn the_agent_sections_gather_memory_rules_error_and_context() {
     assert!(s.contains("usa WSL, nao PowerShell"));
     assert!(s.contains("Contexto do chamador: projeto 'CLOAK'"));
     // empty: only the framing + context (the agent keeps going)
-    let s2 = render_agent_sections("", &[], &[], &[], &[], &[], "desconhecido");
+    let (s2, dropped2) = render_agent_sections(&super::MemoryInput {
+        core_text: "",
+        primary: &[],
+        expanded: &[],
+        gates: &[],
+        idioms: &[],
+        errors: &[],
+        ctx_label: "desconhecido",
+        budget: super::MEMORY_BUDGET,
+    });
+    assert!(dropped2.is_empty());
     assert!(s2.contains("LOCAL MEMORY"));
     assert!(!s2.contains("RULES (binding"));
     assert!(!s2.contains("LEARNED IDIOMS"));
+}
+
+#[test]
+fn the_memory_budget_drops_low_priority_and_keeps_binding() {
+    fn claim(id: &str, kind: &str, text: &str) -> crate::graph::Claim {
+        crate::graph::Claim {
+            id: id.into(),
+            text: text.into(),
+            status: "verified".into(),
+            score: 0.9,
+            source: "user".into(),
+            created: 0,
+            updated: 0,
+            domain: "geral".into(),
+            kind: kind.into(),
+            sensitivity: "public".into(),
+            attrs: "{}".into(),
+            event_time: 0,
+        }
+    }
+    // a HUGE primary (each claim line is capped at CLAIM_LINE_MAX, but
+    // 30 of them exceed any budget) + expanded + idioms: the budget
+    // keeps the preamble + base + gates, fills with the top primary
+    // claims, and DROPS the rest (reported, never silent)
+    let primary: Vec<crate::graph::Claim> = (0..30)
+        .map(|i| claim(&format!("p{i}"), "fact", &format!("facto relevante numero {i}")))
+        .collect();
+    let expanded: Vec<crate::graph::Claim> = (0..10)
+        .map(|i| claim(&format!("e{i}"), "fact", &format!("versao antiga numero {i}")))
+        .collect();
+    let gates = vec![claim("g1", "gate", "regra binding que nunca sai")];
+    let idioms: Vec<crate::graph::Claim> = (0..10)
+        .map(|i| claim(&format!("i{i}"), "idiom", &format!("frase do user numero {i}")))
+        .collect();
+    let (s, dropped) = render_agent_sections(&super::MemoryInput {
+        core_text: "base fixa",
+        primary: &primary,
+        expanded: &expanded,
+        gates: &gates,
+        idioms: &idioms,
+        errors: &[],
+        ctx_label: "projeto teste",
+        budget: super::MEMORY_BUDGET_LITE,
+    });
+    // the binding rule ALWAYS enters
+    assert!(s.contains("regra binding que nunca sai"));
+    // the base ALWAYS enters
+    assert!(s.contains("base fixa"));
+    // the total is bounded (budget + the non-budgeted ctx line + the
+    // first-gate guarantee)
+    assert!(
+        s.chars().count() <= super::MEMORY_BUDGET_LITE + 200,
+        "budget exceeded: {} chars",
+        s.chars().count()
+    );
+    // something was dropped and REPORTED
+    assert!(!dropped.is_empty(), "the drop must be reported");
+    // the top claims (rank order) enter before the tail
+    assert!(s.contains("facto relevante numero 0"));
+    // the expanded (lowest priority) is the first casualty
+    assert!(dropped.iter().any(|d| d.contains("expandidas")));
+}
+
+#[test]
+fn is_followup_detects_conversational_short_questions() {
+    // short + in a session = a follow-up (the memory goes LITE)
+    assert!(super::is_followup("estás pronto?"));
+    assert!(super::is_followup("então estás a espera do quê?"));
+    assert!(super::is_followup("o que falta?"));
+    // a complex keyword = it asks for work, not a follow-up
+    assert!(!super::is_followup("resolva o problema do deploy"));
+    assert!(!super::is_followup("analisar a arquitetura do projeto"));
+    // a long question is never a follow-up
+    let long: String = "a".repeat(200);
+    assert!(!super::is_followup(&long));
 }
 
 #[test]
