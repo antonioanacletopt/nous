@@ -1005,15 +1005,27 @@ has no tools; the route passes to {m} (coding agent)"
         // see the pattern and the router can demote the model. The
         // user receives the short answer (better than nothing) and
         // the transparency note tells them who answered.
+        // 2026-12-20: the router DEMOTES the model (on_failure) so the
+        // next request uses a different model (the degenerate response
+        // is a failure — the model didn't answer properly)
         if !degraded {
             let cr = content_raw.as_deref().unwrap_or("");
             let non_ws: Vec<char> = cr.chars().filter(|c| !c.is_whitespace()).collect();
             if non_ws.len() < 15 {
                 d.log(&format!(
-                    "{rid}: proxy: DEGENERATE response from {used_model} ({} non-ws chars, finish={finish}): {:?} — the upstream returned too little; the router should demote this model",
+                    "{rid}: proxy: DEGENERATE response from {used_model} ({} non-ws chars, finish={finish}): {:?} — the upstream returned too little; demoting the model",
                     non_ws.len(),
                     cr.chars().take(40).collect::<String>()
                 ));
+                // demote the model (the router will use a different model
+                // for the next request)
+                if let Some(router) = d.models.as_ref() {
+                    router.on_failure(
+                        &used_model,
+                        crate::modelrouter::TASK_TOOLS,
+                        &format!("degenerate response ({} non-ws chars)", non_ws.len()),
+                    );
+                }
             }
         }
         // hard guard in code: if the model wrote the secret's
