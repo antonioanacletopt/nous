@@ -2022,8 +2022,8 @@ fn plan_next_task_and_done_count_feed_the_progress() {
 fn tool_todo_saves_replaces_clears_and_emits_event() {
     let reg = Arc::new(ProcReg::new());
     let todos = Mutex::new(HashMap::new());
-    let evs = Arc::new(Mutex::new(Vec::new()));
-    let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs.clone()));
+    let evs_m = Arc::new(Mutex::new(Vec::new()));
+    let sink: Arc<dyn StreamSink> = Arc::new(SinkCap(evs_m.clone()));
     // the tool doesn't have a shared env to inject the sink:
     // it builds one with the capture sink (the same path as the chat)
     let env = ToolEnv {
@@ -2077,7 +2077,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
     // saved under the CWD's key (the next ask's prompt reads here)
     assert!(todos.lock().unwrap().get("c:\\projeto-a").is_some());
     // the event was emitted (the TUI draws the block)
-    let evs = evs.lock().unwrap();
+    let evs = evs_m.lock().unwrap();
     assert_eq!(evs[0]["t"], "todo");
     assert_eq!(evs[0]["tasks"].as_array().unwrap().len(), 3);
     drop(evs);
@@ -2098,6 +2098,34 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         todos.lock().unwrap().get("c:\\projeto-a").unwrap().len(),
         2
     );
+    // a COMPLETE plan (all done) sends an EMPTY list to the TUI:
+    // the fixed block hides (a finished plan is out of the way),
+    // while the stored todos stay marked done (the next ask's
+    // prompt knows the plan is complete)
+    let r = tool_todo(
+        Some(&env),
+        &json!({"tasks": [
+            {"text": "ler", "state": "done"},
+            {"text": "editar", "state": "done"}
+        ]}),
+        &|_| {},
+    );
+    match r {
+        ToolResult::Material(s) => assert!(s.contains("(2/2 done)"), "{s}"),
+        other => panic!("expected material, got: {}", toolres_str(&other)),
+    }
+    // stored: still 2 (done) — the plan is complete, not cleared
+    assert_eq!(
+        todos.lock().unwrap().get("c:\\projeto-a").unwrap().len(),
+        2
+    );
+    // the event sent an EMPTY list (the TUI hides the block)
+    {
+        let evs_guard = evs_m.lock().unwrap();
+        let last = evs_guard.last().unwrap();
+        assert_eq!(last["t"], "todo");
+        assert_eq!(last["tasks"].as_array().unwrap().len(), 0);
+    }
     // empty list = clear
     let r = tool_todo(Some(&env), &json!({"tasks": []}), &|_| {});
     match r {

@@ -1068,6 +1068,12 @@ pub struct Daemon {
     /// future client, would stay invisible). +1 at the entry of
     /// handle_ask_core, -1 by the guard's Drop (every return path)
     asks_active: Arc<AtomicI64>,
+    /// the stuck guard of tick_verdicts: the pending set (sorted
+    /// rids) of the LAST tick. If the set does not shrink (the same
+    /// turns come back because their verdict was not persisted — the
+    /// cross-process file-lock race), the judging is skipped (no
+    /// infinite re-judging of the same Neutral turns)
+    verdict_last_pending: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// 5.17.3: one bank sync at a time (the scheduler's periodic
     /// sync and the fin_sync tool share the guard)
     eb_guard: Arc<Mutex<()>>,
@@ -1655,6 +1661,7 @@ impl Daemon {
             task_running: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicI64::new(0)),
             asks_active: Arc::new(AtomicI64::new(0)),
+            verdict_last_pending: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             eb_guard: Arc::new(Mutex::new(())),
             // 5.17: the generic tabular layer (nous.db in the data
             // dir; the migrations are versioned). Fail-soft: if it
@@ -2931,7 +2938,17 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// The user's verdicts (verdict.rs): the reactions waiting are
     /// judged - the signals file first, then a free judge model when
     /// the signals do not decide - and an approved or rejected answer
-    /// counts for every model of its stages. Bounded per tick
+    /// counts for every model of its stages. Bounded per tick.
+    ///
+    /// The STUCK guard (the infinite-loop fix): if the pending set
+    /// does not SHRINK between two consecutive ticks (the same turns
+    /// come back because their verdict was not persisted — a
+    /// cross-process file-lock race: the FILE_LOCK is per-process, so
+    /// the daemon's set_verdict save can be lost to the other
+    /// process's record_turn save), the judging is SKIPPED for this
+    /// tick. Re-judging the same Neutral turns forever (one LLM call
+    /// per turn, per 30s tick) would bury the log and waste CPU; the
+    /// turns stay pending (harmless) until the file is consistent.
     fn tick_verdicts(&self) {
         const PER_TICK: usize = 5;
         let Some(router) = self.models.as_ref() else {
@@ -2939,6 +2956,16 @@ raw-archive.jsonl (buffer keeps only the pending)"
         };
         let pending = crate::verdict::pending(&self.data_dir, now_ts());
         if pending.is_empty() {
+            return;
+        }
+        // the stuck guard: the pending set (sorted rids) of the last
+        // tick. If it is IDENTICAL to this tick's, the verdicts were
+        // not persisted (the cross-process race) — skip the judging
+        let sig: std::collections::BTreeSet<String> =
+            pending.iter().map(|t| t.rid.clone()).collect();
+        let stuck = *self.verdict_last_pending.lock().unwrap() == sig;
+        *self.verdict_last_pending.lock().unwrap() = sig;
+        if stuck {
             return;
         }
         let signals = crate::verdict::load_signals(&self.data_dir).unwrap_or_default();
@@ -12160,6 +12187,35 @@ impl SleepWatcher {
                 if since.elapsed() >= idle_for && pending > 0 {
                     self.do_sleep(pending);
                     idle_since = None;
+                }
+            }
+
+            // the FORCED sleep (the user's standard: the knowledge must
+            // be categorised every day, even if the idle thresholds are
+            // never met — a task running all day keeps the daemon
+            // active, so the normal sleep never fires). At midnight
+            // (local time) with pending entries, the sleep is forced
+            // (regardless of cpu/ram/inactivity). Once per day: the
+            // last forced sleep's date (YYYYMMDD, an i64) is kept in
+            // the graph's meta
+            if pending > 0 {
+                let local = chrono::Local::now();
+                let today: i64 = local.format("%Y%m%d").to_string().parse().unwrap_or(0);
+                let last_forced = self.graph.meta_value("last_forced_sleep_date").unwrap_or(0);
+                // midnight window: 00:00..00:10 (the check interval is
+                // ~60s, so the window is hit; 10 min of slack in case
+                // the daemon was down at 00:00 and starts later)
+                let in_midnight = local.format("%H%M").to_string().parse::<u32>().unwrap_or(99) < 10;
+                if in_midnight && last_forced != today {
+                    append_log(
+                        &self.log_path,
+                        &format!(
+                            "forced sleep: midnight (the idle thresholds were never met; \
+                             {pending} pending entries). The knowledge is categorised daily"
+                        ),
+                    );
+                    self.do_sleep(pending);
+                    self.graph.set_meta("last_forced_sleep_date", today).ok();
                 }
             }
 

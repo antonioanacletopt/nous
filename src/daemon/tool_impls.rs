@@ -517,21 +517,40 @@ pub(super) fn tool_todo(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> 
         .iter()
         .filter(|t| t.state == "done")
         .count();
+    // the plan is COMPLETE (at least one task, all done): the TUI's
+    // fixed block would otherwise stay on screen (all [x]) until the
+    // user restarts or asks a new plan. Send an EMPTY list instead:
+    // the TUI hides the block (height 0) — a finished plan is out of
+    // the way. The stored todos are still marked done (the next ask's
+    // prompt knows the plan is complete; only the on-screen block
+    // disappears)
+    let complete = !tasks.is_empty() && done == tasks.len();
     log(&format!(
         "plan {}: {} task(s) ({}/{} done) in {key}",
-        if cleared { "cleared" } else { "updated" },
+        if cleared {
+            "cleared"
+        } else if complete {
+            "complete"
+        } else {
+            "updated"
+        },
         tasks.len(),
         done,
         tasks.len()
     ));
     // the TUI's event (the fixed block) — the sink only exists in chat with
     // stream; without it the plan stays stored and in the next
-    // ask's prompt
+    // ask's prompt. A complete plan sends an empty list (the block
+    // hides) — see above
     if let Some(s) = &sink {
-        let ev: Vec<J> = tasks
-            .iter()
-            .map(|t| json!({"text": t.text, "state": t.state}))
-            .collect();
+        let ev: Vec<J> = if complete {
+            Vec::new()
+        } else {
+            tasks
+                .iter()
+                .map(|t| json!({"text": t.text, "state": t.state}))
+                .collect()
+        };
         let _ = s.event(json!({"t": "todo", "tasks": ev}));
     }
     if cleared {
