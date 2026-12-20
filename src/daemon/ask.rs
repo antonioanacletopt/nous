@@ -105,6 +105,15 @@ pub(super) fn handle_ask_core(d: &Arc<Daemon>, v: &J, rid: &str, stream: Option<
         // construction. Declared BEFORE the routing's if: the
         // response (below it) reads it
         let canvas = Arc::new(Mutex::new(None::<J>));
+        // 2026-12-20: the proxy's authoritative DEGENERATE flag (the
+        // <15 non-ws-chars detection that also demotes the model and
+        // blocks the cache). The RAW capture uses it so a truncated
+        // answer is stored as a failed ask, not imitated by the next
+        // turn (MEASURED: the repeat of "e a Website, para que serve?"
+        // kept returning "A pasta Website" because the session carried
+        // that truncated answer). The non-proxy (oracle) path leaves it
+        // false and falls back to is_degenerate_answer at the capture
+        let mut proxy_degenerate = false;
         // (answer, raw version for the RAW, ok, ids, status, error,
         // brain that answered — the TUI shows it)
         let (ans, raw, ok, ids, status, error, brain):
@@ -186,6 +195,13 @@ pub(super) fn handle_ask_core(d: &Arc<Daemon>, v: &J, rid: &str, stream: Option<
                             .to_string();
                         let degraded = v
                             .get("nous_degraded")
+                            .and_then(|m| m.as_bool())
+                            .unwrap_or(false);
+                        // the proxy's degenerate flag (the authoritative
+                        // one — it also demoted the model and blocked
+                        // the cache for this turn)
+                        proxy_degenerate = v
+                            .get("nous_degenerate")
                             .and_then(|m| m.as_bool())
                             .unwrap_or(false);
                         // the RAW stores the WITH-TOKEN version (the value
@@ -412,7 +428,10 @@ degraded={degraded})"
             // "error", no answer — the model re-answers instead of
             // imitating the junk. The user still SEES the short answer
             // (transparency); only the session record is corrected.
-            if is_degenerate_answer(&raw) {
+            // 2026-12-20: the proxy's flag is authoritative (it demoted
+            // the model for the same answer) — OR the content heuristic
+            // for the non-proxy (oracle) path
+            if proxy_degenerate || is_degenerate_answer(&raw) {
                 d.log(&format!(
                     "{rid}: session: degenerate answer ({} non-ws chars) stored as a failed ask — the model would imitate its own junk",
                     raw.chars().filter(|c| !c.is_whitespace()).count()

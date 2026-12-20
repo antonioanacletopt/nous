@@ -265,33 +265,58 @@ pub fn session_messages(
     msgs
 }
 
-/// 5.42e: is this answer DEGENERATE for the session — a fragment of
-/// punctuation/structure that carries no word (a lone "|" from a
-/// truncated upstream, "```", "#", "|---|")?
+/// the SUBSTANTIVE char count of an answer — the non-whitespace
+/// characters minus the markdown code ticks (`). A word wrapped in
+/// `code` ticks is still the same word; the ticks are not substance.
+/// (MEASURED 2026-12-20: "A pasta `Website`" escaped the old <15 bound
+/// by its two backticks — a raw count saw 15, not the 13 real words.)
+fn substantive_chars(text: &str) -> usize {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && *c != '`')
+        .count()
+}
+
+/// 5.42e + 2026-12-20: is this answer DEGENERATE — a fragment that is
+/// NOT a real answer? Used by the session capture, the answer cache and
+/// the model router (one definition, three doors): a degenerate answer
+/// is stored LIKE A FAILED ASK (not imitated), never cached (not
+/// poisoned), and demotes the model.
+///
+/// A degenerate answer is a SHORT fragment that does not read as a
+/// complete answer: an upstream truncation ("A pasta Website",
+/// "A pasta `Website`", "O problema está"), a stalling confirmation
+/// ("Sim, agora", "ok"), or pure structure junk ("|", "```", "|---|").
 ///
 /// MEASURED (2026-12-14, "faz uma tabela com 20 linhas"): the model
-/// returned "|" (a single pipe) for the table. That "|" was stored in
-/// the RAW session, and every following question then arrived with
-/// "assistant: |" in the conversation (see `session_messages`) — the
-/// model imitated its own broken pattern and the table stayed broken
-/// even AFTER the prompt was fixed. A clean session answers the same
-/// question perfectly (20 rows, MEASURED).
+/// returned "|" for the table and the session carried "assistant: |"
+/// into every following question — the model imitated its own broken
+/// pattern. MEASURED (2026-12-20): the repeat of "e a Website, para que
+/// serve?" kept returning "A pasta Website" because the session carried
+/// that truncated answer (the backtick variant "A pasta `Website`"
+/// escaped the old pure-punctuation rule).
 ///
-/// A degenerate answer is stored in the session LIKE A FAILED ASK
-/// (the question with status "error" and NO answer): the model then
-/// sees the question was asked and NOT answered, and re-answers it —
-/// instead of imitating the junk. A short but real answer ("Sim.",
-/// "Nao sei.", a bare number like "2026") has letters or digits and is
-/// stored normally. Pure, testable.
+/// A short answer that IS complete is kept: a sentence that ends with
+/// terminal punctuation ("Sim.", "Nao sei.") or a bare value ("2026").
+/// A long answer (>= 15 substantive chars) is never degenerate. Pure,
+/// testable.
 pub fn is_degenerate_answer(ans: &str) -> bool {
-    let non_ws: Vec<char> = ans.chars().filter(|c| !c.is_whitespace()).collect();
-    if non_ws.len() >= 15 {
+    // long enough to be a real answer
+    if substantive_chars(ans) >= 15 {
         return false;
     }
-    // a real word (even a short one: "Sim.", "Nao") has letters; a bare
-    // number ("2026") has digits. Neither is junk. Junk is pure
-    // punctuation/structure with neither.
-    !non_ws.iter().any(|c| c.is_alphabetic() || c.is_ascii_digit())
+    let non_ws: Vec<char> = ans.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.is_empty() {
+        // empty / pure whitespace = a fragment
+        return true;
+    }
+    // a bare value (a year, a count) is a real answer
+    if non_ws.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // a complete short sentence ends with terminal punctuation; a
+    // fragment (a truncation, a stall, or pure structure) does not
+    let last = *non_ws.last().unwrap();
+    !matches!(last, '.' | '!' | '?' | '…' | ':' | ';' | '”' | ')' | ']')
 }
 
 #[cfg(test)]
@@ -358,10 +383,20 @@ mod tests {
         assert!(is_degenerate_answer("```"));
         assert!(is_degenerate_answer("#"));
         assert!(is_degenerate_answer("|---|"));
-        // short but REAL answers keep their letters
+        // 2026-12-20: the MEASURED truncated fragments — short and with
+        // no terminal punctuation (the model stalled or the upstream cut
+        // it). The backtick variant is caught: the ticks are not
+        // substance, so the count is 13, not 15
+        assert!(is_degenerate_answer("A pasta Website"));
+        assert!(is_degenerate_answer("A pasta `Website`"));
+        assert!(is_degenerate_answer("O problema está"));
+        // a stalling confirmation (no terminal punctuation) is a fragment
+        assert!(is_degenerate_answer("Sim, agora"));
+        assert!(is_degenerate_answer("Ok"));
+        // short but REAL answers end with terminal punctuation
         assert!(!is_degenerate_answer("Sim."));
         assert!(!is_degenerate_answer("Nao sei."));
-        assert!(!is_degenerate_answer("Ok"));
+        assert!(!is_degenerate_answer("Ok."));
         // a bare number is a real answer (a year, a count)
         assert!(!is_degenerate_answer("2026"));
         // long answers are never degenerate (the length bound)

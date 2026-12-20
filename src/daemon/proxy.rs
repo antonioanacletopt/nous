@@ -1049,17 +1049,22 @@ has no tools; the route passes to {m} (coding agent)"
         // 2026-12-20: the router DEMOTES the model (on_failure) so the
         // next request uses a different model (the degenerate response
         // is a failure — the model didn't answer properly)
-        // the degenerate flag: the answer is too short to be a real
-        // response. It drives two things: (1) the router demotes the
-        // model; (2) the answer is NEVER cached (a degenerate answer
-        // cached would poison every repeat of the same question —
-        // MEASURED 2026-12-20: the follow-up "e a Website, para que
-        // serve?" returned "A pasta `Website" (14 chars) and the cache
-        // stored it; the next identical follow-up would get it back)
-        let degenerate = !degraded && {
-            let cr = content_raw.as_deref().unwrap_or("");
-            cr.chars().filter(|c| !c.is_whitespace()).count() < 15
-        };
+        // the degenerate flag: the answer is not a real response (a
+        // fragment: too short and no terminal punctuation, or pure
+        // structure junk). One definition (is_degenerate_answer), three
+        // doors: (1) the router DEMOTES the model; (2) the answer is
+        // NEVER cached (a degenerate answer cached would poison every
+        // repeat of the same question); (3) the chat's RAW capture
+        // stores the turn as a FAILED ask (not the junk) — otherwise the
+        // model's own truncated answer re-enters the session and the
+        // next identical follow-up imitates it.
+        // MEASURED 2026-12-20: "e a Website, para que serve?" kept
+        // returning "A pasta Website"; the backtick variant "A pasta
+        // `Website`" (15 raw chars) escaped the old <15 bound, so the
+        // detection now ignores the markdown ticks and the fragment's
+        // missing terminal punctuation
+        let degenerate =
+            !degraded && is_degenerate_answer(content_raw.as_deref().unwrap_or(""));
         if degenerate {
             let cr = content_raw.as_deref().unwrap_or("");
             let non_ws = cr.chars().filter(|c| !c.is_whitespace()).count();
@@ -1210,6 +1215,15 @@ has no tools; the route passes to {m} (coding agent)"
             // through the primary)
             "nous_model": used_model,
             "nous_degraded": degraded,
+            // 2026-12-20: the authoritative DEGENERATE flag (the <15
+            // non-ws-chars detection that also demotes the model and
+            // blocks the cache). The chat's RAW capture uses it to store
+            // the turn as a FAILED ask (not the junk answer) — otherwise
+            // the model's own truncated answer re-enters the session and
+            // the next identical follow-up imitates it (MEASURED: the
+            // repeat of "e a Website, para que serve?" kept returning
+            // "A pasta Website" because the session carried that answer)
+            "nous_degenerate": degenerate,
             // the stages and the model of each (plan, answer, fallback)
             "nous_stages": stages
                 .iter()
