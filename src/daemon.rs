@@ -803,10 +803,14 @@ tool (type explore, autonomous request with paths and context) and work \
 with the summary - do not read file by file in the main thread.\n\
 - The user's memory is in the system claims; for detail, use \
 memory_search.\n\
-- Final answer: short, in plain text, start with the RESULT (what \
-changed and where), not the steps. Do not paste file content in the chat \
-- reference the path. If you cannot run the build/test, say so and \
-suggest the verification step.";
+- Final answer: in plain text (no JSON), no padding. For a CODING task \
+(change, build, fix): short, start with the RESULT (what changed and \
+where), not the steps - do not paste file content in the chat, reference \
+the path. For a question or follow-up about the project, the code, or \
+memory: answer COMPLETE and direct - the full answer in plain text, not \
+a one-line fragment and not a 'Nao sei' when you can look it up; the \
+user reads this as the final answer. If you cannot run the build/test, \
+say so and suggest the verification step.";
 
 /// Walks up from the CWD looking for .git (bounded: 12 levels)
 fn git_root(cwd: &Path) -> Option<PathBuf> {
