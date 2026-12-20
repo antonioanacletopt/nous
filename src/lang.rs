@@ -224,6 +224,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("analisa_img", "analisa esta imagem", "analyze this image"),
     ("ferramenta", "[ferramenta: {}]", "[tool: {}]"),
     ("ferramenta_alvo", "[ferramenta: {} {}]", "[tool: {} {}]"),
+    ("ferramenta_repetida", "[ferramenta repetida: {} — nao executada]", "[repeated tool: {} — not executed]"),
     ("proc_arrancado_l", "[processo: {} a correr: {}]", "[process: {} running: {}]"),
     ("proc_fim_l", "[processo: {} {} (exit {})]", "[process: {} {} (exit {})]"),
     ("subagente_l", "[subagente {}: {}]", "[sub-agent {}: {}]"),

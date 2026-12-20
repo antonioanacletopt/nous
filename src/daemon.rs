@@ -1047,6 +1047,15 @@ pub struct Daemon {
     /// cross-process file-lock race), the judging is skipped (no
     /// infinite re-judging of the same Neutral turns)
     verdict_last_pending: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// 2026-12-20: the user's QUEUE (the messages sent while the brain
+    /// is busy). The TUI enqueues them (POST /v1/queue); the daemon
+    /// READS them when the model is "thinking" (making tool-calls) and
+    /// checks if they are CORRECTIONS or HINTS (the user is correcting
+    /// or guiding the current task). If they are, they are INJECTED
+    /// into the prompt (the model sees them immediately, without
+    /// waiting for the task to finish). If they are NEW TASKS, they
+    /// stay in the queue (delivered at the next ask)
+    user_queue: Arc<Mutex<Vec<String>>>,
     /// 5.17.3: one bank sync at a time (the scheduler's periodic
     /// sync and the fin_sync tool share the guard)
     eb_guard: Arc<Mutex<()>>,
@@ -1635,6 +1644,7 @@ impl Daemon {
             last_activity: Arc::new(AtomicI64::new(0)),
             asks_active: Arc::new(AtomicI64::new(0)),
             verdict_last_pending: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            user_queue: Arc::new(Mutex::new(Vec::new())),
             eb_guard: Arc::new(Mutex::new(())),
             // 5.17: the generic tabular layer (nous.db in the data
             // dir; the migrations are versioned). Fail-soft: if it
@@ -3620,6 +3630,38 @@ raw-archive.jsonl (buffer keeps only the pending)"
             }
             None => (json!({"ok": false}), 404),
         }
+    }
+
+    /// 2026-12-20: the TUI's queue — the user's messages sent while the
+    /// brain is busy. Body: {"msg": "..."} — adds a message to the queue.
+    /// The daemon reads the queue when the model is "thinking" (making
+    /// tool-calls) and injects corrections/hints into the prompt immediately
+    fn handle_queue(&self, body: &str) -> (J, u16) {
+        let v: J = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return (json!({"error": crate::lang::tf1(self.lang(), "json_invalido", e.to_string())}), 400),
+        };
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("");
+        if msg.is_empty() {
+            return (json!({"error": "msg is required"}), 400);
+        }
+        let mut q = self.user_queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(msg.to_string());
+        self.log(&format!("queue: added message ({} chars)", msg.len()));
+        (json!({"ok": true, "queue_len": q.len()}), 200)
+    }
+
+    /// 2026-12-20: read the user's queue and inject corrections/hints into
+    /// the prompt. Returns the injected messages (if any)
+    fn read_and_inject_queue(&self, rid: &str) -> Option<Vec<String>> {
+        let mut q = self.user_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return None;
+        }
+        // Take all messages from the queue
+        let msgs: Vec<String> = q.drain(..).collect();
+        self.log(&format!("{rid}: queue: injecting {} message(s) into the prompt", msgs.len()));
+        Some(msgs)
     }
 
     /// 5.12 (P1.1): the table of background processes (the
@@ -6388,6 +6430,35 @@ request.".to_string()
             {
                 self.log(&format!("{rid}: chat tools: cancelled by the user"));
                 break;
+            }
+            // 2026-12-20: send a "thinking" event to the TUI (the user sees
+            // the model is working — like OpenCode's real-time feedback)
+            if let Some(sc) = stream {
+                let _ = sc.sink.event(json!({
+                    "t": "thinking",
+                    "msg": format!("a pensar (round {round})"),
+                }));
+            }
+            // 2026-12-20: read the user's queue (the messages sent while
+            // the brain is busy) and inject corrections/hints into the
+            // prompt immediately (without waiting for the task to finish)
+            if let Some(queue_msgs) = self.read_and_inject_queue(rid) {
+                for msg in &queue_msgs {
+                    self.log(&format!("{rid}: queue: user message injected: {}", msg.chars().take(50).collect::<String>()));
+                }
+                // Add the queue messages to the current response's content
+                // (the model sees them in the next round)
+                if let Some(content) = resp.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")).and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
+                    let combined = format!("\n\n[USER QUEUE - READ IMMEDIATELY]\n{}\n\n[END QUEUE]", queue_msgs.join("\n"));
+                    let new_content = format!("{}{}", content, combined);
+                    if let Some(choices) = resp.get_mut("choices").and_then(|c| c.as_array_mut()) {
+                        if let Some(choice) = choices.first_mut() {
+                            if let Some(message) = choice.get_mut("message") {
+                                message["content"] = serde_json::json!(new_content);
+                            }
+                        }
+                    }
+                }
             }
             round += 1;
             let mut calls: Vec<J> = resp

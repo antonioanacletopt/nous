@@ -487,7 +487,22 @@ repaired; state: {input:?}",
             // line is NOT lost: it goes to the queue and is
             // delivered at the brain's next pending_input (in
             // order, same session). The footer shows the count
-            self.queue.push(to_send);
+            self.queue.push(to_send.clone());
+            // 2026-12-20: also send it to the daemon's queue (POST
+            // /v1/queue) so the daemon can read it and inject
+            // corrections/hints into the prompt immediately
+            let base = self.base.clone();
+            std::thread::spawn(move || {
+                let _ = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .and_then(|c| {
+                        c.post(format!("{base}/v1/queue"))
+                            .body(format!(r#"{{"msg":"{}"}}"#, to_send.replace('"', "\\\"")))
+                            .send()
+                    })
+                    .ok();
+            });
         }
     }
 

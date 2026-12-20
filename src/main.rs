@@ -1594,7 +1594,11 @@ fn ask_stream(
                             .get("alvo")
                             .and_then(|a| a.as_str())
                             .unwrap_or("");
-                        let s = if target.is_empty() {
+                        // 2026-12-20: the repeated call (the daemon sends
+                        // "repetida (nao executada)" as the target)
+                        let s = if target.starts_with("repetida") {
+                            cf1("ferramenta_repetida", nm)
+                        } else if target.is_empty() {
                             cf1("ferramenta", nm)
                         } else {
                             cf2("ferramenta_alvo", nm, target)
@@ -1662,6 +1666,13 @@ fn ask_stream(
                 Some("status") => {
                     if let Some(m) = ev.get("msg").and_then(|m| m.as_str()) {
                         face.line(face::Tone::Meta, &format!("nous: {m}"));
+                    }
+                }
+                // 2026-12-20: the model is thinking (the user sees the
+                // model working — like OpenCode's real-time feedback)
+                Some("thinking") => {
+                    if let Some(m) = ev.get("msg").and_then(|m| m.as_str()) {
+                        face.thinking(m);
                     }
                 }
                 // 5.12 (P1.2): the conversation plan changed (the

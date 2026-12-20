@@ -286,6 +286,17 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 None => (json!({"error": crate::lang::t(d.lang(), "corpo_ilegivel")}), 400),
             };
             Daemon::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/queue" {
+            // 2026-12-20: the TUI's queue — the user's messages sent while
+            // the brain is busy. The daemon reads them when the model is
+            // "thinking" (making tool-calls) and injects corrections/hints
+            // into the prompt immediately (without waiting for the task to
+            // finish)
+            let (payload, status) = match Daemon::read_body(&mut request) {
+                Some(b) => d.handle_queue(&b),
+                None => (json!({"error": crate::lang::t(d.lang(), "corpo_ilegivel")}), 400),
+            };
+            Daemon::respond_json(request, payload, status);
         } else if is_post && url == "/v1/proc" {
             // 5.12 (P1.1): the table of background processes
             // ({"id"} — no id = table; with id = state + output)

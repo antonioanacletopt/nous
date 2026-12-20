@@ -551,9 +551,14 @@ degraded={degraded})"
                     no_progress = 0;
                 }
                 prev_sig = Some(sig);
-                // accumulate the step's answer (the user sees each step)
+                // accumulate the step's answer (the user sees ALL steps, not
+                // just the last one — the complete history of the task)
                 if let Some(a) = cont_payload.get("resposta").and_then(|x| x.as_str()) {
-                    final_ans = a.to_string();
+                    if final_ans.is_empty() {
+                        final_ans = a.to_string();
+                    } else {
+                        final_ans = format!("{}\n\n{}", final_ans, a);
+                    }
                 }
                 final_status = cont_payload
                     .get("status")
