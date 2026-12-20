@@ -3772,6 +3772,97 @@ content-length: {}\r\nconnection: close\r\n\r\n",
     );
 }
 
+// 2026-12-20: the upstream IS the brain — the conversation path
+// (the agent loop and the proxy go through upstream_call) must leave
+// a line in the brain's call log like every other brain call. The
+// test runs upstream_call (buffered, no sink) against a local server
+// and asserts the recorded line (stage, request id, usage, success)
+#[test]
+fn upstream_call_records_the_brain_call_in_the_call_log() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    let resp = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let mut req = String::new();
+        let mut clen = 0usize;
+        loop {
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            req.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if let Some(h) = req.find("\r\n\r\n") {
+                let head = &req[..h];
+                if let Some(l) = head
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("content-length:"))
+                {
+                    clen = l.split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                }
+                if req.len() - h - 4 >= clen {
+                    break;
+                }
+            }
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            resp.as_bytes().len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(resp.as_bytes()).unwrap();
+        s.flush().unwrap();
+    });
+    std::env::set_var("NOUS_TEST_UPSTREAM_KEY2", "x");
+    let cfg = crate::config::UpstreamConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "t".to_string(),
+        api_key_env: "NOUS_TEST_UPSTREAM_KEY2".to_string(),
+        timeout_secs: 10,
+        body: None,
+        variants: None,
+        auto_variant: false,
+        auto_model: false,
+        capabilities: Default::default(),
+    };
+    let (provs, _) = crate::providers::Providers::from_config(
+        &[],
+        Some((cfg.base_url.as_str(), cfg.api_key_env.as_str())),
+        &std::env::temp_dir(),
+    );
+    let mut up = Upstream::new(&cfg, &Default::default(), Arc::new(provs), crate::lang::Idioma::Pt).unwrap();
+    let dir = std::env::temp_dir().join(format!("nous-clog-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clog.jsonl");
+    let log = Arc::new(crate::telemetry::CallLog::new(path.clone()));
+    let ops = Arc::new(crate::telemetry::OpTracker::new());
+    up.attach_telemetry(log, ops);
+    let body = json!({"model": "t", "stream": false, "messages": [{"role": "user", "content": "oi"}]});
+    let out = upstream_call(&up, "chat", "r-test", &body, None).unwrap();
+    assert_eq!(
+        out.pointer("/choices/0/message/content")
+            .and_then(|c| c.as_str()),
+        Some("ok")
+    );
+    srv.join().unwrap();
+    std::env::remove_var("NOUS_TEST_UPSTREAM_KEY2");
+    let lines = std::fs::read_to_string(&path).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["stage"], "chat");
+    assert_eq!(rec["request_id"], "r-test");
+    assert_eq!(rec["success"], true);
+    assert_eq!(rec["prompt_tokens"], 7);
+    assert_eq!(rec["completion_tokens"], 3);
+    assert_eq!(rec["user_chars"], 2);
+    assert_eq!(rec["prompt_hash"].as_str().unwrap().len(), 8);
+    assert!(rec["latency_ms"].as_u64().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // kernel_check_waits_and_rises and kernel_check_fails_high_after_the_cap
 // REMOVED (2026-12-20): the kernel_check_until function was removed (the
 // local kernel / Ollama is unstable and the user prefers no answer over

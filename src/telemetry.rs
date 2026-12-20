@@ -33,9 +33,12 @@ pub fn now_ms() -> i64 {
 pub struct CallRecord {
     pub ts: i64,
     pub request_id: String,
-    /// extract | classify | answer | conversa | <stage>-parse
+    /// the pipeline operation that made the call (the caller's
+    /// stage: answer, conversa, chat, extract, classify, ...;
+    /// <stage>-parse for a parse failure of a JSON call)
     pub stage: String,
-    /// sha256 of the system prompt, 8-hex (empty in parse records)
+    /// sha256 of the prompt (the system text or the full body,
+    /// 8-hex; empty in parse records)
     pub prompt_hash: String,
     pub user_chars: u64,
     pub latency_ms: u64,

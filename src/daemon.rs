@@ -1045,11 +1045,58 @@ o modelo '{}' nao resolve nos providers",
 /// 5.10 (B): an upstream call with or without stream. No sink:
 /// `call` (byte for byte the same as before). With sink: `call_stream`
 /// (the text deltas go to the TUI as they arrive; a dead client
-/// aborts the call)
-fn upstream_call(up: &Upstream, b: &J, sink: Option<&dyn StreamSink>) -> Result<J> {
-    match sink {
+/// aborts the call). 2026-12-20: the upstream IS the brain, so every
+/// call here lands a line in the brain's call log (stage + request
+/// id from the caller) — the agent loop and the proxy were the only
+/// brain path the old kernel's log never saw
+fn upstream_call(
+    up: &Upstream,
+    stage: &str,
+    request_id: &str,
+    b: &J,
+    sink: Option<&dyn StreamSink>,
+) -> Result<J> {
+    let t0 = Instant::now();
+    let hash = crate::llm::hash8(&b.to_string());
+    let chars = b
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|m| crate::llm::messages_chars(m))
+        .unwrap_or(0);
+    let res = match sink {
         Some(s) => up.call_stream(b, &mut |d| s.delta(d)),
         None => up.call(b),
+    };
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    match res {
+        Ok(v) => {
+            up.record(&crate::llm::RecordParams {
+                stage: stage.to_string(),
+                request_id: request_id.to_string(),
+                hash,
+                user_chars: chars,
+                latency_ms,
+                success: true,
+                pt: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                ct: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                error: None,
+            });
+            Ok(v)
+        }
+        Err(e) => {
+            up.record(&crate::llm::RecordParams {
+                stage: stage.to_string(),
+                request_id: request_id.to_string(),
+                hash,
+                user_chars: chars,
+                latency_ms,
+                success: false,
+                pt: 0,
+                ct: 0,
+                error: Some(crate::llm::error_class(&e)),
+            });
+            Err(e)
+        }
     }
 }
 
@@ -6815,6 +6862,8 @@ request.".to_string()
                     let _t = Instant::now();
                     match upstream_call(
                         up,
+                        "chat",
+                        rid,
                         b2,
                         stream.map(|sc| sc.sink.as_ref()),
                     ) {
@@ -6863,6 +6912,8 @@ upstream - retry 1x"
                             let _t = Instant::now();
                             let _r = upstream_call(
                                 up,
+                                "chat",
+                                rid,
                                 b2,
                                 stream.map(|sc| sc.sink.as_ref()),
                             );
@@ -6916,6 +6967,8 @@ retry failed ({e})"
                                 let _t = Instant::now();
                                 let _r = upstream_call(
                                     up,
+                                    "chat",
+                                    rid,
                                     b2,
                                     stream.map(|sc| sc.sink.as_ref()),
                                 );
@@ -6980,6 +7033,8 @@ retry failed ({e})"
                                 let _t = Instant::now();
                                 let _r = upstream_call(
                                     up,
+                                    "chat",
+                                    rid,
                                     b2,
                                     stream.map(|sc| sc.sink.as_ref()),
                                 );
@@ -7038,6 +7093,8 @@ retry failed ({e})"
                                 let _t = Instant::now();
                                 let _r = upstream_call(
                                     up,
+                                    "chat",
+                                    rid,
                                     b2,
                                     stream.map(|sc| sc.sink.as_ref()),
                                 );
@@ -7207,7 +7264,7 @@ retry failed ({e})"
                 }
                 {
                     let _t = Instant::now();
-                    let _r = upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref()));
+                    let _r = upstream_call(up, "chat", rid, b2, stream.map(|sc| sc.sink.as_ref()));
                     llm_ms += _t.elapsed().as_millis() as u64;
                     match _r {
                         Ok(r) => *resp = r,
@@ -7519,7 +7576,7 @@ proceder."
             }
             {
                 let _t = Instant::now();
-                let _r = upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref()));
+                let _r = upstream_call(up, "chat", rid, b2, stream.map(|sc| sc.sink.as_ref()));
                 llm_ms += _t.elapsed().as_millis() as u64;
                 match _r {
                     Ok(r) => *resp = r,
@@ -7946,7 +8003,7 @@ proceder."
             todos: &todos_local,
             task,
         };
-        let mut resp = match upstream_call(up, &b2, None) {
+        let mut resp = match upstream_call(up, "subagente", rid, &b2, None) {
             Ok(r) => r,
             Err(e) => {
                 // 5.44: the transport failure is the sub task's (the

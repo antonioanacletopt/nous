@@ -790,7 +790,7 @@ has no tools; the route passes to {m} (coding agent)"
                         }
                         let tp = Instant::now();
                         let pb = plan_body(&pm, q, &sess_msgs, d.lang());
-                        match upstream_call(&up, &pb, None) {
+                        match upstream_call(&up, "plano", &rid, &pb, None) {
                             Ok(pr) => {
                                 let plan = final_answer_content(&pr);
                                 if plan.trim().is_empty() {
@@ -856,7 +856,7 @@ has no tools; the route passes to {m} (coding agent)"
             // with-tokens version; the tail (secret resolution,
             // payload, stream) is byte for byte the one of a miss
             Some(r) => (r, false, None, model.clone()),
-            None => match upstream_call(&up, &b2, stream.map(|sc| sc.sink.as_ref())) {
+            None => match upstream_call(&up, "proxy", &rid, &b2, stream.map(|sc| sc.sink.as_ref())) {
             Ok(r) => {
                 if let Some(m) = &d.models {
                     m.on_success(&model, task, t0.elapsed().as_millis() as u64);
@@ -897,7 +897,7 @@ has no tools; the route passes to {m} (coding agent)"
                                     o.remove("tools");
                                 }
                             }
-                            upstream_call(&up, &b3, stream.map(|sc| sc.sink.as_ref()))
+                            upstream_call(&up, "proxy-fallback", &rid, &b3, stream.map(|sc| sc.sink.as_ref()))
                                 .ok()
                                 .map(|r| {
                                     m.on_success(fb, task, t0.elapsed().as_millis() as u64);
