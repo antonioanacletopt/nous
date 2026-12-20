@@ -6440,24 +6440,63 @@ request.".to_string()
                 }));
             }
             // 2026-12-20: read the user's queue (the messages sent while
-            // the brain is busy) and inject corrections/hints into the
-            // prompt immediately (without waiting for the task to finish)
+            // the brain is busy) and inject corrections/hints immediately
+            // (without waiting for the task to finish). The injection is a
+            // REAL user turn in the request body (b2), the same mechanism
+            // as the nudge — NOT a patch on the model's own response (the
+            // old path only reached the model when a tool call kept the
+            // loop alive; a final answer would never see it). Two cases:
+            // (1) the model has tool calls — the loop runs them, appends
+            // the assistant turn, and the model reads the queued turn next
+            // round; (2) the model was FINISHING (no tool calls) — the
+            // queued message is a new instruction, so the model is
+            // re-invoked to answer it (the previous final answer is
+            // replaced, never returned)
             if let Some(queue_msgs) = self.read_and_inject_queue(rid) {
                 for msg in &queue_msgs {
-                    self.log(&format!("{rid}: queue: user message injected: {}", msg.chars().take(50).collect::<String>()));
+                    self.log(&format!(
+                        "{rid}: queue: user message injected: {}",
+                        msg.chars().take(50).collect::<String>()
+                    ));
                 }
-                // Add the queue messages to the current response's content
-                // (the model sees them in the next round)
-                if let Some(content) = resp.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")).and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
-                    let combined = format!("\n\n[USER QUEUE - READ IMMEDIATELY]\n{}\n\n[END QUEUE]", queue_msgs.join("\n"));
-                    let new_content = format!("{}{}", content, combined);
-                    if let Some(choices) = resp.get_mut("choices").and_then(|c| c.as_array_mut()) {
-                        if let Some(choice) = choices.first_mut() {
-                            if let Some(message) = choice.get_mut("message") {
-                                message["content"] = serde_json::json!(new_content);
-                            }
+                let combined = format!(
+                    "[USER QUEUE - READ IMMEDIATELY]\n{}\n[END QUEUE]",
+                    queue_msgs.join("\n")
+                );
+                if let Some(ms) = b2
+                    .get_mut("messages")
+                    .and_then(|m| m.as_array_mut())
+                {
+                    ms.push(json!({ "role": "user", "content": combined }));
+                }
+                // the model was finishing (no pending tool call): the
+                // queued message is a new turn — re-invoke so it answers
+                let had_calls = resp
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("tool_calls"))
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                if !had_calls {
+                    self.log(&format!(
+                        "{rid}: queue: the model was finishing - re-invoking to answer the queued message"
+                    ));
+                    let _t = Instant::now();
+                    match upstream_call(
+                        up,
+                        b2,
+                        stream.map(|sc| sc.sink.as_ref()),
+                    ) {
+                        Ok(r) => *resp = r,
+                        Err(e) => {
+                            self.log(&format!(
+                                "{rid}: queue: the re-invoke failed ({e}) - loop closed"
+                            ));
+                            break;
                         }
                     }
+                    llm_ms += _t.elapsed().as_millis() as u64;
                 }
             }
             round += 1;
