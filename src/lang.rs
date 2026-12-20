@@ -498,7 +498,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("gate_morto_corrige", "o gate '{}' ja esta em estado morto ({}); corrige uma versao viva", "the gate '{}' is already in a dead state ({}); correct a live version"),
     ("cofre_bloqueado", "cofre bloqueado (6.7): desbloquear com `nous vault unlock --passphrase <pp>` (sessao de 30min; fail-closed no restart)", "vault locked (6.7): unlock with `nous vault unlock --passphrase <pp>` (30min session; fail-closed on restart)"),
     ("cofre_ja_pp", "o cofre ja tem passphrase ativa (a claim vault-salt ja existe no grafo)", "the vault already has an active passphrase (the vault-salt claim already exists in the graph)"),
-    ("vault_sem_salt", "vault: sem salt no grafo (claim vault-salt)", "vault: no salt in the graph (vault-salt claim)"),
+    ("vault_sem_salt", "vault: sem salt no grafo (claim vault-salt)", "vault: no salt in the graph (vault-salt claim)"),
     // TUI (phase 4d): status, labels, footer, panel
     ("tui_saiu", "a TUI saiu: {}", "the TUI exited: {}"),
     ("tui_saiu_resp", "a TUI saiu antes da resposta: {}", "the TUI exited before the answer: {}"),
