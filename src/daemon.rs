@@ -6742,20 +6742,46 @@ retry failed ({e})"
                 // the user had to say "continue" to go on. Now the
                 // daemon continues the task on its own
                 if !force && round >= max_rounds && round < TOOL_LOOP_HARD_CEILING {
-                    self.log(&format!(
-                        "{rid}: chat tools: round cap {max_rounds} reached (round {round}) — CONTINUING the task (the auto-continue)"
-                    ));
-                    if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                        ms.push(json!({
-                            "role": "user",
-                            "content": "You have reached the tool-round budget for this stretch. Do NOT stop and do NOT summarize: CONTINUE the task. Work through whatever is still pending (the next sub-task), calling tools as needed, and only give the final answer when the WHOLE task is complete. If the task is genuinely finished, answer now in plain text."
-                        }));
+                    // the NO-PROGRESS ABORT (the user's standard, 2026-12-20:
+                    // "if the model is repeating the same tool call 4 times
+                    // it's not going anywhere — stop and tell the user").
+                    // The auto-continue is for a model that is making
+                    // DIFFERENT calls (advancing); a model that REPEATS
+                    // (the same tool+args, or the same tool 4x) is STUCK
+                    // — continuing it only burns time. In that case the
+                    // daemon FORCES the final answer now (the "final answer
+                    // forced" path below) so the task ends with what it has
+                    // and the user knows it stopped (no infinite loop)
+                    let distinct = counts
+                        .iter()
+                        .filter(|(_, c)| **c >= 2)
+                        .count();
+                    let max_tool_calls: u32 =
+                        counts.values().copied().max().unwrap_or(0);
+                    let stuck = distinct >= 1 && max_tool_calls >= 4;
+                    if stuck {
+                        self.log(&format!(
+                            "{rid}: chat tools: round cap {max_rounds} (round {round}) — NO PROGRESS (the same tool was called {max_tool_calls}x, no distinct repeats) — ABORTING the loop (final answer forced; the task is stuck, it will not make progress)"
+                        ));
+                        // fall through to the "final answer forced" path
+                        // below (the `if !force ...` is false, so we skip
+                        // the continue and reach the forced answer)
+                    } else {
+                        self.log(&format!(
+                            "{rid}: chat tools: round cap {max_rounds} reached (round {round}) — CONTINUING the task (the auto-continue)"
+                        ));
+                        if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                            ms.push(json!({
+                                "role": "user",
+                                "content": "You have reached the tool-round budget for this stretch. Do NOT stop and do NOT summarize: CONTINUE the task. Work through whatever is still pending (the next sub-task), calling tools as needed, and only give the final answer when the WHOLE task is complete. If the task is genuinely finished, answer now in plain text."
+                            }));
+                        }
+                        // raise the budget so the next check does not
+                        // immediately re-trigger (the loop keeps going until
+                        // the model finishes, gets stuck, or the ceiling)
+                        max_rounds = max_rounds.saturating_add(max_rounds).min(TOOL_LOOP_HARD_CEILING);
+                        continue;
                     }
-                    // raise the budget so the next check does not
-                    // immediately re-trigger (the loop keeps going until
-                    // the model finishes, gets stuck, or the ceiling)
-                    max_rounds = max_rounds.saturating_add(max_rounds).min(TOOL_LOOP_HARD_CEILING);
-                    continue;
                 }
                 // the same mechanism as 5.7 (MEASURED: the 8B repeated the
                 // same call until the cap): force the final
