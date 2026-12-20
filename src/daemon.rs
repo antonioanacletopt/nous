@@ -10714,7 +10714,13 @@ cannot be asked on this path (no interactive client)"
 const SHELL_TIMEOUT_SECS: u64 = 120;
 /// 5.10: the time the daemon waits for the user's authorization (the
 /// last word is theirs; the timeout is treated as a refusal — fail-soft)
-const SHELL_AUTH_TIMEOUT_SECS: u64 = 120;
+/// the auth timeout (the user's standard: if the daemon opens a
+/// browser window for authorization and the user does not respond in
+/// 5 min, the daemon WARNS (the TUI/web shows "this depends on you —
+/// what do you want to do?") and KEEPS WAITING (the task is NOT
+/// cancelled — the auth may be essential for the solution). The user
+/// responds when they come back (TUI or web)
+const SHELL_AUTH_TIMEOUT_SECS: u64 = 300;
 /// 5.16l: the time the daemon waits for the user's APPROVAL of a
 /// paused tool call (they read the server's preview and decide;
 /// the timeout is a refusal, like the shell's — the server-side
@@ -11006,10 +11012,17 @@ impl AskAuth for Daemon {
             self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return "n".to_string();
         }
-        let limit = Duration::from_secs(SHELL_AUTH_TIMEOUT_SECS);
         let start = Instant::now();
-        // poll (the authorization is a rare event; 200ms of grain is enough and
-        // avoids the borrow traps of wait_timeout)
+        // the WARN threshold (5 min): if the user does not respond in
+        // 5 min, the daemon WARNS (the TUI/web shows "this depends on
+        // you — what do you want to do?") and KEEPS WAITING (the task
+        // is NOT cancelled — the auth may be essential for the
+        // solution). The user responds when they come back (TUI or
+        // web)
+        let warn_at = Duration::from_secs(SHELL_AUTH_TIMEOUT_SECS);
+        let mut warned = false;
+        // poll (the authorization is a rare event; 200ms of grain is
+        // enough and avoids the borrow traps of wait_timeout)
         let mut resp = String::new();
         loop {
             let g = slot.ans.lock().unwrap_or_else(|e| e.into_inner());
@@ -11018,11 +11031,24 @@ impl AskAuth for Daemon {
                 break;
             }
             drop(g);
-            if start.elapsed() >= limit {
-                break;
+            // the WARN (5 min): the TUI/web shows the warning (the
+            // user sees it when they come back)
+            if !warned && start.elapsed() >= warn_at {
+                warned = true;
+                let warn_msg = format!(
+                    "authorization: no response in {}s — this depends on you, what do you want to do? (the daemon is waiting; respond in the TUI or web)",
+                    SHELL_AUTH_TIMEOUT_SECS
+                );
+                self.log(&warn_msg);
+                // the TUI event (the user sees the warning)
+                if let Some(s) = &sink {
+                    let _ = s.event(json!({"t": "status", "msg": warn_msg}));
+                }
             }
+            // NO hard timeout: the daemon KEEPS WAITING (the auth may
+            // be essential). The only exit is the user's response or
+            // the client leaving (cancel)
             // 5.12 (P2.5): the client left — don't keep the ask alive
-            // until the timeout
             if sink.is_some_and(|s| s.cancelled()) {
                 break;
             }
@@ -11030,11 +11056,7 @@ impl AskAuth for Daemon {
         }
         self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         if resp.is_empty() {
-            let por_que: &str = if sink.is_some_and(|s| s.cancelled()) {
-                "o client saiu"
-            } else {
-                &format!("sem resposta ({SHELL_AUTH_TIMEOUT_SECS}s)")
-            };
+            let por_que: &str = "o client saiu (the user cancelled)";
             self.log(&format!(
                 "shell: authorization {por_que} — treated as refusal"
             ));

@@ -135,6 +135,44 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 ]
             });
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
+        } else if url == "/v1/status" {
+            // the mobile/tablet's door: "how is the task running? does
+            // it need my decision or authorization?" (the user's
+            // standard: the user leaves the house, takes the phone,
+            // and wants to know the status + authorize from the web).
+            // GET: the status (asks active, tasks running, auths
+            // pending with the reason)
+            let auths: Vec<J> = d
+                .auth_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "estado": "a_esperar_autorizacao",
+                        "aviso": "the daemon is waiting for your authorization (respond with POST /v1/auth)"
+                    })
+                })
+                .collect();
+            let asks_active = d.asks_active.load(std::sync::atomic::Ordering::Relaxed);
+            let task_running = d
+                .task_running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(id, _start)| json!({"id": id}));
+            let payload = json!({
+                "asks_activos": asks_active,
+                "task_a_correr": task_running,
+                "autorizacoes_pendentes": auths,
+                "resumo": if auths.is_empty() {
+                    "no pending authorizations — the task is running".to_string()
+                } else {
+                    format!("{} authorization(s) pending — respond to continue", auths.len())
+                }
+            });
+            request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
         } else if is_post && url == "/v1/sleep" {
             // on-demand sleep: the daemon is the single writer of the graph,
             // so the CLI (and any client) dreams HERE. It returns
