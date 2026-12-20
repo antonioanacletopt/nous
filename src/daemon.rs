@@ -225,38 +225,11 @@ fn wait_retry_after(
 
 /// 5.11 (C7b): kernel liveness with bounded waiting. The logon race:
 /// at logon the daemon (nous-daemon.bat) and Ollama (Ollama.lnk) start
-/// in parallel, and the one-shot check failed immediately if Ollama
-/// was not ready yet (GPU initialization after Docker Desktop can take
-/// more than 10s). Repeats every `interval_s` seconds, up to
-/// `teto_s` total; then fails HIGH with the last error (the old
-/// behavior, just after a real wait). `wait` and `log` are injected
-/// (test without real sleeps)
-fn kernel_check_until(
-    mut attempt: impl FnMut() -> Result<(), String>,
-    mut log: impl FnMut(&str),
-    mut wait: impl FnMut(u64),
-    interval_s: u64,
-    teto_s: u64,
-) -> Result<()> {
-    let mut elapsed = 0u64;
-    loop {
-        match attempt() {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                elapsed += interval_s;
-                if elapsed >= teto_s {
-                    anyhow::bail!("kernel indisponivel apos {teto_s}s: {e}");
-                }
-                log(&format!(
-                    "kernel: waiting ({}s/{teto_s}s): {e}",
-                    elapsed - interval_s
-                ));
-                wait(interval_s);
-            }
-        }
-    }
-}
-
+// kernel_check_until REMOVED (2026-12-20): the local kernel (Ollama) is
+// unstable and the user prefers no answer over a wrong one. The daemon
+// uses the upstream (the API) exclusively. The kernel check was blocking
+// the daemon's startup (the reqwest::blocking::get in the daemon guard
+// was blocking forever), so it is removed.
 /// 8: the upstream model of the agent proxy (configurable). Has its
 /// own breaker: a dead upstream does not open the local kernel's
 /// circuit (the fallback needs it alive)
@@ -2177,23 +2150,12 @@ impl Daemon {
         // The user owns the list ([gates] in config.toml); the model
         // proposes, the user approves.
         self.gates.check_startup(&self.cfg.llm.base_url)?;
-        // 3.8 (RAG plan): kernel liveness — the expected model has to
-        // be running before the home opens; if not, fail high.
-        // 5.11 (C7b): at logon the daemon and Ollama start in
-        // parallel (both in Startup): the one-shot check lost the race.
-        // Bounded wait (10s interval, 3min cap):
-        // fail-high stays, just after a real wait
-        let api_key = self.cfg.api_key()?;
-        kernel_check_until(
-            || {
-                crate::llm::check(&self.cfg.llm.base_url, &self.cfg.llm.model, &api_key)
-                    .map_err(|e| e.to_string())
-            },
-            |l| self.log(l),
-            |s| std::thread::sleep(Duration::from_secs(s)),
-            10,
-            180,
-        )?;
+        // 3.8 (RAG plan): kernel liveness REMOVED (2026-12-20): the
+        // local kernel (Ollama) is unstable and the user prefers no
+        // answer over a wrong one. The daemon uses the upstream (the
+        // API) exclusively. The kernel check was blocking the daemon's
+        // startup (the Ollama was not responding), so it is removed.
+        // The model is now the upstream (the config's [upstream]).
         self.graph.set_meta("kernel_check_ts", now_ts()).ok();
         // 7: kernel keep-warm (1 token/4min, keep_alive 14400 on the
         // native endpoint) — keeps the model loaded between usage

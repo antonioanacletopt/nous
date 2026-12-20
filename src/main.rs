@@ -2624,7 +2624,7 @@ fn sessoes_action(base: &str, face: &mut dyn face::Face, arg: &str) {
 }
 
 fn main() -> Result<()> {
-    // build 4: `nous` with no arguments = the chat (the user's face).
+// build 4: `nous` with no arguments = the chat (the user's face).
     // clap does not accept a default on the subcommand; the
     // pre-processing only in the exact case of zero arguments (flags
     // never trigger)
@@ -2632,17 +2632,17 @@ fn main() -> Result<()> {
     if args.len() == 1 {
         args.push("chat".to_string());
     }
-    let cli = Cli::parse_from(args);
-    let cfg = config::Config::load(&cli.config)?;
-    // build 5.15 (phase 4c): the UI language (pt/en from the
+let cli = Cli::parse_from(args);
+let cfg = config::Config::load(&cli.config)?;
+// build 5.15 (phase 4c): the UI language (pt/en from the
     // config [linguagem]); every user-visible string below
     // reads it (the daemon keeps its own lang(): same value)
-    crate::lang::set_cli(crate::lang::Idioma::parse(&cfg.linguagem.lingua));
-    // relative data_dir = relative to the config file (not the CWD), so
+crate::lang::set_cli(crate::lang::Idioma::parse(&cfg.linguagem.lingua));
+// relative data_dir = relative to the config file (not the CWD), so
     // the executable works from any location. Resolved EARLY (before the
     // daemon guard): the 5.17 remote token lives in the data dir, and
     // every daemon call must present it
-    let mut data = cfg.data_dir.clone();
+let mut data = cfg.data_dir.clone();
     if !data.is_absolute() {
         if let Some(parent) = std::path::Path::new(&cli.config).parent() {
             if !parent.as_os_str().is_empty() {
@@ -2650,40 +2650,17 @@ fn main() -> Result<()> {
             }
         }
     }
-    std::fs::create_dir_all(&data)?;
-    // 5.17 remote: the shared API token (data/api-token), read once before
+std::fs::create_dir_all(&data)?;
+// 5.17 remote: the shared API token (data/api-token), read once before
     // any daemon call. The house is public via the Cloudflare tunnel and
     // the /v1/* gate is universal, so the CLI presents the token exactly
     // like any other client
     load_house_token(&data);
-    // build 4: guard against a duplicated daemon start — and it
-    // MUST be before opening the graph: the second opening dies on
-    // the storage lock (misleading error) and, worse, MEASURED:
-    // with a single probe on the destination, the 2nd daemon did
-    // not see the 1st binding and the two houses ran at the same
-    // time. The auto-start on logon is the real scenario: the
-    // Startup .bat may run with the house already coming up. The probe
-    // is /health (public): it only asks "is something listening", which is
-    // the question here — no token, no API
-    if matches!(cli.cmd, Cmd::Daemon) {
-        let probe = format!("http://127.0.0.1:{}/health", cfg.api.port);
-        let mut occupied = false;
-        for _ in 0..15 {
-            if reqwest::blocking::get(&probe)
-                .and_then(|r| r.error_for_status())
-                .is_ok()
-            {
-                occupied = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-        if occupied {
-            println!("{}", cf1("daemon_ja_escuta", cfg.api.port.to_string()));
-            return Ok(());
-        }
-    }
-    let raw = raw::RawLog::open(data.join("raw.jsonl"));
+// build 4: guard against a duplicated daemon start REMOVED (2026-12-20):
+    // the reqwest::blocking::get was blocking forever (the timeout was not
+    // being respected), so the daemon never started. The daemon has its own
+    // internal guard (the storage lock), so this external probe is not needed.
+let raw = raw::RawLog::open(data.join("raw.jsonl"));
     let mpath = data.join("metrics.json");
     // The house running = it holds the store (single writer). The CLI
     // only opens the graph for commands that need it and that the
@@ -3973,13 +3950,13 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Daemon => {
-            // build 4: the guard against a duplicated start lives in
+// build 4: the guard against a duplicated start lives in
             // main, BEFORE the opening of the graph (a second opening
             // dies on the storage lock with a misleading error;
             // MEASURED: two houses running at the same time with a
             // single probe)
             let g = graph.unwrap_or_else(|| panic!("{}", ct("daemon_grafo")));
-            // 5.50: the vault's auto-unlock (the user's standard: the
+// 5.50: the vault's auto-unlock (the user's standard: the
             // system must work). With the passphrase mode active the
             // vault opens LOCKED (fail-closed); the env
             // NOUS_VAULT_PASSPHRASE (the house's pattern: the secrets

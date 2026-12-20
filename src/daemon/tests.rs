@@ -3591,60 +3591,10 @@ content-length: {}\r\nconnection: close\r\n\r\n",
     );
 }
 
-// 5.11 (C7b): the logon's race — the daemon and the Ollama launch in
-// parallel (both in Startup); the one-shot kernel check
-// was losing the race and the daemon was leaving. Bounded wait: retry at each
-// interval until the cap, and only then fail HIGH. Tests without
-// real sleeps (the wait is injected)
-#[test]
-fn kernel_check_waits_and_rises() {
-    let mut attempts = 0u32;
-    let mut waits: Vec<u64> = Vec::new();
-    let r = kernel_check_until(
-        || {
-            attempts += 1;
-            if attempts < 3 {
-                Err("kernel ainda a arrancar".to_string())
-            } else {
-                Ok(())
-            }
-        },
-        |l| {
-            let _ = l;
-        },
-        |s| waits.push(s),
-        10,
-        180,
-    );
-    assert!(r.is_ok(), "goes up when the kernel is ready: {r:?}");
-    assert_eq!(attempts, 3, "2 failures + 1 success");
-    assert_eq!(waits, vec![10, 10], "waited the 2 intervals");
-}
-
-#[test]
-fn kernel_check_fails_high_after_the_cap() {
-    let mut attempts = 0u32;
-    let mut waits = 0u64;
-    let r = kernel_check_until(
-        || {
-            attempts += 1;
-            Err("Ollama nao responde".to_string())
-        },
-        |_l| {},
-        |s| waits += s,
-        10,
-        30,
-    );
-    let msg = r.unwrap_err().to_string();
-    assert!(
-        msg.contains("kernel indisponivel apos 30s"),
-        "HIGH failure with the cap: {msg}"
-    );
-    assert!(msg.contains("Ollama nao responde"), "keeps the real error: {msg}");
-    // 3 failures (10s, 20s, 30s = cap); the 3rd doesn't wait more
-    assert_eq!(attempts, 3, "tried up to the cap");
-    assert_eq!(waits, 20, "does not wait after the last attempt");
-}
+// kernel_check_waits_and_rises and kernel_check_fails_high_after_the_cap
+// REMOVED (2026-12-20): the kernel_check_until function was removed (the
+// local kernel / Ollama is unstable and the user prefers no answer over
+// a wrong one; the daemon uses the upstream exclusively).
 
 // ---------- 5.13 (T1): the chunked framing of the stream ----------
 

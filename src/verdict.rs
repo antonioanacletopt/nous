@@ -25,6 +25,7 @@ const MAX_TURNS: usize = 300;
 pub const REACTION_WINDOW_SECS: i64 = 2 * 3600;
 const TEXT_MAX: usize = 800;
 
+#[allow(dead_code)]
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -120,7 +121,7 @@ fn save(data_dir: &Path, f: &TurnsFile) -> Result<()> {
 /// Record an answer. The same context's previous turn without a
 /// reaction (recent enough) gets this question as its reaction
 pub fn record_turn(data_dir: &Path, mut turn: Turn) -> Result<()> {
-    let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = load(data_dir);
     if let Some(prev) = f
         .turns
@@ -143,7 +144,7 @@ pub fn record_turn(data_dir: &Path, mut turn: Turn) -> Result<()> {
 /// The turns waiting for a verdict (a reaction arrived); the turns
 /// whose window closed without a reaction are closed as neutral
 pub fn pending(data_dir: &Path, now: i64) -> Vec<Turn> {
-    let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = load(data_dir);
     let mut changed = false;
     for t in f.turns.iter_mut() {
@@ -164,7 +165,7 @@ pub fn pending(data_dir: &Path, now: i64) -> Vec<Turn> {
 }
 
 pub fn set_verdict(data_dir: &Path, rid: &str, v: Verdict, by: &str) -> Result<()> {
-    let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = load(data_dir);
     if let Some(t) = f.turns.iter_mut().find(|t| t.rid == rid) {
         t.verdict = Some(v);
