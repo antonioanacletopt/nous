@@ -1875,6 +1875,36 @@ fn prune_old_tool_results_is_noop_under_threshold() {
     assert_eq!((p, f), (0, 0)); // 1 tool result <= keep(2) -> nothing to prune
 }
 
+#[test]
+fn subagent_tool_names_enforces_the_depth_cap() {
+    // a sub-agent never receives the `task` tool (no recursion),
+    // whatever the def lists (a configurable .toml could list it)
+    let tools = vec![
+        "file_read".to_string(),
+        "task".to_string(),
+        "file_write".to_string(),
+        "file_edit".to_string(),
+        "run".to_string(),
+    ];
+    // review OFF: only `task` is removed (the depth cap)
+    assert_eq!(
+        subagent_tool_names(&tools, false),
+        vec![
+            "file_read".to_string(),
+            "file_write".to_string(),
+            "file_edit".to_string(),
+            "run".to_string()
+        ]
+    );
+    // review ON: `task` AND the write tools are removed
+    assert_eq!(
+        subagent_tool_names(&tools, true),
+        vec!["file_read".to_string(), "run".to_string()]
+    );
+    // a def that lists only `task` ends with an empty toolset
+    assert!(subagent_tool_names(&["task".to_string()], false).is_empty());
+}
+
 // --- 5.12 (P1.4): the sub-agents (the task tool) ---
 
 // 5.54: the sub_type_validate/sub_toolset/SubTipo tests were removed

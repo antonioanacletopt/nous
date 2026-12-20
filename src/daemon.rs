@@ -825,6 +825,27 @@ fn git_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 2026-12-20: the sub-agent's toolset (the DEPTH CAP lives here).
+/// A sub-agent NEVER receives the `task` tool — it cannot spawn another
+/// sub-agent (Codex's DEFAULT_AGENT_MAX_DEPTH=1; OpenCode's explore
+/// agent denies the subagent tool). Without this, a configurable
+/// data/subagents/*.toml that lists "task" would recurse (a sub-agent
+/// spawns a sub-agent which spawns ...): unbounded model calls and cost.
+/// The model simply does not see the tool. With review ON the write
+/// tools also leave (the review only exists at the user's door, the main
+/// conversation). Pure and unit-testable on its own.
+fn subagent_tool_names(tools: &[String], review_on: bool) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|n| n.as_str() != "task")
+        .filter(|n| {
+            !(review_on
+                && (n.as_str() == "file_write" || n.as_str() == "file_edit"))
+        })
+        .cloned()
+        .collect()
+}
+
 /// AGENTS.md: the home one (%LOCALAPPDATA%\Nous\AGENTS.md) + the
 /// project one (<cwd>\AGENTS.md). Cap of 8000 chars (the prompt is
 /// not infinite)
@@ -6917,8 +6938,29 @@ retry failed ({e})"
             // in batches of 2 in parallel (the 3rd waits); the
             // rest, in sequence, as always
             let mut results: Vec<Option<String>> = vec![None; parsed.len()];
-            let sub_idx: Vec<usize> =
-                (0..parsed.len()).filter(|i| parsed[*i].1 == "task").collect();
+            // depth cap (defense in depth): a sub-agent cannot spawn a
+            // sub-agent (Codex's DEFAULT_AGENT_MAX_DEPTH=1). The
+            // subagent_loop already removes the `task` tool from the
+            // sub-agent's schema, but a model can still EMIT a `task`
+            // call outside its schema (a phantom call): refuse it here
+            // so the recursion is impossible no matter what
+            let in_sub = sub.is_some();
+            if in_sub && parsed.iter().any(|(_, n, _, _)| n == "task") {
+                self.log(&format!(
+                    "{rid}: sub-agent emitted a task call — refused (depth limit)"
+                ));
+                for i in 0..parsed.len() {
+                    if parsed[i].1 == "task" {
+                        results[i] = Some(
+                            "Error: you are already a sub-agent and CANNOT spawn another sub-agent (depth limit). Do the work yourself with your own tools."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            let sub_idx: Vec<usize> = (0..parsed.len())
+                .filter(|i| parsed[*i].1 == "task" && !in_sub)
+                .collect();
             if !sub_idx.is_empty() {
                 // the sub-agent uses the SAME model as the ask (the one the
                 // router chose) and the SAME CWD (the user's project)
@@ -7591,11 +7633,10 @@ proceder."
                 "\n\n- You CANNOT write or edit files (the user's review only exists in the main conversation): describe in the summary the exact changes (file + content or diff) for the parent to apply.",
             );
         }
-        // only the def's toolset (no MCP, no plan, no canvas — bounded)
-        let mut names: Vec<String> = def.tools.clone();
-        if review_on {
-            names.retain(|n| n != "file_write" && n != "file_edit");
-        }
+        // only the def's toolset (no MCP, no plan, no canvas — bounded);
+        // subagent_tool_names applies the depth cap (no `task`) and the
+        // review cap (no writes)
+        let names: Vec<String> = subagent_tool_names(&def.tools, review_on);
         let tools: Vec<J> = tools::builtin_defs()
             .iter()
             .filter(|d| names.iter().any(|n| n == &d.name))
