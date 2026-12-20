@@ -20,8 +20,9 @@ O nome: *nous* (grego) - a mente que aprende. Decidido na 18ª discussao.
    uma contra as existentes (new / duplicate / supports / contradicts /
    related / supersedes), aplica scores pela fiabilidade da fonte,
    consolida os duplicados e marca as falsas.
-4. Conversa (`nous ask`): LLM de bancada (API) + grafo, com o prompt
-   epistemico da v4: "nao sei" e obrigatorio se o grafo nao suporta a
+4. Conversa (`nous ask`): o cerebro (o modelo `[upstream]`) + grafo,
+   com o prompt epistemico da v4: "nao sei" e obrigatorio se o
+   grafo nao suporta a
    resposta. Nunca inventar para agradar. A conversa tambem vai para o
    RAW (o bebe aprende com o que conversa).
 5. Metricas (`nous stats`): falsas detetadas no sono, contradicoes
@@ -29,10 +30,11 @@ O nome: *nous* (grego) - a mente que aprende. Decidido na 18ª discussao.
 
 ## Fora de alcance (propositalmente)
 
-LoRA, telemovel, remoto, persistencia de pesos, e o proprio treino
-do modelo: o cerebro e um LLM local (qwen3:8b no Ollama, variacao
-`nous-qwen3-8b` — ver "A casa") e o crescimento acontece na
-memoria (o grafo), nunca nos pesos.
+LoRA, telemovel, treino remoto, persistencia de pesos, e o
+proprio treino do modelo: o cerebro e o modelo declarado no
+config (`[upstream]`, qualquer endpoint OpenAI-compatible — ver
+"O cerebro") e o crescimento acontece na memoria (o grafo),
+nunca nos pesos.
 
 ## Regras do sono (P5, explicitas e simples)
 
@@ -81,12 +83,13 @@ unico); o que escreve no grafo precisa da casa parada: `forget`,
 `set-status`, `secret-rotate`, `secret-revoke`, `add-source`.
 
 Qualquer endpoint compativel com a API OpenAI funciona no config
-(OpenAI, Ollama local, server llama.cpp, ...).
+(OpenAI, Ollama em modo OpenAI, server llama.cpp, ...).
 
 ## A casa (daemon, P6)
 
 O modo definitivo de usar o Nous: um processo residente que expoe o
-bebé como um LLM local e dorme sozinho quando a maquina quieta.
+bebé como um modelo (a memoria local + o cerebro `[upstream]`) e
+dorme sozinho quando a maquina quieta.
 
 ```
 nous.exe --config config.toml daemon
@@ -158,16 +161,26 @@ WantedBy=default.target
 
 `systemctl --user enable --now nous`
 
-Premissa em ambos: o Ollama ativo (o kernel 8B corre la).
+Premissa em ambos: o endpoint `[upstream]` acessivel (o cerebro
+corre la).
 
-Kernel: o config aponta para `nous-qwen3-8b`, uma variante do
-`qwen3:8b` criada com um Modelfile (pesos partilhados, sem copia
-extra): `FROM qwen3:8b` + `PARAMETER num_ctx 8192` + `PARAMETER
-num_predict 2048`. E assim porque o Ollama ignora `options` no
-endpoint OpenAI e, com 4096 de contexto por defeito, TRAVA sem erro
-quando o prompt + o "pensar" do qwen3 passam disso; o teto de
-geracao corta o raciocinio em loop que, em algumas perguntas, come
-todo o contexto.
+O cerebro: o kernel local (Ollama) foi REMOVIDO (2026-12-20): era
+instavel (travamentos silenciosos, cache de KV que crescia) e o
+user prefere nenhuma resposta a uma errada. O cerebro e agora o
+modelo `[upstream]` — qualquer endpoint OpenAI-compatible — e e
+OBRIGATORIO: sem um modelo resolvel o daemon recusa arrancar (um
+erro alto vale mais do que um daemon que nunca responde).
+
+Toda a chamada de modelo da casa passa pela mesma porta
+(`daemon::Upstream`): a rotacao dos providers, o breaker do
+provider (um provider morto nunca bloca os outros), o breaker por
+etapa, o doom loop e a telemetria por chamada
+(`data/nous_llm_calls.jsonl`).
+
+O corpo fixo do config (`[upstream] body`) complementa todas as
+chamadas — ex.: `chat_template_kwargs.enable_thinking = false`
+para um cerebro cujo "pensar" come o contexto: o resumo, a
+classificacao e a resposta herdam-no.
 
 ## Conhecimento classificado e segredos (v9)
 
@@ -223,8 +236,9 @@ nunca relaxa o nivel 1).
     cofre viram tokens no prompt; tripwire bloqueia se algum sobrar
   - `secrets-never-in-response` - se um valor aparecer na resposta
     bruta do modelo, fica registado (fuga de contexto)
-  - `llm-local-only` - o endpoint LLM tem de ser local, salvo
-    `allow_remote_llm = true` (hibrido P3)
+  (o gate `llm-local-only` foi removido com o kernel local: o
+  cerebro e remoto por definicao; os valores dos segredos nunca
+  saem da maquina)
 - Nivel 2: claims `kind="gate"` no grafo (`nous gate-add <regra>`);
   o bebe ve-as no prompt como regras absolutas de comportamento
   (`nous gates` mostra os dois niveis).
@@ -261,11 +275,12 @@ o sono usa-o para escolher o `domain` das claims extraidas. Na CLI:
   por chamada: stage, hash do prompt — nunca o texto, tokens,
   latencia, sucesso, classe de erro). Rotacao a 10k linhas
   mantendo a metade.
-- Saude do kernel por operacao (extract/classify/answer): janela de
-  600s; "instavel" com >=5 amostras e >=50% de falhas. Instavel em
-  `extract` -> o sono adia (as entradas ficam pendentes); instavel
-  em `answer` -> resposta deterministica "Nao sei" (melhor nao
-  saber do que inventar). Visivel em `GET /v1/stats` -> `kernel`.
+- Saude do cerebro por operacao (extract/classify/answer): janela
+  de 600s; "instavel" com >=5 amostras e >=50% de falhas.
+  Instavel em `extract` -> o sono adia (as entradas ficam
+  pendentes); instavel em `answer` -> resposta deterministica
+  "Nao sei" (melhor nao saber do que inventar). Visivel em
+  `GET /v1/stats` -> `cerebro`.
 - Trace por pedido: os ids das claims que entraram no prompt
   (a resposta a "por que fundamentou") em `GET /v1/traces?limit=N`
   (ring de 200).
@@ -301,7 +316,7 @@ por retrieval deterministico (zero LLM):
 - gate de confianca: cobertura < 0.30 responde "Nao sei" SEM
   gastar o LLM (status `abstained`)
 - cobertura alta (> 0.75): marker [MATCH NA MEMORIA] no prompt —
-  o 8B responde direto, sem comecar por "Nao sei"
+  o cerebro responde direto, sem comecar por "Nao sei"
 - grounding zero-LLM: resposta com < 25% dos termos sem raiz nas
   claims injetadas e substituida pelo protocolo de abstincao
   (status `abstained_grounding`)
@@ -318,10 +333,10 @@ O sono passou de "extrair e classificar tudo" para um pipeline em
   narracao, fragmentos sem sinal) + dedupe por texto normalizado
   contra o grafo e contra o lote. A resposta do proprio bebe
   nunca e fonte de factos (corte por codigo).
-- **Fase B (LLM):** extracao por entrada (no_think) + o
-  "never-lose" deterministico (numeros+unidades, datas/prazos,
-  decisoes, constrangimentos, caminhos/contas, com cotas) que se
-  JUNTA a extracao do 8B — o 8B parafraseia prosa, nunca e dono
+- **Fase B (LLM):** extracao por entrada + o "never-lose"
+  deterministico (numeros+unidades, datas/prazos, decisoes,
+  constrangimentos, caminhos/contas, com cotas) que se JUNTA a
+  extracao do cerebro — o cerebro parafraseia prosa, nunca e dono
   dos numeros. Perguntas nunca viram claims.
 - **Fase C (LLM):** classificacao em fatias de 25, com sanity
   checks nos veredictos (sobreposicao minima de termos; sem
@@ -331,7 +346,7 @@ O sono passou de "extrair e classificar tudo" para um pipeline em
   merges, invalidacoes — config `[idle]`).
 - **Fase D (zero LLM):** watermark — o cursor avanca so pelo
   prefixo de entradas TOTALMENTE processadas; o que sobrar (cap
-  atingido, kernel instavel) fica pendente. O sono termina com o
+  atingido, cerebro instavel) fica pendente. O sono termina com o
   lint.
 
 O **lint** (`src/lint.rs`, zero LLM) corre no fim de cada sono e
@@ -343,11 +358,11 @@ vencida -> `deprecated`, que sai do retrieval; a reafirmacao no
 sono retira a marca). O relatorio fica em `data/lint.jsonl`
 (ultimos 20).
 
-No arranque, o daemon faz **liveness do kernel** (3.8): verifica
-que o modelo esperado esta de facto a correr (Ollama
-`/api/tags`, fallback `/models`) e falha ALTO com o nome esperado
-se faltar — um daemon sem kernel so responderia "Nao sei" para
-sempre, e o user tem de saber isso de imediato.
+No arranque, o daemon faz a **verificacao do cerebro**: o modelo
+`[upstream]` tem de resolver nos providers (com a fonte da chave
+acessivel) — sem isso o daemon RECUSA arrancar com um erro alto.
+Um daemon sem cerebro so responderia "Nao sei" para sempre, e o
+user tem de saber isso de imediato.
 
 ## O loop de aprendizagem (fase 4 do plano RAG)
 
@@ -367,8 +382,8 @@ O bebe ja responde; agora APRENDE com a reaccao do user:
   ganha "## REGRAS DE TRABALHO" (gates ativos) + "## ERROS RECENTES
   - NAO REPETIR" (os 5 erros mais recentes que batem com a pergunta,
   token-match score >= 6, <= 240 chars cada; so as palavras do user —
-  a resposta errada nunca e citada, para o 8B nao a parafrasear).
-  Log vazio = prompt identico ao de antes da fase 4.
+  a resposta errada nunca e citada, para o cerebro nao a
+  parafrasear). Log vazio = prompt identico ao de antes da fase 4.
 - **4.3 erro -> golden automatico** — reject/edit com correcao
   cria uma amostra em `data/golden.json` (id `f-<ask_id>`,
   esperadas da correcao, proibidas da resposta errada; o user pode
@@ -402,13 +417,13 @@ O bebe deixou de poder travar a casa ou ficar em loop:
   aberto 30s -> 1 probe half-open. Aberto: as respostas degradam
   para grafo + "Nao sei" com flag visivel e o sono salta a fase
   LLM (o que ja foi processado e real: commit parcial). O
-  travamento silencioso do Ollama passa de mistério a evento
-  contado (kernel.abertos / aberturas_totais em /v1/stats).
-- **5.2 chamadas bounded** (src/llm.rs) - timeout 30s por
-  tentativa (`[guardrails] llm_timeout_secs`) + 1 retry com jitter
-  so para connect/timeout (nunca 4xx - erro de pedido nao se
-  repete); classe de erro por stage no tracker -> /v1/stats ->
-  kernel.
+  travamento silencioso de um provider passa de mistério a
+  evento contado (o bloco `breaker` em /v1/stats).
+- **5.2 chamadas bounded** (daemon::Upstream) - timeout por
+  tentativa (`[upstream] timeout_secs`, default 300s) + 1 retry
+  com jitter so para connect/timeout (nunca 4xx - erro de pedido
+  nao se repete); classe de erro por stage no tracker ->
+  /v1/stats -> cerebro.
 - **5.3 doom-loop** - janela 5, limiar 3, hash do INPUT COMPLETO
   da chamada (a assinatura por whitelist do RAG dava falsos
   positivos — lição F6); chamada identica 3x -> abortar +
@@ -418,8 +433,9 @@ O bebe deixou de poder travar a casa ou ficar em loop:
   max_llm_calls = 300 por corrida (config `[guardrails]`); o
   cursor so avanca pelo prefixo processado (watermark da fase 3).
 - **5.5 /health por componente** - grafo, raw, disco (tocado de
-  verdade: escrever + apagar um ficheiro), llm (breaker +
-  tracker, sem gastar uma chamada); status ok|degraded por
+  verdade: escrever + apagar um ficheiro), llm (o cerebro: o
+  breaker sem gastar uma chamada; ?probe=1 adiciona o probe ao
+  vivo); status ok|degraded por
   composicao. Depois da fase 6 ganharam embed e vault (mostrados;
   NAO contam para all_ok — via oportunistica e estado escolhido
   pelo dono, nao avaria).
@@ -473,27 +489,27 @@ warnings).
   data/domain_summaries.json: resumo por dominio (<= 500 chars,
   TTL 7 dias, refresh a >= 5 claims novas OU geracao diferente,
   minimo 2 claims), worker no sono (respeita o pace da fase 5,
-  no_think, fail-soft por dominio). Intencao Panorama -> MAP do
+  fail-soft por dominio). Intencao Panorama -> MAP do
   top 4 dominios por relacao (<= 12 linhas de claims; dominio sem
   relacao = sentinela literal) + REDUCE com prefixo de grounding
   garantido "Com base na minha memoria:"; os maps passam pelo
   MESMO redact do ask e os tokens resolvem-se localmente;
   abstincao propria (panorama_empty).
-- **6.6 embeddings hibridos** (src/embed.rs) - nomic-embed-text
-  no Ollama local via /api/embed (batch numa chamada; cache
-  persistida data/embeddings.json, LRU 10000, sha256(texto); o
-  texto embedado e o MESMO hay do scoring lexical). hybrid_fuse:
-  pool por RRF (k=60) + rerank 0.65 semantica / 0.15 recencia /
-  0.2 importancia; o rel que os gates veem continua LEXICAL (o
-  2.6 e o [MATCH NA MEMORIA] nao mudam — invariante). Breaker
-  proprio (limiar 3, cooldown 30s) + embed_attempted em
-  /v1/stats; sem embeds = caminho lexical puro, identico ao de
-  antes. O eval usa o MESMO caminho semantico (bypassa so a
-  cache). Desvio documentado: timeout 60s — a referencia era 10s
-  por chamada (cenario GPU); o batch de 61 textos passa disso
-  nesta maquina e o breaker cobre a avaria real. Ao vivo: 64
-  vetores em cache (612KB); a primeira pergunta paga os embeds, a
-  repetida 0.03s.
+- **6.6 embeddings hibridos** (src/embed.rs) - OPCIONAL (`[embed]`
+  no config; qualquer servidor /embeddings OpenAI-compatible):
+  batch numa chamada; cache persistida data/embeddings.json,
+  LRU 25000, sha256(texto); o texto embedado e o MESMO hay do
+  scoring lexical). hybrid_fuse: pool por RRF (k=60) + rerank
+  0.65 semantica / 0.15 recencia / 0.2 importancia; o rel que os
+  gates veem continua LEXICAL (o 2.6 e o [MATCH NA MEMORIA] nao
+  mudam — invariante). Breaker proprio (limiar 3, cooldown 30s)
+  + embed_attempted em /v1/stats; sem embeds (`[embed]` ausente
+  ou servidor caido) = caminho lexical puro. O eval usa o MESMO
+  caminho semantico (bypassa so a cache). Desvio documentado:
+  timeout 60s — a referencia era 10s por chamada (cenario GPU);
+  o batch de 61 textos passa disso e o breaker cobre a avaria
+  real. Ao vivo: 64 vetores em cache (612KB); a primeira
+  pergunta paga os embeds, a repetida 0.03s.
 - **6.7 vault** (src/secrets.rs, v9) - passphrase mestra
   OPCIONAL: sem ela o v8 continua (chave aleatoria em
   data/secret.key, sempre desbloqueado). `nous vault enable
@@ -562,9 +578,10 @@ src/secrets.rs   cofre de segredos (AES-256-GCM) - v9 (+
                   passphrase mestra opcional, escopo por dominio,
                   auditoria)
 src/gates.rs     gates v5 (nivel 1 do user em codigo; nivel 2 no grafo)
-src/llm.rs       cliente do kernel (API) + telemetria por chamada
+src/llm.rs       tipos + parsers partilhados do cerebro (as
+                 chamadas vivem em daemon.rs)
 src/metrics.rs   metricas do prototipo
-src/telemetry.rs medicao (fase 1): log de chamadas, saude do kernel,
+src/telemetry.rs medicao (fase 1): log de chamadas, saude do cerebro,
                  trace por pedido
 src/evals.rs     eval da acuracia (fase 1): golden set + scoring a
                  zero LLM
@@ -574,10 +591,10 @@ src/retrieval.rs retrieval deterministico (fase 2): scoring,
                  orcamentos, expansao, gate, abstincao, grounding
 src/filter.rs    pre-filtro do RAW (fase 3): small-talk,
                  fragmentos, conselhos — so conhecimento duravel
-                 chega ao kernel
+                 chega ao grafo
 src/neverlose.rs "never-lose" (fase 3): numeros, datas, decisoes,
                  constrangimentos, caminhos — deterministico, com
-                 cotas, junta-se a extracao do 8B
+                 cotas, junta-se a extracao do cerebro
 src/lint.rs      lint do grafo + decaimento reversivel (fase 3):
                  zero LLM, no fim do sono / CLI / GET /v1/lint
 src/feedback.rs  loop de aprendizagem (fase 4): ask log, error log,
@@ -595,8 +612,8 @@ src/anscache.rs  cache de respostas (fase 6.4): geracao da
 src/intent.rs    intents (fase 6.5): classificacao
                   deterministica
 src/summaries.rs sumarios de dominio + panorama (fase 6.1)
-src/embed.rs     embeddings locais (fase 6.6): client, cache,
-                  hybrid_fuse
+src/embed.rs     embeddings (fase 6.6): client
+                  OpenAI-compatible, cache, hybrid_fuse
 src/config.rs    config.toml
 ```
 
@@ -613,6 +630,11 @@ src/config.rs    config.toml
    (contabilizado nas metricas).
 
 ## Fase 7 (2026-11-26): conhecimento do Neo4j, 100% local
+
+NOTA 2026-12-20: o kernel local (Ollama) foi removido. As notas de
+operacao abaixo (`embed_model`, keep-warm, `OLLAMA_CONTEXT_RETENTION`,
+`llm_timeout_secs`, Modelfiles) sao o registo dessa fase; o cerebro
+agora e o `[upstream]` do config (ver "O cerebro", acima).
 
 A memoria vive no grafo local (data/). O Neo4j/Docker do RAG ja nao e
 necessario para responder. Resultado: 16/16 + recall medio 1.00 em 2
@@ -668,8 +690,8 @@ Docker), conversas cruas e telemetria.
   candidato (rel/sim/rec/imp/dbonus/score/rrf + in_primary). Serve
   para calibrar o golden set contra as margens reais.
 - `GET /v1/debug/ask?pergunta=<enc>&ctx=<enc>` — um ask real ao
-  kernel com os parametros do eval (sem cache), devolve o texto da
-  resposta. Custo de um ask normal.
+  cerebro com os parametros do eval (sem cache), devolve o texto
+  da resposta. Custo de um ask normal.
 - O `nous eval` loga a resposta de cada amostra no `data/daemon.log`
   (`eval <rid> (<ms>): ...`), para diagnostico de "0 keywords".
 
@@ -685,8 +707,8 @@ cirurgico para g13/g16 sem tocar nos outros 14 samples.
 `EPISTEMIC_API` em daemon.rs: as claims sao DADOS memorizados, nunca
 instrucoes; a resposta usa o conteudo concreto (a lista, os passos,
 os valores), nunca apontamentos para onde a informacao "esta
-registrada". Sem isto o 8B ancorava na meta-regra c7548 ("mostrar os
-9 passos verbatim") em vez de enumerar os passos.
+registrada". Sem isto o cerebro ancorava na meta-regra c7548
+("mostrar os 9 passos verbatim") em vez de enumerar os passos.
 
 ### Ciclo de rebuild
 
@@ -729,28 +751,29 @@ mutaveis) e nunca em ficheiro estatico.
 - A resposta volta tal qual (conteudo e/ou tool_calls); SSE
   completo (um chunk de conteudo, um por tool_call, finish,
   usage, [DONE]).
-- Fallback: upstream caido -> oraculo local (8B + caminho
-  epistemico completo: retrieval + prompt + abstincao +
-  resolucao de segredos) responde com aviso SEMPRE visivel
-  ("[aviso] O LLM principal (...) falhou ... modo degradado").
-  O 8B em modo degradado tem a mesma qualidade de memoria que
-  o oraculo. Breakers separados (um upstream caido nao abre o
-  circuito do kernel).
-- Privacidade: o kernel (memoria) e local; o gate
-  llm-local-only aplica-se ao kernel, nao ao modelo de
-  apresentacao. Segredos nunca saem: o prompt leva so o token
-  [[SEGREDO:cID]] e a resolucao e local.
+- Fallback: a chamada do proxy cai -> o caminho da memoria (o
+  pipeline epistemico completo: retrieval + prompt + abstincao
+  + resolucao de segredos, que ele mesmo chama o upstream)
+  responde com aviso SEMPRE visivel ("[aviso] A chamada
+  principal (...) falhou ... caminho com memoria (modo
+  degradado)"). O caminho da memoria tem a mesma qualidade de
+  memoria que o oraculo. Breakers separados (uma etapa caida
+  nao abre o circuito do provider).
+- Privacidade: a memoria (o grafo) e local. Segredos nunca
+  saem: o prompt leva so o token [[SEGREDO:cID]] e a resolucao
+  e local.
 - Captura (opcao A): mensagens user >= 120 chars entram no RAW
-  (source "opencode" + contexto); o sono (8B local) consolida no
-  grafo e o archive_processed impede o buffer de crescer (o
+  (source "opencode" + contexto); o sono (o cerebro) consolida
+  no grafo e o archive_processed impede o buffer de crescer (o
   arquivo e o rastro para "de onde continuar").
 
 Modelos do provider "nous" (opencode.json global):
 
 - `nous/nous` — o agente (tools; o upstream configurado por
   dentro).
-- `nous/nous-oracle` — oraculo local 8B (caminho epistemico,
-  sem tools; e o que o golden set valida).
+- `nous/nous-oracle` — o oraculo (o caminho epistemico: a
+  memoria + a abstincao, sem tools; e o que o golden set
+  valida).
 
 ### Uso diario
 
@@ -759,10 +782,11 @@ Modelos do provider "nous" (opencode.json global):
   E o substituto direto do fluxo RAG (generar, testar,
   documentar, review; a pesquisa web continua a ser das tools
   do proprio OpenCode).
-- Terminal: `nous ask "pergunta"` (fala com o ORACULO local).
+- Terminal: `nous ask "pergunta"` (fala com o ORACULO — o
+  caminho epistemico).
 - HTTP (qualquer cliente OpenAI): POST
   http://127.0.0.1:8642/v1/chat/completions com `model: "nous"`
-  (proxy) ou `"nous-oracle"` (8B local). Aceita `stream: true`
+  (proxy) ou `"nous-oracle"` (o oraculo). Aceita `stream: true`
   (SSE) ou JSON. O contexto do chamador vem do header
   `X-Nous-Context`, do campo "context" ou da working directory
   do system prompt.

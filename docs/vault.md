@@ -34,8 +34,7 @@ nunca no LLM, nunca no RAW, nunca no log.
 Stop-Process -Name nous -Force
 ```
 
-(E o que o deploy_dbg.py faz no "stop"; o Ollama 11434 nunca
-se toca.)
+(E o que o deploy_dbg.py faz no "stop".)
 
 ### 2. Ativar o modo passphrase (uma vez, com o daemon parado)
 

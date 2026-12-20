@@ -155,33 +155,28 @@ and, while working, in the status line.
 - **Fail-soft.** A provider with a missing key, an unknown kind, a bad
   name or no URL is skipped and logged; the others keep working.
 
-## No local model (the computer cannot run Ollama)
+## No local model
 
-Not every computer can run Ollama (the GPU/VRAM/RAM are not enough for
-a local model). That is a normal case, not an error: the daemon does
-NOT need the local model. The `[llm]` section (the default provider,
-Ollama at `localhost:11434`) is optional — if the machine has no
-Ollama, the user just does not start it, and the router falls back to
-the **other configured providers** (a paid one — siemens, copilot — or
-any OpenAI-compatible endpoint). The ask never dies because the local
-model is missing: it routes to the providers that ARE up.
+There is no local model: the local kernel (Ollama) was removed
+(2026-12-20). The brain is the `[upstream]` endpoint — remote, or on
+whatever machine the user chooses. A local OpenAI-compatible server
+(Ollama in OpenAI mode, llama.cpp) is just another `[[provider]]` when
+you want it; it is NOT a requirement.
 
 ```toml
-# the machine has no Ollama (no GPU): only the paid / remote providers
-# the [llm] default can stay pointed at ollama; it just never answers,
-# and the router uses the providers below instead
+# a laptop without a GPU: the [upstream] brain is remote, and the
+# optional providers are remote too
 [[provider]]
 name = "siemens"
 base_url = "https://api.example.com/v1"
 api_key_env = "SIEMENS_LLM_API_KEY"
 ```
 
-The rule: **the local model is an option, not a requirement.** A
-colleague on a laptop without a GPU configures a remote provider and
-the house runs the same way — the graph, the memory, the plugins, the
-sleep, all of it. Only the "free / offline" character changes (a remote
-provider spends an allowance). The router's graded metrics and the
-cost-aware choice work identically across providers.
+The rule: **the house never needs a local model.** The graph, the
+memory, the plugins, the sleep all run the same way — only the "free /
+offline" character changes (a remote provider spends an allowance).
+The router's graded metrics and the cost-aware choice work identically
+across providers.
 
 ## The Copilot provider
 

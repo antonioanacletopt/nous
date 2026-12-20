@@ -96,18 +96,18 @@ As autorizações em detalhe: [authentication.md](authentication.md)
 O `config.example.toml` (copiado para o `config.toml` no install) tem
 os defaults. O colega ajusta:
 - `[api]` a porta (default 8642)
-- `[llm]` / `[[provider]]` os modelos (o Ollama local **ou** os
-  providers remotos com as chaves — ver abaixo)
+- `[upstream]` o cerebro (OBRIGATORIO: endpoint OpenAI-compatible +
+  `api_key_env`) e `[[provider]]` os modelos extra (copilot, etc.,
+  com as chaves — ver abaixo)
 - `[tunnel]` o Cloudflare (se quiser a porta do telemóvel)
 - `[self_update]` o src (o dir da fonte, para a auto-melhoria)
 - `[financas]` / o banco (se quiser as financas)
 
-**O computador não tem capacidade para correr o Ollama?** (sem GPU/
-VRAM/RAM para um modelo local) — é o caso normal, não um erro. O
-Ollama local é **opcional**: o colega simplesmente não o arranca e
-configura um provider remoto (siemens, copilot, ou qualquer endpoint
-OpenAI-compatible) em `[[provider]]`. O router cai para o provider que
-está up; o ask nunca morre por falta do modelo local. O resto da casa
+**O computador não tem capacidade para correr um modelo local?** — já
+não há modelo local (o kernel Ollama foi removido em 2026-12-20): o
+cérebro é o endpoint `[upstream]` (remoto, ou de onde o user quiser).
+Se quiser, um servidor OpenAI-compatible local (Ollama em modo
+OpenAI, llama.cpp) entra como `[[provider]]` extra. O resto da casa
 (grafo, memoria, plugins, sleep) corre igual — só muda o carácter
 "gratuito/offline". Os detalhes: [providers.md](providers.md)
 (a secção "No local model").

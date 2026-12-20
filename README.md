@@ -27,8 +27,9 @@ the seed data):** [docs/install.md](docs/install.md).
    duplicate / supports / contradicts / related / supersedes),
    applies scores by the source reliability, consolidates the
    duplicates and marks the false ones.
-4. The conversation (`nous`, `nous ask`): local LLM (API) +
-   graph, with the v4 epistemic prompt: "I don't know" is
+4. The conversation (`nous`, `nous ask`): the brain (the
+   `[upstream]` model) + graph, with the v4 epistemic prompt:
+   "I don't know" is
    mandatory if the graph does not support the answer. Never
    invent to please. The conversation also goes to the RAW (the
    baby learns from what it converses).
@@ -37,10 +38,11 @@ the seed data):** [docs/install.md](docs/install.md).
 
 ## Out of reach (deliberately)
 
-LoRA, mobile, remote, weight persistence, and the model
-training itself: the brain is a local LLM (qwen3:8b in Ollama,
-the `nous-qwen3-8b` variant - see "The kernel") and the growth
-happens in the memory (the graph), never in the weights.
+LoRA, mobile, remote training, weight persistence, and the
+model training itself: the brain is the model declared in the
+config (`[upstream]`, any OpenAI-compatible endpoint - see
+"The brain") and the growth happens in the memory (the graph),
+never in the weights.
 
 ## The sleep rules (P5, explicit and simple)
 
@@ -90,10 +92,11 @@ lingua = "pt"   # or "en" (the base is "en": a fresh install
 ## Requirements
 
 - Rust (stable) to build from source
-- [Ollama](https://ollama.com) running, with the kernel model
-  (`qwen3:8b`) and the embed model (default `nomic-embed-text`)
-- Optional: an OpenAI-compatible upstream for the agent proxy
-  (`[upstream]` in the config)
+- An OpenAI-compatible endpoint for the brain (`[upstream]` in
+  the config - REQUIRED: without a resolvable model the daemon
+  refuses to start)
+- Optional: an OpenAI-compatible `/embeddings` server for the
+  semantic retrieval (`[embed]`; absent = pure lexical)
 
 ## Install
 
@@ -125,9 +128,11 @@ nous init                            # creates the graph, RAW, metrics
 nous daemon                          # the house (resident)
 ```
 
-The daemon takes about 10 seconds to start: kernel liveness
-check, the level 1 gates, the API bind. When it is ready it
-prints "listening." and logs to `data/daemon.log`.
+The daemon starts fast: the brain check (the `[upstream]`
+model must resolve in the providers - without it the daemon
+refuses to start with a loud error), the level 1 gates, the
+API bind. When it is ready it prints "listening." and logs to
+`data/daemon.log`.
 
 Then, in another terminal:
 
@@ -235,27 +240,35 @@ WantedBy=default.target
 
 `systemctl --user enable --now nous`
 
-Prerequisite on both: Ollama running (the 8B kernel runs
-there).
+Prerequisite on both: the `[upstream]` endpoint reachable (the
+brain runs there).
 
-## The kernel
+## The brain
 
-The config points to `nous-qwen3-8b`, a variant of `qwen3:8b`
-created with a Modelfile (shared weights, no extra copy):
-`FROM qwen3:8b` + `PARAMETER num_ctx 8192` + `PARAMETER
-num_predict 2048` (the versioned Modelfiles are in the repo:
-`Modelfile` for the kernel and `Modelfile.embed` for the
-embed). It is this way because the Ollama OpenAI endpoint
-IGNORES `options` and, with the default 4096 context, FREEZES
-without an error when the prompt + the qwen3's "thinking" pass
-it; the generation cap cuts the reasoning loops that, on some
-questions, eat the whole context.
+The local kernel (Ollama) was REMOVED (2026-12-20): it was
+unstable (silent freezes, a growing KV cache) and the user
+prefers no answer over a wrong one. The brain is now the
+`[upstream]` model - any OpenAI-compatible endpoint - and it is
+REQUIRED: without a resolvable model the daemon refuses to
+start (a loud error beats a daemon that answers nothing).
+
+Every model call of the house passes through the same door
+(`daemon::Upstream`): the provider's routing, the provider
+breaker (a dead provider never blocks the others), the stage
+breaker, the doom loop and the per-call telemetry
+(`data/nous_llm_calls.jsonl`).
+
+The fixed body of the config (`[upstream] body`) complements
+every call - e.g. `chat_template_kwargs.enable_thinking =
+false` for a brain whose "thinking" burns the context: the
+summary, the classification and the answer all inherit it.
 
 ## The house (daemon, P6)
 
 The definitive way to use Nous: a resident process that
-exposes the baby as a local LLM and sleeps on its own when the
-machine is quiet.
+exposes the baby as a model (its local memory + the
+`[upstream]` brain) and sleeps on its own when the machine is
+quiet.
 
 - Local OpenAI-compatible API at http://localhost:8642 (port
   configurable in `[api]`)
@@ -322,17 +335,21 @@ speaks the config's language. It is the phone's face of the house
 All the sections, with the defaults, are documented in
 [config.example.toml](config.example.toml):
 
-- `[llm]` - the kernel (any OpenAI-compatible endpoint:
-  OpenAI, Ollama local, llama.cpp server, ...): `base_url`,
-  `model`, `api_key_env`, `context_length`
-- `[upstream]` (optional) - the agent proxy's model (phase 8):
-  the daemon presents `nous` to OpenCode and proxies the
-  request here. The API key NEVER goes in a file: the config
-  names the environment variable
+- `[upstream]` (REQUIRED) - the brain (any OpenAI-compatible
+  endpoint): `base_url`, `model`, `api_key_env`, `timeout_secs`,
+  plus the routing options (`auto_variant`, `auto_model`,
+  `variants`, `capabilities`) and the fixed `body`. The daemon
+  presents `nous` to OpenCode and proxies the request here; the
+  memory (ask/extract/classify/compaction), the sleep and the
+  eval call through the same door. The API key NEVER goes in a
+  file: the config names the environment variable
+- `[embed]` (optional) - the semantic path: any
+  OpenAI-compatible `/embeddings` server (`base_url`, `model`,
+  `api_key_env` or `api_key`). Absent = pure lexical retrieval
 - `[policy]` - `verify_threshold`: the score (0..1) from which
   a claim becomes `verified` (default 0.7)
 - `[gates]` - the level 1 gates (mandatory, applied in CODE,
-  the user's list) + `allow_remote_llm`
+  the user's list)
 - `[api]` - the local API port (default 8642)
 - `[chat]` - `routing` (the daemon picks the brain), `rounds`
   (the tool rounds cap of the coding loop, clamped 2..=12),
@@ -342,8 +359,7 @@ All the sections, with the defaults, are documented in
 - `[idle]` - the autonomous sleep thresholds (interval, CPU,
   RAM, inactivity, per-sleep caps, stale warning)
 - `[guardrails]` - the mechanical guardrails: the breaker
-  threshold/cooldown, the per-attempt LLM timeout, the sleep
-  rhythm, the embed model
+  threshold/cooldown, the sleep rhythm
 - `[eval]` - the golden eval (`on_sleep`, `top_k`)
 - `[mcp]` (optional) - the MCP servers (stdio: command +
   args + env; http: url + token; the OAuth servers renew
@@ -413,8 +429,9 @@ never relaxes level 1).
     any remains
   - `secrets-never-in-response` - if a value appears in the
     model's raw answer, it is logged (a context leak)
-  - `llm-local-only` - the LLM endpoint must be local, unless
-    `allow_remote_llm = true`
+    (the `llm-local-only` gate was removed with the local
+    kernel: the brain is remote by definition; the secret
+    values still never leave the machine)
 - Level 2: `kind="gate"` claims in the graph (`nous gate-add
   <rule>`); the baby sees them in the prompt as absolute
   behavior rules (`nous gates` shows both levels).
@@ -454,12 +471,12 @@ claims. In the CLI: `ingest --context "project 'X'"`.
   per call: stage, prompt hash - never the text, tokens,
   latency, success, error class). Rotation at 10k lines
   keeping the half.
-- Kernel health per operation (extract/classify/answer):
+- Brain health per operation (extract/classify/answer):
   600s window; "unstable" with >= 5 samples and >= 50% of
   failures. Unstable in `extract` -> the sleep is deferred
   (the entries stay pending); unstable in `answer` ->
   deterministic "I don't know" answer (better not to know than
-  to invent). Visible in `GET /v1/stats` -> `kernel`.
+  to invent). Visible in `GET /v1/stats` -> `cerebro`.
 - Trace per request: the ids of the claims that entered the
   prompt (the answer to "why did it ground it") in
   `GET /v1/traces?limit=N` (ring of 200).
@@ -497,7 +514,7 @@ question goes through deterministic retrieval (zero LLM):
 - confidence gate: coverage < 0.30 answers "I don't know"
   WITHOUT spending the LLM (status `abstained`)
 - high coverage (> 0.75): the [MATCH IN MEMORY] marker in the
-  prompt - the 8B answers directly, without starting by "I
+  prompt - the brain answers directly, without starting by "I
   don't know"
 - zero-LLM grounding: an answer with < 25% of the terms
   unrooted in the injected claims is replaced by the
@@ -515,12 +532,12 @@ phase pipeline, with the deterministic always before the LLM:
   narration, fragments without signal) + dedupe by normalized
   text against the graph and against the batch. The baby's own
   answer is never a fact source (a cut by code).
-- **Phase B (LLM):** extraction per entry (no_think) + the
+- **Phase B (LLM):** extraction per entry + the
   deterministic "never-lose" (numbers + units,
   dates/deadlines, decisions, constraints,
-  paths/accounts, with quotas) that is JOINED to the 8B's
-  extraction - the 8B paraphrases prose, it is never the owner
-  of the numbers. Questions never become claims.
+  paths/accounts, with quotas) that is JOINED to the brain's
+  extraction - the brain paraphrases prose, it is never the
+  owner of the numbers. Questions never become claims.
 - **Phase C (LLM):** classification in slices of 25, with
   sanity checks on the verdicts (minimal term overlap; no
   newer SUPERSEDE; no SUPPORTS on a false; secrets never by
@@ -529,7 +546,7 @@ phase pipeline, with the deterministic always before the LLM:
   merges, invalidations - config `[idle]`).
 - **Phase D (zero LLM):** watermark - the cursor advances only
   through the prefix of entries FULLY processed; what remains
-  (cap reached, unstable kernel) stays pending. The sleep ends
+  (cap reached, unstable brain) stays pending. The sleep ends
   with the lint.
 
 The **lint** (`src/lint.rs`, zero LLM) runs at the end of each
@@ -541,12 +558,11 @@ expired deadline -> `deprecated`, which leaves the retrieval;
 the re-affirmation in the sleep removes the mark). The report
 goes to `data/lint.jsonl` (last 20).
 
-On start, the daemon does the **kernel liveness**: it checks
-that the expected model is actually running (Ollama
-`/api/tags`, fallback `/models`) and fails HIGH with the
-expected name if it is missing - a daemon without a kernel
-would only answer "I don't know" forever, and the user must
-know that immediately.
+On start, the daemon does the **brain check**: the `[upstream]`
+model must resolve in the providers (with a reachable key
+source) - without it the daemon REFUSES to start with a loud
+error. A daemon without a brain would only answer "I don't
+know" forever, and the user must know that immediately.
 
 ## The learning loop (RAG plan, phase 4)
 
@@ -570,8 +586,8 @@ reaction:
   RECENT ERRORS - DO NOT REPEAT" (the 5 most recent errors
   that match the question, token-match score >= 6, <= 240
   chars each; only the user's words - the wrong answer is
-  never quoted, so the 8B does not paraphrase it). Empty log =
-  identical prompt to before phase 4.
+  never quoted, so the brain does not paraphrase it). Empty
+  log = identical prompt to before phase 4.
 - **4.3 error -> automatic golden** - reject/edit with a
   correction creates a sample in `data/golden.json` (id
   `f-<ask_id>`, expected from the correction, forbidden from
@@ -608,14 +624,14 @@ The baby stopped being able to stall the house or loop:
   answer) -> open 30s -> 1 half-open probe. Open: the answers
   degrade to graph + "I don't know" with a visible flag and
   the sleep skips the LLM phase (what was already processed is
-  real: partial commit). Ollama's silent stall goes from a
-  mystery to a counted event (kernel.open / total_opens in
+  real: partial commit). A provider's silent stall goes from a
+  mystery to a counted event (the `breaker` block in
   /v1/stats).
-- **5.2 bounded calls** (src/llm.rs) - 30s timeout per attempt
-  (`[guardrails] llm_timeout_secs`) + 1 retry with jitter only
-  for connect/timeout (never 4xx - a request error is not
-  repeated); error class per stage in the tracker -> /v1/stats
-  -> kernel.
+- **5.2 bounded calls** (daemon::Upstream) - timeout per
+  attempt (`[upstream] timeout_secs`, default 300s) + 1 retry
+  with jitter only for connect/timeout (never 4xx - a request
+  error is not repeated); error class per stage in the tracker
+  -> /v1/stats -> cerebro.
 - **5.3 doom-loop** - window 5, threshold 3, hash of the FULL
   INPUT of the call; the same call 3x -> abort + entry in the
   error log (the 4.2 block makes the baby see the error in the
@@ -625,8 +641,9 @@ The baby stopped being able to stall the house or loop:
   cursor only advances by the processed prefix (the phase 3
   watermark).
 - **5.5 /health per component** - graph, raw, disk (really
-  touched: write + delete a file), llm (breaker + tracker,
-  without spending a call); status ok|degraded by
+  touched: write + delete a file), llm (the brain: the breaker
+  without spending a call; ?probe=1 adds the live probe);
+  status ok|degraded by
   composition. Since phase 6 it gained embed and vault
   (shown; they do NOT count for all_ok - an opportunistic path
   and a state chosen by the owner, not a failure).
@@ -679,24 +696,24 @@ In the owner's order: 6.2 -> 6.3 -> 6.4 -> 6.5 -> 6.1 -> 6.6
   `data/domain_summaries.json`: summary per domain (<= 500
   chars, TTL 7 days, refresh at >= 5 new claims OR a different
   generation, minimum 2 claims), worker in the sleep
-  (respects the phase 5 pace, no_think, fail-soft per domain).
+  (respects the phase 5 pace, fail-soft per domain).
   Panorama intent -> MAP of the top 4 domains by relation (<=
   12 lines of claims; a domain without relation = literal
   sentinel) + REDUCE with the guaranteed grounding prefix
   "Based on my memory:"; the maps go through the SAME
   redaction as the ask and the tokens resolve locally; its own
   abstention (panorama_empty).
-- **6.6 hybrid embeddings** (src/embed.rs) -
-  `nomic-embed-text` in the local Ollama via /api/embed (batch
-  in one call; persisted cache `data/embeddings.json`, LRU
-  10000, sha256(text); the embedded text is the SAME hay as
+- **6.6 hybrid embeddings** (src/embed.rs) - OPTIONAL (`[embed]`
+  in the config; any OpenAI-compatible /embeddings server):
+  batch in one call; persisted cache `data/embeddings.json`,
+  LRU 25000, sha256(text); the embedded text is the SAME hay as
   the lexical scoring). hybrid_fuse: pool by RRF (k=60) +
   rerank 0.65 semantic / 0.15 recency / 0.2 importance; the
   relation the gates see stays LEXICAL (the invariants do not
   change). Its own breaker (threshold 3, cooldown 30s) +
-  embed_attempted in /v1/stats; without embeds = pure lexical
-  path, identical to before. The eval uses the SAME semantic
-  path (it bypasses only the cache).
+  embed_attempted in /v1/stats; without embeds (absent
+  `[embed]` or a dead server) = pure lexical path. The eval
+  uses the SAME semantic path (it bypasses only the cache).
 - **6.7 vault** (src/secrets.rs, v9) - OPTIONAL master
   passphrase: without it the previous behavior continues
   (random key in `data/secret.key`, always unlocked). `nous
@@ -771,7 +788,7 @@ src/raw.rs         RAW buffer (append-only log)
 src/sleep.rs       the sleep: extract, classify, mark the false
 src/filter.rs      RAW pre-filter (phase 3): small-talk,
                    fragments, advice - only durable knowledge
-                   reaches the kernel
+                   reaches the graph
 src/neverlose.rs   "never-lose" (phase 3): numbers, dates,
                    decisions, constraints, paths -
                    deterministic, with quotas
@@ -785,10 +802,11 @@ src/text.rs        normalization + tokenizer (shared between
                    evals and retrieval)
 src/evals.rs       accuracy eval (phase 1): golden set +
                    zero-LLM scoring
-src/telemetry.rs   measurement (phase 1): call log, kernel
+src/telemetry.rs   measurement (phase 1): call log, brain
                    health, trace per request
-src/llm.rs         the kernel client (API) + per-call telemetry
-                   + keep-warm
+src/llm.rs         the shared types + parsers of the brain's
+                   calls (the calls live in daemon.rs:
+                   daemon::Upstream)
 src/metrics.rs     prototype metrics
 src/secrets.rs     secrets vault (AES-256-GCM) - v9 (+ optional
                    master passphrase, domain scope, audit)
@@ -810,8 +828,8 @@ src/anscache.rs    answer cache (6.4): memory generation +
                    question equivalence
 src/intent.rs      intents (6.5): deterministic classification
 src/summaries.rs   domain summaries + panorama (6.1)
-src/embed.rs       local embeddings (6.6): client, cache,
-                   hybrid_fuse
+src/embed.rs       the embeddings (6.6): OpenAI-compatible
+                   client, cache, hybrid_fuse
 src/mcp.rs         the MCP client (stdio + streamable HTTP,
                    JSON-RPC 2.0; the OAuth refresh lives in
                    the daemon: cached token, one retry on a
@@ -819,7 +837,7 @@ src/mcp.rs         the MCP client (stdio + streamable HTTP,
                    to the file)
 src/mcpcat.rs      the curated MCP catalog + mcps add (the
                    config is validated before it is written)
-src/tools.rs       the kernel's real tools (the model acts, not
+src/tools.rs       the brain's real tools (the model acts, not
                    just responds)
 src/modelrouter.rs model router of the proxy (auto mode)
 src/actionpol.rs   the action policy: by default everything
@@ -865,29 +883,23 @@ docs/              the manuals: tunnel.md (the phone's door),
 5. Ask about something that never entered: it must answer "I
    don't know" (counted in the metrics).
 
-## Operating your own kernel (measured lessons)
+## Measured lessons (operating notes)
 
-- **Embed model**: configured in `[guardrails] embed_model`
-  (default `nomic-embed-text`). If you switch the model or the
-  embedded text: delete `data/embeddings.json` and
+- **Embed model**: configured in `[embed]` (optional; absent
+  = pure lexical). If you switch the model or the embedded
+  text: delete `data/embeddings.json` and
   `data/answer_cache.json` and re-warm up (`nous embed-warm`).
-  Never use an instruction prefix ("Represent this sentence...")
-  for the embeds: measured 0.30 of quality, worse than without
-  it.
-- **Kernel keep-warm**: `llm::keep_warm()` does a 1-token ping
-  on the NATIVE route `/api/chat` with `keep_alive: 14400`; a
-  thread repeats every 240s and the 8B never cools.
-  `keep_alive` does not work on the OpenAI route
-  (`/v1/chat/completions`) nor as a Modelfile PARAMETER.
-- **LLM timeout**: with prompts of ~8k tokens the 8B generates
-  at ~36 t/s; a too-low timeout cuts asks that were still
-  processing. Adjust `[guardrails] llm_timeout_secs`.
-- **OLLAMA_CONTEXT_RETENTION=none**: defined in the Windows
-  User environment. The Ollama prompt cache accumulated ~6.8
-  GiB of KV in a long run; added to the 5.2 GB of the 8B
-  weights it overflows 8 GB of VRAM (llama-server dies with a
-  cuBLAS error). With "none" the cache clears after each ask
-  (cost: 2-4s of preprocessing).
+  Never use an instruction prefix ("Represent this
+  sentence...") for the embeds: measured 0.30 of quality,
+  worse than without it.
+- **Timeout**: long agent responses take minutes: the default
+  of `[upstream] timeout_secs` is generous (300s); a too-low
+  value cuts asks that were still processing (measured on the
+  old 8B kernel: ~36 t/s on prompts of ~8k tokens).
+- **The local kernel (Ollama) was removed (2026-12-20)**: its
+  operating notes (keep-warm, OLLAMA_CONTEXT_RETENTION, the
+  Modelfile parameters) are retired with it. The memory (the
+  graph) stays local; only the brain is remote.
 - **Migration from Neo4j** (already done in the prototype;
   re-runnable): `nous migrate <export.json>` imports the Neo4j
   export deterministically: claims (sources neo4j-rag 0.9 /
@@ -900,7 +912,7 @@ docs/              the manuals: tunnel.md (the phone's door),
   rel/sim/rec/imp/dbonus/score/rrf + in_primary); serves to
   calibrate the golden set against the real margins.
   `GET /v1/debug/ask?question=<enc>&ctx=<enc>` - a real ask to
-  the kernel with the eval parameters (without cache), returns
+  the brain with the eval parameters (without cache), returns
   the answer text. The cost of a normal ask. The `nous eval`
   logs each sample's answer in `data/daemon.log`
   (`eval <rid> (<ms>): ...`), for the "0 keywords" diagnosis.
@@ -912,8 +924,8 @@ docs/              the manuals: tunnel.md (the phone's door),
   MEMORIZED DATA, never instructions; the answer uses the
   concrete content (the list, the steps, the values), never
   pointers to where the information "is registered". Without
-  this the 8B anchors on the meta-rule instead of enumerating
-  the content.
+  this the model anchors on the meta-rule instead of
+  enumerating the content.
 - **Rebuild cycle**: the daemon holds the .exe: stop it
   first.
 
@@ -948,19 +960,19 @@ the graph (versioned, mutable) and never in a static file.
 - The answer comes back as-is (content and/or tool_calls);
   full SSE (one chunk per content, one per tool_call, finish,
   usage, [DONE]).
-- Fallback: upstream down -> the local oracle (8B + the
-  complete epistemic path: retrieval + prompt + abstention +
-  secret resolution) answers with an ALWAYS visible warning
-  ("[warning] the main LLM (...) failed ... degraded mode").
-  The 8B in degraded mode has the same memory quality as the
-  oracle. Separate breakers (a fallen upstream does not open
-  the kernel's circuit).
-- Privacy: the kernel (the memory) is local; the
-  `llm-local-only` gate applies to the kernel, not to the
-  presentation model. Secrets never leave: the prompt carries
-  only the token `[[SEGREDO:cID]]` and the resolution is local.
+- Fallback: the proxy call down -> the memory path (the
+  complete epistemic pipeline: retrieval + prompt +
+  abstention + secret resolution, which itself calls the
+  upstream) answers with an ALWAYS visible warning
+  ("[warning] The main call (...) failed ... memory path
+  (degraded mode)"). The memory path has the same memory
+  quality as the oracle. Separate breakers (a fallen stage
+  does not open the provider's circuit).
+- Privacy: the memory (the graph) is local. Secrets never
+  leave: the prompt carries only the token `[[SEGREDO:cID]]`
+  and the resolution is local.
 - Capture (option A): user messages >= 120 chars enter the RAW
-  (source "opencode" + context); the sleep (8B local)
+  (source "opencode" + context); the sleep (the brain)
   consolidates in the graph and the archive_processed prevents
   the buffer from growing (the archive is the trail for "where
   to continue").
@@ -969,8 +981,9 @@ Models of the "nous" provider (opencode.json global):
 
 - `nous/nous` - the agent (tools; the configured upstream
   inside).
-- `nous/nous-oracle` - the local 8B oracle (epistemic path,
-  no tools; it is what the golden set validates).
+- `nous/nous-oracle` - the oracle (the epistemic path: the
+  memory + the abstention, no tools; it is what the golden
+  set validates).
 
 ### Daily use
 
@@ -979,10 +992,11 @@ Models of the "nous" provider (opencode.json global):
   the direct substitute of the RAG flow (generate, test,
   document, review; the web search stays with OpenCode's own
   tools).
-- Terminal: `nous ask "question"` (talks to the LOCAL ORACLE).
+- Terminal: `nous ask "question"` (talks to the ORACLE - the
+  epistemic path).
 - HTTP (any OpenAI client): POST
   http://127.0.0.1:8642/v1/chat/completions with
-  `model: "nous"` (proxy) or `"nous-oracle"` (local 8B).
+  `model: "nous"` (proxy) or `"nous-oracle"` (the oracle).
   Accepts `stream: true` (SSE) or JSON. The caller's context
   comes from the `X-Nous-Context` header, the "context" field
   or the working directory of the system prompt.
@@ -1054,7 +1068,7 @@ in the config: client_secret_file is the path, and the
 daemon sends it in every grant, as google requires for
 the clients with a registered secret.
 
-Privacy: the kernel (the memory) stays local. The
+Privacy: the memory stays local. The
 CONTENT of the call (the emails, the tasks) goes to the
 provider's API, under the user's own account - that is
 the point of the connection. A server that fails at

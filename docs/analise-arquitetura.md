@@ -31,7 +31,6 @@ flowchart TD
   ORCH --> RET[Pesquisa e recuperacao]
   RET --> GRAPH[(Grafo Relate)]
   RET --> EMB[Embeddings locais]
-  ORCH --> LOCAL[LLM local Ollama]
   ORCH --> UP[Um upstream configurado]
   UP --> ROUTER[Selecao entre modelos desse upstream]
   ORCH --> TOOLS[Ferramentas internas e MCP]
@@ -204,8 +203,8 @@ modelo deve ser revista por ti, como qualquer alteracao.
 ## Copilot e selecao de modelos (atualizado na 5.37)
 
 Implementado: os providers sao config (`[[provider]]`), ver
-`docs/providers.md`. Em producao estao o Siemens (o default), o
-Ollama local e o GitHub Copilot, este pelo SDK oficial em Rust, com o
+`docs/providers.md`. Em producao estao o Siemens (o default) e o
+GitHub Copilot, este pelo SDK oficial em Rust, com o
 runtime num processo filho, sem ferramentas e com todas as permissoes
 negadas. Cada chamada passa por uma unica porta (`Upstream`), com um
 circuit breaker por provider e o consumo mensal por provider. A quota
