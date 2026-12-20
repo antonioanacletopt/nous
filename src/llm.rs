@@ -187,10 +187,10 @@ impl Llm {
     /// spent); `think: false` turns it off (thinking absent,
     /// content 362 chars, 120 tokens vs 400). The options on the
     /// OpenAI endpoint are IGNORED (the same lesson as num_ctx), so
-    /// the no_think call goes through the native endpoint — the same
-    /// one keep_warm uses. If the native endpoint fails with an HTTP
-    /// error (non-Ollama provider, old Ollama without the option),
-    /// it degrades to the plain OpenAI route.
+    /// the no_think call goes through the native endpoint. If the
+    /// native endpoint fails with an HTTP error (non-Ollama provider,
+    /// old Ollama without the option), it degrades to the plain
+    /// OpenAI route.
     pub fn chat(
         &self,
         stage: &str,
@@ -200,38 +200,6 @@ impl Llm {
         no_think: bool,
     ) -> Result<ChatOut> {
         self.chat_once(stage, request_id, system, user, no_think)
-    }
-
-    /// 7: keep-warm — a 1-token ping on the NATIVE Ollama endpoint
-    /// (keep_alive only works there; the OpenAI route ignores
-    /// options, the same lesson as num_ctx). The daemon runs it
-    /// every 4 min: without this, Ollama evicts the model after 5min
-    /// of inactivity, the first ask of the period pays the reload
-    /// (30-90s, and GPU discovery can time out mid-way) and dies
-    /// inside the retry window ("error sending request" with no
-    /// apparent reason).
-    pub fn keep_warm(&self) -> Result<()> {
-        let base = self.base_url.trim_end_matches('/');
-        let base = base.strip_suffix("/v1").unwrap_or(base);
-        let body = json!({
-            "model": self.model,
-            "messages": [{"role": "user", "content": "."}],
-            "stream": false,
-            "keep_alive": 14400,
-            // the SAME ctx as the real asks: a different ctx
-            // risked a runner restart on every ping
-            "options": {"num_ctx": self.context_length, "num_predict": 1}
-        });
-        let r = self
-            .client
-            .post(format!("{base}/api/chat"))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()?;
-        if !r.status().is_success() {
-            anyhow::bail!("keep-warm: HTTP {}", r.status().as_u16());
-        }
-        Ok(())
     }
 
     /// 5.1 + 5.2: the bounded call. Before going out: the circuit
@@ -384,8 +352,7 @@ em cooldown (5.1); a resposta degrada para o grafo"
     /// OpenAI-compatible route (reasoning active; for calls with
     /// no_think=false). keep_alive does NOT go here — Ollama ignores
     /// options on the OpenAI endpoint (the same lesson as num_ctx);
-    /// it lives in the Modelfile of the nous-qwen3-8b variant (4h)
-    /// and in the native keep_warm.
+    /// it lives in the Modelfile of the nous-qwen3-8b variant (4h).
     fn chat_openai(
         &self,
         stage: &str,

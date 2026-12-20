@@ -2192,20 +2192,15 @@ impl Daemon {
         // startup (the Ollama was not responding), so it is removed.
         // The model is now the upstream (the config's [upstream]).
         self.graph.set_meta("kernel_check_ts", now_ts()).ok();
-        // 7: kernel keep-warm (1 token/4min, keep_alive 14400 on the
-        // native endpoint) — keeps the model loaded between usage
-        // periods; without this the first ask after inactivity would die on
-        // reload. Fail-soft: a failure logs and the next cycle repeats.
-        {
-            let llm = self.llm.clone();
-            let log_path = self.log_path.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(240));
-                if let Err(e) = llm.keep_warm() {
-                    append_log(&log_path, &format!("keep-warm: {e}"));
-                }
-            });
-        }
+        // 7 (2026-12-20): the kernel keep-warm was REMOVED. The liveness
+        // check above was already dropped the same day (the local kernel
+        // (Ollama) is unstable and the user prefers no answer over a wrong
+        // one; the daemon uses the upstream, the API, exclusively). The
+        // keep-warm pings kept failing (Ollama is not running) and
+        // polluted the log every 4 minutes for a kernel that is no longer
+        // on the request path. The compaction and the oracle-ask that
+        // still reference the local kernel are fail-soft: with Ollama off
+        // they keep the previous state and the conversation goes on.
         // 5.18: the Cloudflare tunnel (the phone's door) — the
         // daemon OWNS cloudflared: it spawns it, watches it and
         // respawns it (before 5.18 the tunnel had no owner: it died
