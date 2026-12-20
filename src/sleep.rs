@@ -33,8 +33,8 @@ use crate::config::Config;
 use crate::feedback::{self, ErrorEntry};
 use crate::gates::{self, Gates};
 use crate::guardrails::{call_signature, Pace};
+use crate::daemon::Upstream;
 use crate::graph::{Claim, ClaimDraft, Graph};
-use crate::llm::Llm;
 use crate::metrics::Metrics;
 use crate::raw::{now_ts, parse_date, RawEntry, RawLog};
 use crate::secrets::SecretStore;
@@ -131,12 +131,13 @@ fn norm_key(t: &str) -> String {
 /// `max_entries`: entry limit per sleep (the daemon uses the config
 /// value; the CLI uses None = all). `ops`: kernel health tracker
 /// (phase 1) — if the "extract" operation is unstable, sleep defers
-/// itself without spending the kernel (the entries stay pending).
+/// itself without spending the brain (the entries stay pending).
 /// `lint_path`: data/lint.jsonl (3.5/3.6: sleep ends with a zero-LLM
 /// lint + reversible decay).
 /// step 2: cap on the answer that goes into the extractor — the call
-/// must fit in the kernel's context (Ollama hangs without an error if
-/// it overflows) and the essential part of a summary appears early.
+/// must fit in the model's context (an overflow is a hard error, or
+/// a hang, depending on the provider) and the essential part of a
+/// summary appears early.
 const EXTRACT_ANSWER_CAP: usize = 4000;
 
 /// step 2: what goes into the extractor. The question (text) ALWAYS
@@ -173,7 +174,9 @@ pub struct SleepParams<'a> {
     pub cfg: &'a Config,
     pub g: &'a Graph,
     pub raw: &'a RawLog,
-    pub llm: &'a Llm,
+    /// the brain (2026-12-20: the upstream — the local kernel was
+    /// removed)
+    pub upstream: &'a Upstream,
     pub m: &'a mut Metrics,
     pub max_entries: Option<usize>,
     pub secrets: &'a SecretStore,
@@ -187,7 +190,7 @@ pub struct SleepParams<'a> {
 
 pub fn run(p: &mut SleepParams) -> Result<Report> {
     let SleepParams {
-        cfg, g, raw, llm, m, max_entries, secrets, gates, ops, lint_path, traces,
+        cfg, g, raw, upstream, m, max_entries, secrets, gates, ops, lint_path, traces,
     } = p;
     let cursor = g.meta_value("raw_cursor")? as u64;
     let mut entries = raw.pending(cursor)?;
@@ -201,23 +204,23 @@ pub fn run(p: &mut SleepParams) -> Result<Report> {
     if entries.is_empty() {
         return Ok(rep);
     }
-    // phase 1.4: kernel unstable on 'extract' (>=5 samples and >=50%
+    // phase 1.4: brain unstable on 'extract' (>=5 samples and >=50%
     // failures in a 600s window) -> don't spend the kernel: the
     // entries stay pending (the cursor does NOT advance) and the
     // next sleep retries.
     if ops.is_unhealthy("extract") {
         eprintln!(
-            "sleep deferred: kernel unstable on 'extract' (600s window); \
+            "sleep deferred: brain unstable on 'extract' (600s window); \
 {} entries stay pending",
             entries.len()
         );
         return Ok(rep);
     }
     // 5.1: breaker open on 'extract' (consecutive failures counted in
-    // Llm) -> defer like the unstable kernel: a dead dependency is
-    // not pounded on, and sleep is not the right place to wait 30s
+    // the brain) -> defer like the unstable brain: a dead dependency
+    // is not pounded on, and sleep is not the right place to wait 30s
     // for a probe that ask will do anyway
-    if llm.breaker().is_open("extract") {
+    if upstream.breaker().is_open("extract") {
         eprintln!(
             "sleep deferred: circuit breaker open on 'extract' (5.1); \
 {} entries stay pending",
@@ -364,7 +367,7 @@ If there are no claims in the text, respond [].";
         // after sleep after caps). Entry goes through without
         // claims, like junk.
         let sig = call_signature("extract", system, &user);
-        if llm.doom().record(&sig) {
+        if upstream.doom().record(&sig) {
             rep.doom_loops += 1;
             eprintln!("extract {rid}: doom-loop (3 identical calls in 5) - abort");
             doom_error_log(&err_log, &sig, "extract");
@@ -374,7 +377,7 @@ If there are no claims in the text, respond [].";
         // 5.4: minimum pace between calls
         pace.wait();
         llm_calls += 1;
-        let v = match llm.chat_json("extract", &rid, system, &user, true) {
+        let v = match upstream.chat_json("extract", &rid, system, &user) {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("{e}");
@@ -498,7 +501,7 @@ If there are no claims in the text, respond [].";
             // 3.2: the verdict goes through sanity (and the strict
             // re-ask may spend 1 extra call — counted)
             let v = classify(&mut ClassifyParams {
-                g, existing: &existing, llm, gates, secrets,
+                g, existing: &existing, upstream, gates, secrets,
                 new: claim, new_source: &entries[i].source,
                 sleep_ts, llm_calls: &mut llm_calls, max_calls,
                 pace: &mut pace, err_log: &err_log,
@@ -677,7 +680,7 @@ the rest stays pending",
                 .load()
                 .unwrap_or_default();
             match crate::summaries::refresh_summaries(
-                llm,
+                upstream,
                 &summaries_store,
                 &all,
                 &ents2,
@@ -804,10 +807,10 @@ pub fn prune_routes(g: &Graph, all: &[Claim]) -> Result<usize> {
 }
 
 /// How many existing claims per classification call: the prompt must
-/// fit in the kernel's context (4096 tokens, and qwen3 "thinking"
-/// counts against it - a full prompt + reasoning makes Ollama HANG).
-/// Lists in chunks: each call fits with room to spare and scales
-/// forever.
+/// fit in the model's context (thinking, when the provider enables
+/// it, counts against it — a full prompt + reasoning overflowed the
+/// local kernel, measured). Lists in chunks: each call fits with
+/// room to spare and scales forever.
 const CLASSIFY_CHUNK: usize = 25;
 
 /// MEASURED: the classifier was already sweeping ALL chunks of the
@@ -861,7 +864,7 @@ fn rank_chunks(existing: &[Claim], new_text: &str) -> Vec<usize> {
 struct ClassifyParams<'a> {
     g: &'a Graph,
     existing: &'a [Claim],
-    llm: &'a Llm,
+    upstream: &'a Upstream,
     gates: &'a Gates,
     secrets: &'a SecretStore,
     new: &'a Extracted,
@@ -875,7 +878,7 @@ struct ClassifyParams<'a> {
 
 fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
     let ClassifyParams {
-        g, existing, llm, gates, secrets, new, new_source,
+        g, existing, upstream, gates, secrets, new, new_source,
         sleep_ts, llm_calls, max_calls, pace, err_log,
     } = p;
     let mut best: Option<Verdict> = None;
@@ -902,7 +905,7 @@ fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
             .collect::<Vec<_>>()
             .join("\n");
         let sig = call_signature("classify", &new.text, &chunk_sig);
-        if llm.doom().record(&sig) {
+        if upstream.doom().record(&sig) {
             eprintln!(
                 "classify {rid}: doom-loop (same chunk re-classified \
 3x in 5) - stop; the verdict falls to 'new'"
@@ -918,7 +921,7 @@ fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
         // 5.4: minimum pace between calls
         pace.wait();
         **llm_calls += 1;
-        let v = classify_one(gates, secrets, llm, chunk, &new.text, new_source, &rid)?;
+        let v = classify_one(gates, secrets, upstream, chunk, &new.text, new_source, &rid)?;
         if v.action != "new" {
             let better = !matches!(&best, Some(b) if rank(&b.action) <= rank(&v.action));
             if better {
@@ -929,7 +932,7 @@ fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
     }
     let v = best.unwrap_or_default();
     sanity(&mut SanityParams {
-        g, llm, gates, secrets,
+        g, upstream, gates, secrets,
         chunk: best_chunk, new, v: &v,
         llm_calls,
     })
@@ -941,7 +944,7 @@ fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
 /// The sanity check's parameters (5.40c: the struct replaces the 8 args)
 struct SanityParams<'a> {
     g: &'a Graph,
-    llm: &'a Llm,
+    upstream: &'a Upstream,
     gates: &'a Gates,
     secrets: &'a SecretStore,
     chunk: &'a [Claim],
@@ -952,7 +955,7 @@ struct SanityParams<'a> {
 
 fn sanity(p: &mut SanityParams) -> Result<Verdict> {
     let SanityParams {
-        g, llm, gates, secrets, chunk, new, v, llm_calls,
+        g, upstream, gates, secrets, chunk, new, v, llm_calls,
     } = p;
     let mut out = v.clone();
     if out.action == "new" {
@@ -1057,7 +1060,7 @@ fn sanity(p: &mut SanityParams) -> Result<Verdict> {
     // disputed, no guessing (3.2).
     if out.action != "new" && out.ref_id.is_some() && out.reason.trim().len() < 4 {
         **llm_calls += 1;
-        let strict = match classify_one_strict(gates, secrets, llm, chunk, &new.text, v, "reask") {
+        let strict = match classify_one_strict(gates, secrets, upstream, chunk, &new.text, v, "reask") {
             Ok(s) => s,
             Err(e) => {
                 // the re-ask failed (LLM): keep the original verdict
@@ -1109,7 +1112,7 @@ fn rank(action: &str) -> u8 {
 fn classify_one(
     gates: &Gates,
     secrets: &SecretStore,
-    llm: &Llm,
+    upstream: &Upstream,
     existing: &[Claim],
     new_text: &str,
     new_source: &str,
@@ -1167,16 +1170,16 @@ equivalente\"}}\n\
 respond with ONLY a JSON object: {{\"action\": \"...\", \"ref_id\": \
 \"cX\" or null, \"reason\": \"...\"}}",
     );
-    parse_verdict(gates, secrets, llm, system, &body, rid)
+    parse_verdict(gates, secrets, upstream, system, &body, rid)
 }
 
 /// 3.2: the strict re-ask — a DIFFERENT prompt (the same prompt only
-/// reproduces the same 8B error), without examples, with the doubt
+/// reproduces the same brain error), without examples, with the doubt
 /// explicit.
 fn classify_one_strict(
     gates: &Gates,
     secrets: &SecretStore,
-    llm: &Llm,
+    upstream: &Upstream,
     existing: &[Claim],
     new_text: &str,
     v: &Verdict,
@@ -1199,7 +1202,7 @@ Existing claims:\n\
 respond with ONLY a JSON object: {{\"action\": \"...\", \"ref_id\": \
 \"cX\" or null, \"reason\": \"...\"}}"
     );
-    parse_verdict(gates, secrets, llm, &system, &body, tag)
+    parse_verdict(gates, secrets, upstream, &system, &body, tag)
 }
 
 /// classifier call + tolerant parsing (shared by the normal verdict
@@ -1207,7 +1210,7 @@ respond with ONLY a JSON object: {{\"action\": \"...\", \"ref_id\": \
 fn parse_verdict(
     gates: &Gates,
     secrets: &SecretStore,
-    llm: &Llm,
+    upstream: &Upstream,
     system: &str,
     body: &str,
     rid: &str,
@@ -1216,7 +1219,7 @@ fn parse_verdict(
     // (the new fact's text can contain one)
     let system = gates::prompt_gated(gates, secrets, system)?;
     let body = gates::prompt_gated(gates, secrets, body)?;
-    let v = match llm.chat_json("classify", rid, &system, &body, true) {
+    let v = match upstream.chat_json("classify", rid, &system, &body) {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("{e}");

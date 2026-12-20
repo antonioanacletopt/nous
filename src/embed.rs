@@ -1,18 +1,20 @@
-/// 6.6 (RAG plan): local embeddings + LRU cache + own breaker.
+/// 6.6 (RAG plan): embeddings + LRU cache + own breaker.
 ///
-/// - model: configurable in the config ([guardrails] embed_model) via
-///   Ollama (local, no cloud). 7: bge-m3 (multilingual PT-EN — the
-///   nomic was English-centric and the semantic distance of a PT
-///   question vs an EN claim was low, measured 0.40-0.70)
-/// - Ollama's native endpoint: POST {root}/api/embed
-///   (the root is the LLM base_url without the /v1 suffix)
+/// 2026-12-20: the local kernel (Ollama) was removed — the embed
+/// endpoint is now OPTIONAL in the config ([embed]): any
+/// OpenAI-compatible server (Ollama in OpenAI mode, vLLM, a
+/// corporate gateway). Absent = no semantic path (the retrieval is
+/// purely lexical — the fail-soft design, unchanged).
+///
+/// - model + base_url + key: the [embed] section of the config
+/// - OpenAI-compatible endpoint: POST {base}/embeddings
+///   (body {model, input}; response {data: [{embedding, index}]})
 /// - cache: sha256(text) -> vector, persisted in data/embeddings.json
 ///   (the baby's memory changes little; re-embedding everything on
 ///   every startup wasted CPU for nothing) — LRU cap of EMBED_CACHE_MAX
-/// - own BREAKER (independent from the Llm): the embed dying does not
-///   take down the ask (retrieval falls back to pure lexical + the
-///   embed_attempted flag says what the process did)
-/// - 10s timeout per call (the reference uses 10s; the embed is fast)
+/// - own BREAKER (independent from the brain): the embed dying does
+///   not take down the ask (retrieval falls back to pure lexical +
+///   the embed_attempted flag says what the process did)
 ///
 /// [A: embedding_service.py, reranker.py — the RRF and the rerank live
 /// in retrieval.rs, where the two rankings meet]
@@ -27,16 +29,17 @@ use std::time::Duration;
 
 use crate::guardrails::CircuitBreaker;
 
-/// 6.6: dimension of nomic-embed-text
-/// 7: expected dimension per model (the switch to bge-m3 made the
-/// dimension a fact of the MODEL, not of the library). 0 = unknown
-/// model: no check (cosine with diverging dimensions returns 0 and the
-/// hybrid falls back to lexical — failing high is only worth it when
-/// the dimension is known).
+/// expected dimension per model (the dimension is a fact of the
+/// MODEL, not of the library). 0 = unknown model: no check (cosine
+/// with diverging dimensions returns 0 and the hybrid falls back to
+/// lexical — failing high is only worth it when the dimension is
+/// known).
 pub fn expected_dim(model: &str) -> usize {
     match model {
         "nomic-embed-text" => 768,
         "bge-m3" | "bge-m3-cpu" => 1024,
+        "text-embedding-3-small" => 1536,
+        "text-embedding-3-large" => 3072,
         _ => 0,
     }
 }
@@ -97,25 +100,39 @@ pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
-/// 6.6: parse of the /api/embed response — validated (Ollama returns
-/// different envelopes per version; the "silent freeze" is only caught
-/// by validation, lesson from phase 5).
+/// Parse of the OpenAI-compatible /embeddings response — validated
+/// (the "silent failure" is only caught by validation, lesson from
+/// phase 5). Envelope: { "data": [{ "embedding": [...], "index": i }] }
+/// (ordered by index: the provider does not guarantee the input
+/// order in the response).
 pub fn parse_embed_response(
     v: &serde_json::Value,
     n: usize,
     dim: usize,
 ) -> Result<Vec<Vec<f64>>> {
-    let emb = v
-        .get("embeddings")
+    let data = v
+        .get("data")
         .and_then(|x| x.as_array())
-        .ok_or_else(|| anyhow!("embed: sem 'embeddings' na resposta"))?;
-    if emb.len() != n {
-        anyhow::bail!("embed: {} vetores para {} textos", emb.len(), n);
+        .ok_or_else(|| anyhow!("embed: sem 'data' na resposta"))?;
+    if data.len() != n {
+        anyhow::bail!("embed: {} vetores para {} textos", data.len(), n);
     }
+    // order by index (input order is the contract of the caller)
+    let mut indexed: Vec<(usize, &serde_json::Value)> = data
+        .iter()
+        .map(|d| {
+            (
+                d.get("index").and_then(|i| i.as_u64()).unwrap_or(u64::MAX) as usize,
+                d,
+            )
+        })
+        .collect();
+    indexed.sort_by_key(|(i, _)| *i);
     let mut out = Vec::with_capacity(n);
-    for e in emb {
-        let arr = e
-            .as_array()
+    for (_i, d) in indexed {
+        let arr = d
+            .get("embedding")
+            .and_then(|e| e.as_array())
             .ok_or_else(|| anyhow!("embed: vetor nao e array"))?;
         let v: Vec<f64> = arr
             .iter()
@@ -136,11 +153,15 @@ pub fn parse_embed_response(
 }
 
 /// 6.6: the embeds client (the daemon has ONE, shared ask/eval/sleep).
+/// 2026-12-20: OPTIONAL — it only exists when the config has the
+/// [embed] section (the local kernel was removed).
 pub struct EmbedClient {
     client: Client,
-    /// Ollama root (without /v1)
+    /// OpenAI-compatible root (e.g. http://localhost:11434/v1)
     base: String,
     pub model: String,
+    /// the bearer key (None = the endpoint does not require it)
+    api_key: Option<String>,
     /// 7: expected dimension of the vectors (expected_dim of the model)
     dim: usize,
     breaker: CircuitBreaker,
@@ -151,15 +172,16 @@ pub struct EmbedClient {
 }
 
 impl EmbedClient {
-    pub fn new(ollama_root: &str, model: &str) -> Result<Self> {
+    pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> Result<Self> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(EMBED_TIMEOUT_SECS))
             .build()?;
         Ok(Self {
             client,
-            base: ollama_root.trim_end_matches('/').to_string(),
+            base: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
+            api_key,
             dim: expected_dim(model),
             breaker: CircuitBreaker::new(EMBED_FAILURE_THRESHOLD, EMBED_COOLDOWN_SECS),
             attempted: AtomicBool::new(false),
@@ -191,11 +213,14 @@ impl EmbedClient {
         let mut out: Vec<Vec<f64>> = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(EMBED_BATCH) {
             let body = serde_json::json!({"model": self.model, "input": chunk});
-            let resp = self
+            let mut req = self
                 .client
-                .post(format!("{}/api/embed", self.base))
-                .json(&body)
-                .send();
+                .post(format!("{}/embeddings", self.base))
+                .json(&body);
+            if let Some(k) = &self.api_key {
+                req = req.bearer_auth(k);
+            }
+            let resp = req.send();
             match resp {
                 Ok(r) if r.status().is_success() => {
                     let v: serde_json::Value = r.json()?;
@@ -270,8 +295,8 @@ pub struct HybridData {
     pub now: i64,
 }
 
-/// 6.6: build the HybridData: cache first, Ollama only for what is
-/// missing (batch). Failure -> Err (the caller does the lexical
+/// 6.6: build the HybridData: cache first, the endpoint only for
+/// what is missing (batch). Failure -> Err (the caller does the lexical
 /// fallback; the cache stays as it was). `texts`: (claim_id, text) —
 /// the caller decides the text (the same haystack as the lexical
 /// scoring: the comparison is coherent).
@@ -307,8 +332,8 @@ pub fn build_hybrid(
     };
     // the claims (everything missing, BOUNDED 7): an ask never embeds
     // more than EMBED_ASK_TOP claims without cache — with the 10k
-    // claims of the migration, the first ask cannot depend on Ollama
-    // being free for minutes. What is missing from the cache is the
+    // claims of the migration, the first ask cannot depend on the
+    // embed server being free for minutes. What is missing from the cache is the
     // most recent (the order of texts is the one of list_claims:
     // event_time DESC); the warmup fills the rest.
     // Fail-soft: a failing chunk does NOT take down the hybrid — what
@@ -362,7 +387,7 @@ pub fn build_hybrid(
 /// texts in batches of EMBED_BATCH: what is already in the cache is
 /// skipped (deterministic resumption — re-running does not
 /// re-embed), what is missing is embedded in chunks with a short
-/// pause between them (Ollama shares the machine with the 8B kernel).
+/// pause between them (the endpoint is shared with other consumers).
 /// Fail-soft: a failure stops the walk and returns what already went
 /// up; the cache on disk stays as it was at the last save.
 /// Returns (embedded, pending).
@@ -440,23 +465,36 @@ mod tests {
         // vectors in the declared dimension (8) to pass validation
         let a: Vec<f64> = (0..8).map(|i| i as f64 * 0.001).collect();
         let b: Vec<f64> = (0..8).map(|i| 1.0 + i as f64 * 0.001).collect();
-        let ok = serde_json::json!({"embeddings": [a.clone(), b.clone()]});
+        // the OpenAI envelope (index order: b first, a second — the
+        // parse must reorder by index)
+        let ok = serde_json::json!({
+            "data": [
+                {"embedding": b.clone(), "index": 1},
+                {"embedding": a.clone(), "index": 0}
+            ]
+        });
         let v = parse_embed_response(&ok, 2, 8).unwrap();
         assert_eq!(v.len(), 2);
+        assert_eq!(v[0], a);
         assert_eq!(v[1], b);
         // number of vectors != number of texts -> error
         assert!(parse_embed_response(&ok, 3, 8).is_err());
-        // no 'embeddings' -> error (the malformed envelope from phase 5)
+        // no 'data' -> error (the malformed envelope from phase 5)
         assert!(parse_embed_response(&serde_json::json!({}), 1, 8).is_err());
         // non-numeric component -> error
         let mut bad: Vec<serde_json::Value> = a.iter().map(|x| serde_json::json!(x)).collect();
         bad.push(serde_json::json!("x"));
-        assert!(parse_embed_response(&serde_json::json!({"embeddings": [bad]}), 1, 8).is_err());
+        assert!(parse_embed_response(
+            &serde_json::json!({"data": [{"embedding": bad, "index": 0}]}),
+            1,
+            8
+        )
+        .is_err());
         // wrong dimension = wrong model -> error
-        let wrong = serde_json::json!({"embeddings": [[1.0, 2.0]]});
+        let wrong = serde_json::json!({"data": [{"embedding": [1.0, 2.0], "index": 0}]});
         assert!(parse_embed_response(&wrong, 1, 8).is_err());
         // unknown dimension (0) -> no dimension check
-        let unknown = serde_json::json!({"embeddings": [[1.0, 2.0]]});
+        let unknown = serde_json::json!({"data": [{"embedding": [1.0, 2.0], "index": 0}]});
         assert!(parse_embed_response(&unknown, 1, 0).is_ok());
     }
 
@@ -496,7 +534,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("warmup-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
         let store = EmbedCacheStore::open(&d);
-        let client = EmbedClient::new("http://127.0.0.1:1", "nomic-embed-text").unwrap();
+        let client = EmbedClient::new("http://127.0.0.1:1", "nomic-embed-text", None).unwrap();
         let texts: Vec<(String, String)> =
             (0..10).map(|i| (format!("c{i}"), format!("texto {i}"))).collect();
         // dead endpoint: zero embedded, nothing pending, cache intact
@@ -517,7 +555,7 @@ mod tests {
 
     #[test]
     fn embed_empty_does_not_call() {
-        let client = EmbedClient::new("http://127.0.0.1:1", "nomic-embed-text").unwrap();
+        let client = EmbedClient::new("http://127.0.0.1:1", "nomic-embed-text", None).unwrap();
         assert!(client.embed(&[]).is_ok());
         assert!(!client.attempted()); // empty does not even count as an attempt
         // with the dead endpoint: clean failure + the flag gets marked

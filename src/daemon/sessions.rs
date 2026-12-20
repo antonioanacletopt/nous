@@ -23,7 +23,7 @@ pub const SESSION_GLOBAL: &str = "__global__";
 pub const SESSION_HEADER: &str = "\nCURRENT SESSION (the ongoing conversation, not yet consolidated by sleep). What was said in the conversation is a fact ABOUT THE CONVERSATION: if the question is about what was said or asked in this session, or a short answer to a question you asked, the conversation is your material — do not abstain because of low memory coverage.\n";
 
 /// build 5.6.1: the capability bridge — the system HAS access to
-/// the internet (the daemon fetches pages; the kernel answers from memory).
+/// the internet (the daemon fetches pages; the brain answers from memory).
 /// MEASURED: the 8B's trained prior said "nao tenho acesso a
 /// internet" even with rule 14 in the middle of the prompt; and what
 /// triggers the denial ("mostra um poema") does NOT touch the internet

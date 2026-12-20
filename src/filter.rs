@@ -1,7 +1,7 @@
 /// 3.1 (RAG plan): deterministic pre-filter on RAW — only durable
 /// knowledge reaches the extractor (zero LLM). Small-talk,
 /// fragments, advice and progress narration drop BEFORE spending
-/// the kernel.
+/// the brain.
 ///
 /// Decisions (faithful to the plan, adapted to the baby):
 /// - plans ("vou X", "decidi X") do NOT drop: for the baby this is

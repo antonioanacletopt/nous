@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
-    pub llm: LlmConfig,
     #[serde(default)]
     pub policy: Policy,
     #[serde(default)]
@@ -21,11 +20,16 @@ pub struct Config {
     /// doom loop, sleep rhythm) + 6.6 (embed model)
     #[serde(default)]
     pub guardrails: GuardrailsConfig,
-    /// phase 8: upstream model of the agent proxy (Nous presents itself
-    /// as a model to OpenCode and proxies to it). None = no proxy;
-    /// the daemon stays with only the local oracle
+    /// 2026-12-20: the BRAIN (REQUIRED). The local kernel (Ollama)
+    /// was removed — the daemon uses the upstream exclusively: the
+    /// proxy presents "nous" to the clients, and the memory
+    /// (ask/extract/classify/compaction), the sleep and the eval all
+    /// call through it. Without it the daemon refuses to start
+    pub upstream: UpstreamConfig,
+    /// 2026-12-20: the embed endpoint (OPTIONAL — absent = pure
+    /// lexical retrieval, the fail-soft path)
     #[serde(default)]
-    pub upstream: Option<UpstreamConfig>,
+    pub embed: Option<EmbedConfig>,
     /// 5.37: the model providers ([[provider]]: name, base_url,
     /// api_key_env, monthly_token_limit). A model is "<name>/<id>";
     /// a bare id belongs to the provider serving [upstream]. Empty =
@@ -33,12 +37,13 @@ pub struct Config {
     #[serde(default, rename = "provider")]
     pub providers: Vec<crate::providers::ProviderConfig>,
     /// build 5.7: MCP servers (stdio transport: the daemon starts
-    /// the processes and exposes the tools to the kernel). Empty = no
+    /// the processes and exposes the tools to the brain). Empty = no
     /// MCP (the daemon continues with only the builtin tools)
     #[serde(default)]
     pub mcp: crate::mcp::McpConfig,
-    /// build 5.8: chat orchestration (local/upstream routing).
-    /// Absent = default (routing ON)
+    /// build 5.8: chat orchestration (routing: the proxy for the
+    /// heavy work, the direct ask for the rest). Absent = default
+    /// (routing ON)
     #[serde(default)]
     pub chat: ChatConfig,
     /// build 5.10: policy of the shell (exec) tool. `allow`
@@ -206,11 +211,11 @@ impl Default for TunnelConfig {
     }
 }
 
-/// build 5.8: chat orchestration (the local kernel decides the route).
-/// Complex work goes through the SAME proxy route as the agents
-/// (one proxy, N consumers); the rest stays on the local oracle
-/// (epistemic discipline in code). routing OFF = everything local
-/// (5.7 behavior, byte for byte)
+/// build 5.8: chat orchestration. Complex work goes through the SAME
+/// proxy route as the agents (one proxy, N consumers); the rest is
+/// the direct ask to the brain (memory + claims, epistemic discipline
+/// in code). routing OFF = everything direct (5.7 behavior, byte
+/// for byte)
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatConfig {
     #[serde(default = "default_chat_routing")]
@@ -415,9 +420,9 @@ fn default_upstream_timeout() -> u64 {
     300
 }
 
-/// phase 5 (RAG plan): mechanical guardrails — everything deterministic,
-/// zero LLM. Ollama's silent stalling stops being a mystery and
-/// becomes a counted event.
+/// phase 5 (RAG plan): mechanical guardrails — everything
+/// deterministic, zero LLM. A silent stall stops being a mystery
+/// and becomes a counted event.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct GuardrailsConfig {
@@ -425,14 +430,9 @@ pub struct GuardrailsConfig {
     pub breaker_threshold: u32,
     /// 5.1: cooldown of an open breaker (seconds) before the probe
     pub breaker_cooldown_secs: u64,
-    /// 5.2: timeout per LLM attempt (seconds); a response is a request
-    /// and at most the sum of 2 attempts (1 retry)
-    pub llm_timeout_secs: u64,
     /// 5.4: minimum interval between LLM calls within a sleep
     /// (seconds; 0 disables the rhythm)
     pub sleep_llm_min_interval_secs: f64,
-    /// 6.6: local embed model (Ollama)
-    pub embed_model: String,
 }
 
 impl Default for GuardrailsConfig {
@@ -440,16 +440,14 @@ impl Default for GuardrailsConfig {
         Self {
             breaker_threshold: crate::guardrails::BREAKER_THRESHOLD,
             breaker_cooldown_secs: crate::guardrails::BREAKER_COOLDOWN_SECS,
-            llm_timeout_secs: 30,
             sleep_llm_min_interval_secs: 1.0,
-            embed_model: "nomic-embed-text".to_string(),
         }
     }
 }
 
 /// phase 1 (RAG plan): the golden set lives in data/golden.json; the eval
 /// is deterministic with zero LLM, but each sample is a REAL ask to
-/// the kernel (that is why running on each sleep is off by default — it
+/// the brain (that is why running on each sleep is off by default — it
 /// takes minutes)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -553,36 +551,25 @@ fn default_max_invalidations() -> u64 {
     25
 }
 
+/// 2026-12-20: the EMBED endpoint (OPTIONAL). Any
+/// OpenAI-compatible /embeddings server (Ollama in OpenAI mode,
+/// vLLM, a corporate gateway). Absent = no semantic path: the
+/// retrieval is purely lexical (the fail-soft design — the embed
+/// dying never degrades the ask). The key follows the house's
+/// rule: the env var named in api_key_env (or, since config.toml
+/// is gitignored, a direct api_key)
 #[derive(Debug, Clone, Deserialize)]
-pub struct LlmConfig {
+pub struct EmbedConfig {
+    /// the OpenAI-compatible root (e.g. http://localhost:11434/v1)
     pub base_url: String,
+    /// the embed model (bge-m3, nomic-embed-text, ...)
     pub model: String,
-    pub api_key_env: String,
-    /// direct key in the config (config.toml is gitignored);
-    /// if absent, uses the environment variable api_key_env
+    /// direct key in the config (config.toml is gitignored)
     #[serde(default)]
     pub api_key: Option<String>,
-    /// context (num_ctx) requested from the LLM per request. The kernel
-    /// qwen3:8b by default only has 4096: with the prompt full of
-    /// claims + the model's "thinking", Ollama HANGS (no error).
-    /// 8192 gives margin for hundreds of claims.
-    #[serde(default = "default_context_length")]
-    pub context_length: u32,
-    /// cap of generated tokens (num_predict). qwen3 "thinks" before
-    /// answering and, in some questions, the reasoning goes into a
-    /// loop and eats the whole context (Ollama hangs). The cap limits
-    // the reasoning without hurting short responses (JSON extraction,
-    // classification or a conversation phrase).
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: u32,
-}
-
-fn default_context_length() -> u32 {
-    8192
-}
-
-fn default_max_tokens() -> u32 {
-    2048
+    /// name of the environment variable that holds the key
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -717,16 +704,6 @@ config.example.toml para config.toml",
             }
         }
         Ok(cfg)
-    }
-
-    pub fn api_key(&self) -> Result<String> {
-        if let Some(k) = &self.llm.api_key {
-            if !k.is_empty() {
-                return Ok(k.clone());
-            }
-        }
-        std::env::var(&self.llm.api_key_env)
-            .with_context(|| format!("variavel de ambiente {} nao definida (ou coloca api_key no config.toml)", self.llm.api_key_env))
     }
 }
 

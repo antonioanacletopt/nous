@@ -367,7 +367,7 @@ fn house_client() -> &'static reqwest::blocking::Client {
 /// Is the house running? If so, the CLI operates THROUGH the API: the
 /// graph store has a single writer (the daemon), so the CLI cannot open it.
 /// 5.17: bounded retries — the probe can lose the race with the house
-/// (the daemon binds the port only after the kernel check, seconds
+/// (the daemon binds the port only after the brain check, seconds
 /// after start): a single shot turns a starting house into "no house"
 /// and the CLI dies on the storage lock with a misleading error
 fn daemon_base(cfg: &config::Config) -> Option<String> {
@@ -431,7 +431,7 @@ fn post_json_soft(
     })
 }
 
-/// build 5.7: simple GET (the listing of the kernel's tools)
+/// build 5.7: simple GET (the listing of the brain's tools)
 fn get_json(base: &str, path: &str) -> Result<serde_json::Value> {
     let v: serde_json::Value = house_client()
         .get(format!("{base}{path}"))
@@ -546,12 +546,12 @@ fn line_exit(face: &mut dyn face::Face, exit: i64) {
 }
 
 /// build 2: the agent loop in the REPL — the Nous receives the task
-/// and decides the commands (1 call to the kernel per step, in the
+/// and decides the commands (1 call to the brain per step, in the
 /// daemon); the action policy applies to each one: by default ask
 /// (s=once, sempre, N=refuse). The "sempre" creates the exception
 /// in the graph (action-rule claim, visible with `nous rules`); the
-/// refused one goes back to the transcript and the 8B adapts. Step
-/// cap = guard against doom-loop.
+/// refused one goes back to the transcript and the model adapts.
+/// Step cap = guard against doom-loop.
 fn agent_task(base: &str, face: &mut dyn face::Face, ctx: &str, task: &str) -> Result<()> {
     const MAX_STEPS: usize = 5;
     // the command runs WHERE THE USER IS (the REPL is "in any
@@ -1038,7 +1038,7 @@ fn canvas_action(base: &str, face: &mut dyn face::Face, msg: &str) -> Result<()>
 }
 
 /// build 5.6: web <url> — the web as a memory source. The daemon
-/// (which has internet; the kernel does not) fetches the page,
+/// (which has internet; the model does not) fetches the page,
 /// extracts the text and stores it in the graph as claims
 /// [fonte: web]. The question about the topic is answered from
 /// memory.
@@ -1115,7 +1115,7 @@ fn memory_action(base: &str, face: &mut dyn face::Face, rest: &str) -> Result<()
     Ok(())
 }
 
-/// build 5.7: list the kernel's tools (GET /v1/tools) — the
+/// build 5.7: list the brain's tools (GET /v1/tools) — the
 /// builtin (always) + those of the MCP servers and the state of
 /// each server. It is the verification door for "the user connected
 /// an MCP and the Nous recognized it".
@@ -2305,7 +2305,7 @@ fn conversation(
                 continue;
             }
         }
-        // build 5.7: the kernel's tools (builtin + MCP) — the
+        // build 5.7: the brain's tools (builtin + MCP) — the
         // user sees what the Nous has at its disposal (and the
         // state of the MCP servers; the "recognize" of the servers
         // is measurable)
@@ -2839,16 +2839,13 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
             let g = graph
                 .as_ref()
                 .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
-            let llm = llm::Llm::new(
-                &cfg.llm.base_url,
-                &cfg.llm.model,
-                &cfg.api_key()?,
-                cfg.llm.context_length,
-                cfg.llm.max_tokens,
-                &cfg.guardrails,
-            )?;
+            // 2026-12-20: the sleep's brain is the UPSTREAM (the
+            // local kernel was removed): it comes from the REQUIRED
+            // [upstream] section (build_upstream refuses to start
+            // without a resolvable model — the same rule as the daemon)
+            let idioma = crate::lang::Idioma::parse(&cfg.linguagem.lingua);
+            let (_providers, up) = daemon::build_upstream(&cfg, &data, idioma)?;
             let gates = gates::Gates::from_config(&cfg.gates);
-            gates.check_startup(&cfg.llm.base_url)?;
             let mut m = metrics::Metrics::load(&mpath);
             // phase 1: outside the house, sleep does not record
             // telemetry (empty tracker = never "unstable"); it only
@@ -2859,7 +2856,7 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
             let traces = telemetry::TraceRing::new();
             let lint_path = data.join("lint.jsonl");
             let rep = sleep::run(&mut sleep::SleepParams {
-                cfg: &cfg, g, raw: &raw, llm: &llm,
+                cfg: &cfg, g, raw: &raw, upstream: &up,
                 m: &mut m, max_entries: None,
                 secrets: &vault, gates: &gates, ops: &ops,
                 lint_path: &lint_path, traces: &traces,
@@ -3358,9 +3355,6 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                     println!("  [{}] {}", if on { "ON" } else { "off" }, item["id"].as_str().unwrap_or("?"));
                     println!("      {}", item["descricao"].as_str().unwrap_or(""));
                 }
-                if v["allow_remote_llm"].as_bool().unwrap_or(false) {
-                    println!("  (allow_remote_llm = true)");
-                }
                 println!("{}", ct("gates_n2"));
                 let l2 = v["level2"].as_array().cloned().unwrap_or_default();
                 if l2.is_empty() {
@@ -3385,9 +3379,6 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
             for (id, desc, on) in gates.list_level1() {
                 println!("  [{}] {id}", if on { "ON" } else { "off" });
                 println!("      {desc}");
-            }
-            if gates.allow_remote() {
-                println!("  (allow_remote_llm = true)");
             }
             println!("{}", ct("gates_n2"));
             let l2: Vec<_> = g.list_claims(400)?.into_iter().filter(|c| c.kind == "gate").collect();
@@ -4017,15 +4008,10 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                     }
                 }
             }
-            let llm = llm::Llm::new(
-                &cfg.llm.base_url,
-                &cfg.llm.model,
-                &cfg.api_key()?,
-                cfg.llm.context_length,
-                cfg.llm.max_tokens,
-                &cfg.guardrails,
-            )?;
-            let d = daemon::Daemon::new(&cfg, g, raw, llm, &data, vault)?;
+            // 2026-12-20: the brain (the upstream) is built INSIDE
+            // Daemon::new (build_upstream) — the daemon refuses to
+            // start without a resolvable model (loud error)
+            let d = daemon::Daemon::new(&cfg, g, raw, &data, vault)?;
             d.run()?;
         }
     }

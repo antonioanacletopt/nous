@@ -167,13 +167,13 @@ pub struct CacheStore {
 }
 
 impl CacheStore {
-    /// 6.4: the kernel's answer cache (the default file).
+    /// 6.4: the brain's answer cache (the default file).
     pub fn open(data_dir: &Path) -> Self {
         Self::open_named(data_dir, "answer_cache.json")
     }
 
     /// 5.16r (2): a cache with its OWN file (the chat path has its own
-    /// generation — its puts must never kill the kernel's entries).
+    /// generation — its puts must never kill the brain's entries).
     pub fn open_named(data_dir: &Path, name: &str) -> Self {
         Self {
             path: data_dir.join(name),
@@ -421,14 +421,14 @@ mod tests {
 
     #[test]
     fn open_named_uses_its_own_file() {
-        // 5.16r (2): the chat cache must never touch the kernel's
+        // 5.16r (2): the chat cache must never touch the brain's
         // entries (separate files, separate generations)
         let d = std::env::temp_dir().join(format!("anscache-named-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
-        let kernel = CacheStore::open(&d);
+        let brain = CacheStore::open(&d);
         let chat = CacheStore::open_named(&d, "answer_cache_chat.json");
         chat.put("pergunta x", "resposta x", &[], "genX", 1).unwrap();
-        assert!(kernel.load().unwrap().entries.is_empty(), "kernel intact");
+        assert!(brain.load().unwrap().entries.is_empty(), "brain intact");
         assert_eq!(chat.load().unwrap().entries.len(), 1);
         std::fs::remove_dir_all(&d).ok();
     }

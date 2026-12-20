@@ -20,7 +20,7 @@ use super::*;
 /// conversation, without a special pipeline.
 /// The tool loop's parameters (5.40c: the struct replaces the 12 args)
 pub(super) struct ToolLoopParams<'a> {
-    pub llm: &'a Llm,
+    pub upstream: &'a Upstream,
     pub secrets: &'a SecretStore,
     pub graph: &'a Graph,
     pub entities: &'a crate::entities::EntityTable,
@@ -45,7 +45,7 @@ pub(super) struct ToolLoopParams<'a> {
 }
 
 pub(super) fn tool_loop(p: ToolLoopParams<'_>) -> Result<(String, bool), String> {
-    let ToolLoopParams { llm, secrets, graph, entities, embed, embed_cache, mcp, plugins, db, tool_env, rid, messages, tools_defs, log } = p;
+    let ToolLoopParams { upstream, secrets, graph, entities, embed, embed_cache, mcp, plugins, db, tool_env, rid, messages, tools_defs, log } = p;
     let mut messages: Vec<J> = messages.to_vec();
     let mut used = 0usize;
     // build 5.7 (MEASURED): the call of the previous round (name +
@@ -56,7 +56,7 @@ pub(super) fn tool_loop(p: ToolLoopParams<'_>) -> Result<(String, bool), String>
     // the grounding gate (the base stops being only the claims)
     let mut tools_ok = false;
     loop {
-        let out = llm
+        let out = upstream
             .chat_tools("answer", rid, &messages, tools_defs)
             .map_err(|e| e.to_string())?;
         if out.tool_calls.is_empty() {
@@ -64,9 +64,9 @@ pub(super) fn tool_loop(p: ToolLoopParams<'_>) -> Result<(String, bool), String>
                 // 10d: the same policy as the no-tools path —
                 // empty -> retry 1x; empty again -> the caller does the
                 // deterministic abstention
-                log(&format!("{rid}: tools: empty response from the kernel - retry 1x"));
+                log(&format!("{rid}: tools: empty response from the brain - retry 1x"));
                 let rid2 = format!("{rid}-r1");
-                let o2 = llm
+                let o2 = upstream
                     .chat_tools("answer", &rid2, &messages, tools_defs)
                     .map_err(|e| e.to_string())?;
                 return Ok((o2.text, tools_ok));
@@ -87,7 +87,7 @@ pub(super) fn tool_loop(p: ToolLoopParams<'_>) -> Result<(String, bool), String>
                 "{rid}: tools: the model repeats the same call - \
 force final answer with the material already obtained"
             ));
-            return Ok((forced_final_answer(llm, rid, &mut messages, log), tools_ok));
+            return Ok((forced_final_answer(upstream, rid, &mut messages, log), tools_ok));
         }
         last_calls = Some(signature);
         used += 1;
@@ -97,10 +97,10 @@ force final answer with the material already obtained"
 force final answer with the material already obtained",
                 tools::MAX_TOOL_ROUNDS
             ));
-            return Ok((forced_final_answer(llm, rid, &mut messages, log), tools_ok));
+            return Ok((forced_final_answer(upstream, rid, &mut messages, log), tools_ok));
         }
         // the assistant message comes back WITH the calls (the format
-        // that the continuation expects in Ollama)
+        // that the continuation expects in OpenAI)
         let calls: Vec<J> = out
             .tool_calls
             .iter()

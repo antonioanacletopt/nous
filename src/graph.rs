@@ -230,8 +230,8 @@ impl Graph {
     /// Set a meta counter, creating it when missing. Before: only an
     /// existing key was updated (MATCH ... SET), so every key other
     /// than the two created at open() was silently dropped
-    /// (last_sleep_ts, kernel_check_ts, router_canary_ts: MEASURED
-    /// 2026-12-13, the daily canaries ran on every 30s tick)
+    /// (last_sleep_ts, router_canary_ts: MEASURED 2026-12-13, the
+    /// daily canaries ran on every 30s tick)
     pub fn set_meta(&self, key: &str, value: i64) -> Result<()> {
         let rows = self.run(
             "MATCH (m:Meta {key: $k}) SET m.value = $v RETURN m.key AS k",

@@ -28,7 +28,7 @@ use std::path::Path;
 
 use crate::entities::{resolve, Entity};
 use crate::graph::{claim_line, Claim};
-use crate::llm::Llm;
+use crate::daemon::Upstream;
 use crate::retrieval::score_question;
 use crate::secrets::SecretStore;
 
@@ -144,7 +144,7 @@ pub fn needs_refresh(
 /// 6.1: generate (or regenerate) the summary of ONE domain (1 kernel
 /// call, contract no-thinking — it is a small call).
 fn summarize_one(
-    llm: &Llm,
+    upstream: &Upstream,
     domain: &str,
     lines: &[String],
     rid: &str,
@@ -156,7 +156,7 @@ fn summarize_one(
         domain,
         lines.join("\n")
     );
-    let out = llm.chat("summary", rid, system, &user, true)?;
+    let out = upstream.chat("summary", rid, system, &user)?;
     let text: String = out.text.chars().take(SUMMARY_MAX_CHARS).collect();
     if text.trim().is_empty() {
         anyhow::bail!("resumo vazio");
@@ -168,7 +168,7 @@ fn summarize_one(
 /// that need it. Fail-soft per domain: one failure keeps the old one
 /// and goes on. Returns the number of summaries refreshed.
 pub fn refresh_summaries(
-    llm: &Llm,
+    upstream: &Upstream,
     store: &SummaryStore,
     claims: &[Claim],
     ents: &[Entity],
@@ -191,7 +191,7 @@ pub fn refresh_summaries(
         let lines: Vec<String> = dclaims.iter().map(claim_line).collect();
         // 5.4: the minimum pace between calls applies here too
         pace.wait();
-        match summarize_one(llm, &domain, &lines, rid) {
+        match summarize_one(upstream, &domain, &lines, rid) {
             Ok(summary) => {
                 list.retain(|s| s.domain != domain);
                 list.push(DomainSummary {
@@ -223,7 +223,7 @@ the old one): {e}"
 /// answer, with the grounding prefix. Returns (answer,
 /// claim_ids, prompt_chars, status).
 pub fn panorama(
-    llm: &Llm,
+    upstream: &Upstream,
     secrets: &SecretStore,
     user_text: &str,
     claims: &[Claim],
@@ -280,7 +280,7 @@ pub fn panorama(
             }
         };
         prompt_chars += map_system.len() as u64 + user_r.len() as u64;
-        match llm.chat("panorama", rid, map_system, &user_r, true) {
+        match upstream.chat("panorama", rid, map_system, &user_r) {
             Ok(out) => {
                 let t = out.text.trim();
                 if t.to_lowercase().contains(PANORAMA_SENTINEL) {
@@ -319,7 +319,7 @@ relacao com a pergunta).".to_string(),
             .join("\n")
     );
     prompt_chars += reduce_system.len() as u64 + reduce_user.len() as u64;
-    match llm.chat("panorama", rid, reduce_system, &reduce_user, true) {
+    match upstream.chat("panorama", rid, reduce_system, &reduce_user) {
         Ok(out) => {
             let mut text = out.text.trim().to_string();
             // guaranteed grounding prefix (the 8B does not always comply)
@@ -331,7 +331,7 @@ relacao com a pergunta).".to_string(),
         }
         Err(e) => {
             // the reduce died: return the raw notes (better than
-            // nothing; the map calls already spent the kernel)
+            // nothing; the map calls already spent the brain)
             let text = format!(
                 "Com base na minha memoria: {}",
                 notes
@@ -449,7 +449,9 @@ mod tests {
 
     #[test]
     fn panorama_no_memory_is_abstention() {
-        // no LLM: empty group -> abstention before any call
+        // no brain call: empty group -> abstention before any call
+        // (the upstream is built on a dead port: the path must not
+        // reach it)
         let claims = vec![claim(
             "c1",
             "O user mora em Lisboa",
@@ -457,16 +459,38 @@ mod tests {
             "verified",
             1,
         )];
-        let guard = crate::config::GuardrailsConfig::default();
-        let llm = Llm::new("http://127.0.0.1:1/v1", "modelo", "k", 4096, 512, &guard)
-            .unwrap();
+        std::env::set_var("NOUS_TEST_SUMMARIES_KEY", "k");
+        let cfg = crate::config::UpstreamConfig {
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            model: "modelo".to_string(),
+            api_key_env: "NOUS_TEST_SUMMARIES_KEY".to_string(),
+            timeout_secs: 10,
+            body: None,
+            variants: None,
+            auto_variant: false,
+            auto_model: false,
+            capabilities: Default::default(),
+        };
+        let (provs, _) = crate::providers::Providers::from_config(
+            &[],
+            Some(("http://127.0.0.1:1", "NOUS_TEST_SUMMARIES_KEY")),
+            &std::env::temp_dir(),
+        );
+        let up = crate::daemon::Upstream::new(
+            &cfg,
+            &crate::config::GuardrailsConfig::default(),
+            std::sync::Arc::new(provs),
+            crate::lang::Idioma::Pt,
+        )
+        .unwrap();
         let d = std::env::temp_dir().join(format!("panorama-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).ok();
         let secrets = SecretStore::open(&d).unwrap();
         let (ans, ids, _pc, status) =
-            panorama(&llm, &secrets, "futebol", &claims, &[], "t", &|_| {});
+            panorama(&up, &secrets, "futebol", &claims, &[], "t", &|_| {});
         assert!(ans.starts_with("Nao sei"));
         assert!(ids.is_empty());
         assert_eq!(status, "panorama_empty");
+        std::env::remove_var("NOUS_TEST_SUMMARIES_KEY");
     }
 }

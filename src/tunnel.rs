@@ -258,7 +258,7 @@ fn wait_healthy(
 }
 
 /// the supervisor loop: spawn, watch, respawn. Runs in its own
-/// thread (the daemon's run() starts it, like the keep-warm).
+/// thread (the daemon's run() starts it).
 /// `stop` = the clean-exit flag (kill the child and leave; the pid
 /// file's cleanup covers the hard-kill case at the next start)
 ///

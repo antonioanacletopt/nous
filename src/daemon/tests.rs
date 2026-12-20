@@ -2398,8 +2398,8 @@ fn parse_agent_action_final_and_fail_safe() {
 #[test]
 fn parse_agent_memory_and_priority() {
     // pure memory
-    match parse_agent_reply("[MEMORIA: Que modelo e o kernel local do Nous?]") {
-        AgentDecision::Memory(q) => assert_eq!(q, "Que modelo e o kernel local do Nous?"),
+    match parse_agent_reply("[MEMORIA: Que modelo e o cerebro do Nous?]") {
+        AgentDecision::Memory(q) => assert_eq!(q, "Que modelo e o cerebro do Nous?"),
         other => panic!("expected memory, got: {other:?}"),
     }
     // memory in lowercase + spaces (the 8B varies)
@@ -3009,7 +3009,7 @@ fn heavy_task_detector_only_for_heavy_work() {
     // light tasks are NOT heavy (the review would only be noise)
     assert!(!is_heavy_task("Conta os ficheiros .rs no diretorio src"));
     assert!(!is_heavy_task("Mostra a config atual"));
-    assert!(!is_heavy_task("Que modelo e o kernel local do Nous?"));
+    assert!(!is_heavy_task("Que modelo e o cerebro do Nous?"));
 }
 
 #[test]

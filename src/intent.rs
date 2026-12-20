@@ -129,7 +129,7 @@ pub fn classify(text: &str) -> Intent {
 }
 
 /// 6.5: the deterministic greeting reply (the minimal layer doesn't
-/// even reach the LLM: greeting doesn't spend the kernel).
+/// even reach the LLM: greeting doesn't spend the brain).
 pub fn greeting_reply(text: &str, lang: crate::lang::Idioma) -> String {
     let n = norm_pt(text);
     let thanks = n.contains("obrigado")

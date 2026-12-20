@@ -17,7 +17,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as J};
 use rand::RngCore;
@@ -29,7 +29,7 @@ use crate::evals;
 use crate::feedback::{self, AskRecord};
 use crate::gates::{self, Gates};
 use crate::graph::{claim_line, ClaimDraft, Graph};
-use crate::llm::Llm;
+
 use crate::mcp;
 use crate::metrics::Metrics;
 use crate::raw::{now_ts, RawLog};
@@ -223,19 +223,17 @@ fn wait_retry_after(
         .flatten()
 }
 
-/// 5.11 (C7b): kernel liveness with bounded waiting. The logon race:
-/// at logon the daemon (nous-daemon.bat) and Ollama (Ollama.lnk) start
-// kernel_check_until REMOVED (2026-12-20): the local kernel (Ollama) is
-// unstable and the user prefers no answer over a wrong one. The daemon
-// uses the upstream (the API) exclusively. The kernel check was blocking
-// the daemon's startup (the reqwest::blocking::get in the daemon guard
-// was blocking forever), so it is removed.
-/// 8: the upstream model of the agent proxy (configurable). Has its
-/// own breaker: a dead upstream does not open the local kernel's
-/// circuit (the fallback needs it alive)
-struct Upstream {
+/// The brain of the house (2026-12-20: the local kernel was removed —
+/// the daemon uses the upstream exclusively). One door for every
+/// model call of the memory (ask/extract/classify/compact/sleep/eval):
+/// the providers' routing (5.37), the provider breaker (a dead
+/// provider does not block the others), the stage breaker, the doom
+/// loop and the per-call telemetry. Its own breaker: a dead upstream
+/// does not open the circuit of the other providers (the router's
+/// fallback needs them alive)
+pub struct Upstream {
     client: reqwest::blocking::Client,
-    model: String,
+    pub model: String,
     /// 5.37: every call goes to the provider of its body's model
     providers: Arc<crate::providers::Providers>,
     /// 8: original config (to read body, variants and auto_variant)
@@ -243,10 +241,19 @@ struct Upstream {
     /// one breaker key per provider ("proxy:<name>"): a provider in
     /// cooldown never blocks the others
     breaker: Arc<crate::guardrails::CircuitBreaker>,
+    /// 2026-12-20: the brain IS the upstream (the local kernel /
+    /// Ollama was removed). These fields carry the discipline the
+    /// old Llm had, on the same client: the doom-loop window (the
+    /// sleep re-classifying the same chunk) and the per-call
+    /// telemetry (the call log + the per-operation tracker that
+    /// /health and the sleep's defer read)
+    doom: Arc<crate::guardrails::DoomLoop>,
+    log: Option<Arc<crate::telemetry::CallLog>>,
+    ops: Option<Arc<crate::telemetry::OpTracker>>,
 }
 
 impl Upstream {
-    fn new(
+    pub fn new(
         cfg: &crate::config::UpstreamConfig,
         guard: &crate::config::GuardrailsConfig,
         providers: Arc<crate::providers::Providers>,
@@ -273,7 +280,313 @@ impl Upstream {
                 guard.breaker_threshold,
                 guard.breaker_cooldown_secs,
             )),
+            doom: Arc::new(crate::guardrails::DoomLoop::new()),
+            log: None,
+            ops: None,
         })
+    }
+
+    /// 2026-12-20: the per-operation breaker (for /health, the
+    /// stats and the sleep's defer). The keys are the STAGES
+    /// ("answer", "extract", "classify", "compact", ...) — the same
+    /// state the old Llm tracked, now on the brain that exists
+    pub fn breaker(&self) -> &crate::guardrails::CircuitBreaker {
+        &self.breaker
+    }
+
+    /// 2026-12-20: the doom-loop window (shared, like the breaker):
+    /// the sleep records the signature of each call and stops
+    /// repeating the same one
+    pub fn doom(&self) -> &crate::guardrails::DoomLoop {
+        &self.doom
+    }
+
+    /// Phase 1 (RAG plan): attach telemetry (the daemon does this
+    /// once at startup). Without it (the CLI outside the house), the
+    /// calls simply don't record anything
+    pub fn attach_telemetry(
+        &mut self,
+        log: Arc<crate::telemetry::CallLog>,
+        ops: Arc<crate::telemetry::OpTracker>,
+    ) {
+        self.log = Some(log);
+        self.ops = Some(ops);
+    }
+
+    /// the config's fixed fields (chat_template_kwargs etc.)
+    /// complete the body — never overriding what the method built
+    /// explicitly (the same discipline as the proxy's body)
+    fn merge_body(&self, body: &mut J) {
+        if let Some(obj) = self.config.body.as_ref().and_then(|v| v.as_object()) {
+            if let Some(o) = body.as_object_mut() {
+                for (k, val) in obj {
+                    o.entry(k.clone()).or_insert_with(|| val.clone());
+                }
+            }
+        }
+    }
+
+    /// the per-call record (the same line the old Llm wrote:
+    /// stage, prompt hash, tokens, latency, success, error class)
+    fn record(&self, p: &crate::llm::RecordParams) {
+        if let (Some(log), Some(ops)) = (&self.log, &self.ops) {
+            log.record(&crate::telemetry::CallRecord {
+                ts: crate::telemetry::now_ms(),
+                request_id: p.request_id.clone(),
+                stage: p.stage.clone(),
+                prompt_hash: p.hash.clone(),
+                user_chars: p.user_chars,
+                latency_ms: p.latency_ms,
+                success: p.success,
+                prompt_tokens: p.pt,
+                completion_tokens: p.ct,
+                error: p.error.clone(),
+            });
+            ops.record(&p.stage, p.success, p.latency_ms);
+        }
+    }
+
+    /// Simple conversation with a system prompt (the brain's
+    /// answer/extract/classify/compact calls). `stage`: the pipeline
+    /// operation — the breaker and the tracker key it, so /health
+    /// says WHERE the model is unstable. `request_id`: the request
+    /// that triggered the call (links the call log to the trace).
+    /// There is NO no_think: thinking is a property of the
+    /// provider's body (the [upstream] body in the config), not a
+    /// per-call option
+    pub fn chat(
+        &self,
+        stage: &str,
+        request_id: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<crate::llm::ChatOut> {
+        if !self.breaker.allow(stage) {
+            return Err(anyhow!(
+                "circuit breaker aberto ({stage}): a dependencia esta \
+em cooldown; a resposta degrada para o grafo"
+            ));
+        }
+        let mut body = json!({
+            "model": self.model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ],
+            "temperature": 0.0,
+            "stream": false
+        });
+        self.merge_body(&mut body);
+        let t0 = Instant::now();
+        let hash = crate::llm::hash8(system);
+        let res = self.call(&body);
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok(v) => {
+                // a 200 with a malformed envelope (no
+                // choices[0].message.content) also lands in the log:
+                // it's the "silent failure" the telemetry exists
+                // to catch
+                let text = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(|s| s.to_string());
+                match text {
+                    Some(t) => {
+                        let out = crate::llm::ChatOut {
+                            text: t,
+                            prompt_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                            completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                        };
+                        self.breaker.on_success(stage);
+                        self.record(&crate::llm::RecordParams {
+                            stage: stage.to_string(),
+                            request_id: request_id.to_string(),
+                            hash,
+                            user_chars: user.len() as u64,
+                            latency_ms,
+                            success: true,
+                            pt: out.prompt_tokens,
+                            ct: out.completion_tokens,
+                            error: None,
+                        });
+                        Ok(out)
+                    }
+                    None => {
+                        self.breaker.on_failure(stage);
+                        self.record(&crate::llm::RecordParams {
+                            stage: stage.to_string(),
+                            request_id: request_id.to_string(),
+                            hash,
+                            user_chars: user.len() as u64,
+                            latency_ms,
+                            success: false,
+                            pt: 0,
+                            ct: 0,
+                            error: Some("sem conteudo na resposta (200)".to_string()),
+                        });
+                        Err(anyhow!("LLM: sem conteudo na resposta"))
+                    }
+                }
+            }
+            Err(e) => {
+                let cls = crate::llm::error_class(&e);
+                self.breaker.on_failure(stage);
+                self.record(&crate::llm::RecordParams {
+                    stage: stage.to_string(),
+                    request_id: request_id.to_string(),
+                    hash,
+                    user_chars: user.len() as u64,
+                    latency_ms,
+                    success: false,
+                    pt: 0,
+                    ct: 0,
+                    error: Some(cls),
+                });
+                Err(e)
+            }
+        }
+    }
+
+    /// The call WITH TOOLS (the ask's tool loop). The retry and the
+    /// provider's breaker come from `call` (C3 + the watchdog); the
+    /// stage breaker and the telemetry are layered on top (the same
+    /// discipline the old Llm had)
+    pub fn chat_tools(
+        &self,
+        stage: &str,
+        request_id: &str,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+    ) -> Result<crate::llm::ChatOutTools> {
+        if !self.breaker.allow(stage) {
+            return Err(anyhow!(
+                "circuit breaker aberto ({stage}): a dependencia esta \
+em cooldown; a resposta degrada para o grafo"
+            ));
+        }
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "temperature": 0.0,
+            "stream": false
+        });
+        self.merge_body(&mut body);
+        let t0 = Instant::now();
+        let hash = crate::llm::hash8(&body.to_string());
+        let chars = crate::llm::messages_chars(messages);
+        let res = self.call(&body);
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok(v) => {
+                let msg = &v["choices"][0]["message"];
+                let text = msg["content"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let tool_calls = crate::llm::parse_tool_calls(msg);
+                if tool_calls.is_empty() && text.trim().is_empty() {
+                    self.breaker.on_failure(stage);
+                    self.record(&crate::llm::RecordParams {
+                        stage: stage.to_string(),
+                        request_id: request_id.to_string(),
+                        hash,
+                        user_chars: chars,
+                        latency_ms,
+                        success: false,
+                        pt: 0,
+                        ct: 0,
+                        error: Some("tools: vazio".to_string()),
+                    });
+                    Err(anyhow!("LLM tools: resposta vazia"))
+                } else {
+                    let out = crate::llm::ChatOutTools {
+                        prompt_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                        completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                        text,
+                        tool_calls,
+                    };
+                    self.breaker.on_success(stage);
+                    self.record(&crate::llm::RecordParams {
+                        stage: stage.to_string(),
+                        request_id: request_id.to_string(),
+                        hash,
+                        user_chars: chars,
+                        latency_ms,
+                        success: true,
+                        pt: out.prompt_tokens,
+                        ct: out.completion_tokens,
+                        error: None,
+                    });
+                    Ok(out)
+                }
+            }
+            Err(e) => {
+                let cls = crate::llm::error_class(&e);
+                self.breaker.on_failure(stage);
+                self.record(&crate::llm::RecordParams {
+                    stage: stage.to_string(),
+                    request_id: request_id.to_string(),
+                    hash,
+                    user_chars: chars,
+                    latency_ms,
+                    success: false,
+                    pt: 0,
+                    ct: 0,
+                    error: Some(cls),
+                });
+                Err(e)
+            }
+        }
+    }
+
+    /// Conversation that expects JSON in the response; tolerant
+    /// parse (the model may answer with code fences). The parse
+    /// failure is also recorded (class "parse"): that's where a
+    /// weak model shows its inconsistency
+    pub fn chat_json(
+        &self,
+        stage: &str,
+        request_id: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<J> {
+        let out = self.chat(stage, request_id, system, user)?;
+        match crate::llm::parse_json(&out.text) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if let Some(log) = &self.log {
+                    log.record(&crate::telemetry::CallRecord {
+                        ts: crate::telemetry::now_ms(),
+                        request_id: request_id.to_string(),
+                        stage: format!("{stage}-parse"),
+                        prompt_hash: String::new(),
+                        user_chars: user.len() as u64,
+                        latency_ms: 0,
+                        success: false,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        error: Some("parse".to_string()),
+                    });
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The live probe of /health?probe=1 (the old llm::check
+    /// verified the local kernel; the kernel is gone — now the brain
+    /// is the upstream): a minimal call that costs almost nothing
+    pub fn ping(&self) -> Result<()> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": [{ "role": "user", "content": "." }],
+            "max_tokens": 1,
+            "stream": false
+        });
+        self.merge_body(&mut body);
+        self.call(&body)?;
+        Ok(())
     }
 
     /// pass-through call: the body is already built (enriched
@@ -679,6 +992,56 @@ impl Upstream {
     }
 }
 
+/// 2026-12-20: the brain's construction (the providers + the
+/// upstream). The upstream is REQUIRED (the local kernel was
+/// removed): without a resolvable model the daemon does not start
+/// (a loud startup error beats a daemon that answers nothing).
+/// The skipped providers (no key, bad name) are logged — fail-soft,
+/// like before
+pub fn build_upstream(
+    cfg: &crate::config::Config,
+    data_dir: &Path,
+    // build 5.15 (phase 4): the UI's language (the startup error
+    // is user-visible)
+    lang: crate::lang::Idioma,
+) -> Result<(Arc<crate::providers::Providers>, Upstream)> {
+    let (providers, notes) = crate::providers::Providers::from_config(
+        &cfg.providers,
+        Some((cfg.upstream.base_url.as_str(), cfg.upstream.api_key_env.as_str())),
+        data_dir,
+    );
+    for n in &notes {
+        append_log(&data_dir.join("daemon.log"), n);
+    }
+    append_log(
+        &data_dir.join("daemon.log"),
+        &format!(
+            "providers: {} (default: {})",
+            providers
+                .list()
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            providers.default_name()
+        ),
+    );
+    let up = Upstream::new(
+        &cfg.upstream,
+        &cfg.guardrails,
+        Arc::new(providers),
+        lang,
+    )
+    .with_context(|| {
+        format!(
+            "upstream obrigatorio (o kernel local foi removido): \
+o modelo '{}' nao resolve nos providers",
+            cfg.upstream.model
+        )
+    })?;
+    Ok((up.providers.clone(), up))
+}
+
 /// 5.10 (B): an upstream call with or without stream. No sink:
 /// `call` (byte for byte the same as before). With sink: `call_stream`
 /// (the text deltas go to the TUI as they arrive; a dead client
@@ -990,9 +1353,11 @@ pub struct Daemon {
     cfg: Arc<Config>,
     graph: Arc<Graph>,
     raw: Arc<RawLog>,
-    llm: Llm,
-    /// 8: the upstream model of the proxy (None = local oracle only)
-    upstream: Option<Arc<Upstream>>,
+    /// 2026-12-20: the brain (REQUIRED): the proxy, the memory
+    /// (ask/extract/classify), the sleep, the summaries and the eval
+    /// all go through it (the local kernel was removed — upstream
+    /// exclusively)
+    upstream: Arc<Upstream>,
     mpath: PathBuf,
     log_path: PathBuf,
     metrics: Arc<Mutex<Metrics>>,
@@ -1005,9 +1370,8 @@ pub struct Daemon {
     /// /v1/stats: {"ts": ..., ...} or {"ts": ..., "erro": "..."}
     last_sleep: Arc<Mutex<Option<J>>>,
     // ----- phase 1 (RAG plan): measurement -----
-    /// LLM call log (data/nous_llm_calls.jsonl, rotated)
-    call_log: Arc<CallLog>,
-    /// kernel health per operation (extract/classify/answer)
+    /// brain health per operation (extract/classify/answer)
+    /// (the call log itself lives in the brain: Upstream::record)
     ops: Arc<OpTracker>,
     /// last requests with the claims that entered the prompt (ring 200)
     traces: Arc<TraceRing>,
@@ -1039,8 +1403,8 @@ pub struct Daemon {
     cache: crate::anscache::CacheStore,
     /// 5.16r (2): chat answer cache (its OWN file + generation: the
     /// fingerprint of the exact prompt — sections, tools, model,
-    /// variant; the session is not part of the generation, the kernel's
-    /// same trade-off — the matcher decides the equivalent question)
+    /// variant; the session is not part of the generation — the
+    /// matcher decides the equivalent question)
     chat_cache: crate::anscache::CacheStore,
     /// 5.16t: the scheduled tasks (tasks.json in the data dir;
     /// loaded at startup -> they survive a restart)
@@ -1108,8 +1472,9 @@ pub struct Daemon {
     /// it — by Bearer header (CLI/clients) or the nous_token cookie (the
     /// browser, set at /login)
     api_token: String,
-    /// 6.6: local embeddings (nomic-embed-text via Ollama) +
-    /// persisted cache. Not available = pure lexical retrieval (fallback)
+    /// 6.6: embeddings (the OPTIONAL [embed] endpoint, OpenAI-
+    /// compatible) + persisted cache. Not available = pure lexical
+    /// retrieval (fallback)
     embed: Option<std::sync::Arc<crate::embed::EmbedClient>>,
     embed_cache: crate::embed::EmbedCacheStore,
     /// 7: embed cache warm-up in progress (POST /v1/embed-warm;
@@ -1141,7 +1506,7 @@ pub struct Daemon {
     chat_routing: bool,
     /// build 5.8: who answered (transparency in the TUI + stats) —
     /// atomics: requests run in threads (5.6.2)
-    routing_local: Arc<AtomicU64>,
+    routing_direct: Arc<AtomicU64>,
     routing_upstream: Arc<AtomicU64>,
     routing_upstream_fallback: Arc<AtomicU64>,
     routing_vision: Arc<AtomicU64>,
@@ -1415,13 +1780,13 @@ impl Daemon {
                 // 3.6 (RAG plan): deadlines expired by the decay
                 "deprecated": self.graph.count_by_status("deprecated").unwrap_or(0)
             },
-            // phase 1.4: kernel health per operation (600s window)
-            "kernel": self.kernel_json(),
-            // 5.1: Ollama's silent deadlock as an event
+            // phase 1.4: brain health per operation (600s window)
+            "cerebro": self.brain_json(),
+            // 5.1: the silent deadlock of a provider as an event
             "breaker": {
-                "abertos": self.llm.breaker().open_stages(),
-                "aberturas_totais": self.llm.breaker().opens_total(),
-                "estados": self.llm.breaker().all_states().iter()
+                "abertos": self.upstream.breaker().open_stages(),
+                "aberturas_totais": self.upstream.breaker().opens_total(),
+                "estados": self.upstream.breaker().all_states().iter()
                     .map(|(k, s)| format!("{k}: {}", s.as_str()))
                     .collect::<Vec<_>>()
             },
@@ -1433,7 +1798,7 @@ impl Daemon {
             // build 5.8: who answered in the chat (transparency:
             // the routing measurement stays here, like everything else)
             "roteios": {
-                "local": self.routing_local.load(Ordering::SeqCst),
+                "direto": self.routing_direct.load(Ordering::SeqCst),
                 "upstream": self.routing_upstream.load(Ordering::SeqCst),
                 "upstream_fallback": self
                     .routing_upstream_fallback
@@ -1457,7 +1822,8 @@ impl Daemon {
                     })
                 })
                 .unwrap_or(serde_json::Value::Null),
-            // 6.6: the semantic path (local embeds via Ollama)
+            // 6.6: the semantic path (the optional [embed]; absent
+            // = lexical only)
             "embed": {
                 "disponivel": self.embed.is_some(),
                 "modelo": self.embed.as_deref().map(|e| e.model.clone()).unwrap_or_default(),
@@ -1485,11 +1851,7 @@ impl Daemon {
             },
             // 5.41: the providers (quota, usage, reset) — the panel
             // shows the cost visibility the user needs
-            "providers": self
-                .upstream
-                .as_ref()
-                .map(|u| u.providers.json())
-                .unwrap_or(serde_json::Value::Null)
+            "providers": self.upstream.providers.json()
         });
         payload
     }
@@ -1505,74 +1867,30 @@ impl Daemon {
         cfg: &Config,
         graph: Graph,
         raw: RawLog,
-        llm: Llm,
         data_dir: &Path,
         secrets: SecretStore,
     ) -> Result<Self> {
         let mpath = data_dir.join("metrics.json");
         let m = Metrics::load(&mpath);
-        // phase 1 (RAG plan): telemetry — the Llm records each call
-        // (stage, prompt hash, tokens, latency, success) and updates
-        // the kernel health tracker
+        // phase 1 (RAG plan): telemetry — the brain records each
+        // call (stage, prompt hash, tokens, latency, success) and
+        // updates the per-operation tracker
         let call_log = Arc::new(CallLog::new(data_dir.join("nous_llm_calls.jsonl")));
         let ops = Arc::new(OpTracker::new());
-        let mut llm = llm;
-        llm.attach_telemetry(call_log.clone(), ops.clone());
-        // 5.37: the model providers (config [[provider]]); the
-        // [upstream] alone is the implicit default provider. The
-        // skipped ones (no key, bad name) are logged — fail-soft
-        let (providers, notes) = crate::providers::Providers::from_config(
-            &cfg.providers,
-            cfg.upstream
-                .as_ref()
-                .map(|u| (u.base_url.as_str(), u.api_key_env.as_str())),
-            data_dir,
-        );
-        for n in &notes {
-            append_log(&data_dir.join("daemon.log"), n);
-        }
-        append_log(
-            &data_dir.join("daemon.log"),
-            &format!(
-                "providers: {} (default: {})",
-                providers
-                    .list()
-                    .iter()
-                    .map(|p| p.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                providers.default_name()
-            ),
-        );
-        let providers = Arc::new(providers);
-        // 8: upstream is optional (without it the daemon stays with
-        // only the local oracle). A config/environment failure does not kill
-        // the daemon: the proxy stays out and the rest works.
-        let upstream = match cfg.upstream.as_ref() {
-            Some(u) => match Upstream::new(
-                u,
-                &cfg.guardrails,
-                providers.clone(),
-                crate::lang::Idioma::parse(&cfg.linguagem.lingua),
-            ) {
-                Ok(x) => Some(Arc::new(x)),
-                Err(e) => {
-                    append_log(
-                        &data_dir.join("daemon.log"),
-                        &format!("upstream (phase 8) unavailable at startup: {e}"),
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
+        // 2026-12-20: the brain is the upstream itself (REQUIRED —
+        // the local kernel was removed): without a resolvable model
+        // the daemon refuses to start (a loud error, not a silent
+        // daemon that answers nothing)
+        let idioma = crate::lang::Idioma::parse(&cfg.linguagem.lingua);
+        let (providers, mut up) = build_upstream(cfg, data_dir, idioma)?;
+        up.attach_telemetry(call_log.clone(), ops.clone());
+        let upstream = Arc::new(up);
         // build 5.7: MCP servers (stdio) — fail-soft: a dead
         // server stays logged and without tools; the daemon
         // starts anyway (the Drop kills the processes)
         // 5.16l: the daemon's UI language as a BCP-47 list — the
         // servers localize their messages (e.g. the approval
         // prompts) in the user's language
-        let idioma = crate::lang::Idioma::parse(&cfg.linguagem.lingua);
         let accept_language = match idioma {
             crate::lang::Idioma::Pt => "pt-PT, pt;q=0.9, en;q=0.8",
             crate::lang::Idioma::En => "en-US, en;q=0.9",
@@ -1596,23 +1914,19 @@ impl Daemon {
             Some(vault.clone()),
             &|m| append_log(&data_dir.join("daemon.log"), m),
         );
-        // build 3: the router is born with the upstream (same
-        // optionality). 5.37: it routes across ALL the providers
-        let models = upstream.as_ref().and_then(|_| {
-            let uc = cfg.upstream.as_ref()?;
-            Some(Arc::new(crate::modelrouter::ModelRouter::with_providers(
-                providers.clone(),
-                &uc.model,
-                &uc.capabilities,
-                data_dir,
-                &cfg.guardrails,
-            )))
-        });
+        // build 3: the model router (born with the brain). 5.37: it
+        // routes across ALL the providers
+        let models = Some(Arc::new(crate::modelrouter::ModelRouter::with_providers(
+            providers.clone(),
+            &cfg.upstream.model,
+            &cfg.upstream.capabilities,
+            data_dir,
+            &cfg.guardrails,
+        )));
         Ok(Self {
             cfg: Arc::new(cfg.clone()),
             graph: Arc::new(graph),
             raw: Arc::new(raw),
-            llm,
             upstream,
             models,
             mcp,
@@ -1622,7 +1936,7 @@ impl Daemon {
             compact_path: data_dir.join("session-compact.json"),
             // build 5.8: chat routing (default ON; OFF = 5.7)
             chat_routing: cfg.chat.routing,
-            routing_local: Arc::new(AtomicU64::new(0)),
+            routing_direct: Arc::new(AtomicU64::new(0)),
             routing_upstream: Arc::new(AtomicU64::new(0)),
             routing_upstream_fallback: Arc::new(AtomicU64::new(0)),
             routing_vision: Arc::new(AtomicU64::new(0)),
@@ -1643,7 +1957,6 @@ impl Daemon {
             gates: Gates::from_config(&cfg.gates),
             sleep_guard: Arc::new(Mutex::new(())),
             last_sleep: Arc::new(Mutex::new(None)),
-            call_log,
             ops,
             traces: Arc::new(TraceRing::new()),
             eval_running: Arc::new(Mutex::new(false)),
@@ -1734,15 +2047,23 @@ impl Daemon {
             ),
             data_dir: data_dir.to_path_buf(),
             api_token: Self::load_or_new_api_token(data_dir),
-            // 6.6: embed uses the Ollama root (the LLM base_url is
-            // .../v1; /api/embed lives at the root). A failure at startup
-            // is not fatal: retrieval stays lexical (fallback).
-            embed: crate::embed::EmbedClient::new(
-                cfg.llm.base_url.trim_end_matches("/v1"),
-                &cfg.guardrails.embed_model,
-            )
-            .ok()
-            .map(std::sync::Arc::new),
+            // 2026-12-20: the embed endpoint is OPTIONAL (the local
+            // kernel was removed): the [embed] section of the config
+            // names an OpenAI-compatible /embeddings server. Absent
+            // (or a construction failure) = no semantic path: the
+            // retrieval stays purely lexical (the fail-soft design)
+            embed: cfg
+                .embed
+                .as_ref()
+                .and_then(|e| {
+                    let key = e.api_key.clone().or_else(|| {
+                        e.api_key_env
+                            .as_ref()
+                            .and_then(|name| std::env::var(name).ok())
+                    });
+                    crate::embed::EmbedClient::new(&e.base_url, &e.model, key).ok()
+                })
+                .map(std::sync::Arc::new),
             embed_cache: crate::embed::EmbedCacheStore::open(data_dir),
             embed_warm_running: Arc::new(AtomicBool::new(false)),
             // 5.46: the weekly report's last-sent ts (persisted: a
@@ -1793,7 +2114,7 @@ impl Daemon {
         let cfg = self.cfg.clone();
         let graph = self.graph.clone();
         let raw = self.raw.clone();
-        let llm = self.llm.clone();
+        let upstream = self.upstream.clone();
         let metrics = self.metrics.clone();
         let secrets = self.secrets.clone();
         let gates = self.gates.clone();
@@ -1829,7 +2150,7 @@ impl Daemon {
             // do the final commit with a millisecond lock.
             let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match sleep::run(&mut sleep::SleepParams {
-                cfg: &cfg, g: &graph, raw: &raw, llm: &llm,
+                cfg: &cfg, g: &graph, raw: &raw, upstream: &upstream,
                 m: &mut m, max_entries: Some(max_entries),
                 secrets: &secrets, gates: &gates, ops: &ops,
                 lint_path: &lint_path, traces: &traces,
@@ -1895,7 +2216,7 @@ impl Daemon {
                     // phase 1.3: eval at the end of sleep (config [eval])
                     if eval_on_sleep {
                         spawn_eval_from_parts(EvalParams {
-                            graph, llm, secrets, gates, ops, traces,
+                            graph, upstream, secrets, gates, ops, traces,
                             golden, top_k, running: eval_running,
                             last: last_eval, log_path, embed,
                         });
@@ -2096,7 +2417,7 @@ impl Daemon {
         })
     }
 
-    /// 7 (calibration): /v1/debug/ask — a REAL ask to the kernel (LLM)
+    /// 7 (calibration): /v1/debug/ask — a REAL ask to the brain
     /// with the eval parameters (no cache, no error injection),
     /// configurable ctx. Serves to reproduce a golden sample
     /// in isolation and see the answer text (the eval only returns
@@ -2104,7 +2425,7 @@ impl Daemon {
     fn debug_ask(&self, question: &str, ctx: &str) -> J {
         let rid = format!("dbg{}", now_ts());
         let (ans, _raw, ok, ids, _pc, status, error) = ask_once(AskParams {
-            graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
+            graph: &self.graph, upstream: self.upstream.as_ref(), secrets: &self.secrets,
             gates: &self.gates, ops: &self.ops, core: &self.core,
             entities: &self.entities, cache: None,
             embed: self.embed.as_deref(), embed_cache: &self.embed_cache,
@@ -2181,26 +2502,14 @@ impl Daemon {
                 &format!("PANIC in thread {name}: {msg} at {loc}\n{bt}"),
             );
         }));
-        // level 1 gates (v5): validate the configuration before serving.
-        // The user owns the list ([gates] in config.toml); the model
-        // proposes, the user approves.
-        self.gates.check_startup(&self.cfg.llm.base_url)?;
-        // 3.8 (RAG plan): kernel liveness REMOVED (2026-12-20): the
-        // local kernel (Ollama) is unstable and the user prefers no
-        // answer over a wrong one. The daemon uses the upstream (the
-        // API) exclusively. The kernel check was blocking the daemon's
-        // startup (the Ollama was not responding), so it is removed.
-        // The model is now the upstream (the config's [upstream]).
-        self.graph.set_meta("kernel_check_ts", now_ts()).ok();
-        // 7 (2026-12-20): the kernel keep-warm was REMOVED. The liveness
-        // check above was already dropped the same day (the local kernel
-        // (Ollama) is unstable and the user prefers no answer over a wrong
-        // one; the daemon uses the upstream, the API, exclusively). The
-        // keep-warm pings kept failing (Ollama is not running) and
-        // polluted the log every 4 minutes for a kernel that is no longer
-        // on the request path. The compaction and the oracle-ask that
-        // still reference the local kernel are fail-soft: with Ollama off
-        // they keep the previous state and the conversation goes on.
+        // 2026-12-20: the brain is the upstream, checked at startup
+        // (build_upstream refuses to start without a resolvable
+        // model). The local kernel (Ollama) and its liveness check
+        // and keep-warm are GONE (the kernel was unstable and the
+        // user prefers no answer over a wrong one): every model
+        // call — proxy, memory, sleep, eval, compaction — goes
+        // through the providers, with the breakers and the watchdog
+        // of Upstream::call
         // 5.18: the Cloudflare tunnel (the phone's door) — the
         // daemon OWNS cloudflared: it spawns it, watches it and
         // respawns it (before 5.18 the tunnel had no owner: it died
@@ -2233,8 +2542,8 @@ impl Daemon {
                 .ok();
         }
         self.log(&format!(
-            "kernel ok: {} answering at {}",
-            self.cfg.llm.model, self.cfg.llm.base_url
+            "brain ok: {} (upstream at {})",
+            self.cfg.upstream.model, self.cfg.upstream.base_url
         ));
         self.log(&format!(
             "level 1 gates active: {}",
@@ -2298,12 +2607,12 @@ raw-archive.jsonl (buffer keeps only the pending)"
         self.log(&format!(
             "daemon started: api localhost:{}, model {}, sleep: cpu<{}% and free ram>{}% \
              for {}min (check every {}s)",
-            port, self.cfg.llm.model, idle.cpu_max_percent, idle.ram_free_min_percent,
+            port, self.cfg.upstream.model, idle.cpu_max_percent, idle.ram_free_min_percent,
             idle.idle_for_minutes, idle.check_interval_secs
         ));
         println!("a casa esta habitada.");
         println!("  api:   http://localhost:{port}/v1 (compativel OpenAI)");
-        println!("  modelo: {}", self.cfg.llm.model);
+        println!("  modelo: {}", self.cfg.upstream.model);
         println!(
             "  sono:  cpu < {}% e ram livre > {}%, {}min de inatividade",
             idle.cpu_max_percent, idle.ram_free_min_percent, idle.idle_for_minutes
@@ -2314,6 +2623,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
             cfg: self.cfg.clone(),
             graph: self.graph.clone(),
             raw: self.raw.clone(),
+            upstream: self.upstream.clone(),
             mpath: self.mpath.clone(),
             log_path: self.log_path.clone(),
             metrics: self.metrics.clone(),
@@ -2322,7 +2632,6 @@ raw-archive.jsonl (buffer keeps only the pending)"
             sleep_guard: self.sleep_guard.clone(),
             last_sleep: self.last_sleep.clone(),
             last_activity: self.last_activity.clone(),
-            call_log: self.call_log.clone(),
             ops: self.ops.clone(),
             traces: self.traces.clone(),
             golden: self.golden.clone(),
@@ -2361,8 +2670,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // request" in the TUI). Each request now runs in its own
         // thread: the shared state is already safe (the graph is used
         // in parallel by the sleep watcher and the eval; the 6.4 cache
-        // and the log already receive writes from several threads). Ollama
-        // is what limits parallel generation (num_parallel) — the
+        // and the log already receive writes from several threads). The
+        // provider is what limits parallel generation — the
         // threads only wait on HTTP.
         // 5.39d: the Copilot provider's tool execution (the SDK's
         // session services the request's tools through the daemon's
@@ -2857,7 +3166,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// detect the greeting and open the canvas. The conversation stays in the RAW
     /// (the sleep consolidates it later).
     /// build 5.8: self: &Arc<Daemon> — the compaction signs the
-    /// update in a background thread (the ask does not block on the 8B)
+    /// update in a background thread (the ask does not block on the brain)
     fn handle_ask(self: &Arc<Daemon>, body: &str) -> (J, u16) {
         let v: J = match serde_json::from_str(body) {
             Ok(v) => v,
@@ -2969,8 +3278,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
             // grey). The grade is what feeds the router's score
             let (verdict, grade, by) = match crate::verdict::lexical(&reaction, &signals) {
                 Some(v) => (v, Self::verdict_to_grade(v), "signals".to_string()),
-                None => match (self.upstream.as_ref(), router.select_judge()) {
-                    (Some(up), Some(judge)) => {
+                None => match router.select_judge() {
+                    Some(judge) => {
+                        let up = self.upstream.as_ref();
                         let b = json!({
                             "model": &judge,
                             "stream": false,
@@ -2994,7 +3304,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             }
                         }
                     }
-                    _ => (crate::verdict::Verdict::Neutral, 0.5, "no judge".to_string()),
+                    None => (crate::verdict::Verdict::Neutral, 0.5, "no judge".to_string()),
                 },
             };
             if verdict != crate::verdict::Verdict::Neutral {
@@ -3160,9 +3470,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// cannot see a well-formed wrong review). Stamped before running:
     /// a failing run waits for the next day, it never hammers
     fn tick_canaries(&self) {
-        let (Some(up), Some(router)) = (self.upstream.as_ref(), self.models.as_ref()) else {
+        let Some(router) = self.models.as_ref() else {
             return;
         };
+        let up = self.upstream.as_ref();
         let now = now_ts();
         let last = self.graph.meta_value("router_canary_ts").unwrap_or(0);
         if now.saturating_sub(last) < crate::canary::EVERY_SECS {
@@ -3192,11 +3503,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         {"role": "user", "content": &c.input}
                     ]
                 });
-                if let (Some(o), Some(extra)) = (b.as_object_mut(), up.config.body.as_ref().and_then(|v| v.as_object())) {
-                    for (k, v) in extra {
-                        o.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
-                }
+                up.merge_body(&mut b);
                 let t0 = Instant::now();
                 match up.call(&b) {
                     Ok(r) => {
@@ -4120,7 +4427,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// long"): the summary update DOES NOT BLOCK the ask — the
     /// ask goes on with the current summary (it can be 1 batch behind;
     /// the recent window is verbatim) and the call to the brain (the
-    /// upstream, with the local 8B — 5.8.1) runs in a background
+    /// upstream — the only one left, 2026-12-20) runs in a background
     /// thread. FAIL-SOFT: any failure (spawn, LLM,
     /// redact, disk) keeps the previous state — the conversation goes on
     /// with only the verbatim window, like before compaction existed.
@@ -4239,101 +4546,86 @@ skipped (previous state kept)");
         current
     }
 
-    /// build 5.8.1: the brain of the compaction — first the UPSTREAM
-    /// (user's base rule: always the best possible result in the
-    /// rolling summary), the local 8B as a safety net. The
-    /// upstream uses the SAME channel as the proxy (the "proxy" breaker is
-    /// already built into Upstream::call; metrics on the router; the fixed
-    /// body from the config — chat_template_kwargs, thinking off — comes along:
-    /// the summary has to be fast and direct). Returns (text,
-    /// brain): empty brain = both failed (the previous
-    /// state holds, fail-soft as always; the log already says by
-    /// whom)
-    fn compact_chat(&self, rid: &str, system: &str, user: &str) -> (String, String) {
-        if let Some(up) = &self.upstream {
-            let t0 = Instant::now();
-            let mut b = json!({
-                "model": up.model,
-                "stream": false,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ]
-            });
-            if let Some(obj) = up.config.body.as_ref().and_then(|v| v.as_object()) {
-                if let Some(o) = b.as_object_mut() {
-                    for (k, v) in obj {
-                        o.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
+    /// build 5.8.1 + 2026-12-20: the brain of the compaction — the
+    /// UPSTREAM (the only brain: the local kernel was removed). The
+    /// upstream uses the SAME channel as the proxy (the provider
+    /// breaker is already built into Upstream::call; metrics on the
+    /// router; the fixed body from the config — chat_template_kwargs,
+    /// thinking off — comes along: the summary has to be fast and
+    /// direct). Returns (text, brain): empty = the upstream failed
+    /// (the previous state holds, fail-soft as always; the log
+    /// already says why)
+    fn compact_chat(&self, _rid: &str, system: &str, user: &str) -> (String, String) {
+        let up = &self.upstream;
+        let t0 = Instant::now();
+        let mut b = json!({
+            "model": up.model,
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ]
+        });
+        up.merge_body(&mut b);
+        match up.call(&b) {
+            Ok(r) => {
+                if let Some(m) = &self.models {
+                    m.on_success(&up.model, crate::modelrouter::TASK_SUMMARY, t0.elapsed().as_millis() as u64);
+                    m.observe_usage(&up.model, &r);
                 }
-            }
-            match up.call(&b) {
-                Ok(r) => {
-                    if let Some(m) = &self.models {
-                        m.on_success(&up.model, crate::modelrouter::TASK_SUMMARY, t0.elapsed().as_millis() as u64);
-                        m.observe_usage(&up.model, &r);
-                    }
-                    let txt = r
-                        .get("choices")
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("message"))
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if !txt.trim().is_empty() {
-                        // 5.10 (C4): the upstream ignored the template
-                        // (without the "OBJETIVO:" section) = a summary without the
-                        // structure that the compaction expects. 1 nudge
-                        // (the attempt comes back as an assistant and a
-                        // user asking for the exact structure); if the
-                        // nudge fails, the 1st version stays (better than
-                        // nothing)
-                        if !txt.contains("OBJETIVO:") {
-                            self.log("compaction: upstream without the \
+                let txt = r
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !txt.trim().is_empty() {
+                    // 5.10 (C4): the upstream ignored the template
+                    // (without the "OBJETIVO:" section) = a summary
+                    // without the structure that the compaction
+                    // expects. 1 nudge (the attempt comes back as an
+                    // assistant and a user asking for the exact
+                    // structure); if the nudge fails, the 1st version
+                    // stays (better than nothing)
+                    if !txt.contains("OBJETIVO:") {
+                        self.log("compaction: upstream without the \
 OBJETIVO section — nudge 1x");
-                            if let Some(ms) = b["messages"].as_array_mut() {
-                                ms.push(json!({"role": "assistant", "content": txt}));
-                                ms.push(json!({
-                                    "role": "user",
-                                    "content": "The summary above does not have the required structure. Rewrite it with the EXACT template structure (sections, in this order: OBJETIVO, FACTOS E DECISOES, PENDENTE, PERGUNTAS DO NOUS AGUARDANDO RESPOSTA, PROXIMO PASSO). Only the summary, no comments."
-                                }));
-                            }
-                            if let Ok(r2) = up.call(&b) {
-                                let txt2 = r2
-                                    .get("choices")
-                                    .and_then(|c| c.get(0))
-                                    .and_then(|c| c.get("message"))
-                                    .and_then(|m| m.get("content"))
-                                    .and_then(|c| c.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                if !txt2.trim().is_empty() {
-                                    return (txt2, up.model.clone());
-                                }
+                        if let Some(ms) = b["messages"].as_array_mut() {
+                            ms.push(json!({"role": "assistant", "content": txt}));
+                            ms.push(json!({
+                                "role": "user",
+                                "content": "The summary above does not have the required structure. Rewrite it with the EXACT template structure (sections, in this order: OBJETIVO, FACTOS E DECISOES, PENDENTE, PERGUNTAS DO NOUS AGUARDANDO RESPOSTA, PROXIMO PASSO). Only the summary, no comments."
+                            }));
+                        }
+                        if let Ok(r2) = up.call(&b) {
+                            let txt2 = r2
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("message"))
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !txt2.trim().is_empty() {
+                                return (txt2, up.model.clone());
                             }
                         }
-                        return (txt, up.model.clone());
                     }
+                    (txt, up.model.clone())
+                } else {
                     self.log("compaction: upstream returned empty — \
-local 8B");
-                }
-                Err(e) => {
-                    if let Some(m) = &self.models {
-                        m.on_failure(&up.model, crate::modelrouter::TASK_SUMMARY, &e.to_string());
-                    }
-                    self.log(&format!(
-                        "compaction: upstream failed ({e}) — \
-local 8B"
-                    ));
+previous state kept");
+                    (String::new(), String::new())
                 }
             }
-        }
-        match self.llm.chat("compact", rid, system, user, true) {
-            Ok(o) => (o.text, "local 8B".to_string()),
             Err(e) => {
+                if let Some(m) = &self.models {
+                    m.on_failure(&up.model, crate::modelrouter::TASK_SUMMARY, &e.to_string());
+                }
                 self.log(&format!(
-                    "compaction: the local also failed ({e}) — previous \
+                    "compaction: upstream failed ({e}) — previous \
 state kept"
                 ));
                 (String::new(), String::new())
@@ -4342,7 +4634,7 @@ state kept"
     }
 
     /// build 5.8: the compaction update in a background thread
-    /// (the call to the brain — upstream with local 8B fallback, 5.8.1 —
+    /// (the call to the brain — the upstream, the only brain left —
     /// runs OUTSIDE the lock — no ask is blocked). Re-checks the
     /// state before updating (another batch may have run
     /// first and already covers the turns): only what stays new
@@ -4409,10 +4701,10 @@ new exchanges, {} covered, {} chars) via {}",
     }
 
     /// build 5.4: ask with an image (user's design, approved). The
-    /// local kernel has no vision, so the request goes to the
-    /// UPSTREAM (the remote models' channel, phase 8) in
-    /// OpenAI multimodal format. No claims nor retrieval: the image is the
-    /// data, and the answer does not have to be anchored in memory.
+    /// request goes to the UPSTREAM (the remote models' channel,
+    /// phase 8) in OpenAI multimodal format. No claims nor retrieval:
+    /// the image is the data, and the answer does not have to be
+    /// anchored in memory.
     /// Order of the models:
     ///   1. declared in the config (capabilities.vision — the override)
     ///   2. the preferred one (the user's daily experience with the model)
@@ -4440,12 +4732,9 @@ new exchanges, {} covered, {} chars) via {}",
                     crate::lang::t(self.lang(), "desconhecido_w").to_string(),
                 )
             };
-        let up = match &self.upstream {
-            Some(u) => u.clone(),
-            None => {
-                return fail(crate::lang::t(self.lang(), "visao_upstream_nao_config").into())
-            }
-        };
+        // 2026-12-20: the upstream is REQUIRED (the local kernel was
+        // removed): the vision route always has a brain
+        let up = self.upstream.clone();
         // level 1 gate: the value of a secret never goes to the model
         if self.gates.enabled(gates::GATE_SECRETS_PROMPT) {
             let hit = self.secrets.value_ids_in(q);
@@ -4484,7 +4773,7 @@ new exchanges, {} covered, {} chars) via {}",
                 log: &|msg| self.log(msg),
             }) {
                 Ok(txt) => {
-                    // build 5.5: the same guard as the kernel
+                    // build 5.5: the same guard as the ask
                     let (t, was) = cut_repetition(&txt);
                     if was {
                         self.log(&format!(
@@ -4588,12 +4877,12 @@ bounded probe of the catalog (max {})",
 
     /// build 5.6: the web as a source of memory. The user gives the URL
     /// (the `web <url>` command in the TUI); the daemon — which has internet
-    /// (the kernel doesn't) — fetches the page, extracts the text and stores it in the
+    /// (the model doesn't) — fetches the page, extracts the text and stores it in the
     /// graph in chunks ([fonte: web], 1 chunk = 1 claim, attrs
     /// with the URL). Re-fetching the same URL = supersede (the same
     /// discipline as the telemetry). The question about the page's
     /// topic is now answered from memory (rule 1) with the
-    /// source — the kernel's "nao tenho acesso a internet" stops
+    /// source — the brain's "nao tenho acesso a internet" stops
     /// being true: this is the access.
     fn handle_web(&self, body: &str) -> (J, u16) {
         let v: J = serde_json::from_str(body).unwrap_or_default();
@@ -5056,7 +5345,7 @@ bounded probe of the catalog (max {})",
         }
     }
 
-    /// build 2: one step of the agent loop. 1 call to the kernel with
+    /// build 2: one step of the agent loop. 1 call to the brain with
     /// the task + the transcript of the steps already executed; the answer
     /// is parsed in code (the [ACAO: ...] / [FIM: ...] contract;
     /// no clear marker = end, never action — fail-safe). The
@@ -5089,9 +5378,9 @@ bounded probe of the catalog (max {})",
             Err(e) => return (json!({"error": e.to_string()}), 400),
         };
         let rid = format!("ag-{}", crate::raw::now_ts());
-        let out = match self.llm.chat("agente", &rid, AGENT_API, &user_r, false) {
+        let out = match self.upstream.chat("agente", &rid, AGENT_API, &user_r) {
             Ok(o) => o,
-            Err(e) => return (json!({"error": format!("kernel: {e}")}), 502),
+            Err(e) => return (json!({"error": format!("brain: {e}")}), 502),
         };
         let text = plainify(out.text.trim());
         match parse_agent_reply(&text) {
@@ -5134,8 +5423,9 @@ bounded probe of the catalog (max {})",
     }
 
     /// build 3: the review panel of the heavy tasks. Two
-    /// reviewers with models DIFFERENT from the author's (the local 8B) run
-    /// IN PARALLEL (the time is that of the slowest, not the sum). The panel
+    /// reviewers with models DIFFERENT from the author's (the default
+    /// upstream model) run IN PARALLEL (the time is that of the
+    /// slowest, not the sum). The panel
     /// only DETERMINES DOUBT and shows it to the user — never corrects in
     /// silence; the last word is the user's. It degrades, never blocks:
     /// no upstream, no healthy reviewer or failure = review=false with the
@@ -5159,17 +5449,17 @@ bounded probe of the catalog (max {})",
                 200,
             );
         }
-        let (up, router) = match (self.upstream.as_ref(), self.models.as_ref()) {
-            (Some(u), Some(r)) => (u.clone(), r.clone()),
-            _ => {
-                return (
-                    json!({"review": false, "motivo": crate::lang::t(self.lang(), "sem_router")}),
-                    200,
-                )
-            }
+        let up = self.upstream.clone();
+        let Some(router) = self.models.as_ref() else {
+            return (
+                json!({"review": false, "motivo": crate::lang::t(self.lang(), "sem_router")}),
+                200,
+            )
         };
-        // the author is the local 8B: any upstream is already "different"
-        let reviewers = router.select_reviewers("8b-local", 2);
+        let router = router.clone();
+        // the author is the default model (the agent's brain): the
+        // reviewers must be DIFFERENT from it
+        let reviewers = router.select_reviewers(&up.model, 2);
         if reviewers.is_empty() {
             return (
                 json!({"review": false, "motivo": "sem revisor sadio no pool"}),
@@ -5794,17 +6084,17 @@ bounded probe of the catalog (max {})",
             .collect()
     }
 
-    /// build 5.7: the kernel's tools — the builtin (always) +
-    /// the ones from the alive MCP servers, in Ollama format. The hash of
+    /// build 5.7: the brain's tools — the builtin (always) +
+    /// the ones from the alive MCP servers, in OpenAI format. The hash of
     /// the list goes into the cache's fingerprint (5.7: the tool set
     /// changes without the claims changing).
     fn tool_defs(&self) -> Vec<J> {
         let mut defs: Vec<J> = tools::builtin_defs()
             .iter()
-            .map(|d| d.to_ollama())
+            .map(|d| d.to_openai())
             .collect();
         for d in self.mcp.tools() {
-            defs.push(d.to_ollama());
+            defs.push(d.to_openai());
         }
         // 5.53: the plugins' tools (the core adds them to the
         // builtin + MCP list — the model sees them like any other).
@@ -5813,7 +6103,7 @@ bounded probe of the catalog (max {})",
         {
             let reg = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
             for d in reg.tools() {
-                defs.push(d.to_ollama());
+                defs.push(d.to_openai());
             }
         }
         defs
@@ -5827,11 +6117,11 @@ bounded probe of the catalog (max {})",
     fn exposed_defs(&self, exposed: &[(String, Vec<String>)]) -> Vec<J> {
         let mut defs: Vec<J> = tools::builtin_defs()
             .iter()
-            .map(|d| d.to_ollama())
+            .map(|d| d.to_openai())
             .collect();
         for (name, _) in exposed {
             for d in self.mcp.tools_for(name) {
-                defs.push(d.to_ollama());
+                defs.push(d.to_openai());
             }
         }
         defs
@@ -7635,7 +7925,7 @@ proceder."
         let tools: Vec<J> = tools::builtin_defs()
             .iter()
             .filter(|d| names.iter().any(|n| n == &d.name))
-            .map(|d| d.to_ollama())
+            .map(|d| d.to_openai())
             .collect();
         let mut b2 = json!({
             "model": model_s,
@@ -7739,7 +8029,7 @@ proceder."
             None
         };
         let (answer, raw, ok, claim_ids, prompt_chars, status, error) = ask_once(AskParams {
-            graph: &self.graph, llm: &self.llm, secrets: &self.secrets,
+            graph: &self.graph, upstream: self.upstream.as_ref(), secrets: &self.secrets,
             gates: &self.gates, ops: &self.ops, core: &self.core,
             entities: &self.entities,
             cache: if user { Some(&self.cache) } else { None },
@@ -7830,8 +8120,8 @@ proceder."
         (answer, ok, claim_ids, rid, status)
     }
 
-    /// phase 1.4: the kernel's health per operation, for /v1/stats
-    fn kernel_json(&self) -> J {
+    /// phase 1.4: the brain's health per operation, for /v1/stats
+    fn brain_json(&self) -> J {
         let mut obj = serde_json::Map::new();
         for (stage, s) in self.ops.all() {
             obj.insert(
@@ -7854,7 +8144,7 @@ proceder."
     fn spawn_eval(&self) -> bool {
         spawn_eval_from_parts(EvalParams {
             graph: self.graph.clone(),
-            llm: self.llm.clone(),
+            upstream: self.upstream.clone(),
             secrets: self.secrets.clone(),
             gates: self.gates.clone(),
             ops: self.ops.clone(),
@@ -7871,14 +8161,15 @@ proceder."
 
 /// phase 1.3: start the eval's thread from cloned Arcs (used
 /// by the daemon, by the on-demand sleep and by the watchdog). Each sample is a
-/// real ask to the kernel and the suite takes minutes; the state follows in
+/// real ask to the brain and the suite takes minutes; the state follows in
 /// /v1/evals/stats and the result persists in the graph (in the EvalRun node,
 /// the 20 most recent are kept). Returns false if an eval is
 /// already running.
 /// The eval's parameters (5.40c: the struct replaces the 12 args)
 struct EvalParams {
     graph: Arc<Graph>,
-    llm: Llm,
+    /// the brain (2026-12-20: the upstream — the local kernel was removed)
+    upstream: Arc<Upstream>,
     secrets: Arc<SecretStore>,
     gates: Gates,
     ops: Arc<OpTracker>,
@@ -7892,7 +8183,7 @@ struct EvalParams {
 }
 
 fn spawn_eval_from_parts(p: EvalParams) -> bool {
-    let EvalParams { graph, llm, secrets, gates, ops, traces, golden, top_k, running, last, log_path, embed } = p;
+    let EvalParams { graph, upstream, secrets, gates, ops, traces, golden, top_k, running, last, log_path, embed } = p;
     let mut r = running.lock().unwrap_or_else(|e| e.into_inner());
     if *r {
         return false;
@@ -7904,7 +8195,7 @@ fn spawn_eval_from_parts(p: EvalParams) -> bool {
         .name("nous-eval".into())
         .spawn(move || {
             eval_thread(EvalParams {
-                graph, llm, secrets, gates, ops, traces,
+                graph, upstream, secrets, gates, ops, traces,
                 golden, top_k, running: running_t, last, log_path, embed,
             })
         })
@@ -7919,7 +8210,7 @@ fn spawn_eval_from_parts(p: EvalParams) -> bool {
 /// The eval's body (phase 1.3): runs in the "nous-eval" thread. Shared
 /// by the POST /v1/evals/run and by the sleep ([eval] on_sleep).
 fn eval_thread(p: EvalParams) {
-    let EvalParams { graph, llm, secrets, gates, ops, traces, golden, top_k, running, last, log_path, embed } = p;
+    let EvalParams { graph, upstream, secrets, gates, ops, traces, golden, top_k, running, last, log_path, embed } = p;
     let t0 = now_ts();
     let samples = evals::load_golden(&golden);
     if samples.is_empty() {
@@ -7961,7 +8252,7 @@ fn eval_thread(p: EvalParams) {
         // errors: &[] — the eval is pure measurement; the 4.2 injection
         // only applies to real asks (and with the log empty the prompt is equal)
         let (ans, _raw, _ok, ids, prompt_chars, status, error) = ask_once(AskParams {
-            graph: &graph, llm: &llm, secrets: &secrets,
+            graph: &graph, upstream: upstream.as_ref(), secrets: &secrets,
             gates: &gates, ops: &ops, core: &core,
             entities: &entities, cache: None,
             embed: embed.as_deref(), embed_cache: &embed_cache,
@@ -8271,7 +8562,7 @@ fn compact_select(
 
 /// build 5.7: the summary template - a faithful adaptation of
 /// opencode's SUMMARY_TEMPLATE adapted to our domain (personal
-/// memory assistant; pt-PT; plain text, like the kernel's answers).
+/// memory assistant; pt-PT; plain text, like the brain's answers).
 /// The PERGUNTAS DO NOUS section is what continuity
 /// needs: the short follow-up ("sim quero") answers a question
 /// that WE asked — if it is not in the summary, the thread breaks
@@ -9308,8 +9599,8 @@ fn cut_repetition(s: &str) -> (String, bool) {
 
 /// build 5.6: the web as a source of memory — caps and the size of
 /// the chunk (1 chunk = 1 claim: the retrieval picks the chunk
-/// relevant to the question and the kernel sees only that one — a
-/// 12k-chars page wouldn't explode the 8B's context)
+/// relevant to the question and the brain sees only that one — a
+/// 12k-chars page wouldn't explode the model's context)
 const WEB_MAX_BYTES: usize = 5 * 1024 * 1024;
 const WEB_MIN_CHARS: usize = 50;
 const WEB_MAX_CHARS: usize = 12_000;
@@ -9446,7 +9737,7 @@ pub(crate) fn extract_html_text(html: &str) -> String {
 /// Breaks at line boundaries (never in the middle of a line — the
 /// poem's verse is not split); a lone line above the
 /// maximum is split there. The lines of the same chunk join with
-/// a line break (the original formatting stays visible to the kernel).
+/// a line break (the original formatting stays visible to the brain).
 fn cut_into_chunks(text: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
     let mut out: Vec<String> = Vec::new();
@@ -9503,7 +9794,7 @@ fn is_conversation_ref(q_norm: &str) -> bool {
 /// without claims, without gates, with its own abstention (transcript
 /// empty = None = the caller goes back to the normal pipeline).
 fn conversation_answer(
-    llm: &Llm,
+    upstream: &Upstream,
     secrets: &SecretStore,
     user_text: &str,
     entries: &[crate::raw::RawEntry],
@@ -9557,7 +9848,7 @@ fn conversation_answer(
         }
     };
     let pc = (system.len() + user_r.len()) as u64;
-    match llm.chat("conversa", rid, system, &user_r, true) {
+    match upstream.chat("conversa", rid, system, &user_r) {
         Ok(out) => {
             let t = out.text.trim().to_string();
             if t.is_empty() {
@@ -9593,7 +9884,7 @@ fn transcript_marker(t: &str) -> bool {
     t.trim_start().starts_with("[NAO ESTA NO TRANSCRITO]")
 }
 
-/// build 2: the contract of the agent loop. The kernel decides at each
+/// build 2: the contract of the agent loop. The brain decides at each
 /// step between executing ONE command ([ACAO: ...]), consulting the
 /// graph's memory ([MEMORIA: ...] — read, no policy) and giving
 /// the final answer
@@ -9632,7 +9923,7 @@ nao autorizou o comando; a tarefa fica em suspenso ate ele autorizar.]\n\
 Example of what you DO when you finish: [FIM: O diretorio src tem 31 \
 ficheiros .rs.]\n\
 Example of what you DO to consult the memory: [MEMORIA: Que modelo e o \
-kernel local do Nous?]\n\
+cerebro do Nous?]\n\
 Example of what you DO when the task asks for the rules of a project: \
 [MEMORIA: Que regras de estilo de codigo o projecto cloak.api usa?]";
 
@@ -9672,7 +9963,7 @@ const AGENT_CMD_CAP: usize = 200;
 pub const AGENT_OUTPUT_CAP: usize = 2000;
 /// the OLD steps in the transcript: context, not the decision. The
 /// recency cap keeps the prompt bounded (5 steps: 2000 + 4x500 +
-/// leftover << 8192 of the kernel's ctx)
+/// the leftover of the current step)
 const AGENT_OUTPUT_CAP_OLD: usize = 500;
 
 /// an already-executed step of the loop (transcript)
@@ -10050,7 +10341,8 @@ fn empty_policy(attempt: u8, text: &str) -> &'static str {
 /// The ask's parameters (5.40c: the struct replaces the 23 args)
 struct AskParams<'a> {
     graph: &'a Graph,
-    llm: &'a Llm,
+    /// the brain (2026-12-20: the upstream — the local kernel was removed)
+    upstream: &'a Upstream,
     secrets: &'a SecretStore,
     gates: &'a Gates,
     ops: &'a OpTracker,
@@ -10082,7 +10374,7 @@ struct AskParams<'a> {
 
 /// The answer path WITHOUT the daemon's state (phase 1): the HTTP door and
 /// the eval share this. Does: read claims, build the epistemic prompt,
-/// level 1 gates (redaction + tripwire), verification of the kernel's health,
+/// level 1 gates (redaction + tripwire), verification of the brain's health,
 /// LLM call (telemetry) and local resolution of the secret tokens.
 /// Does NOT do: metrics, capture in the RAW, trace — the caller decides.
 ///
@@ -10090,14 +10382,14 @@ struct AskParams<'a> {
 /// status, error).
 fn ask_once(p: AskParams) -> (String, String, bool, Vec<String>, u64, String, Option<String>) {
     let AskParams {
-        graph, llm, secrets, gates, ops, core, entities,
+        graph, upstream, secrets, gates, ops, core, entities,
         cache, embed, embed_cache, rid, client_system,
         user_text, ctx_label, errors, session, tools_defs,
         mcp, plugins, db, tool_env, conv_summary, lang, log, nav_params,
     } = p;
     // 6.5: intent → prompt layers. Greeting = minimal layer:
     // deterministic answer, no claims, no LLM (greeting doesn't spend
-    // the kernel nor the memory).
+    // the brain nor the memory).
     let intent = crate::intent::classify(user_text);
     if intent != crate::intent::Intent::Neutral {
         log(&format!("{rid}: intent 6.5: {}", intent.as_str()));
@@ -10175,14 +10467,15 @@ fn ask_once(p: AskParams) -> (String, String, bool, Vec<String>, u64, String, Op
     // alias in the searchable text). Empty/missing file =
     // scoring identical to the one from before (the golden set protects this).
     let ents = entities.load().unwrap_or_default();
-    // 6.6: the hybrid data — cache first, Ollama only on what is missing
-    // (batch). The embedded text is claim_hay_embed (truncated to 600
-    // chars, 7): the header is where the subject lives; the lexical scoring
-    // continues with the full hay. Same filters as the warmup (dead doesn't
-    // spend vectors: it never enters the ranking). Failure = lexical fallback
-    // (the path from before 6.6), without an error log (it is the normal way
-    // when Ollama is doing something else; /v1/stats shows the state
-    // of the embed).
+    // 6.6: the hybrid data — cache first, the embed endpoint only on
+    // what is missing (batch). The embedded text is claim_hay_embed
+    // (truncated to 600 chars, 7): the header is where the subject
+    // lives; the lexical scoring continues with the full hay. Same
+    // filters as the warmup (dead doesn't spend vectors: it never
+    // enters the ranking). Failure = lexical fallback (the path from
+    // before 6.6), without an error log (it is the normal way when
+    // the endpoint is busy or absent; /v1/stats shows the state of
+    // the embed).
     // 7: the "alive" filter is shared with select() and the debug
     // (retrieval::alive) — the three have to see the same population
     let alive = retrieval::alive(&claims);
@@ -10223,11 +10516,11 @@ fn ask_once(p: AskParams) -> (String, String, bool, Vec<String>, u64, String, Op
     // before gate 2.6.
     if intent == crate::intent::Intent::Panorama {
         let (raw, ids, pc, status) =
-            crate::summaries::panorama(llm, secrets, user_text, &claims, &ents, rid, log);
+            crate::summaries::panorama(upstream, secrets, user_text, &claims, &ents, rid, log);
         // 44 (hard guard): plain text, as in the main ask
         let raw = plainify(&raw);
         // the [[SEGREDO:cID]] tokens resolve locally, as in the
-        // main ask (the value never went to the kernel)
+        // main ask (the value never went to the brain)
         let resolved = secrets::resolve_tokens(secrets, &raw, ctx_label);
         log(&format!(
             "{rid}: panorama 6.1: {} claims in the notes, status {status}",
@@ -10243,7 +10536,7 @@ fn ask_once(p: AskParams) -> (String, String, bool, Vec<String>, u64, String, Op
     if let Some(es) = session {
         if is_conversation_ref(&crate::text::norm_pt(user_text)) {
             if let Some((ans, pc, status)) =
-                conversation_answer(llm, secrets, user_text, es, rid, log)
+                conversation_answer(upstream, secrets, user_text, es, rid, log)
             {
                 // 44 (hard guard): plain text, as in the
                 // main ask
@@ -10493,42 +10786,38 @@ messages):\n",
         }
     }
 
-    // phase 1.4: kernel unstable on 'answer' (>=5 samples and >=50%
-    // failures in the window of 600s) -> don't spend the kernel: "Nao sei"
+    // phase 1.4: brain unstable on 'answer' (>=5 samples and >=50%
+    // failures in the window of 600s) -> don't spend the brain: "Nao sei"
     // deterministic (honest: better not to know than to invent).
     if ops.is_unhealthy("answer") {
-        log(&format!("{rid}: kernel unstable in 'answer' - deterministic response 'Nao sei'"));
+        log(&format!("{rid}: brain unstable in 'answer' - deterministic response 'Nao sei'"));
         return (
             "Nao sei.".to_string(),
             "Nao sei.".to_string(),
             true,
             claim_ids,
             system_r.len() as u64,
-            "kernel_unhealthy".to_string(),
+            "brain_unhealthy".to_string(),
             None,
         );
     }
 
-    // answer: build 5.2 (MEASURED): thinking OFF. Baseline measured on an
-    // 1-sentence ask: 166 tokens of generation of which ~146 are
-    // INVISIBLE reasoning (87% of the kernel's time; 5.0s of 10.6s
-    // total). The /no_think cuts the reasoning; if the kernel rejects
-    // the marker (400) chat() already repeats without it (fallback from 3.4).
-    // The golden set is the guard of the quality (the x2 protects the recall):
-    // if it falls, the thinking comes back. 10d: empty -> retry 1x; empty
+    // answer: thinking is OFF by the provider's fixed body (the
+    // [upstream] body — chat_template_kwargs enable_thinking=false —
+    // comes along with the call; the local kernel's /no_think marker
+    // is gone with the kernel). 10d: empty -> retry 1x; empty
     // again -> deterministic abstention (the empty supports nothing —
-    // rule 2).
+    // rule 2). The golden set is the guard of the quality.
     // build 5.7: with tools, the answer runs in the LOOP of
     // tools (the model can act: web_fetch, memory_search,
-    // MCP); without tools (eval/debug/proxy) it is the path from
-    // before, byte for byte (the golden set's invariant)
+    // MCP); without tools (eval/debug/proxy) it is the plain path
     let answer_res: Result<(String, bool), String> = if tools_defs.is_empty() {
-        let mut out = llm.chat("answer", rid, &system_r, &user_r, true);
+        let mut out = upstream.chat("answer", rid, &system_r, &user_r);
         if let Ok(o) = &out {
             if empty_policy(0, &o.text) == "retry" {
-                log(&format!("{rid}: empty response from the kernel - retry 1x"));
+                log(&format!("{rid}: empty response from the brain - retry 1x"));
                 let rid2 = format!("{rid}-r1");
-                out = llm.chat("answer", &rid2, &system_r, &user_r, true);
+                out = upstream.chat("answer", &rid2, &system_r, &user_r);
             }
         }
         out.map(|o| (o.text, false))
@@ -10542,7 +10831,7 @@ messages):\n",
         msgs.extend(session_msgs.iter().cloned());
         msgs.push(json!({"role": "user", "content": user_r}));
         tool_loop(crate::daemon::tool_impls::ToolLoopParams {
-            llm, secrets, graph, entities, embed, embed_cache, mcp, plugins, db,
+            upstream, secrets, graph, entities, embed, embed_cache, mcp, plugins, db,
             tool_env, rid, messages: &msgs, tools_defs, log,
         })
     };
@@ -10559,7 +10848,7 @@ messages):\n",
             // keeps the first block; without a loop, byte for byte equal
             let (cut, was_loop) = cut_repetition(&answer);
             if was_loop {
-                log(&format!("{rid}: repetition loop cut (kernel)"));
+                log(&format!("{rid}: repetition loop cut (brain)"));
                 answer = cut;
             }
             let empty = empty_policy(1, &answer) == "abstain";
@@ -10629,8 +10918,8 @@ claims - force abstention"
             // 6.4: only the GOOD answer is kept (the version with the token —
             // the value of the secret never touches the disk). The abstentions
             // don't get stuck in cache: any new claim invalidates
-            // the generation, but the kernel's "Nao sei" is not from the memory.
-            // Panorama is also kept (5 kernel calls per
+            // the generation, but the brain's "Nao sei" is not from the memory.
+            // Panorama is also kept (5 brain calls per
             // answer: without cache it was expensive to repeat).
             if status == "ok" || status == "panorama" {
                 if let Some(cache) = cache {
@@ -10653,8 +10942,8 @@ claims - force abstention"
         Err(e) => {
             let msg = e.to_string();
             if msg.contains("circuit breaker aberto") {
-                // 5.1: the kernel is in cooldown (5 failures in a row,
-                // incl. the silent hang of Ollama). It degrades
+                // 5.1: the brain is in cooldown (5 failures in a row,
+                // incl. the silent hang of a provider). It degrades
                 // to graph + "Nao sei" with the VISIBLE flag — the user
                 // sees the reason, not an empty error.
                 log(&format!(
@@ -10664,7 +10953,7 @@ degrade to graph + 'Nao sei'"
                 let base =
                     retrieval::abstention_message(user_text, sel.top_rel, &sel.ranked);
                 let answer = format!(
-                    "Nao sei (o kernel esta indisponivel: circuit \
+                    "Nao sei (o cerebro esta indisponivel: circuit \
 breaker aberto; as memorias mais proximas seguem).\n{base}"
                 );
                 (
@@ -10694,7 +10983,7 @@ breaker aberto; as memorias mais proximas seguem).\n{base}"
     }
 }
 
-/// build 5.7 (MEASURED): the 8B keeps repeating the same tool until
+/// build 5.7 (MEASURED): the brain keeps repeating the same tool until
 /// the cap without answering (web_fetch 3x the same URL). When the loop
 /// stops (repetition or cap), the material is already in the messages: I force
 /// the final answer IN TEXT — a short nudge + the call WITHOUT the
@@ -10702,7 +10991,7 @@ breaker aberto; as memorias mais proximas seguem).\n{base}"
 /// answer with what it has). Empty again -> the caller does the
 /// deterministic abstention (the path already exists).
 fn forced_final_answer(
-    llm: &Llm,
+    upstream: &Upstream,
     rid: &str,
     messages: &mut Vec<J>,
     log: &dyn Fn(&str),
@@ -10716,7 +11005,7 @@ Answer now in plain text, without calling more tools: what you \
 already did and what is missing, if anything.",
     }));
     let rid2 = format!("{rid}-final");
-    match llm.chat_tools("answer", &rid2, messages, &[]) {
+    match upstream.chat_tools("answer", &rid2, messages, &[]) {
         Ok(o) => o.text,
         Err(e) => {
             log(&format!("{rid}: tools: forcing the final answer failed: {e}"));
@@ -11187,9 +11476,9 @@ const SUB_SUMMARY_MAX: usize = 4000;
 /// task, 2026-12-18): a big task with many sub-tasks launches many
 /// sub-agents, and the old cap of 4 made the 5th wait for the whole
 /// previous batch (the user measured "só corre uma coisa de cada vez").
-/// 8 is a ceiling that still respects the real bottleneck: the LOCAL
-/// model's generation (the Ollama num_parallel) — when the model only
-/// generates one at a time, the 8 sub-agents queue on the HTTP call
+/// 8 is a ceiling that still respects the real bottleneck: the
+/// model's generation (the provider's parallelism) — when the model
+/// only generates one at a time, the 8 sub-agents queue on the HTTP call
 /// (they do not run 8 LLMs at once, they run 8 tool loops in parallel,
 /// each waiting on its own generation). The cost of 8 in parallel is
 /// controlled: the cheap ones (explore) run on free models, the
@@ -12385,6 +12674,11 @@ struct SleepWatcher {
     cfg: Arc<Config>,
     graph: Arc<Graph>,
     raw: Arc<RawLog>,
+    /// 2026-12-20: the brain (the upstream — the local kernel was
+    /// removed): the autonomous sleep and its eval share it with the
+    /// daemon (the same call log, the same ops tracker, the same
+    /// breakers)
+    upstream: Arc<Upstream>,
     mpath: PathBuf,
     log_path: PathBuf,
     metrics: Arc<Mutex<Metrics>>,
@@ -12396,7 +12690,6 @@ struct SleepWatcher {
     /// ending is also an activity)
     last_activity: Arc<AtomicI64>,
     // ----- phase 1 (RAG plan): measurement (same Arcs as the daemon) -----
-    call_log: Arc<CallLog>,
     ops: Arc<OpTracker>,
     traces: Arc<TraceRing>,
     golden: PathBuf,
@@ -12565,43 +12858,17 @@ impl SleepWatcher {
             &self.log_path,
             &format!("sleep starting ({pending} pending entries)"),
         );
-        let key = match self.cfg.api_key() {
-            Ok(k) => k,
-            Err(e) => {
-                let msg = format!("sleep failed: no api key: {e}");
-                eprintln!("{msg}");
-                append_log(&self.log_path, &msg);
-                return;
-            }
-        };
-        let llm = match Llm::new(
-            &self.cfg.llm.base_url,
-            &self.cfg.llm.model,
-            &key,
-            self.cfg.llm.context_length,
-            self.cfg.llm.max_tokens,
-            &self.cfg.guardrails,
-        ) {
-            // phase 1: the autonomous sleep's calls also register in
-            // the log and feed the kernel's tracker (window 600s)
-            Ok(mut l) => {
-                l.attach_telemetry(self.call_log.clone(), self.ops.clone());
-                l
-            }
-            Err(e) => {
-                let msg = format!("sleep failed: could not get the brain: {e}");
-                eprintln!("{msg}");
-                append_log(&self.log_path, &msg);
-                return;
-            }
-        };
+        // 2026-12-20: the sleep shares the DAEMON's brain (the upstream,
+        // the only one left: the local kernel was removed). Its calls
+        // feed the same call log and the same ops tracker (window 600s)
+        let upstream = self.upstream.clone();
         let max_entries = self.cfg.idle.sleep_max_entries;
         let started = now_ts();
         // as in the sleep on demand: work on a copy and a final
         // short commit (the lock cannot hold the API during the sleep)
         let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match sleep::run(&mut sleep::SleepParams {
-            cfg: &self.cfg, g: &self.graph, raw: &self.raw, llm: &llm,
+            cfg: &self.cfg, g: &self.graph, raw: &self.raw, upstream: upstream.as_ref(),
             m: &mut m, max_entries: Some(max_entries),
             secrets: &self.secrets, gates: &self.gates, ops: &self.ops,
             lint_path: &self.lint_path, traces: &self.traces,
@@ -12672,7 +12939,7 @@ impl SleepWatcher {
                 if self.cfg.eval.on_sleep {
                     spawn_eval_from_parts(EvalParams {
                         graph: self.graph.clone(),
-                        llm,
+                        upstream: self.upstream.clone(),
                         secrets: self.secrets.clone(),
                         gates: self.gates.clone(),
                         ops: self.ops.clone(),
@@ -12805,7 +13072,7 @@ fn last_user_text(messages: &[J]) -> Option<&str> {
 }
 
 /// 7 (use): SSE stream for OpenAI-compatible clients (OpenCode
-/// asks for stream=true). The kernel is synchronous: a single chunk carries the
+/// asks for stream=true). The brain is synchronous: a single chunk carries the
 /// complete answer, then the closing chunk (finish_reason), the
 /// usage one and the [DONE] — the protocol becomes complete; the latency is that of the
 /// normal ask (nothing arrives before it is done).

@@ -1,4 +1,4 @@
-/// Phase 1 (RAG plan): telemetry per LLM call + kernel health.
+/// Phase 1 (RAG plan): telemetry per LLM call + brain health.
 ///
 /// - CallLog: one JSON line per LLM call in data/nous_llm_calls.jsonl
 ///   (stage, prompt hash, tokens, latency, success, error class).
@@ -7,10 +7,10 @@
 ///   and the hash allows grouping calls by template without storing
 ///   sensitive content.
 /// - OpTracker: sliding window per operation (extract / classify /
-///   answer). The kernel becomes "unhealthy" with >=5 samples and >=50%
+///   answer). The brain becomes "unhealthy" with >=5 samples and >=50%
 ///   failures in the window (RAG lesson F7: without a minimum number of
 ///   samples, the learned behavior "looks adaptive and is worse").
-///   Whoever sleeps or answers consults before spending the kernel.
+///   Whoever sleeps or answers consults before spending the brain.
 /// - TraceRing: the last 200 requests (ask/eval) with the ids of the
 ///   claims that entered the prompt — the answer to "why it grounded
 ///   (or not)".
@@ -248,7 +248,7 @@ pub struct RequestTrace {
     pub kind: String,
     pub ts: i64,
     pub total_ms: u64,
-    /// "ok" | "dont_know" | "kernel_unhealthy" | "error"
+    /// "ok" | "dont_know" | "brain_unhealthy" | "error"
     pub status: String,
     /// ids of the claims that entered the prompt (the "why it grounded")
     pub claim_ids: Vec<String>,

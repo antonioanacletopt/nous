@@ -34,18 +34,17 @@ pub(super) fn chat_completion(d: &Arc<Daemon>, hdr_context: Option<&str>, body: 
         // what the golden set validates)
         let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("nous");
         if model == "nous" {
-            if d.upstream.is_some() {
-                // 5.18d: the external proxy has no response's canvas
-                // (the artifact goes to the ask's response, not here)
-                return d.agent_proxy(
-                    hdr_context,
-                    body,
-                    false,
-                    None,
-                    Arc::new(Mutex::new(None)),
-                );
-            }
-            d.log("proxy (phase 8): upstream not configured — using the local oracle");
+            // 2026-12-20: the upstream is REQUIRED (the local kernel
+            // was removed): the agent proxy is always the route
+            // 5.18d: the external proxy has no response's canvas
+            // (the artifact goes to the ask's response, not here)
+            return d.agent_proxy(
+                hdr_context,
+                body,
+                false,
+                None,
+                Arc::new(Mutex::new(None)),
+            );
         }
         let messages = body
             .get("messages")
@@ -119,10 +118,7 @@ pub(super) fn agent_proxy<'a>(
         stream: Option<&'a StreamCtx>,
         canvas: Arc<Mutex<Option<J>>>,
     ) -> (String, bool, &'a str) {
-        let up = d
-            .upstream
-            .clone()
-            .expect("o router garante Some");
+        let up = d.upstream.clone();
         let t0 = Instant::now();
         let rid = format!("a{}", d.req_seq.fetch_add(1, Ordering::SeqCst));
         let messages = body
@@ -232,7 +228,7 @@ tools={tools_s})",
         // conversation in progress (the RAW is shared by the surfaces: REPL, api,
         // proxy; the sleep consolidates)
         // 5.11 (S1): in chat (from_chat) the session is REAL MESSAGES
-        // (the kernel's pattern, an opencode concept): the short follow-up
+        // (the brain's pattern, an opencode concept): the short follow-up
         // ("agora muda a outra linha") is the next message of
         // the conversation, not text in the system. The drafting is fail-soft
         // (session_messages): if ANY part leaks a secret, the
@@ -691,7 +687,7 @@ has no tools; the route passes to {m} (coding agent)"
                 }
             }
         }
-        // build 5.8: the kernel's tools (and MCP) are exposed
+        // build 5.8: the brain's tools (and MCP) are exposed
         // to the upstream in CHAT — the agent loop runs in the daemon
         // (exec_tool). External agents execute their own tools:
         // only from_chat receives the daemon's tools. Only for
@@ -724,12 +720,12 @@ has no tools; the route passes to {m} (coding agent)"
             b2.get("tools").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty()),
             complex,
         );
-        // 5.16r (2): chat answer cache (the kernel's 6.4 pattern in the
+        // 5.16r (2): chat answer cache (the ask's 6.4 pattern in the
         // upstream path). Generation = fingerprint of the EXACT prompt
         // minus the conversation (messages reduced to the system): any
         // change in sections/tools/model/variant invalidates; the
         // matcher decides the equivalent question (the question is not
-        // in the generation — kernel's same trade-off: a paraphrase
+        // in the generation — the ask's same trade-off: a paraphrase
         // still hits). Images are NOT cached (the picture rides in the
         // user's message, outside the generation: the same text with and
         // without an image would otherwise hit).
@@ -924,19 +920,20 @@ has no tools; the route passes to {m} (coding agent)"
                     (r, false, Some(format!("{model}: {e}")), fb_m)
                 } else {
                 d.log(&format!(
-                    "{rid}: proxy: upstream failed ({e}) — fallback local oracle"
+                    "{rid}: proxy: upstream failed ({e}) — fallback oracle \
+(the brain with the memory)"
                 ));
                 // 8: the fallback uses the COMPLETE path of the oracle
                 // (retrieval + epistemic prompt + abstinence +
                 // local resolution of secrets), not a simple pass-through.
                 // The memory enters through the same door that the
-                // golden set validates; the 8B answers as the oracle,
+                // golden set validates; the brain answers as the oracle,
                 // not as an LLM without context.
                 let user_text = last_user
                     .clone()
                     .unwrap_or_else(|| "answer".to_string());
                 let (raw, _resolved, ok, _ids, _pc, _status, err) = ask_once(AskParams {
-                    graph: &d.graph, llm: &d.llm, secrets: &d.secrets,
+                    graph: &d.graph, upstream: d.upstream.as_ref(), secrets: &d.secrets,
                     gates: &d.gates, ops: &d.ops, core: &d.core,
                     entities: &d.entities, cache: None,
                     embed: d.embed.as_deref(), embed_cache: &d.embed_cache,
@@ -952,7 +949,7 @@ has no tools; the route passes to {m} (coding agent)"
                 });
                 if !ok {
                     let msg = format!(
-                        "upstream and local oracle failed: {e} / {err:?}"
+                        "upstream and the oracle failed: {e} / {err:?}"
                     );
                     d.log(&format!("{rid}: proxy: {msg}"));
                     return (
@@ -1004,7 +1001,7 @@ has no tools; the route passes to {m} (coding agent)"
                 r.quality(&used_model, task, false);
             }
         }
-        // real usage of the upstream (the fallback's 8B also
+        // real usage of the upstream (the fallback's brain call also
         // returns it); without it, zeros
         let usage = resp
             .get("usage")
@@ -1112,12 +1109,12 @@ has no tools; the route passes to {m} (coding agent)"
                 .to_string();
             message["content"] = json!(warn + &c);
         }
-        // the answer's stage: who wrote it (the cache, the local 8B of
+        // the answer's stage: who wrote it (the cache, the brain of
         // the degraded mode, the fallback or the chosen model)
         let answer_by = if chat_cached {
             "cache".to_string()
         } else if degraded {
-            d.cfg.llm.model.clone()
+            d.upstream.model.clone()
         } else {
             used_model.clone()
         };
@@ -1165,7 +1162,7 @@ has no tools; the route passes to {m} (coding agent)"
         }
         // capture (agreed option A): user messages >= 120 chars
         // enter the RAW as a structured turn (question +
-        // answer + status); the sleep (local 8B) consolidates into the graph
+        // answer + status); the sleep (the brain) consolidates into the graph
         // and archive_processed keeps the buffer from growing — the
         // archive is the complete trace for "where to continue".
         // "upstream" = answer from ANOTHER model (external source: the

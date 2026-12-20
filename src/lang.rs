@@ -99,14 +99,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("falta_pergunta_param", "falta o parametro pergunta=", "missing the pergunta= parameter"),
     ("falta_campo_pergunta", "falta o campo pergunta", "missing the pergunta field"),
     ("upstream_vazio", "upstream: resposta vazia", "upstream: empty response"),
-    ("local_falhou", "local (o {} falhou)", "local ({} failed)"),
+    ("memoria_falhou", "memoria (o {} falhou)", "memory path ({} failed)"),
     ("falha_no_upstream", "falha no upstream", "upstream failure"),
     ("falha_no_ask", "falha no ask", "ask failure"),
     ("sessao_sem_resposta", "(pedido falhou: sem resposta)", "(request failed: no answer)"),
     ("pedido_cancelado", "pedido cancelado", "request cancelled"),
     // daemon: the scheduled tasks (16t)
     ("tarefa_nao_existe", "tarefa nao encontrada: {}", "task not found: {}"),
-    ("aviso_degradado", "[aviso] O LLM principal ({}) falhou: {}. Esta resposta e do modelo local 8B (modo degradado).\n\n", "[warning] The main LLM ({}) failed: {}. This answer is from the local 8B model (degraded mode).\n\n"),
+    ("aviso_degradado", "[aviso] A chamada principal ({}) falhou: {}. Esta resposta vem do caminho com memoria (modo degradado).\n\n", "[warning] The main call ({}) failed: {}. This answer comes from the memory path (degraded mode).\n\n"),
     ("aviso_fallback", "[aviso] O modelo {} falhou: {}. Esta resposta e do modelo {} (fallback automatico).\n\n", "[warning] The model {} failed: {}. This answer is from model {} (automatic fallback).\n\n"),
     // daemon: the planning stage and the models shown in the chat
     ("plano_sistema", "Es o analista. Analisa o pedido do utilizador e escreve um plano curto e concreto (passos numerados, no maximo 10) para outro modelo o executar com ferramentas (ficheiros, shell, financas, paginas, servidores MCP). Nao executes nada nem inventes dados: so o metodo, os riscos e o que verificar. Responde em portugues.", "You are the analyst. Analyze the user's request and write a short, concrete plan (numbered steps, at most 10) for another model to carry out with tools (files, shell, finances, pages, MCP servers). Do not execute anything or invent data: only the method, the risks and what to check."),
@@ -825,13 +825,13 @@ mod tests {
         // that the PT column is the exact old message
         assert_eq!(t(Idioma::Pt, "corpo_ilegivel"), "corpo ilegivel");
         assert_eq!(t(Idioma::Pt, "pedido_cancelado"), "pedido cancelado");
-        assert!(t(Idioma::Pt, "aviso_degradado").starts_with("[aviso] O LLM principal ("));
+        assert!(t(Idioma::Pt, "aviso_degradado").starts_with("[aviso] A chamada principal ("));
     }
 
     #[test]
     fn en_column_is_present() {
         assert_eq!(t(Idioma::En, "corpo_ilegivel"), "unreadable body");
-        assert!(t(Idioma::En, "aviso_degradado").starts_with("[warning] The main LLM ("));
+        assert!(t(Idioma::En, "aviso_degradado").starts_with("[warning] The main call ("));
         // format holes in the same position (pt and en)
         let pt = t(Idioma::Pt, "copiados");
         let en = t(Idioma::En, "copiados");

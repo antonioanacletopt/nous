@@ -2,35 +2,27 @@
 # Copy this file to config.toml and adjust it.
 # config.toml never goes to the VCS (it holds access data).
 
-[llm]
-# The kernel: any OpenAI-compatible endpoint
-# (OpenAI, Ollama local, llama.cpp server, ...)
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-# name of the environment variable holding the key
-api_key_env = "OPENAI_API_KEY"
-# context requested per call (num_ctx). Ollama with the default
-# qwen3:8b only gives 4096 and FREEZES (without an error) when
-# the prompt + the model's "thinking" pass it; 8192 is a good
-# value.
-context_length = 8192
-
-# The agent proxy (phase 8): the daemon presents "nous" to
-# OpenCode (or any OpenAI client) and proxies the request to
-# this model. Absent = no proxy: the daemon stays with only the
-# local oracle. The API key NEVER goes in a file: the config
-# names the environment variable.
-# [upstream]
-# base_url = "https://api.example.com/v1"
-# model = "your-model"
-# api_key_env = "YOUR_PROVIDER_API_KEY"
-# timeout_secs = 300
+# The BRAIN (REQUIRED - the local kernel was removed 2026-12-20):
+# any OpenAI-compatible endpoint. The daemon presents "nous" to
+# OpenCode (or any OpenAI client) and proxies the request to this
+# model; the memory (ask/extract/classify/compaction), the sleep
+# and the eval all call through it. Without a resolvable model the
+# daemon REFUSES to start (a loud error). The API key NEVER goes
+# in a file: the config names the environment variable.
+[upstream]
+base_url = "https://api.example.com/v1"
+model = "your-model"
+api_key_env = "YOUR_PROVIDER_API_KEY"
+timeout_secs = 300
 # auto_variant = false   # long/complex question -> the "deep"
 #                        # variant (only if variants is defined)
 # auto_model = false     # route by the declared capabilities,
 #                        # with fallback to the next healthy model
 # variants = { deep = { "chat_template_kwargs": { "enable_thinking": true } } }
 # capabilities = { vision = ["model-that-sees"], fast = ["small-model"], tools = ["model-with-tools"], review = ["copilot/auto"], plan = ["copilot/strong-model"], plan_min_chars = 120 }
+# fixed fields of the request body (complement what the caller
+# did not send; e.g. turn the thinking OFF for a fast brain):
+# body = { "chat_template_kwargs": { "enable_thinking": false } }
 
 # The model PROVIDERS (multiprovider). Every provider is a row here,
 # never code. A model is "<provider>/<id>"; a bare id belongs to the
@@ -70,10 +62,10 @@ verify_threshold = 0.7
 # this list), applied in CODE (not in the prompt): a violation
 # blocks the affected call and is logged in daemon.log. The list
 # may grow; the model proposes, the user approves.
-level1 = ["secrets-never-in-prompt", "secrets-never-in-response", "llm-local-only"]
-# allows a REMOTE LLM endpoint (hybrid) - the secret values
-# never leave the machine, in any case
-allow_remote_llm = false
+# (the "llm-local-only" gate was removed with the local kernel:
+# the brain is remote by definition; the secret values still
+# never leave the machine)
+level1 = ["secrets-never-in-prompt", "secrets-never-in-response"]
 
 [api]
 # port of the local API (OpenAI-compatible) - any one works
@@ -116,18 +108,27 @@ max_merges = 50             # cap of consolidations (duplicates) per sleep
 max_invalidations = 25      # cap of supersedes/contradicts per sleep
 
 [guardrails]
-# mechanical guardrails (zero LLM). The silent stall of Ollama
-# becomes a counted event.
+# mechanical guardrails (zero LLM). The silent stall of a
+# provider becomes a counted event.
 breaker_threshold = 5       # consecutive failures that open the breaker
 breaker_cooldown_secs = 30  # cooldown before the probe (half-open)
-llm_timeout_secs = 30       # timeout per attempt (1 retry for connect/timeout)
 sleep_llm_min_interval_secs = 1.0  # minimum rhythm between the sleep's calls
-embed_model = "nomic-embed-text"   # local embed model (Ollama)
+
+# The EMBED endpoint (OPTIONAL): any OpenAI-compatible
+# /embeddings server (Ollama in OpenAI mode, vLLM, a corporate
+# gateway). Absent = no semantic path: the retrieval is purely
+# lexical (the fail-soft design). The key follows the house's
+# rule: the env var named in api_key_env (or a direct api_key -
+# config.toml is gitignored).
+# [embed]
+# base_url = "http://localhost:11434/v1"
+# model = "bge-m3"
+# api_key_env = "EMBED_API_KEY"
 
 [eval]
 # the golden set lives in data/golden.json; the eval is
 # deterministic at zero LLM, but each sample is a REAL ask to
-# the kernel (that is why running it on each sleep is off by
+# the brain (that is why running it on each sleep is off by
 # default - it takes minutes)
 on_sleep = false
 top_k = 8

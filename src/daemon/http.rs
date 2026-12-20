@@ -126,7 +126,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             }
         } else if url == "/v1/models" {
             // 8: "nous" = agent proxy (upstream + memory);
-            // "nous-oracle" = local 8B oracle (epistemic path)
+            // "nous-oracle" = the oracle (epistemic path)
             let payload = json!({
                 "object": "list",
                 "data": [
@@ -388,7 +388,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             Daemon::respond_json(request, payload, status);
         } else if is_post && url == "/v1/agent/step" {
             // build 2: one step of the agent loop — 1 call to the
-            // kernel with the task + transcript; returns the
+            // brain with the task + transcript; returns the
             // decision (action | end) already parsed in code
             let (payload, status) = match Daemon::read_body(&mut request) {
                 Some(b) => d.handle_agent_step(&b),
@@ -791,8 +791,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 "level1": d.gates.list_level1().iter()
                     .map(|(id, desc, on)| json!({"id": id, "descricao": desc, "ativo": on}))
                     .collect::<Vec<_>>(),
-                "level2": l2,
-                "allow_remote_llm": d.gates.allow_remote()
+                "level2": l2
             });
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
         } else if url.starts_with("/v1/traces") {
@@ -845,7 +844,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             };
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
         } else if url.starts_with("/v1/debug/ask") {
-            // 7 (calibration): real ask to the kernel with the eval's
+            // 7 (calibration): real ask to the brain with the eval's
             // parameters — reproduces a sample and returns the text
             // (Daemon::debug_ask). ctx default = the eval's.
             let q = url
@@ -893,7 +892,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
         } else if is_post && url == "/v1/evals/run" {
             // phase 1.3: run the eval (background thread, like the sleep):
-            // each sample is a real ask to the kernel; the state follows
+            // each sample is a real ask to the brain; the state follows
             // at /v1/evals/stats
             if !d.spawn_eval() {
                 request
@@ -1117,9 +1116,9 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             };
             Daemon::respond_json(request, payload, status);
         } else if !is_post && url == "/v1/tools" {
-            // build 5.7: the kernel's tools (builtin + MCP) + the
+            // build 5.7: the brain's tools (builtin + MCP) + the
             // state of the MCP servers — read-only, the user sees what
-            // the kernel has at its disposal
+            // the brain has at its disposal
             let defs = d.tool_defs();
             let payload = json!({
                 "ferramentas": defs.iter().map(|d| {
@@ -1173,8 +1172,8 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
         } else if url == "/health" || url.starts_with("/health?") {
             // 5.5: health is COMPOSITION, not a boolean — each component
             // has its state (ok|degraded); the top one is the worst of them.
-            // ?probe=1 also does the live probe on the kernel (reaches the
-            // endpoint and checks the model; takes a few seconds).
+            // ?probe=1 also does the live probe on the brain (reaches the
+            // upstream and checks the model; takes a few seconds).
             let pending = d
                 .raw
                 .total()
@@ -1192,28 +1191,23 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 }
                 Err(_) => "degraded",
             };
-            // llm: the state comes from the breaker (5.1) and the kernel
-            // tracker (phase 1) — without spending a call per health check;
-            // the live probe is optional (?probe=1)
+            // llm (the brain): the state comes from the breaker (5.1)
+            // and the per-operation tracker (phase 1) — without spending
+            // a call per health check; the live probe is optional (?probe=1)
             let mut llm_c = "ok".to_string();
-            let open = d.llm.breaker().open_stages();
-            let kernel_dead = ["extract", "classify", "answer"]
+            let open = d.upstream.breaker().open_stages();
+            let brain_dead = ["extract", "classify", "answer"]
                 .iter()
                 .any(|s| d.ops.is_unhealthy(s));
-            if !open.is_empty() || kernel_dead {
+            if !open.is_empty() || brain_dead {
                 llm_c = "degraded".to_string();
             }
             if url.contains("probe=1") {
-                let key = d.cfg.api_key();
-                match (&key, crate::llm::check(&d.cfg.llm.base_url, &d.cfg.llm.model, key.as_deref().unwrap_or(""))) {
-                    (Ok(_), Ok(())) => {}
-                    (Ok(_), Err(e)) => {
+                match d.upstream.ping() {
+                    Ok(()) => {}
+                    Err(e) => {
                         llm_c = "degraded".to_string();
-                        d.log(&format!("health probe: kernel: {e}"));
-                    }
-                    (Err(e), _) => {
-                        llm_c = "degraded".to_string();
-                        d.log(&format!("health probe: no api key: {e}"));
+                        d.log(&format!("health probe: brain (upstream): {e}"));
                     }
                 }
             }
@@ -1245,9 +1239,9 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 },
                 "breaker": {
                     "abertos": open,
-                    "aberturas_totais": d.llm.breaker().opens_total()
+                    "aberturas_totais": d.upstream.breaker().opens_total()
                 },
-                "model": d.cfg.llm.model,
+                "model": d.upstream.model.clone(),
                 "pending_raw": pending,
                 "claims": claims
             });

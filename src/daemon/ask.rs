@@ -41,9 +41,9 @@ pub(super) fn handle_ask_core(d: &Arc<Daemon>, v: &J, rid: &str, stream: Option<
             }
         };
         // build 5.4: attached images (local paths; the client already
-        // verified their existence). The local kernel has no vision, so
-        // these do NOT go through ask_once — the request goes to the
-        // upstream (the remote models' channel, phase 8)
+        // verified their existence). These do NOT go through ask_once
+        // — the request goes to the upstream (the models' channel,
+        // phase 8) in OpenAI multimodal format
         let images: Vec<String> = v
             .get("imagens")
             .and_then(|x| x.as_array())
@@ -142,12 +142,12 @@ pub(super) fn handle_ask_core(d: &Arc<Daemon>, v: &J, rid: &str, stream: Option<
                 // (greeting -> fast model, work ->
                 // preferred one with the deep variant), the memory + the
                 // graph's rules enter injected and the session is
-                // visible. The local oracle 8B stays as: the golden
-                // set (eval), the fallback when the upstream fails
-                // (visible warning), the sleep and the kernel of the memory.
-                // routing OFF in the config ([chat]) = 5.7 (all local)
-                let route_upstream =
-                    d.chat_routing && d.upstream.is_some();
+                // visible. The brain (the upstream) stays as: the
+                // golden set (eval), the fallback when the proxy fails
+                // (visible warning), the sleep and the core of the
+                // memory. routing OFF in the config ([chat]) = the
+                // direct ask to the brain (memory + claims)
+                let route_upstream = d.chat_routing;
                 if route_upstream {
                     // the chat's context goes in the "context" field of
                     // the body (the same mechanism of the proxy:
@@ -244,9 +244,9 @@ degraded={degraded})"
                             )
                         } else {
                             // the badge shows WHO answered (not who
-                            // was destined to): when degraded, the local 8B
-                            // answered (the visible warning is already
-                            // in the content)
+                            // was destined to): when degraded, the brain's
+                            // memory path answered (the visible warning
+                            // is already in the content)
                             (
                                 content,
                                 raw0,
@@ -255,7 +255,7 @@ degraded={degraded})"
                                 "upstream".to_string(),
                                 None,
                                 if degraded {
-                                    crate::lang::tf1(d.lang(), "local_falhou", model)
+                                    crate::lang::tf1(d.lang(), "memoria_falhou", model)
                                 } else {
                                     format!("upstream: {model}")
                                 },
@@ -281,7 +281,7 @@ degraded={degraded})"
                         )
                     }
                 } else {
-                    d.routing_local.fetch_add(1, Ordering::SeqCst);
+                    d.routing_direct.fetch_add(1, Ordering::SeqCst);
                     // 6.4: cache ACTIVE on the CLI's ask (it is a real ask,
                     // like the proxy's ones): resending the same question =
                     // same answer, without a second LLM (idempotency;
@@ -333,7 +333,7 @@ degraded={degraded})"
                         plugins: Some(d.plugins.as_ref()),
                     };
                     let (ans0, raw0, ok0, ids0, _pc, status0, error0) = ask_once(AskParams {
-                        graph: &d.graph, llm: &d.llm, secrets: &d.secrets,
+                        graph: &d.graph, upstream: d.upstream.as_ref(), secrets: &d.secrets,
                         gates: &d.gates, ops: &d.ops, core: &d.core,
                         entities: &d.entities, cache: Some(&d.cache),
                         embed: d.embed.as_deref(), embed_cache: &d.embed_cache,
@@ -476,8 +476,8 @@ degraded={degraded})"
             // no text changed), the model is not making real progress.
             // Two such steps in a row = the continuation STOPS and the
             // answer says the task is stuck (the user decides what to
-            // do). This prevents a local model (the 8B) from burning
-            // 200 steps without moving the plan
+            // do). This prevents a stuck model from burning 200 steps
+            // without moving the plan
             let mut prev_sig: Option<String> = None;
             let mut no_progress = 0usize;
             while let Some(c) = &cwd {

@@ -44,12 +44,12 @@ pub const CANVAS_SVG_MAX: usize = 20_000;
 pub const READ_PDF_CAP: usize = 20_000;
 
 /// A tool (name + description + JSON Schema of parameters) —
-/// the form the Ollama API and the prompt use.
+/// the form the OpenAI-compatible API and the prompt use.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolDef {
     pub name: String,
     pub description: String,
-    /// JSON Schema of parameters (Ollama: "parameters")
+    /// JSON Schema of parameters
     #[serde(default)]
     pub parameters: J,
     /// 5.16r (3): does the tool only READ (no state the rest of the
@@ -64,8 +64,8 @@ pub struct ToolDef {
 }
 
 impl ToolDef {
-    /// the form the Ollama API expects ("type": "function")
-    pub fn to_ollama(&self) -> J {
+    /// the form the OpenAI-compatible API expects ("type": "function")
+    pub fn to_openai(&self) -> J {
         json!({
             "type": "function",
             "function": {
@@ -1117,7 +1117,7 @@ mod tests {
         // 8: +1 (plugin_create — the auto-improvement's scaffold door)
         // 8c: +2 (plugin_state — the metrics; plugin_disable — the unload)
         assert_eq!(defs.len(), 35);
-        let v = defs[0].to_ollama();
+        let v = defs[0].to_openai();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
         assert!(v["function"]["parameters"].is_object());

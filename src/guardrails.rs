@@ -3,8 +3,8 @@
 /// - 5.1 CircuitBreaker: state machine per operation (extract /
 ///   classify / answer / embed). N consecutive failures (including
 ///   timeouts and empty responses) -> open for a cooldown -> 1 probe
-///   (half-open). Ollama's silent hang stops being a mystery and
-///   becomes a counted event (total openings).
+///   (half-open). A provider's silent hang stops being a mystery
+///   and becomes a counted event (total openings).
 ///   Open -> sleep skips the LLM phase (deferral) and asks degrade
 ///   to graph + "I don't know" with a visible flag.
 /// - 5.3 DoomLoop: window of 5 signatures, threshold 3, hash of the
@@ -61,8 +61,8 @@ struct BreakerInner {
 }
 
 /// 5.1: circuit breaker per operation (thread-safe: the daemon shares
-/// the same Llm — and the same breaker — between the HTTP port, sleep
-/// and eval).
+/// the same brain — and the same breaker — between the HTTP port,
+/// sleep and eval).
 pub struct CircuitBreaker {
     threshold: u32,
     cooldown: Duration,
@@ -180,7 +180,7 @@ pub fn call_signature(stage: &str, system: &str, user: &str) -> String {
 }
 
 /// 5.3: sliding window of signatures per call arena
-/// (thread-safe: sleep and the HTTP port use the same Llm).
+/// (thread-safe: sleep and the HTTP port use the same brain).
 pub struct DoomLoop {
     inner: Mutex<VecDeque<String>>,
 }
@@ -216,7 +216,7 @@ impl Default for DoomLoop {
 /// 5.4: minimum pace between calls inside one run (sleep).
 /// Simplified token bucket: 1 token, refill at the interval — the
 /// effect is a minimum interval between two consecutive calls. With
-/// the local kernel at ~10-15s per call, pacing only kicks in on
+/// a slow local model at ~10-15s per call, pacing only kicks in on
 /// abnormal bursts (and that is what it exists for).
 pub struct Pace {
     min_interval: Duration,
