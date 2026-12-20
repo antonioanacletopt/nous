@@ -1033,24 +1033,33 @@ has no tools; the route passes to {m} (coding agent)"
         // 2026-12-20: the router DEMOTES the model (on_failure) so the
         // next request uses a different model (the degenerate response
         // is a failure — the model didn't answer properly)
-        if !degraded {
+        // the degenerate flag: the answer is too short to be a real
+        // response. It drives two things: (1) the router demotes the
+        // model; (2) the answer is NEVER cached (a degenerate answer
+        // cached would poison every repeat of the same question —
+        // MEASURED 2026-12-20: the follow-up "e a Website, para que
+        // serve?" returned "A pasta `Website" (14 chars) and the cache
+        // stored it; the next identical follow-up would get it back)
+        let degenerate = !degraded && {
             let cr = content_raw.as_deref().unwrap_or("");
-            let non_ws: Vec<char> = cr.chars().filter(|c| !c.is_whitespace()).collect();
-            if non_ws.len() < 15 {
-                d.log(&format!(
-                    "{rid}: proxy: DEGENERATE response from {used_model} ({} non-ws chars, finish={finish}): {:?} — the upstream returned too little; demoting the model",
-                    non_ws.len(),
-                    cr.chars().take(40).collect::<String>()
-                ));
-                // demote the model (the router will use a different model
-                // for the next request)
-                if let Some(router) = d.models.as_ref() {
-                    router.on_failure(
-                        &used_model,
-                        crate::modelrouter::TASK_TOOLS,
-                        &format!("degenerate response ({} non-ws chars)", non_ws.len()),
-                    );
-                }
+            cr.chars().filter(|c| !c.is_whitespace()).count() < 15
+        };
+        if degenerate {
+            let cr = content_raw.as_deref().unwrap_or("");
+            let non_ws = cr.chars().filter(|c| !c.is_whitespace()).count();
+            d.log(&format!(
+                "{rid}: proxy: DEGENERATE response from {used_model} ({} non-ws chars, finish={finish}): {:?} — the upstream returned too little; demoting the model (and NOT caching)",
+                non_ws,
+                cr.chars().take(40).collect::<String>()
+            ));
+            // demote the model (the router will use a different model
+            // for the next request)
+            if let Some(router) = d.models.as_ref() {
+                router.on_failure(
+                    &used_model,
+                    crate::modelrouter::TASK_TOOLS,
+                    &format!("degenerate response ({} non-ws chars)", non_ws),
+                );
             }
         }
         // hard guard in code: if the model wrote the secret's
@@ -1218,6 +1227,7 @@ has no tools; the route passes to {m} (coding agent)"
             && !has_image
             && !chat_cached
             && !degraded
+            && !degenerate
             && upstream_ok
             && finish == "stop"
             && mandatory.is_empty()
@@ -1243,6 +1253,7 @@ has no tools; the route passes to {m} (coding agent)"
             && !has_image
             && !chat_cached
             && !degraded
+            && !degenerate
             && upstream_ok
             && finish == "stop"
             && !(exposed.is_empty() && tools_called.is_empty())
