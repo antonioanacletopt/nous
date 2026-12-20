@@ -7173,6 +7173,19 @@ proceder."
                     }));
                 }
             }
+            // 2026-12-20: bound the loop's context — once the messages
+            // grow past the threshold, prune the OLDEST tool results
+            // (keep the most recent ones the model is working with).
+            // Without this, a 60-round task would re-send hundreds of
+            // KB of dead tool output on every prefill
+            if let Some(ms) = b2.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                let (n, freed) = prune_old_tool_results(ms, TOOL_PRUNE_THRESHOLD, TOOL_PRUNE_KEEP);
+                if n > 0 {
+                    self.log(&format!(
+                        "{rid}: chat tools: pruned {n} old tool result(s) ({freed} chars) to bound the context"
+                    ));
+                }
+            }
             {
                 let _t = Instant::now();
                 let _r = upstream_call(up, b2, stream.map(|sc| sc.sink.as_ref()));
@@ -11045,6 +11058,85 @@ const TOOL_LOOP_HARD_CEILING: usize = 60;
 /// 5.12 (P1.3): the result of a repeated call (the nudge) — the
 /// model reads it in the tool's result and changes strategy
 const NUDGE_REPEAT: &str = "This call is identical to a previous one and was NOT executed. Change strategy (another tool, other arguments, another way to search) or, if the repetition is really necessary, say why in the final answer.";
+
+/// 2026-12-20: bound the tool loop's context growth (OpenCode's
+/// PRUNE_MINIMUM / Codex's compaction). Each round appends the
+/// assistant's tool_calls + one tool result per call (each capped at
+/// TOOL_RESULT_CAP=4000). A long task (up to TOOL_LOOP_HARD_CEILING=60
+/// rounds) can accumulate hundreds of thousands of chars of OLD tool
+/// outputs the model no longer needs — they only bloat every subsequent
+/// prefill and risk exceeding the upstream's context window. When the
+/// MESSAGES exceed TOOL_PRUNE_THRESHOLD, the OLDEST tool results (all
+/// but the most recent TOOL_PRUNE_KEEP) are replaced by a short
+/// placeholder. The full result stays in the daemon.log; the model can
+/// re-run the tool if it genuinely needs it again.
+/// Never touched: the system message, the user's question, the
+/// assistant turns, or the most recent TOOL_PRUNE_KEEP results (the
+/// model is working with those right now).
+const TOOL_PRUNE_THRESHOLD: usize = 32_000;
+const TOOL_PRUNE_KEEP: usize = 4;
+
+/// the marker that a tool result has already been pruned (idempotent:
+/// an already-pruned result is never counted/pruned again)
+const TOOL_PRUNED_MARKER: &str = "[pruned to save context";
+
+/// 2026-12-20: prune the oldest tool results in `messages` once the
+/// total message content exceeds `threshold`. Returns (pruned count,
+/// chars freed). Deterministic and pure (unit-testable on its own): it
+/// only rewrites the `content` of old `role: "tool"` messages, keeping
+/// `role` and `tool_call_id` (the OpenAI protocol needs one result per
+/// call, in order). See the constants above for the invariant it
+/// protects.
+fn prune_old_tool_results(
+    messages: &mut [J],
+    threshold: usize,
+    keep: usize,
+) -> (usize, usize) {
+    let total: usize = messages
+        .iter()
+        .map(|m| {
+            m.get("content")
+                .and_then(|c| c.as_str())
+                .map(|s| s.chars().count())
+                .unwrap_or(0)
+        })
+        .sum();
+    if total <= threshold {
+        return (0, 0);
+    }
+    // the tool messages, in order (oldest first)
+    let tool_idx: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.get("role").and_then(|r| r.as_str()) == Some("tool"))
+        .map(|(i, _)| i)
+        .collect();
+    if tool_idx.len() <= keep {
+        return (0, 0);
+    }
+    // prune everything except the most recent `keep`
+    let to_prune = &tool_idx[..tool_idx.len() - keep];
+    let mut pruned = 0usize;
+    let mut freed = 0usize;
+    for &i in to_prune {
+        let content = messages[i]
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        if content.starts_with(TOOL_PRUNED_MARKER) {
+            continue; // already pruned
+        }
+        let old = content.chars().count();
+        freed += old;
+        if let Some(c) = messages[i].get_mut("content") {
+            *c = json!(format!(
+                "{TOOL_PRUNED_MARKER}: original was {old} chars; the full result is in the daemon log — re-run the tool if you need it again"
+            ));
+        }
+        pruned += 1;
+    }
+    (pruned, freed)
+}
 
 
 

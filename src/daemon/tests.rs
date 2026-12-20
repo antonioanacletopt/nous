@@ -1811,6 +1811,70 @@ fn chat_rounds_is_bounded() {
     assert_eq!(chat_rounds(99), 40); // the config only suggests
 }
 
+#[test]
+fn prune_old_tool_results_keeps_recent_and_bounds_context() {
+    // a small threshold so the test is deterministic regardless of the
+    // production constant; keep the last 2 tool results
+    let threshold = 1000usize;
+    let keep = 2usize;
+    let big = "x".repeat(900); // each tool result is 900 chars
+    // build: system + user + 5 (assistant+tool) rounds
+    let mut msgs: Vec<J> = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "do the task"}),
+    ];
+    for i in 0..5 {
+        msgs.push(json!({"role": "assistant", "tool_calls": [{"id": format!("c{i}")}]}));
+        msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big.clone()}));
+    }
+    // total = 5 * 900 (tools) + a little = well over 1000
+    let (pruned, freed) = prune_old_tool_results(&mut msgs, threshold, keep);
+    // 5 tool results, keep 2 -> prune 3
+    assert_eq!(pruned, 3);
+    assert_eq!(freed, 900 * 3);
+    // the 3 oldest tool results are now the marker (role/tool_call_id kept)
+    for i in 0..3 {
+        let ti = 2 + i * 2 + 1; // the tool message index of round i
+        let m = &msgs[ti];
+        assert_eq!(m.get("role").and_then(|r| r.as_str()), Some("tool"));
+        let expected_id = format!("c{i}");
+        assert_eq!(m.get("tool_call_id").and_then(|r| r.as_str()), Some(expected_id.as_str()));
+        assert!(m.get("content").and_then(|c| c.as_str()).unwrap().starts_with("[pruned to save context"));
+    }
+    // the 2 most recent tool results are INTACT
+    for i in 3..5 {
+        let ti = 2 + i * 2 + 1;
+        assert_eq!(msgs[ti].get("content").and_then(|c| c.as_str()), Some(big.as_str()));
+    }
+    // the system + user + assistant turns are untouched
+    assert_eq!(msgs[0].get("content").and_then(|c| c.as_str()), Some("sys"));
+    assert_eq!(msgs[1].get("content").and_then(|c| c.as_str()), Some("do the task"));
+    // idempotent: pruning again changes nothing (already below the bound,
+    // and the pruned ones carry the marker)
+    let (p2, f2) = prune_old_tool_results(&mut msgs, threshold, keep);
+    assert_eq!((p2, f2), (0, 0));
+}
+
+#[test]
+fn prune_old_tool_results_is_noop_under_threshold() {
+    // small content: nothing to prune
+    let mut msgs: Vec<J> = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "short"}),
+        json!({"role": "tool", "tool_call_id": "c2", "content": "short"}),
+    ];
+    let (pruned, freed) = prune_old_tool_results(&mut msgs, 10_000, 2);
+    assert_eq!((pruned, freed), (0, 0));
+    assert_eq!(msgs[1].get("content").and_then(|c| c.as_str()), Some("short"));
+    // and a no-op when there are too few tool results to prune
+    let mut msgs2: Vec<J> = vec![
+        json!({"role": "system", "content": "x".repeat(5000)}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "x".repeat(5000)}),
+    ];
+    let (p, f) = prune_old_tool_results(&mut msgs2, 1000, 2);
+    assert_eq!((p, f), (0, 0)); // 1 tool result <= keep(2) -> nothing to prune
+}
+
 // --- 5.12 (P1.4): the sub-agents (the task tool) ---
 
 // 5.54: the sub_type_validate/sub_toolset/SubTipo tests were removed
