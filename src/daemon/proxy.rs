@@ -839,6 +839,22 @@ has no tools; the route passes to {m} (coding agent)"
         // 5.10 (B): with stream, the call goes in stream (the deltas
         // of the final text go to the TUI as they arrive); without,
         // the buffered `call` (byte for byte as before)
+        // 2026-12-20: the gated prompt dump (NOUS_DEBUG_PROMPT=<dir>)
+        // writes the EXACT body sent to the upstream (system +
+        // messages + tools) to <dir>/<rid>-prompt.json. It is a
+        // transparency diagnostic (the user sees what the model sees);
+        // inert when the env is absent (zero behavior change)
+        if cache_resp.is_none() {
+            if let Ok(dp) = std::env::var("NOUS_DEBUG_PROMPT") {
+                if !dp.trim().is_empty() {
+                    let _ = std::fs::create_dir_all(dp.trim());
+                    let _ = std::fs::write(
+                        format!("{}/{}-prompt.json", dp.trim(), rid),
+                        b2.to_string(),
+                    );
+                }
+            }
+        }
         let (mut resp, degraded, upstream_err, used_model) = match cache_resp {
             // 5.16r (2): hit — no LLM round. The answer is the
             // with-tokens version; the tail (secret resolution,
