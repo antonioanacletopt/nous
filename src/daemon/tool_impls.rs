@@ -17,14 +17,53 @@ fn redact_for_log(vault: Option<&SecretStore>, s: &str) -> String {
     }
 }
 
+/// 5.61: the AUTO-EXECUTION targets — a file dropped here runs without
+/// the user's knowledge (login, reboot, a scheduler tick, an SSH
+/// connection). The pre-5.61 protected list only covered SELF-PRIVILEGE
+/// (config.toml, the self-update source); a persistence write (a .bat
+/// in the Windows Startup folder, a .desktop in the Linux autostart)
+/// went through free — the concrete hole the 5.60 verdict left open
+fn autostart_targets() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            v.push(PathBuf::from(appdata)
+                .join("Microsoft/Windows/Start Menu/Programs/Startup"));
+        }
+        if let Ok(pd) = std::env::var("ProgramData") {
+            v.push(PathBuf::from(pd)
+                .join("Microsoft/Windows/Start Menu/Programs/Startup"));
+        }
+        let windir =
+            std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        v.push(PathBuf::from(windir).join("System32/Tasks"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(&home);
+            v.push(h.join(".config/autostart"));
+            v.push(h.join("Library/LaunchAgents")); // macOS
+            v.push(h.join(".ssh/authorized_keys")); // the file itself
+        }
+        v.push(PathBuf::from("/etc/xdg/autostart"));
+        v.push(PathBuf::from("/etc/cron.d"));
+        v.push(PathBuf::from("/Library/LaunchAgents"));
+        v.push(PathBuf::from("/Library/LaunchDaemons"));
+    }
+    v
+}
+
 /// 5.60 (V13): the PROTECTED write targets — files the model must not
 /// write or edit without an explicit user authorization. Writing these
 /// is SELF-PRIVILEGE: the daemon's config.toml holds the shell
 /// allowlist/always (edit it and the model grants ITSELF commands that
 /// no longer ask), and the self-update source (edit it and self_update
-/// builds + deploys the model's own code). Returns the reason when the
-/// resolved path is protected
-fn protected_write(resolved: &Path, env: &ToolEnv) -> Option<String> {
+/// builds + deploys the model's own code). 5.61: + the auto-execution
+/// targets (persistence). Returns the reason when the resolved path is
+/// protected
+pub(super) fn protected_write(resolved: &Path, env: &ToolEnv) -> Option<String> {
     // the daemon's config.toml: a sibling of the data dir in the
     // installed home (%LOCALAPPDATA%\Nous\config.toml, with data_dir
     // = %LOCALAPPDATA%\Nous\data)
@@ -51,19 +90,65 @@ built + deployed by self_update)".to_string(),
             }
         }
     }
+    // 5.61: the auto-execution targets (a dropped file runs at login /
+    // reboot / a scheduler tick — persistence the user never asked for)
+    for d in autostart_targets() {
+        if is_under(resolved, &d) {
+            return Some(format!(
+                "an auto-execution location ({}) — a file dropped here \
+runs at login/reboot without your knowledge",
+                d.display()
+            ));
+        }
+    }
     None
 }
 
+/// 5.61: canonicalize for COMPARISON. MEASURED on this machine:
+/// canonicalize of an EXISTING dir returns the extended-length form
+/// (`\\?\C:\...`) while the non-existent target stays raw (`C:\...`)
+/// — `Path::starts_with` compares the prefix literally and the
+/// protection would fail SILENTLY (the autostart test caught it:
+/// the write went through the check unguarded)
+fn canon(p: &Path) -> PathBuf {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    match c.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(s) => PathBuf::from(s),
+        None => c,
+    }
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
-    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
-    ca == cb
+    let ca = canon(a);
+    let cb = canon(b);
+    #[cfg(windows)]
+    {
+        ca.to_string_lossy()
+            .eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    { ca == cb }
 }
 
 fn is_under(p: &Path, dir: &Path) -> bool {
-    let cp = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let cd = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    cp.starts_with(&cd)
+    let cp = canon(p);
+    let cd = canon(dir);
+    let pc: Vec<_> = cp.components().collect();
+    let dc: Vec<_> = cd.components().collect();
+    if pc.len() < dc.len() {
+        return false;
+    }
+    dc.iter().enumerate().all(|(i, c)| {
+        let c2 = pc[i].as_os_str();
+        #[cfg(windows)]
+        {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&c2.to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        { c.as_os_str() == c2 }
+    })
 }
 
 /// 5.60 (V13): if the resolved path is protected, ask the user — only

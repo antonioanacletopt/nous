@@ -4159,6 +4159,54 @@ fn interp_inline_file_runs_but_inline_code_asks() {
     );
 }
 
+// 5.61: an auto-execution location (the Windows Startup folder, the
+// Linux/macOS autostart, the task-scheduler dir, the SSH key) is a
+// PROTECTED write target: a file dropped there runs at login/reboot
+// without the user's knowledge (persistence). No channel = refused
+// (fail-closed) and nothing touches the disk
+#[test]
+fn autostart_locations_are_protected_write_targets() {
+    let reg = Arc::new(ProcReg::new());
+    let todos = Arc::new(Mutex::new(HashMap::new()));
+    let env = test_toolenv(&reg, &todos);
+    // the platform's own auto-execution dir (computed the same way
+    // the guard does)
+    let start: PathBuf = {
+        #[cfg(windows)]
+        {
+            PathBuf::from(std::env::var("APPDATA").unwrap())
+                .join("Microsoft/Windows/Start Menu/Programs/Startup")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from(std::env::var("HOME").unwrap()).join(".config/autostart")
+        }
+    };
+    let target = start.join("__nous_test_561.txt");
+    // unit: the resolver recognizes it (the reason names the class)
+    assert!(
+        super::tool_impls::protected_write(&target, &env)
+            .is_some_and(|r| r.contains("auto-execution")),
+        "the auto-execution target must be protected"
+    );
+    // unit: an ordinary file (the project, a temp) is NOT protected
+    let normal =
+        std::env::temp_dir().join(format!("nous-561-{}.txt", std::process::id()));
+    assert!(
+        super::tool_impls::protected_write(&normal, &env).is_none(),
+        "an ordinary file must not be protected"
+    );
+    // e2e: the file_write without a channel = refused, and the
+    // REFUSAL happens before the write (the disk is untouched)
+    let r = tool_file_write(
+        Some(&env),
+        &json!({"path": target.to_string_lossy().to_string(), "content": "x"}),
+        &|_: &str| {},
+    );
+    assert!(matches!(&r, ToolResult::Error(_)), "{}", toolres_str(&r));
+    assert!(!target.exists(), "a refused write must not touch the disk");
+}
+
 // 5.13 (new session): the /novo — the exchanges before the marker
 // leave the session, the ones after stay; the memory (claims) is not
 // a session

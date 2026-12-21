@@ -244,7 +244,10 @@ file_edit."
 full (creates any missing directories). Only for new files the \
 user asked for (NEVER documents/README on your own initiative) or \
 to rewrite an existing file (read it first with file_read). To \
-change a piece, prefer file_edit."
+change a piece, prefer file_edit. PROTECTED locations — the \
+daemon's config.toml, the self-update source, and auto-execution \
+folders (Startup/autostart/scheduler/SSH key) — need the user's \
+explicit authorization and are refused without it."
                 .to_string(),
             parameters: json!({
                 "type": "object",
