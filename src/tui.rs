@@ -199,6 +199,18 @@ struct Tui {
     // the selection follows the text when the user scrolls).
     // None = no selection
     sel: Option<[usize; 4]>,
+    // 5.66: the active selection in the INPUT box —
+    // (line_a, col_a, line_b, col_b) in LOGICAL input lines + char
+    // offsets (the user edits what they see; a drag crosses wrapped
+    // segments). None = no selection
+    in_sel: Option<[usize; 4]>,
+    // 5.66: the drag anchor in the input box (line, col) — set on
+    // Down, the Drag updates in_sel from it
+    in_anchor: Option<(usize, usize)>,
+    // 5.66: the last Down in the input box (when, row, col) — the
+    // DOUBLE-CLICK (a 2nd Down within 350ms on the same cell) selects
+    // the word under the cursor (row/col in the box's drawn coords)
+    in_down: Option<(Instant, usize, usize)>,
     // build 5.9: the start of the messages window of the last
     // frame (the absolute -> screen map for the mouse:
     // screen_row + start = absolute row)
@@ -259,6 +271,9 @@ impl Tui {
             status_msg: None,
             attached_img: None,
             sel: None,
+            in_sel: None,
+            in_anchor: None,
+            in_down: None,
             start: 0,
             done: false,
             selection: None,
@@ -522,16 +537,232 @@ repaired; state: {input:?}",
     /// (logical line, initial char, hidden leading spaces) — the
     /// same wrapping as the draw. Focuses the prompt and positions
     /// the cursor; clicking outside the box does nothing.
-    fn click(&mut self, row: usize, col: usize, mapping: &[(usize, usize, usize)]) {
+    /// 5.66: the drawn (row, col) of the box (col already discounts
+    /// the "> " prompt) -> (logical line, CHAR offset). The same
+    /// wrapping as the draw (the mapping comes from input_box)
+    fn in_logical(
+        &self,
+        row: usize,
+        col: usize,
+        mapping: &[(usize, usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let &(line, start, lead) = mapping.get(row)?;
+        let max = self.input.get(line).map_or(0, |t| t.chars().count());
+        Some((line, (start + lead + col).min(max)))
+    }
+
+    /// 5.66: place the cursor at a LOGICAL (line, char offset) —
+    /// the byte conversion is the 5.66 fix (a click on a line with
+    /// 'ç' used to panic: "byte index 110 is not a char boundary")
+    fn in_place_cursor(&mut self, line: usize, char_off: usize) {
+        if line >= self.input.len() {
+            return;
+        }
+        let text = self.input[line].clone();
+        let byte_idx = text
+            .char_indices()
+            .nth(char_off)
+            .map(|(i, _)| i)
+            .unwrap_or(text.len());
         self.focused = false;
-        let Some(&(line, start, lead)) = mapping.get(row) else {
+        self.cur_line = line;
+        self.cur_col = byte_idx;
+        self.hist = None;
+    }
+
+    /// build 5.5: click in the input box (measured user feedback:
+    /// only the arrows to position the cursor was too impractical).
+    /// (row, col) in DRAWN coordinates of the box (col already
+    /// discounts the "> " prompt); mapping = per drawn line
+    /// (logical line, initial char, hidden leading spaces) — the
+    /// same wrapping as the draw. Focuses the prompt and positions
+    /// the cursor; clicking outside the box does nothing.
+    fn click(&mut self, row: usize, col: usize, mapping: &[(usize, usize, usize)]) {
+        if let Some((line, char_off)) = self.in_logical(row, col, mapping) {
+            self.in_place_cursor(line, char_off);
+        }
+    }
+
+    // ===== 5.66: the input selection (the user edits what they see) =====
+
+    /// 5.66: clear the input selection (Esc / a single click /
+    /// outside the box)
+    fn in_clear_sel(&mut self) {
+        self.in_sel = None;
+        self.in_anchor = None;
+        self.in_down = None;
+    }
+
+    /// 5.66: the drag extends the selection from the anchor to
+    /// (line, char_off) — the order does not matter (the mask
+    /// normalizes)
+    fn in_drag_to(&mut self, line: usize, char_off: usize) {
+        let Some((al, ac)) = self.in_anchor else {
             return;
         };
-        let text = self.input.get(line).cloned().unwrap_or_default();
-        let max = text.chars().count();
-        let target = (start + lead + col).min(max);
-        self.cur_line = line;
-        self.cur_col = text[..target].len();
+        if line >= self.input.len() {
+            return;
+        }
+        let n = self.input[line].chars().count();
+        self.in_sel = Some([al, ac, line, char_off.min(n)]);
+    }
+
+    /// 5.66: the double-click selects the word under the cursor
+    /// (the cursor lands at the word's end)
+    fn in_select_word(&mut self, line: usize, char_off: usize) {
+        let Some(txt) = self.input.get(line) else {
+            return;
+        };
+        let Some((s, e)) = word_bounds(txt, char_off) else {
+            return;
+        };
+        self.in_anchor = Some((line, s));
+        self.in_sel = Some([line, s, line, e]);
+        self.in_place_cursor(line, e);
+    }
+
+    /// 5.66: replace the input selection with new_text ("" =
+    /// delete). Selection in CHAR offsets; the cursor lands AFTER
+    /// the replacement (where the next char goes); the selection
+    /// dies
+    fn in_replace(&mut self, new_text: &str) {
+        let Some(s) = self.in_sel else {
+            return;
+        };
+        let [la, ca, lb, cb] = normalize_in_sel(s);
+        if la >= self.input.len() || lb >= self.input.len() {
+            self.in_sel = None;
+            return;
+        }
+        let to_bytes = |t: &str, c: usize| -> usize {
+            let c = c.min(t.chars().count());
+            t.char_indices().nth(c).map(|(i, _)| i).unwrap_or(t.len())
+        };
+        let bs = to_bytes(&self.input[la], ca);
+        let be = to_bytes(&self.input[lb], cb);
+        if la == lb {
+            let mut l = self.input[la].clone();
+            l.replace_range(bs..be, new_text);
+            self.input[la] = l;
+            self.cur_col = bs + new_text.len();
+        } else {
+            // the merged line: what was BEFORE the selection on the
+            // first line + the replacement + what was AFTER it on
+            // the last (the middle lines die — the selection covers
+            // them whole)
+            let keep_end = self.input[lb][be..].to_string();
+            let keep_start = self.input[la][..bs].to_string();
+            self.input.truncate(la + 1);
+            self.input[la] = format!("{keep_start}{new_text}{keep_end}");
+            self.cur_col = bs + new_text.len();
+        }
+        self.cur_line = la;
+        self.in_sel = None;
+        self.in_anchor = None;
+        self.hist = None;
+    }
+
+    /// 5.66: copy the input selection to the clipboard (Ctrl+C /
+    /// the same confirm as the messages' selection). The highlight
+    /// stays (the user sees what was copied)
+    fn in_copy_sel(&mut self) {
+        let Some(s) = self.in_sel else {
+            return;
+        };
+        let txt = in_sel_text(&self.input, s);
+        if txt.trim().is_empty() {
+            self.in_clear_sel();
+            return;
+        }
+        match crate::clip::set_text(&txt) {
+            Ok(()) => self.status_msg = Some((
+                crate::lang::cf1("copiado_chars", txt.chars().count().to_string()),
+                Instant::now(),
+            )),
+            Err(e) => {
+                self.status_msg = Some((crate::lang::cf1("copiar_falhou", e.to_string()), Instant::now()));
+            }
+        }
+    }
+
+    /// 5.66: Ctrl+arrow — jump to the previous/next word edge (the
+    /// word = a run of alphanumeric + '_')
+    fn in_word_move(&mut self, forward: bool) {
+        let line = self.input[self.cur_line].clone();
+        let chars: Vec<char> = line.chars().collect();
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let c = line[..self.cur_col].chars().count();
+        let n = chars.len();
+        let target = if forward {
+            if c < n && is_word(chars[c]) {
+                word_bounds(&line, c).map_or(c + 1, |(_, e)| e)
+            } else if c < n {
+                c + 1
+            } else {
+                c
+            }
+        } else if c > 0 && is_word(chars[c - 1]) {
+            word_bounds(&line, c - 1).map_or(c - 1, |(s, _)| s)
+        } else if c > 0 {
+            c - 1
+        } else {
+            c
+        };
+        self.cur_col = line
+            .char_indices()
+            .nth(target)
+            .map(|(i, _)| i)
+            .unwrap_or(line.len());
+    }
+
+    /// 5.66: Ctrl+Backspace/Delete — delete the word before/after
+    /// the cursor (a word that CONTAINS the cursor dies whole, the
+    /// editor's standard)
+    fn in_word_delete(&mut self, forward: bool) {
+        let line = self.input[self.cur_line].clone();
+        let chars: Vec<char> = line.chars().collect();
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let c = line[..self.cur_col].chars().count();
+        let n = chars.len();
+        let (s, e) = if forward {
+            if c < n && is_word(chars[c]) {
+                // inside the word: from the cursor to its end
+                word_bounds(&line, c).map_or((c, c + 1), |(_, e)| (c, e))
+            } else {
+                // skip the non-word run, then the next word
+                let mut e = c;
+                while e < n && !is_word(chars[e]) {
+                    e += 1;
+                }
+                if e < n {
+                    word_bounds(&line, e).map_or((c, c), |(_, e2)| (c, e2))
+                } else {
+                    (c, c)
+                }
+            }
+        } else if c > 0 && is_word(chars[c - 1]) {
+            // the whole word containing the cursor (or its end)
+            word_bounds(&line, c - 1).unwrap_or((c - 1, c))
+        } else {
+            // the non-word run before the cursor
+            let mut s = c;
+            while s > 0 && !is_word(chars[s - 1]) {
+                s -= 1;
+            }
+            (s, c)
+        };
+        if e <= s {
+            return;
+        }
+        let to_bytes = |t: &str, ch: usize| -> usize {
+            t.char_indices().nth(ch.min(t.chars().count())).map(|(i, _)| i).unwrap_or(t.len())
+        };
+        let bs = to_bytes(&line, s);
+        let be = to_bytes(&line, e);
+        let mut l = line;
+        l.replace_range(bs..be, "");
+        self.input[self.cur_line] = l;
+        self.cur_col = bs;
         self.hist = None;
     }
 
@@ -709,6 +940,9 @@ exit 1\r\n";
             KeyCode::Char('c') if ctrl => {
                 if let Some(s) = self.sel {
                     self.copy_selection(s, self.w_disp);
+                } else if self.in_sel.is_some() {
+                    // 5.66: the input selection copies too
+                    self.in_copy_sel();
                 } else if self.ctrl_c_armed
                     && now.duration_since(self.ctrl_c_when) < Duration::from_secs(2)
                 {
@@ -720,6 +954,26 @@ exit 1\r\n";
                         crate::lang::ct("ctrlc_sair").to_string(),
                         now,
                     ));
+                }
+            }
+            // 5.66: the classic editor shortcuts (the user's ask:
+            // edit the question as fluently as in opencode)
+            KeyCode::Char('a') if ctrl => {
+                self.cur_col = 0;
+                self.in_clear_sel();
+            }
+            KeyCode::Char('e') if ctrl => {
+                self.cur_col = self.input[self.cur_line].len();
+                self.in_clear_sel();
+            }
+            KeyCode::Char('x') if ctrl => {
+                // cut = copy + delete
+                if let Some(s) = self.in_sel {
+                    let txt = in_sel_text(&self.input, s);
+                    if !txt.trim().is_empty() {
+                        let _ = crate::clip::set_text(&txt);
+                    }
+                    self.in_replace("");
                 }
             }
             // 5.13 (T4): F3 toggles the status panel
@@ -783,9 +1037,16 @@ exit 1\r\n";
                     self.send();
                 }
             }
+            // 5.66: Ctrl+Backspace deletes the whole word before
+            // the cursor
+            KeyCode::Backspace if ctrl => self.in_word_delete(false),
             KeyCode::Backspace => {
-                let line = self.input[self.cur_line].clone();
-                if self.cur_col > 0 {
+                // 5.66: erasing with a selection REMOVES it (the
+                // selection dies)
+                if self.in_sel.is_some() {
+                    self.in_replace("");
+                } else if self.cur_col > 0 {
+                    let line = self.input[self.cur_line].clone();
                     let start = line[..self.cur_col]
                         .char_indices()
                         .next_back()
@@ -795,6 +1056,7 @@ exit 1\r\n";
                     l.replace_range(start..self.cur_col, "");
                     self.input[self.cur_line] = l;
                     self.cur_col = start;
+                    self.hist = None;
                 } else if self.cur_line > 0 {
                     // join the previous line (removes the \n)
                     let current = self.input.remove(self.cur_line);
@@ -803,8 +1065,8 @@ exit 1\r\n";
                     self.input[prev].push_str(&current);
                     self.cur_line = prev;
                     self.cur_col = prev_len;
+                    self.hist = None;
                 }
-                self.hist = None;
             }
             KeyCode::Char(c) => {
                 // build 5.3.1: \r as a char is a paste artifact of
@@ -819,15 +1081,26 @@ exit 1\r\n";
                     self.new_line();
                     return;
                 }
-                let mut l = self.input[self.cur_line].clone();
-                l.insert(self.cur_col, c);
-                self.input[self.cur_line] = l;
-                self.cur_col += c.len_utf8();
-                self.hist = None;
+                // 5.66: typing with a selection REPLACES it
+                if self.in_sel.is_some() {
+                    self.in_replace(&c.to_string());
+                } else {
+                    let mut l = self.input[self.cur_line].clone();
+                    l.insert(self.cur_col, c);
+                    self.input[self.cur_line] = l;
+                    self.cur_col += c.len_utf8();
+                    self.hist = None;
+                }
             }
+            // 5.66: Ctrl+Delete deletes the whole word after the
+            // cursor
+            KeyCode::Delete if ctrl => self.in_word_delete(true),
             KeyCode::Delete => {
-                let line = self.input[self.cur_line].clone();
-                if self.cur_col < line.len() {
+                // 5.66: deleting with a selection REMOVES it
+                if self.in_sel.is_some() {
+                    self.in_replace("");
+                } else if self.cur_col < self.input[self.cur_line].len() {
+                    let line = self.input[self.cur_line].clone();
                     let len = line[self.cur_col..]
                         .chars()
                         .next()
@@ -836,11 +1109,17 @@ exit 1\r\n";
                     let mut l = line;
                     l.replace_range(self.cur_col..self.cur_col + len, "");
                     self.input[self.cur_line] = l;
+                    self.hist = None;
                 } else if self.cur_line + 1 < self.input.len() {
                     let next = self.input.remove(self.cur_line + 1);
                     self.input[self.cur_line].push_str(&next);
+                    self.hist = None;
                 }
             }
+            // 5.66: Ctrl+arrow jumps word by word (the editor's
+            // standard; long questions are the norm here)
+            KeyCode::Left if ctrl => self.in_word_move(false),
+            KeyCode::Right if ctrl => self.in_word_move(true),
             KeyCode::Left => {
                 if self.cur_col > 0 {
                     let start = self.input[self.cur_line][..self.cur_col]
@@ -871,6 +1150,12 @@ exit 1\r\n";
             KeyCode::Home => self.cur_col = 0,
             KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
             KeyCode::Esc => {
+                // 5.66: Esc first drops the INPUT selection (the
+                // least destructive thing on screen)
+                if self.in_sel.is_some() {
+                    self.in_clear_sel();
+                    return;
+                }
                 // 5.10 (B): is there a streaming ask? Esc CANCELS
                 // it in the daemon (/v1/cancel; the brain receives
                 // the end and shows it). Fire-and-forget on a
@@ -912,17 +1197,18 @@ exit 1\r\n";
             KeyCode::Up if ctrl => {
                 if self.cur_line > 0 {
                     self.cur_line -= 1;
-                    self.cur_col = self
-                        .cur_col
-                        .min(self.input[self.cur_line].len());
+                    // 5.66: clamp to a CHAR boundary (a plain min can
+                    // land mid multi-byte char — the next slice panics)
+                    self.cur_col =
+                        boundary_at_most(&self.input[self.cur_line], self.cur_col);
                 }
             }
             KeyCode::Down if ctrl => {
                 if self.cur_line + 1 < self.input.len() {
                     self.cur_line += 1;
-                    self.cur_col = self
-                        .cur_col
-                        .min(self.input[self.cur_line].len());
+                    // 5.66: clamp to a CHAR boundary (same as Up)
+                    self.cur_col =
+                        boundary_at_most(&self.input[self.cur_line], self.cur_col);
                 }
             }
             KeyCode::Up => self.hist_prev(),
@@ -1585,7 +1871,109 @@ fn screen_layout(
 /// per drawn line of the window, (logical line, initial char on
 /// that line, hidden leading spaces) — the inverse mapping the
 /// mouse click uses to position the cursor.
-type InputBoxResult = (Vec<String>, usize, usize, Vec<(usize, usize, usize)>);
+/// the 5th element (5.66): the selection mask — one row per drawn
+/// line, one bool per drawn char (true = selected)
+type InputBoxResult =
+    (Vec<String>, usize, usize, Vec<(usize, usize, usize)>, Vec<Vec<bool>>);
+/// 5.66: the greatest char-boundary byte index that is <= b (a plain
+/// min can land MID a multi-byte char when the cursor jumps lines;
+/// the next slice — e.g. input_box's line[..cur_col] — would panic.
+/// Same family as the click furo: cur_col is a byte offset and must
+/// always be a boundary)
+fn boundary_at_most(s: &str, b: usize) -> usize {
+    let b = b.min(s.len());
+    if s.is_char_boundary(b) {
+        b
+    } else {
+        s.char_indices()
+            .take_while(|(i, _)| *i <= b)
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+}
+
+// ===== 5.66: the input box selection (the user edits what they see) =====
+
+/// 5.66: normalize an input selection to (min line first); the same
+/// line is fine (start col first). Pure
+fn normalize_in_sel(sel: [usize; 4]) -> [usize; 4] {
+    let [a, ca, b, cb] = sel;
+    if a < b || (a == b && ca <= cb) {
+        [a, ca, b, cb]
+    } else {
+        [b, cb, a, ca]
+    }
+}
+
+/// 5.66: the selection as (line, char_start, char_end) per logical
+/// line (the end is EXCLUSIVE; empty/invalid selections give
+/// nothing). Pure
+fn in_sel_ranges(input: &[String], sel: [usize; 4]) -> Vec<(usize, usize, usize)> {
+    let [la, ca, lb, cb] = normalize_in_sel(sel);
+    if la >= input.len() || lb >= input.len() {
+        return Vec::new();
+    }
+    if la == lb {
+        if ca >= cb {
+            return Vec::new();
+        }
+        return vec![(la, ca, cb)];
+    }
+    let mut out = Vec::new();
+    // the first line: from ca to its end
+    let end_a = input[la].chars().count();
+    out.push((la, ca.min(end_a), end_a));
+    // the middle lines: whole
+    for (l, mid) in input.iter().enumerate().skip(la + 1).take(lb - la - 1) {
+        out.push((l, 0, mid.chars().count()));
+    }
+    // the last line: from its start to cb
+    out.push((lb, 0, cb));
+    out
+}
+
+/// 5.66: the selected text (the copy) — the logical slices joined
+/// with \n (the user copies what they selected, wrapped or not).
+/// Pure
+fn in_sel_text(input: &[String], sel: [usize; 4]) -> String {
+    let mut out = Vec::new();
+    for (l, s, e) in in_sel_ranges(input, sel) {
+        let line = &input[l];
+        let bs = line.char_indices().nth(s).map(|(i, _)| i).unwrap_or(line.len());
+        let be = line.char_indices().nth(e).map(|(i, _)| i).unwrap_or(line.len());
+        out.push(line[bs..be].to_string());
+    }
+    out.join("\n")
+}
+
+/// 5.66: the word under a char position — word = a run of
+/// alphanumeric + '_'. A position on a non-word char selects that
+/// single char (the double-click on a space grabs the space). The
+/// return is (start, end) in CHARS, end exclusive. Pure
+fn word_bounds(line: &str, col_char: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let i = col_char.min(chars.len().saturating_sub(1));
+    let w = is_word(chars[i]);
+    let mut s = i;
+    while s > 0 && is_word(chars[s - 1]) {
+        s -= 1;
+    }
+    let mut e = i + 1;
+    while e < chars.len() && is_word(chars[e]) {
+        e += 1;
+    }
+    if w && e > s {
+        Some((s, e))
+    } else {
+        Some((i, i + 1))
+    }
+}
+
 fn input_box(
     tui: &Tui,
     w: usize,
@@ -1657,11 +2045,40 @@ fn input_box(
         0
     };
     let end = (start + max_lines).min(total);
+    // 5.66: the selection mask (one row per drawn line, one bool per
+    // drawn char) — a drawn char is the logical char at
+    // start + lead + k of its line
+    let sel_mask: Vec<Vec<bool>> = match tui.in_sel {
+        None => (0..disp.len()).map(|_| Vec::new()).collect(),
+        Some(s) => {
+            use std::collections::HashMap;
+            let ranges: HashMap<usize, (usize, usize)> =
+                in_sel_ranges(&tui.input, s)
+                    .into_iter()
+                    .map(|(l, a, b)| (l, (a, b)))
+                    .collect();
+            disp.iter()
+                .enumerate()
+                .map(|(m, _)| {
+                    let (line, startc, lead) = mapping[m];
+                    (0..disp[m].chars().count())
+                        .map(|k| {
+                            let idx = startc + lead + k;
+                            ranges
+                                .get(&line)
+                                .is_some_and(|(a, b)| idx >= *a && idx < *b)
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+    };
     (
         disp[start..end].to_vec(),
         cur_disp - start,
         cur_col,
         mapping[start..end].to_vec(),
+        sel_mask[start..end].to_vec(),
     )
 }
 
@@ -1791,6 +2208,30 @@ fn selected_line(chars: &[(char, Style)], sel: Option<[usize; 4]>, abs: usize) -
         i = j;
     }
     Line::from(spans)
+}
+
+/// 5.66: the input's drawn spans — the base style, with REVERSED on
+/// the selected runs (the same highlight as the messages' selection).
+/// Pure over the char slice + the mask (true = selected)
+fn sel_runs(chars: &[char], mask: &[bool], base: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let inside = mask.get(i).copied().unwrap_or(false);
+        let mut j = i + 1;
+        while j < chars.len() && mask.get(j).copied().unwrap_or(false) == inside {
+            j += 1;
+        }
+        let s: String = chars[i..j].iter().collect();
+        let st = if inside {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base
+        };
+        spans.push(Span::styled(s, st));
+        i = j;
+    }
+    spans
 }
 
 /// build 5.3.2: the messages' logical lines (pure function,
@@ -1943,7 +2384,8 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     const PANEL_W: u16 = 30;
     let (rect, panel) = main_rect(area.width, area.height, tui.panel);
     // the box first: its height changes the messages' layout
-    let (in_lines, cur_disp, cur_col, _mapping) =
+    // (the 5th element, 5.66: the selection mask)
+    let (in_lines, cur_disp, cur_col, _mapping, in_sel_mask) =
         input_box(tui, rect.width as usize, MAX_IN);
     // 5.12 (P1.2): the plan block (fixed, between the messages and
     // the input; empty = the layout of before)
@@ -2040,39 +2482,42 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
                 Span::raw("  ")
             };
             let chip_here = if k == 0 { chip.clone() } else { None };
+            let chs: Vec<char> = txt.chars().collect();
+            // 5.66: the selection mask of THIS drawn line (parallel
+            // to the chars; empty = nothing selected on it)
+            let mask = in_sel_mask.get(k).cloned().unwrap_or_default();
+            let mut spans = vec![prompt];
             if k == cur_disp {
-                let chs: Vec<char> = txt.chars().collect();
                 // final guard (5.3.1): the cursor never exceeds the
                 // drawn line; with the mapping in chars this min
                 // never fires — if it does, the sanitize log has
                 // already recorded the state
                 let cc = cur_col.min(chs.len());
-                let before: String = chs[..cc].iter().collect();
-                let after: String = chs[cc..].iter().collect();
-                let mut spans = vec![
-                    prompt,
-                    Span::styled(before, input_style),
-                    Span::styled("█", Style::default().bg(block_bg)),
-                    Span::styled(after, input_style),
-                ];
-                if let Some(c) = chip_here {
-                    spans.push(c);
-                }
-                Line::from(spans)
+                let before: Vec<char> = chs[..cc].to_vec();
+                let after: Vec<char> = chs[cc..].to_vec();
+                let mask_before: Vec<bool> = mask[..cc].to_vec();
+                let mask_after: Vec<bool> = mask[cc..].to_vec();
+                spans.extend(sel_runs(&before, &mask_before, input_style));
+                spans.push(Span::styled("█", Style::default().bg(block_bg)));
+                spans.extend(sel_runs(&after, &mask_after, input_style));
             } else {
-                let mut spans = vec![prompt, Span::styled(txt.clone(), input_style)];
-                if let Some(c) = chip_here {
-                    spans.push(c);
-                }
-                Line::from(spans)
+                spans.extend(sel_runs(&chs, &mask, input_style));
             }
+            if let Some(c) = chip_here {
+                spans.push(c);
+            }
+            Line::from(spans)
         })
         .collect();
     // the footer: the pending decision, the indicator, or the hint
     // (with multi-line input the keys change — the hint says so)
     // build 5.9: the active selection has its own hint (what the
     // drag did and how the user confirms/clears it)
-    let hint = if tui.sel.is_some() {
+    // 5.66: the INPUT selection has its own hint too (typing
+    // replaces it — the user needs to know before the first key)
+    let hint = if tui.in_sel.is_some() {
+        crate::lang::ct("hint_insel")
+    } else if tui.sel.is_some() {
         crate::lang::ct("hint_sel")
     } else if tui.focused {
         crate::lang::ct("hint_foco")
@@ -2842,7 +3287,7 @@ fn run_inner(
                             // (the panel occupies the right margin)
                             let (rect, _p) =
                                 main_rect(area.width, area.height, tui.panel);
-                            let (in_lines, _, _, mapping) =
+                            let (in_lines, _, _, mapping, _) =
                                 input_box(&tui, rect.width as usize, MAX_IN);
                             // 5.16m: the card's height (the SAME
                             // math as the draw)
@@ -2903,25 +3348,72 @@ fn run_inner(
                                                 tui.select_answer(Some(i));
                                             }
                                         }
+                                        tui.in_clear_sel();
                                         tui.sel = None;
                                     } else if in_box {
-                                        tui.click(
+                                        // 5.66: the full edit gestures
+                                        // (the user's ask: edit the
+                                        // question like in opencode) —
+                                        // single click places the
+                                        // cursor; a DOUBLE click (2nd
+                                        // Down <350ms on the same
+                                        // cell) selects the word; the
+                                        // Drag extends the selection
+                                        let (row, col) = (
                                             (m.row - box_rect.y) as usize,
-                                            (m.column - box_rect.x).saturating_sub(2) as usize,
-                                            &mapping,
+                                            (m.column - box_rect.x)
+                                                .saturating_sub(2)
+                                                as usize,
                                         );
+                                        let now_i = Instant::now();
+                                        let dbl = match tui.in_down {
+                                            Some((t0, r0, c0)) => {
+                                                r0 == row
+                                                    && c0 == col
+                                                    && now_i.duration_since(t0)
+                                                        < Duration::from_millis(350)
+                                            }
+                                            None => false,
+                                        };
+                                        if let Some(pos) = tui.in_logical(row, col, &mapping) {
+                                            if dbl {
+                                                tui.in_select_word(pos.0, pos.1);
+                                            } else {
+                                                tui.click(row, col, &mapping);
+                                                tui.in_anchor = Some(pos);
+                                                tui.in_sel = None;
+                                            }
+                                        }
+                                        tui.in_down = Some((now_i, row, col));
                                         tui.sel = None;
                                     } else if in_messages {
+                                        // a click on the messages
+                                        // drops the INPUT selection
+                                        // (one selection at a time)
+                                        tui.in_clear_sel();
                                         let r = tui.start.saturating_add(
                                             (m.row - msg_area.y) as usize,
                                         );
                                         let c = m.column.saturating_sub(msg_area.x) as usize;
                                         tui.sel = Some([r, c, r, c]);
                                     } else {
+                                        tui.in_clear_sel();
                                         tui.sel = None;
                                     }
                                 }
                                 MouseEventKind::Drag(MouseButton::Left) => {
+                                    // 5.66: the INPUT drag extends the
+                                    // selection from the anchor (the
+                                    // Down set it)
+                                    if in_box && tui.in_anchor.is_some() {
+                                        if let Some(pos) = tui.in_logical(
+                                            (m.row - box_rect.y) as usize,
+                                            (m.column - box_rect.x).saturating_sub(2) as usize,
+                                            &mapping,
+                                        ) {
+                                            tui.in_drag_to(pos.0, pos.1);
+                                        }
+                                    }
                                     // only drags if there is a
                                     // selection in progress (the
                                     // Down started it); outside the
@@ -2935,6 +3427,10 @@ fn run_inner(
                                     }
                                 }
                                 MouseEventKind::Up(MouseButton::Left) => {
+                                    // 5.66: the input drag ends (the
+                                    // selection STAYS — the user can
+                                    // now type over it / Esc clears)
+                                    tui.in_anchor = None;
                                     if let Some(s) = tui.sel.take() {
                                         if s[0] == s[2] && s[1] == s[3] {
                                             // short click: clears
@@ -3255,7 +3751,7 @@ mod tests {
         t.input = vec![long_text.to_string()];
         t.cur_line = 0;
         t.cur_col = long_text.len();
-        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        let (lines, cur_disp, cur_col, _, _) = input_box(&t, 30, 4);
         assert!(lines.len() > 1, "tem de quebrar: {lines:?}");
         // the cursor at the end of the text stays on the last
         // drawn line
@@ -3276,7 +3772,7 @@ mod tests {
         t.input = vec![long_text.to_string()];
         t.cur_line = 0;
         t.cur_col = 10; // near the start
-        let (lines, cur_disp, _, _) = input_box(&t, 20, 4);
+        let (lines, cur_disp, _, _, _) = input_box(&t, 20, 4);
         // the window (4 lines) must contain the cursor's line
         assert!(cur_disp < lines.len());
     }
@@ -3331,6 +3827,306 @@ mod tests {
         t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert_eq!(t.input.len(), 2);
         assert!(t.msgs.is_empty());
+    }
+
+    // ===== 5.66: the byte/char panics (MEASURED: the TUI panicked at
+    // a click on a line with 'ç' — "byte index 110 is not a char
+    // boundary") =====
+
+    // the click maps a CHAR offset; cur_col is a BYTE offset. Before,
+    // text[..target] sliced BYTES and panicked on multi-byte input
+    #[test]
+    fn a_click_on_a_multibyte_line_does_not_panic() {
+        let mut t = Tui::new();
+        // the 'ç' is 2 bytes: the char offsets around it are NOT byte
+        // offsets
+        t.input = vec!["o worker já foi apagado".to_string()];
+        let mapping = vec![(0usize, 0usize, 0usize)];
+        // click at drawn col 11 (the char after 'ç', a space)
+        t.click(0, 11, &mapping);
+        assert_eq!(t.cur_line, 0);
+        let want = "o worker já foi apagado"
+            .char_indices()
+            .nth(11)
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(t.cur_col, want, "the byte offset of char 11");
+        assert!(t.input[0].is_char_boundary(t.cur_col));
+        // clicking past the end clamps to the full (byte) length
+        t.click(0, 999, &mapping);
+        assert_eq!(t.cur_col, t.input[0].len());
+        // the next draw must not panic either (input_box slices
+        // line[..cur_col])
+        let _ = input_box(&t, 40, 4);
+    }
+
+    // Ctrl+Up/Down: the clamp must land on a CHAR boundary (a plain
+    // min can land mid multi-byte char when jumping lines; the next
+    // slice would panic)
+    #[test]
+    fn ctrl_up_down_clamps_to_a_char_boundary() {
+        let mut t = Tui::new();
+        // line 1 "aé" (boundaries 0,1,3), the cursor at 1 (a boundary
+        // of the old line); line 0 "éa" (boundaries 0,2,3) — the
+        // plain min would land at 1, MID the 'é'
+        t.input = vec!["éa".to_string(), "aé".to_string()];
+        t.cur_line = 1;
+        t.cur_col = 1;
+        t.key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_line, 0);
+        assert!(
+            t.input[0].is_char_boundary(t.cur_col),
+            "clamped column {} is a boundary",
+            t.cur_col
+        );
+        assert_eq!(t.cur_col, 0, "'éa' has no boundary in (0, 1]");
+        // the draw must not panic
+        let _ = input_box(&t, 20, 4);
+        // the round trip back
+        t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_line, 1);
+        assert!(t.input[1].is_char_boundary(t.cur_col));
+    }
+
+    // boundary_at_most: the pure helper
+    #[test]
+    fn boundary_at_most_floors_to_the_previous_boundary() {
+        assert_eq!(boundary_at_most("abc", 3), 3);
+        assert_eq!(boundary_at_most("abc", 1), 1);
+        assert_eq!(boundary_at_most("ábc", 1), 0, "mid 'á' floors to 0");
+        assert_eq!(boundary_at_most("ábc", 2), 2, "the 'á' end is a boundary");
+        assert_eq!(boundary_at_most("ábc", 99), 4, "past the end clamps (á=2 bytes)");
+        assert_eq!(boundary_at_most("", 5), 0);
+    }
+
+    // ===== 5.66: the input editing (the user's ask: edit the
+    // question as fluently as in opencode — mouse selection,
+    // double-click word, drag, replace, word shortcuts) =====
+
+    // the pure helpers first
+    #[test]
+    fn word_bounds_grabs_the_word_or_the_single_char() {
+        assert_eq!(word_bounds("ola mundo", 1), Some((0, 3)));
+        assert_eq!(word_bounds("ola mundo", 7), Some((4, 9)));
+        assert_eq!(word_bounds("a_b c", 2), Some((0, 3)), "_ is a word char");
+        assert_eq!(word_bounds("a b", 1), Some((1, 2)), "a space grabs itself");
+        assert_eq!(word_bounds("abc", 99), Some((0, 3)), "past the end = the word");
+        assert_eq!(word_bounds("", 0), None);
+    }
+
+    #[test]
+    fn the_in_sel_helpers_are_pure_and_safe() {
+        let input = vec!["linha um".to_string(), "linha dois".to_string()];
+        // reversed endpoints normalize
+        assert_eq!(
+            normalize_in_sel([1, 2, 0, 4]),
+            [0, 4, 1, 2]
+        );
+        // a two-line selection: to the end of line 0 + to col 3 of 1
+        // ("linha um": the space is char 5, 'u' is char 6)
+        let r = in_sel_ranges(&input, [0, 6, 1, 3]);
+        assert_eq!(r, vec![(0, 6, 8), (1, 0, 3)]);
+        // the text joins the logical slices with \n (the user copies
+        // what they selected, wrapped or not)
+        assert_eq!(in_sel_text(&input, [0, 6, 1, 3]), "um\nlin");
+        // an empty/invalid selection gives nothing (no panic)
+        assert!(in_sel_ranges(&input, [0, 2, 0, 2]).is_empty());
+        assert!(in_sel_ranges(&input, [5, 0, 6, 1]).is_empty());
+    }
+
+    // the mask: input_box's 5th element marks the selected chars
+    #[test]
+    fn the_input_box_returns_the_selection_mask() {
+        let mut t = Tui::new();
+        t.input = vec!["hello world".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 5;
+        // no selection: the mask is empty (nothing selected)
+        let (_, _, _, _, mask) = input_box(&t, 40, 4);
+        assert!(mask[0].is_empty() || mask[0].iter().all(|&b| !b));
+        // select "world" (chars 5..10)
+        t.in_sel = Some([0, 5, 0, 10]);
+        let (lines, _, _, _, mask) = input_box(&t, 40, 4);
+        let m = &mask[0];
+        assert_eq!(m.len(), lines[0].chars().count());
+        assert!((0..5).all(|i| !m[i]));
+        assert!((5..10).all(|i| m[i]));
+        assert!((10..11).all(|i| !m[i]));
+    }
+
+    // double-click (the method, not the mouse plumbing)
+    #[test]
+    fn the_double_click_selects_the_word() {
+        let mut t = Tui::new();
+        t.input = vec!["apaga o worker antigo".to_string()];
+        t.in_select_word(0, 11); // on 'k' (inside "worker", chars 8..14)
+        assert_eq!(t.in_sel, Some([0, 8, 0, 14]));
+        assert_eq!(t.cur_col, "apaga o worker".len()); // the word's end
+        // typing replaces the word (the rest of the line survives)
+        t.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(t.input[0], "apaga o n antigo");
+        assert!(t.in_sel.is_none());
+    }
+
+    // the drag extends from the anchor (order-independent)
+    #[test]
+    fn the_drag_extends_the_selection_from_the_anchor() {
+        let mut t = Tui::new();
+        t.input = vec!["uma linha".to_string()];
+        t.in_anchor = Some((0, 8));
+        t.in_drag_to(0, 3); // backwards: stored raw, the readers
+        // normalize
+        assert_eq!(t.in_sel, Some([0, 8, 0, 3]));
+        assert_eq!(in_sel_ranges(&t.input, [0, 8, 0, 3]), vec![(0, 3, 8)]);
+        // a two-line drag
+        t.input = vec!["abc".to_string(), "def".to_string(), "ghi".to_string()];
+        t.in_anchor = Some((0, 1));
+        t.in_drag_to(2, 2);
+        assert_eq!(t.in_sel, Some([0, 1, 2, 2]));
+        assert_eq!(in_sel_text(&t.input, [0, 1, 2, 2]), "bc\ndef\ngh");
+    }
+
+    // typing/erasing with a selection replaces it
+    #[test]
+    fn typing_with_a_selection_replaces_it() {
+        let mut t = Tui::new();
+        t.input = vec!["ola mundo".to_string()];
+        t.in_sel = Some([0, 4, 0, 9]); // "mundo"
+        t.key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(t.input[0], "ola X");
+        assert_eq!(t.cur_col, 5, "after the replacement");
+        // a multi-line selection collapses to one line + the text
+        let mut t = Tui::new();
+        t.input = vec!["abc".to_string(), "def".to_string(), "ghi".to_string()];
+        t.in_sel = Some([0, 1, 2, 2]); // "bc\ndef\ngh"
+        t.key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE));
+        assert_eq!(t.input.len(), 1);
+        assert_eq!(t.input[0], "aZi");
+        // Backspace with a selection removes it
+        let mut t = Tui::new();
+        t.input = vec!["ola mundo".to_string()];
+        t.in_sel = Some([0, 4, 0, 9]);
+        t.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(t.input[0], "ola ");
+        // Delete with a selection removes it
+        let mut t = Tui::new();
+        t.input = vec!["ola mundo".to_string()];
+        t.in_sel = Some([0, 4, 0, 9]);
+        t.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(t.input[0], "ola ");
+        // Esc drops the selection (and nothing else)
+        let mut t = Tui::new();
+        t.input = vec!["ola mundo".to_string()];
+        t.in_sel = Some([0, 4, 0, 9]);
+        t.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(t.in_sel.is_none());
+        assert_eq!(t.input[0], "ola mundo", "the text is untouched");
+    }
+
+    // Ctrl+A / Ctrl+E: line start / end
+    #[test]
+    fn ctrl_a_and_ctrl_e_jump_to_the_line_edges() {
+        let mut t = Tui::new();
+        t.input = vec!["ola mundo".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 5;
+        t.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 0);
+        t.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 9);
+        // with a multi-byte line, the end is the BYTE length
+        let mut t = Tui::new();
+        t.input = vec!["café".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 0;
+        t.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, "café".len());
+    }
+
+    // Ctrl+arrow: word by word
+    #[test]
+    fn ctrl_arrows_jump_word_by_word() {
+        let mut t = Tui::new();
+        t.input = vec!["hello world foo".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 0;
+        t.key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 5, "end of 'hello'");
+        t.key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 6, "on the space: it moves by one (emacs)");
+        t.key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 11, "end of 'world'");
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 6, "start of 'world'");
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 5, "back over the space");
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(t.cur_col, 0, "start of 'hello'");
+    }
+
+    // Ctrl+Backspace / Ctrl+Delete: the word dies
+    #[test]
+    fn ctrl_backspace_and_ctrl_delete_eat_words() {
+        let mut t = Tui::new();
+        t.input = vec!["hello world".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 11; // end
+        t.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(t.input[0], "hello ", "the whole word, not one char");
+        t.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(t.input[0], "hello", "the space run (one step)");
+        t.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(t.input[0], "", "'hello'");
+        let mut t = Tui::new();
+        t.input = vec!["hello world".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 0;
+        t.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(t.input[0], " world", "Ctrl+Delete eats 'hello'");
+        // a word that CONTAINS the cursor dies whole
+        let mut t = Tui::new();
+        t.input = vec!["abcdef".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 3;
+        t.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(t.input[0], "");
+        t.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(t.input[0], "");
+    }
+
+    // the draw: the selected runs get the REVERSED modifier
+    #[test]
+    fn the_selected_runs_are_reversed_in_the_draw() {
+        let chars: Vec<char> = "abc".chars().collect();
+        let mask = vec![false, true, false];
+        let spans = sel_runs(&chars, &mask, Style::default());
+        assert_eq!(spans.len(), 3);
+        assert!(!spans[0].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(spans[1].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(!spans[2].style.add_modifier.contains(Modifier::REVERSED));
+        // a shorter mask is safe (the rest is unselected — merged
+        // into one plain span)
+        let spans = sel_runs(&chars, &[false], Style::default());
+        assert_eq!(spans.len(), 1);
+        assert!(!spans[0].style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    // the full pipeline: the selection survives a wrap (the mask
+    // follows the chars across the drawn lines)
+    #[test]
+    fn the_selection_mask_survives_the_wrap() {
+        let mut t = Tui::new();
+        t.input = vec!["aa bb cc".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 6;
+        t.in_sel = Some([0, 0, 0, 8]); // the whole line
+        let (lines, _, _, _, mask) = input_box(&t, 8, 4); // forces a wrap
+        // every DRAWN char is selected (the wrap hides the leading
+        // space of a segment — it is not drawn, so not counted)
+        let drawn: usize = lines.iter().map(|l| l.chars().count()).sum();
+        let total: usize = mask.iter().map(|m| m.iter().filter(|&&b| b).count()).sum();
+        assert!(drawn >= 7, "it must wrap into several lines: {lines:?}");
+        assert_eq!(total, drawn, "every drawn char is selected");
     }
 
     // ===== 5.16s: the input queue (the brain busy, the lines are
@@ -3411,7 +4207,7 @@ mod tests {
         t.input = vec!["olá".to_string()];
         t.cur_line = 0;
         t.cur_col = "olá".len(); // 4 bytes
-        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        let (lines, cur_disp, cur_col, _, _) = input_box(&t, 30, 4);
         // the split that panicked, exactly as in the draw:
         let chs: Vec<char> = lines[cur_disp].chars().collect();
         let _before: String = chs[..cur_col].iter().collect();
@@ -3431,7 +4227,7 @@ mod tests {
         t.cur_line = 0;
         for boundary in long_text.char_indices().map(|(i, _)| i) {
             t.cur_col = boundary;
-            let (lines, cur_disp, cur_col, _) = input_box(&t, 12, 4);
+            let (lines, cur_disp, cur_col, _, _) = input_box(&t, 12, 4);
             let chs: Vec<char> = lines[cur_disp].chars().collect();
             let _before: String = chs[..cur_col].iter().collect();
             let _after: String = chs[cur_col..].iter().collect();
@@ -3447,7 +4243,7 @@ mod tests {
         t.sanitize();
         assert_eq!(t.cur_col, "ab".len());
         // and the box keeps working without a panic
-        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        let (lines, cur_disp, cur_col, _, _) = input_box(&t, 30, 4);
         assert!(cur_col <= lines[cur_disp].len());
     }
 
@@ -3498,7 +4294,7 @@ mod tests {
         ];
         t.cur_line = 1;
         t.cur_col = 59; // valid on line 2, beyond line 1
-        let (lines, cur_disp, cur_col, _) = input_box(&t, 30, 4);
+        let (lines, cur_disp, cur_col, _, _) = input_box(&t, 30, 4);
         let chs: Vec<char> = lines[cur_disp].chars().collect();
         let _before: String = chs[..cur_col].iter().collect();
         let _after: String = chs[cur_col..].iter().collect();
@@ -3693,7 +4489,7 @@ mod tests {
         let mut t = Tui::new();
         t.input = vec!["ola mundo".to_string()];
         t.cur_col = 8; // at the end
-        let (_, _, _, mapping) = input_box(&t, 40, 4);
+        let (_, _, _, mapping, _) = input_box(&t, 40, 4);
         // click after the 2nd drawn char ("ol|a mundo")
         t.click(0, 2, &mapping);
         assert_eq!(t.cur_line, 0);
@@ -3711,7 +4507,7 @@ mod tests {
         let mut t = Tui::new();
         let long_text = "uma pergunta muito longa que ocupa varias linhas do ecran certo";
         t.input = vec![long_text.to_string()];
-        let (lines, _, _, mapping) = input_box(&t, 20, 4);
+        let (lines, _, _, mapping, _) = input_box(&t, 20, 4);
         assert!(lines.len() > 1, "tem de quebrar: {lines:?}");
         t.click(1, lines[1].len(), &mapping);
         assert_eq!(t.cur_line, 0, "a linha quebrada e a mesma logica");
@@ -3730,7 +4526,7 @@ mod tests {
         let mut t = Tui::new();
         t.input = vec!["ola".to_string()];
         t.cur_col = 3;
-        let (_, _, _, mapping) = input_box(&t, 40, 4);
+        let (_, _, _, mapping, _) = input_box(&t, 40, 4);
         t.click(5, 0, &mapping); // row 5 does not exist in the box
         assert_eq!(t.cur_line, 0);
         assert_eq!(t.cur_col, 3);
@@ -3745,7 +4541,7 @@ mod tests {
         t.focused = true;
         t.input = vec!["ola mundo".to_string()];
         t.cur_col = 8;
-        let (_, _, _, mapping) = input_box(&t, 40, 4);
+        let (_, _, _, mapping, _) = input_box(&t, 40, 4);
         t.click(0, 3, &mapping);
         assert!(!t.focused);
         assert_eq!(t.cur_col, "ola".len());
