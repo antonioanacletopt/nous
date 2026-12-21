@@ -323,16 +323,21 @@ fn house_token() -> Option<&'static str> {
     HOUSE_TOKEN.get().map(|s| s.as_str())
 }
 
-/// 5.17 remote: read the token from the data dir (once, early in main,
-/// before any daemon call). A missing/empty file (the daemon has never
-/// started) leaves it unset: the daemon generates the token on its first
-/// start, and the CLI picks it up on the next run.
+/// 5.17 remote / 5.65: read a door from the data dir (once, early in
+/// main, before any daemon call). The per-boot ticket FIRST (the daemon
+/// rewrites it on every start, and the CLI always runs after the
+/// daemon); the migration-window master file as a fallback. A missing
+/// daemon (never started) leaves it unset; the daemon issues the ticket
+/// on its first start and the CLI picks it up on the next run.
 fn load_house_token(data: &std::path::Path) {
-    let p = data.join("api-token");
-    if let Ok(t) = std::fs::read_to_string(&p) {
-        let t = t.trim().to_string();
-        if !t.is_empty() {
-            let _ = HOUSE_TOKEN.set(t);
+    for name in ["boot-ticket", "api-token"] {
+        let p = data.join(name);
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            let t = t.trim().to_string();
+            if t.len() >= 16 {
+                let _ = HOUSE_TOKEN.set(t);
+                return;
+            }
         }
     }
 }

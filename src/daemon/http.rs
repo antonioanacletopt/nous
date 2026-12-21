@@ -715,13 +715,19 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                         crate::secrets::SecretStore::read_salt(&d.graph)
                     {
                         match d.secrets.unlock(&pp, &salt) {
-                            Ok(()) => (
-                                json!({
-                                    "desbloqueado": true,
-                                    "sessao_segundos": crate::secrets::SESSION_TTL_SECS
-                                }),
-                                200,
-                            ),
+                            // 5.65: the master's takeover (vault ->
+                            // memory) + the migration of data/api-token
+                            // (deleted only when verified equal)
+                            Ok(()) => {
+                                d.on_vault_unlocked();
+                                (
+                                    json!({
+                                        "desbloqueado": true,
+                                        "sessao_segundos": crate::secrets::SESSION_TTL_SECS
+                                    }),
+                                    200,
+                                )
+                            }
                             Err(e) => (json!({"erro": e.to_string()}), 401),
                         }
                     } else {
@@ -767,6 +773,14 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                     }
                 }
             };
+            Daemon::respond_json(request, payload, status);
+        } else if is_post && url == "/v1/api-token/rotate" {
+            // 5.65: rotate the house master (the owner's door; the
+            // vault must be unlocked). The NEW value is returned ONCE
+            // (the owner needs it to re-login the phone) — a
+            // deliberate, logged exception to the values-never-leave
+            // rule; the old value dies
+            let (payload, status) = d.rotate_api_token();
             Daemon::respond_json(request, payload, status);
         } else if url == "/v1/gates" {
             // v5 + 4.5: level 1 gates (config) + level 2 (graph)

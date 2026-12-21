@@ -198,14 +198,23 @@ run on the next cargo command)".to_string(),
     None
 }
 
-/// 5.63 (furo 3): the data-dir MASTER files the model must not read
-/// directly. They are also registered in the vault at boot (the
+/// 5.63 (furo 3) / 5.65: the data-dir MASTER files the model must not
+/// read directly. They are also registered in the vault at boot (the
 /// universal redaction masks the values everywhere), so this is the
 /// explicit refusal in front of that: the model gets a clear error
-/// instead of a redacted blob
+/// instead of a redacted blob. 5.65: the boot ticket joins them (it is
+/// the live credential of THIS boot; it is never registered in the
+/// vault — it changes on every start — so this list is its only guard
+/// against the model's file_read)
 fn protected_read(resolved: &Path, env: &ToolEnv) -> Option<String> {
     let dd = env.data_dir?;
-    for name in ["api-token", "secret.key", "secrets.enc", "enable-banking.pem"] {
+    for name in [
+        "api-token",
+        "boot-ticket",
+        "secret.key",
+        "secrets.enc",
+        "enable-banking.pem",
+    ] {
         if same_path(resolved, &dd.join(name)) {
             return Some(format!(
                 "{name} is a master secret of the house (the value never enters \

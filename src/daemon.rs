@@ -1340,6 +1340,13 @@ fn headers_present_token(headers: &[(String, String)], token: &str) -> bool {
     false
 }
 
+/// 5.65: the same decision over a SET of candidate tokens (the boot
+/// ticket, the migration-window file master, the vault master) — every
+/// comparison constant-time; a match on any door is a match.
+fn headers_present_any(headers: &[(String, String)], tokens: &[String]) -> bool {
+    tokens.iter().any(|t| headers_present_token(headers, t))
+}
+
 /// 5.17.1: a safe filename for an upload. Basename only (any path,
 /// windows or unix, is stripped), only safe characters survive, no
 /// leading dots (no hidden names, no relative names). Pure
@@ -1529,12 +1536,26 @@ pub struct Daemon {
     /// config.toml in the CWD silently beat the installed one, and
     /// no log line said which file the daemon had read
     config_path: String,
-    /// 5.17 remote: the shared API token (data/api-token, generated on
-    /// first start, never in git). The house is public via the Cloudflare
-    /// tunnel; a REMOTE /v1/* (the tunnel's headers mark it) must present
-    /// it — by Bearer header (CLI/clients) or the nous_token cookie (the
-    /// browser, set at /login)
-    api_token: String,
+    /// 5.17 remote / 5.65: the house master token. The CANONICAL copy is
+    /// the vault's (api:token); this is the migration-window copy in
+    /// data/api-token (accepted while the file still exists; deleted by
+    /// on_vault_unlocked once verified equal in-process). The house is
+    /// public via the Cloudflare tunnel; a REMOTE /v1/* (the tunnel's
+    /// headers mark it) must present a door — by Bearer header
+    /// (CLI/clients) or the nous_token cookie (the browser, set at /login)
+    api_token: Mutex<Option<String>>,
+    /// 5.65: the per-boot ticket (data/boot-ticket, 0600, regenerated on
+    /// every start). The ONLY door before the vault unlocks (passphrase
+    /// mode starts locked — the master is behind the passphrase); the
+    /// local clients' normal door after. A stolen copy dies on the next
+    /// restart. Cross-platform by construction (OS random + file perms —
+    /// no DPAPI; nous will run on Linux)
+    boot_ticket: String,
+    /// 5.65: the master read from the vault at the last successful
+    /// unlock (accepted for the rest of THIS boot — the browser's 10y
+    /// cookie keeps working across the 30-min session). None until the
+    /// first unlock of the boot
+    vault_master: Mutex<Option<String>>,
     /// 6.6: embeddings (the OPTIONAL [embed] endpoint, OpenAI-
     /// compatible) + persisted cache. Not available = pure lexical
     /// retrieval (fallback)
@@ -2026,7 +2047,32 @@ impl Daemon {
         // replaces any occurrence with its [[SEGREDO:id]] token — the
         // model never sees the value. Idempotent (store replaces; the
         // audit of an existing entry is preserved)
-        let api_token = Self::load_or_new_api_token(data_dir);
+        // 5.65: the master's canonical copy is the vault's (api:token);
+        // the file is a migration-window fallback (read-only, never
+        // generated anymore — 5.17 used to create it on first start)
+        let api_token = Mutex::new(Self::load_api_token_compat(data_dir));
+        // 5.65: the per-boot ticket — the ONLY door before the vault
+        // unlocks (passphrase mode starts locked) + the local clients'
+        // normal door
+        let boot_ticket = Self::write_boot_ticket(data_dir);
+        // 5.65: the master's takeover. The 5.50 AUTO-UNLOCK (the env
+        // NOUS_VAULT_PASSPHRASE, main.rs) happens BEFORE this
+        // constructor, so at boot the vault is often already UNLOCKED:
+        // the takeover runs HERE (the master into memory + the file
+        // migration, deleted only when verified equal). A locked vault
+        // (no env) is covered by the HTTP hook in on_vault_unlocked
+        // (the manual unlock)
+        let vault_master = Mutex::new(None);
+        if !vault.is_locked() {
+            if let Err(e) = Self::vault_master_takeover(
+                &vault,
+                &api_token,
+                &vault_master,
+                data_dir,
+            ) {
+                append_log(&data_dir.join("daemon.log"), &e.to_string());
+            }
+        }
         {
             let logv = |m: &str| append_log(&data_dir.join("daemon.log"), m);
             let reg = |id: &str, value: &str| {
@@ -2040,15 +2086,27 @@ impl Daemon {
                     ));
                 }
             };
-            // the API master token (the login and the clients use it)
-            reg("api:token", &api_token);
-            // the vault's own key (random mode: the hex in secret.key)
-            if let Ok(k) = std::fs::read_to_string(data_dir.join("secret.key")) {
-                reg("vault:key", &k);
-            }
-            // the bank's private key (a plain PEM in the data dir)
-            if let Ok(p) = std::fs::read_to_string(data_dir.join("enable-banking.pem")) {
-                reg("bank:pem", &p);
+            // the master secret files (5.63). In passphrase mode the
+            // vault starts LOCKED, so the boot registration is a no-op
+            // there (the entries are already in the vault; and a
+            // missing master is self-healed by on_vault_unlocked) —
+            // gating avoids the "could not register" noise on every
+            // boot
+            if !vault.is_locked() {
+                // the API master token (the migration-window file)
+                if let Ok(g) = api_token.lock() {
+                    if let Some(t) = &*g {
+                        reg("api:token", t);
+                    }
+                }
+                // the vault's own key (random mode: the hex in secret.key)
+                if let Ok(k) = std::fs::read_to_string(data_dir.join("secret.key")) {
+                    reg("vault:key", &k);
+                }
+                // the bank's private key (a plain PEM in the data dir)
+                if let Ok(p) = std::fs::read_to_string(data_dir.join("enable-banking.pem")) {
+                    reg("bank:pem", &p);
+                }
             }
         }
         let mut mcp = crate::mcp::McpRegistry::start(
@@ -2206,6 +2264,8 @@ impl Daemon {
             ),
             data_dir: data_dir.to_path_buf(),
             api_token,
+            boot_ticket,
+            vault_master,
             // 2026-12-20: the embed endpoint is OPTIONAL (the local
             // kernel was removed): the [embed] section of the config
             // names an OpenAI-compatible /embeddings server. Absent
@@ -3062,21 +3122,30 @@ raw-archive.jsonl (buffer keeps only the pending)"
         }
     }
 
-    /// 5.17 remote: the API token (data/api-token). Loaded if it already
-    /// exists (a stable secret across restarts); otherwise generated
-    /// (32 bytes of entropy, hex) and persisted. It is a SECRET: it lives
-    /// in the local data dir (gitignored) and never in the repo.
-    fn load_or_new_api_token(data_dir: &Path) -> String {
-        let p = data_dir.join("api-token");
-        if let Ok(t) = std::fs::read_to_string(&p) {
-            let t = t.trim().to_string();
-            if t.len() >= 16 {
-                return t;
-            }
-        }
+    /// 5.65: the migration-window master (data/api-token, read-only).
+    /// 5.17 generated it on first start; 5.65 NEVER does: the canonical
+    /// master is the vault's (api:token), and on_vault_unlocked deletes
+    /// the file once it is verified equal in-process (the value never
+    /// leaves the process). None = already migrated. A corrupt/short
+    /// file is rejected (the gate must never run with a too-weak secret).
+    fn load_api_token_compat(data_dir: &Path) -> Option<String> {
+        std::fs::read_to_string(data_dir.join("api-token"))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| t.len() >= 16)
+    }
+
+    /// 5.65: the per-boot ticket (data/boot-ticket): 32 random bytes,
+    /// hex, rewritten on every start — a stolen copy dies on the next
+    /// restart (the 5.17 static file let a copied data dir operate the
+    /// daemon FOREVER). 0600 where the platform has chmod (best effort;
+    /// cross-platform by construction — OS random + file perms, no
+    /// DPAPI: nous will run on Linux).
+    fn write_boot_ticket(data_dir: &Path) -> String {
         let mut buf = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut buf);
         let t: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        let p = data_dir.join("boot-ticket");
         if std::fs::write(&p, &t).is_ok() {
             // best effort: the owner-only permission (the file is a
             // secret). Ignored on platforms without chmod semantics
@@ -3088,14 +3157,128 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     std::fs::Permissions::from_mode(0o600),
                 );
             }
+            append_log(
+                &data_dir.join("daemon.log"),
+                "api: boot ticket issued (data/boot-ticket)",
+            );
+        } else {
+            append_log(
+                &data_dir.join("daemon.log"),
+                "api: WARNING the boot ticket file was not written — the pre-unlock door is the in-memory ticket only",
+            );
         }
         t
+    }
+
+    /// 5.65: the master's takeover after a successful unlock (the
+    /// pure-over-parts core of on_vault_unlocked, testable without a
+    /// live Daemon). The canonical master is the vault's (api:token):
+    ///  - present -> accepted for the rest of this boot (the browser's
+    ///    10y cookie keeps working across the 30-min session; the value
+    ///    never leaves the process), and the migration-window file is
+    ///    deleted ONLY when it is verified EQUAL (different = log + keep);
+    ///  - absent -> self-heal: generate + store a new one.
+    fn vault_master_takeover(
+        secrets: &crate::secrets::SecretStore,
+        file_master: &Mutex<Option<String>>,
+        vault_master: &Mutex<Option<String>>,
+        data_dir: &Path,
+    ) -> Result<()> {
+        let logv = |m: &str| append_log(&data_dir.join("daemon.log"), m);
+        let vals = secrets
+            .values()
+            .map_err(|e| anyhow!("api: could not read the vault after unlock: {e}"))?;
+        let v = vals.into_iter().find(|(id, _)| id == "api:token").map(|(_, v)| v);
+        match v {
+            Some(v) => {
+                if let Some(f) = file_master.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    if token_eq(&f, &v) {
+                        if std::fs::remove_file(data_dir.join("api-token")).is_ok() {
+                            logv("api: data/api-token migrated to the vault and deleted (values verified equal in-process)");
+                            // the door dies with the file (the vault
+                            // master's door holds the same value)
+                            *file_master.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
+                    } else {
+                        logv("api: WARNING data/api-token DIFFERS from the vault master — keeping the file (rotate: POST /v1/api-token/rotate)");
+                    }
+                }
+                *vault_master.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+            }
+            None => {
+                let mut buf = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut buf);
+                let v: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+                secrets
+                    .store_scoped("api:token", "", &v)
+                    .map_err(|e| anyhow!("api: could not store the new master: {e}"))?;
+                logv("api: the vault had no master — generated and stored api:token (obtain it: POST /v1/api-token/rotate)");
+                *vault_master.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// 5.65: the vault just unlocked — bring the master into memory.
+    fn on_vault_unlocked(&self) {
+        if let Err(e) = Self::vault_master_takeover(
+            &self.secrets,
+            &self.api_token,
+            &self.vault_master,
+            &self.data_dir,
+        ) {
+            append_log(&self.data_dir.join("daemon.log"), &e.to_string());
+        }
+    }
+
+    /// 5.65: rotate the house master (owner's door; the vault must be
+    /// unlocked). The NEW value is returned ONCE in the response (the
+    /// owner needs it to re-login the phone — a deliberate, logged
+    /// exception to the values-never-leave rule; the old value dies).
+    fn rotate_api_token(&self) -> (serde_json::Value, u16) {
+        let logv = |m: &str| append_log(&self.data_dir.join("daemon.log"), m);
+        if self.secrets.is_locked() {
+            return (json!({"erro": "vault bloqueado — desbloqueia primeiro"}), 409);
+        }
+        let mut buf = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut buf);
+        let v: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        if let Err(e) = self.secrets.store_scoped("api:token", "", &v) {
+            return (json!({"erro": format!("vault: {e}")}), 500);
+        }
+        *self.vault_master.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
+        // the migration file, if still there, is now stale: the old
+        // value must die with the file
+        *self.api_token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = std::fs::remove_file(self.data_dir.join("api-token"));
+        logv("api: master token rotated (vault api:token; the old value is dead)");
+        (json!({"rotacionado": true, "token": v}), 200)
+    }
+
+    /// 5.65: the current token doors (the per-boot ticket, the
+    /// migration-window file master, the vault master) — the single
+    /// source for api_auth_ok and /login.
+    fn token_doors(&self) -> Vec<String> {
+        let mut out = vec![self.boot_ticket.clone()];
+        if let Ok(g) = self.api_token.lock() {
+            if let Some(t) = g.clone() {
+                out.push(t);
+            }
+        }
+        if let Ok(g) = self.vault_master.lock() {
+            if let Some(t) = g.clone() {
+                out.push(t);
+            }
+        }
+        out
     }
 
     /// 5.17 remote: does the request carry a valid token? Two doors: the
     /// `Authorization: Bearer <token>` header (the CLI, any API client)
     /// and the `nous_token` cookie (the browser, set by /login). Delegates
     /// to the pure `headers_present_token` (unit-testable).
+    /// 5.65: the VALUE may be any of the current doors (ticket / file
+    /// master / vault master).
     fn api_auth_ok(&self, request: &tiny_http::Request) -> bool {
         let headers: Vec<(String, String)> = request
             .headers()
@@ -3105,7 +3288,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 h.value.as_str().to_string(),
             ))
             .collect();
-        headers_present_token(&headers, &self.api_token)
+        let doors = self.token_doors();
+        headers_present_any(&headers, &doors)
     }
 
     /// 5.26b: the dynamic HTML (the chat page, the login form, the
@@ -3186,14 +3370,17 @@ raw-archive.jsonl (buffer keeps only the pending)"
             .map(|v| v.trim().to_string())
             .next()
             .unwrap_or_default();
-        if token_eq(&token, &self.api_token) {
-            // 5.17.1: effectively permanent (10 years). The user pastes
-            // the token ONCE per browser; "sair" still clears it. A 30d
-            // cookie re-asked for the token far from the computer, which
-            // is not usable for the phone
+        // 5.65: any door is accepted (the per-boot ticket, the
+        // migration-window file master, the vault master). The cookie
+        // carries the PRESENTED value: a ticket login dies on the next
+        // restart (fine — the ticket is for this boot); a master login
+        // is the 10y one. 5.17.1: the cookie is effectively permanent
+        // (the user pastes once per browser; "sair" still clears it)
+        let doors = self.token_doors();
+        if doors.iter().any(|t| token_eq(&token, t)) {
             let cookie = format!(
                 "nous_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=315360000",
-                self.api_token
+                token
             );
             let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
                 .expect("header estatico valido");
@@ -3216,7 +3403,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
 <title>Nous — entrar</title></head>
 <body style="font-family:system-ui,sans-serif;max-width:420px;margin:4rem auto;padding:0 1rem;line-height:1.5">
 <h1 style="font-size:1.4rem">Nous</h1>
-<p style="color:#b00">token invalido. cola o conteudo do ficheiro <code>api-token</code>.</p>
+<p style="color:#b00">token invalido. cola o conteudo do ficheiro <code>boot-ticket</code> (este arranque) ou o token master da casa.</p>
 <form method="post" action="/login">
 <input name="token" type="password" placeholder="token" autofocus
  style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">

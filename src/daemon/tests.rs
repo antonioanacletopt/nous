@@ -125,45 +125,65 @@ fn the_page_tools_read_edit_and_show_files() {
 
 
 
-// 5.17 remote: the token is generated once (32 bytes, 64 hex chars),
-// persisted, and STABLE across reloads (the secret must not change on
-// every restart or the phone/CLI would lose the door)
+// 5.65: the per-boot ticket — 32 bytes (64 hex chars), persisted in
+// data/boot-ticket, and RE-ISSUED on every start (a stolen copy must
+// die on the next restart; the 5.17 static file let a copied data dir
+// operate the daemon forever)
 #[test]
-fn api_token_is_generated_persisted_and_stable() {
+fn boot_ticket_is_issued_persisted_and_reissued() {
     static N: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
-        "nous-tok-{}-{}",
+        "nous-ticket-{}-{}",
         std::process::id(),
         n
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let t1 = Daemon::load_or_new_api_token(&dir);
+    let t1 = Daemon::write_boot_ticket(&dir);
     assert_eq!(t1.len(), 64, "32 bytes = 64 hex chars: {t1}");
     assert!(t1.chars().all(|c| c.is_ascii_hexdigit()), "hex: {t1}");
-    // a second load reads the SAME token (it does not regenerate)
-    let t2 = Daemon::load_or_new_api_token(&dir);
-    assert_eq!(t1, t2, "the token is stable across reloads");
+    // the file holds the same value (the clients read it)
+    let f1 = std::fs::read_to_string(dir.join("boot-ticket")).unwrap();
+    assert_eq!(f1.trim(), t1, "the file is the ticket");
+    // a second boot RE-ISSUES (a different value; the old one is dead)
+    let t2 = Daemon::write_boot_ticket(&dir);
+    assert_ne!(t1, t2, "the ticket changes on every start");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 5.17 remote: a corrupt/short persisted token is regenerated (the
-// gate must never run with a too-weak secret)
+// 5.65: the migration-window master (data/api-token) is read-only —
+// NEVER generated anymore (the canonical master is the vault's).
+// Absent = None; corrupt/short = None (the gate must never run with a
+// too-weak secret)
 #[test]
-fn api_token_regenerates_when_too_short() {
+fn api_token_compat_is_read_only_and_rejects_short() {
     static N: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
-        "nous-tok-short-{}-{}",
+        "nous-tok-compat-{}-{}",
         std::process::id(),
         n
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // absent -> None (no file is generated)
+    assert!(
+        Daemon::load_api_token_compat(&dir).is_none(),
+        "absent file = None, never generated"
+    );
+    // a valid file -> Some (trimmed)
+    std::fs::write(dir.join("api-token"), "  abcdef0123456789abcdef0123456789  \n").unwrap();
+    assert_eq!(
+        Daemon::load_api_token_compat(&dir).as_deref(),
+        Some("abcdef0123456789abcdef0123456789")
+    );
+    // a short file -> None (rejected, not replaced)
     std::fs::write(dir.join("api-token"), "abc").unwrap();
-    let t = Daemon::load_or_new_api_token(&dir);
-    assert_eq!(t.len(), 64, "a short token is replaced: {t}");
+    assert!(
+        Daemon::load_api_token_compat(&dir).is_none(),
+        "a short token is rejected"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -213,6 +233,101 @@ fn headers_present_token_covers_both_doors() {
         &[("Content-Type".into(), "application/json".into())],
         tok
     ));
+}
+
+// 5.65: the doors — the per-boot ticket, the migration-window file
+// master and the vault master are each accepted (any door is a door);
+// a wrong value and an empty set are rejected
+#[test]
+fn headers_present_any_accepts_any_door() {
+    let ticket = "00".repeat(32);
+    let file_master = "11".repeat(32);
+    let vault_master = "22".repeat(32);
+    let doors = vec![ticket.clone(), file_master.clone(), vault_master.clone()];
+    // each door, by Bearer and by cookie
+    for d in &doors {
+        assert!(
+            headers_present_any(
+                &[("Authorization".into(), format!("Bearer {d}"))],
+                &doors
+            ),
+            "bearer door {d} accepted"
+        );
+        assert!(
+            headers_present_any(
+                &[("Cookie".into(), format!("x=1; nous_token={d}"))],
+                &doors
+            ),
+            "cookie door {d} accepted"
+        );
+    }
+    // a wrong value is rejected
+    let wrong = "ff".repeat(32);
+    assert!(!headers_present_any(
+        &[("Authorization".into(), format!("Bearer {wrong}"))],
+        &doors
+    ));
+    // no headers
+    assert!(!headers_present_any(&[], &doors));
+}
+
+// 5.65: the master's takeover after an unlock. The migration-window
+// file is deleted ONLY when it is verified equal to the vault value;
+// a DIFFERENT file is kept (the value never leaves the process, so the
+// check is in-process); an absent master is self-healed (generated +
+// stored in the vault)
+#[test]
+fn vault_master_takeover_migrates_or_selfheals() {
+    use crate::secrets::SecretStore;
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("nous-565-takeover-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // a store that already holds the master
+    let store = SecretStore::open(&dir).unwrap();
+    let vault_val = "ab".repeat(32);
+    store.store_scoped("api:token", "", &vault_val).unwrap();
+
+    // case A: the file equals the vault -> deleted, master accepted
+    let file_m = std::sync::Mutex::new(Some(vault_val.clone()));
+    let vault_m = std::sync::Mutex::new(None);
+    Daemon::vault_master_takeover(&store, &file_m, &vault_m, &dir).unwrap();
+    assert!(!dir.join("api-token").exists(), "equal file is deleted");
+    assert_eq!(*vault_m.lock().unwrap(), Some(vault_val.clone()));
+
+    // case B: the file DIFFERS -> kept, master = the vault's value
+    let diff = "cd".repeat(32);
+    std::fs::write(dir.join("api-token"), &diff).unwrap();
+    let file_m2 = std::sync::Mutex::new(Some(diff.clone()));
+    let vault_m2 = std::sync::Mutex::new(None);
+    Daemon::vault_master_takeover(&store, &file_m2, &vault_m2, &dir).unwrap();
+    assert!(dir.join("api-token").exists(), "a different file is KEPT");
+    assert_eq!(std::fs::read_to_string(dir.join("api-token")).unwrap(), diff);
+    assert_eq!(*vault_m2.lock().unwrap(), Some(vault_val.clone()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // case C: a fresh store with NO master -> self-heal (generated +
+    // stored in the vault)
+    let dir2 = std::env::temp_dir().join(format!("nous-565-selfheal-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::create_dir_all(&dir2).unwrap();
+    let store2 = SecretStore::open(&dir2).unwrap();
+    assert!(
+        store2.values().unwrap().iter().all(|(id, _)| id != "api:token"),
+        "fresh store has no master"
+    );
+    let file_m3 = std::sync::Mutex::new(None);
+    let vault_m3 = std::sync::Mutex::new(None);
+    Daemon::vault_master_takeover(&store2, &file_m3, &vault_m3, &dir2).unwrap();
+    let m = vault_m3.lock().unwrap().clone().expect("a master is generated");
+    assert_eq!(m.len(), 64, "64 hex chars: {m}");
+    assert!(
+        store2.values().unwrap().iter().any(|(id, v)| id == "api:token" && v == &m),
+        "the generated master is stored in the vault"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
@@ -2805,13 +2920,15 @@ fn web_html_has_the_image_doors() {
     assert!(!e.contains("juntar uma imagem"), "no pt in the en build");
 }
 
-// 5.18d: the login's page speaks the language too
+// 5.18d / 5.65: the login's page speaks the language too (the
+// instruction names the boot ticket — the door of this boot — or the
+// house master)
 #[test]
 fn web_login_html_speaks_the_language() {
     let p = web_login_html(crate::lang::Idioma::Pt);
-    assert!(p.contains("cola o token"), "the pt instruction");
+    assert!(p.contains("cola o ticket do arranque"), "the pt instruction");
     let e = web_login_html(crate::lang::Idioma::En);
-    assert!(e.contains("paste the house token"), "the en instruction");
+    assert!(e.contains("paste the boot ticket"), "the en instruction");
     assert!(e.contains("rel=\"icon\""), "the favicon (the spiral)");
 }
 
@@ -4404,6 +4521,20 @@ fn tool_file_read_refuses_the_master_secret_files() {
         matches!(&r, ToolResult::Error(e) if e.contains("master secret")),
         "{}",
         toolres_str(&r)
+    );
+    // 5.65: the boot ticket is refused too (the live credential of
+    // this boot; never registered in the vault — it changes on every
+    // start — so this list is its only guard against file_read)
+    let bt = dd.join("boot-ticket");
+    std::fs::write(&bt, "ee".repeat(32)).unwrap();
+    let rbt = tool_file_read(
+        Some(&env),
+        &json!({"path": bt.to_string_lossy().to_string()}),
+    );
+    assert!(
+        matches!(&rbt, ToolResult::Error(e) if e.contains("master secret")),
+        "{}",
+        toolres_str(&rbt)
     );
     // an ordinary data file is still readable
     let okf = dd.join("notes.txt");
