@@ -46,10 +46,13 @@ use std::time::{Duration, Instant};
 pub struct McpConfig {
     #[serde(default, rename = "server")]
     pub servers: Vec<McpServerCfg>,
-    /// 5.62 (furo 2): when true (the default), a model-driven call to a
-    /// WRITE-class MCP tool (crate::mcp::is_write_tool) asks the user
-    /// first; false = the pre-5.62 behavior (trust the server to pause).
-    /// The daemon's own code paths (the weekly email) never go through
+    /// 5.62 (furo 2) / 5.64 (default-deny): when true (the default),
+    /// the model's door asks the user for EVERY MCP call without
+    /// positive read-only evidence (mcp_needs_approval: the server's
+    /// readOnlyHint, or an un-annotated name with a read verb);
+    /// false = the pre-5.62 behavior (trust the server to pause —
+    /// the EMERGENCY off-switch, not a recommended setting). The
+    /// daemon's own code paths (the weekly email) never go through
     /// this gate — it is only the model's door
     #[serde(default = "default_ask_writes")]
     pub ask_writes: bool,
@@ -1172,27 +1175,46 @@ pub fn question_mentions_exact(words: &[String], question: &str) -> bool {
     false
 }
 
-/// 5.62 (furo 2): is this MCP tool WRITE-CLASS (it has side effects
-/// outside the machine — it sends, writes, shares, deletes)? Pure
-/// (testable): the decision is the tool's NAME tokens, because the
-/// tools' descriptions are the servers' (not auditable here). The
-/// daemon ASKS the user before running one of these; a read tool
-/// (list/get/search/read/suggest...) runs free. The first 3 name
-/// tokens carry the verb (gitlab_save_note -> [gitlab, save, note])
-pub fn is_write_tool(name: &str) -> bool {
-    const WRITE: &[&str] = &[
-        "send", "reply", "forward", "create", "update", "save", "accept",
-        "trash", "untrash", "delete", "undelete", "uncomplete", "move",
-        "complete", "share", "upload", "fork", "apply", "label", "unlabel",
-        "mark", "unmark", "add", "copy", "resolve", "respond", "request",
-        "link",
+/// 5.64 (the user's decision: "put it the right way"): the approval
+/// policy for a model-driven MCP call is DEFAULT-DENY. A tool runs
+/// free only with POSITIVE evidence it is read-only:
+/// 1. the server's own protocol annotation (readOnlyHint = true —
+///    data from the server, not a guess: parse_tool_list);
+/// 2. an UN-ANNOTATED tool (None): the name's first 3 tokens carry a
+///    known READ verb (list/get/search/...). This list only ever
+///    LOOSENS, and only for servers that declare nothing.
+///
+/// Everything else asks the user: readOnlyHint = false, an
+/// un-annotated name without a read verb (a future merge_/approve_/
+/// set_...), or no tool definition at all.
+///
+/// The 5.62 write-verb allowlist is gone: it could not see verbs it
+/// did not know (a future merge_ ran free) — the inverse (a read
+/// allowlist, unknown = ask) fails in the safe direction
+pub fn mcp_needs_approval(def: Option<&ToolDef>) -> bool {
+    match def.and_then(|d| d.read_only_hint) {
+        Some(true) => false,
+        Some(false) => true,
+        None => !is_read_tool_name(def.map(|d| d.name.as_str()).unwrap_or("")),
+    }
+}
+
+/// the READ-verb allowlist (5.64): only used for tools whose server
+/// gave NO annotation. MEASURED on the live set (114 MCP tools, the
+/// read class used exactly these verbs): the list is the measured
+/// set plus the obvious margin (analyze/view/find/query/describe)
+pub fn is_read_tool_name(name: &str) -> bool {
+    const READ: &[&str] = &[
+        "list", "get", "search", "read", "suggest", "view", "show",
+        "check", "download", "fetch", "find", "query", "describe",
+        "analyze",
     ];
     let tokens: Vec<String> = name
         .split(['-', '_', '.'])
         .map(|t| t.to_ascii_lowercase())
         .take(3)
         .collect();
-    tokens.iter().any(|t| WRITE.contains(&t.as_str()))
+    tokens.iter().any(|t| READ.contains(&t.as_str()))
 }
 
 pub struct McpRegistry {

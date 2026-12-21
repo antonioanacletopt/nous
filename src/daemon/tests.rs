@@ -4272,35 +4272,66 @@ fn schedule_task_refuses_without_a_channel() {
     );
 }
 
-// 5.62 (furo 2): the WRITE-class MCP tool classifier — pure; the ask
-// gate itself needs a channel (the live probe covers it)
+// 5.64 (the user's decision: default-deny): the MCP approval policy
+// is the server's protocol data, not a guess on the name. Free only
+// with positive read-only evidence: readOnlyHint = true, or an
+// un-annotated name with a read verb. The ask gate itself needs a
+// channel (the live probe covers it)
 #[test]
-fn mcp_write_classifier() {
-    // the write class (side effects outside the machine)
-    for n in [
-        "send_message", "reply", "forward", "create_draft", "create_file",
-        "update_file", "trash_file", "share_file", "upload_file_revision",
-        "gitlab_save_note", "gitlab_accept_merge_request", "gitlab_add_commit",
-        "gitlab_link_work_items", "gitlab_fork_repository", "resolve_comment_thread",
-        "apply_sensitive_thread_label", "label_message", "mark_thread_spam",
-        "delete_event", "complete_task", "copy_file", "request_access",
-        "respond_to_event", "uncomplete_task",
-    ] {
-        assert!(crate::mcp::is_write_tool(n), "write: {n}");
-    }
-    // the read class (runs free)
+fn mcp_approval_policy_is_default_deny() {
+    use crate::mcp::mcp_needs_approval;
+    let def = |name: &str, ro: Option<bool>| crate::tools::ToolDef {
+        name: name.to_string(),
+        description: String::new(),
+        parameters: json!({}),
+        read_only_hint: ro,
+    };
+    // the server declares read-only -> free (the protocol's data wins)
+    assert!(
+        !mcp_needs_approval(Some(&def("list_recent_files", Some(true)))),
+        "declared read-only runs free"
+    );
+    // the server declares write -> ask (a read-ish name does not matter)
+    assert!(
+        mcp_needs_approval(Some(&def("get_file_metadata", Some(false)))),
+        "declared write asks"
+    );
+    // no annotation: the read-verb allowlist is the only door
     for n in [
         "list_labels", "list_recent_files", "get_file_metadata",
         "get_file_permissions", "search_files", "search_threads",
         "get_thread", "get_message", "list_events", "get_event",
         "search_events", "suggest_time", "list_task_lists", "get_task",
-        "list_drafts", "get_draft", "gitlab_get_project", "gitlab_list_commits",
-        "gitlab_semantic_search", "download_file_content", "read_file_content",
+        "list_drafts", "get_draft", "gitlab_get_project",
+        "gitlab_list_commits", "gitlab_semantic_search",
+        "download_file_content", "read_file_content",
         "list_file_revisions", "list_shared_drives", "list_filters",
-        "gitlab_list_work_item_saved_views",
+        "gitlab_list_work_item_saved_views", "view_report",
+        "analyze_image",
     ] {
-        assert!(!crate::mcp::is_write_tool(n), "read: {n}");
+        assert!(!mcp_needs_approval(Some(&def(n, None))), "read: {n}");
     }
+    // no annotation + no read verb -> ask. This is the 5.62 hole
+    // closed in the safe direction: the old write-verb allowlist let
+    // FUTURE verbs run free (merge_/approve_/set_); the inverse lets
+    // no unknown verb run free
+    for n in [
+        "send_message", "reply", "forward", "create_draft",
+        "update_file", "trash_file", "share_file",
+        "upload_file_revision", "gitlab_save_note",
+        "gitlab_accept_merge_request", "gitlab_add_commit",
+        "gitlab_link_work_items", "gitlab_fork_repository",
+        "resolve_comment_thread", "apply_sensitive_thread_label",
+        "label_message", "mark_thread_spam", "delete_event",
+        "complete_task", "copy_file", "request_access",
+        "respond_to_event", "uncomplete_task",
+        "merge_branch", "approve_request", "set_field",
+        "compact_history", "export_report",
+    ] {
+        assert!(mcp_needs_approval(Some(&def(n, None))), "write/unknown: {n}");
+    }
+    // no tool definition at all -> ask (fail-closed)
+    assert!(mcp_needs_approval(None));
 }
 
 // 5.63 (furo 1, MEASURED live: ".GIT" resolved to the real ".git" on

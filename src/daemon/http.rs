@@ -1113,12 +1113,25 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             // state of the MCP servers — read-only, the user sees what
             // the brain has at its disposal
             let defs = d.tool_defs();
+            // 5.64: the MCP tools' readOnlyHint (the server's own
+            // declaration — the data the 5.64 default-deny gate uses)
+            // is visible to the user: the panel shows which tools run
+            // free and which ask. Builtins are absent from the map
+            // (their own gates govern them)
+            let ro: std::collections::HashMap<&str, Option<bool>> = d
+                .mcp
+                .tools()
+                .iter()
+                .map(|t| (t.name.as_str(), t.read_only_hint))
+                .collect();
             let payload = json!({
-                "ferramentas": defs.iter().map(|d| {
-                    let f = &d["function"];
+                "ferramentas": defs.iter().map(|dd| {
+                    let f = &dd["function"];
+                    let nome = f["name"].as_str().unwrap_or("");
                     json!({
-                        "nome": f["name"],
-                        "descricao": f["description"]
+                        "nome": nome,
+                        "descricao": f["description"],
+                        "so_leitura": ro.get(nome).cloned().flatten()
                     })
                 }).collect::<Vec<_>>(),
                 "mcp": d.mcp.server_status()

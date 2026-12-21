@@ -13038,11 +13038,17 @@ way to ask (no interactive client). Aborted: nothing was compiled or loaded.".to
             // list_recent_files, no auth). The write class
             // (send_message, save_*, share_file, trash_...) is the exfil
             // door: an injection steering the model to "email this to X"
-            // rides it. Only "s" counts; no channel = refused
+            // rides it. 5.64 (the user's decision): the policy is
+            // DEFAULT-DENY on the server's protocol data — free only
+            // with positive read-only evidence (readOnlyHint = true, or
+            // an un-annotated name with a read verb); unknown asks
+            // (a future merge_/approve_/set_ can no longer run free).
+            // Only "s" counts; no channel = refused
             // (fail-closed: unattended runs never write outside)
             let mut gated: Option<String> = None;
             if let Some(reg) = mcp {
-                if reg.ask_writes && crate::mcp::is_write_tool(other) {
+                let def = reg.tools().iter().find(|t| t.name == other).copied();
+                if reg.ask_writes && crate::mcp::mcp_needs_approval(def) {
                     let args_s = {
                         let s = serde_json::to_string(args)
                             .unwrap_or_else(|_| args.to_string());
