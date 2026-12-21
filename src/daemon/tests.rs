@@ -4303,6 +4303,119 @@ fn mcp_write_classifier() {
     }
 }
 
+// 5.63 (furo 1, MEASURED live: ".GIT" resolved to the real ".git" on
+// Windows): the component/name comparisons of the protected list are
+// case-insensitive (and dot/space-trimmed) on Windows — the 5.62
+// exact `==` let ".GIT/hooks/pre-commit" walk through the guard
+#[cfg(windows)]
+#[test]
+fn protected_write_is_case_insensitive_on_windows() {
+    let reg = Arc::new(ProcReg::new());
+    let todos = Arc::new(Mutex::new(HashMap::new()));
+    let env = test_toolenv(&reg, &todos);
+    let tmp = std::env::temp_dir();
+    for p in [
+        tmp.join(".GIT/hooks/pre-commit"),
+        tmp.join(".Git/hooks/pre-commit"),
+        tmp.join("proj/.CARGO/config.toml"),
+        tmp.join("proj/.Cargo/config.toml"),
+        tmp.join("proj/.SSH/config"),
+        tmp.join("proj/RUST-TOOLCHAIN.TOML"),
+        PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".GITCONFIG"),
+        tmp.join(".git./hooks/pre-commit"),
+        tmp.join(".git /hooks/pre-commit"),
+    ] {
+        assert!(
+            super::tool_impls::protected_write(&p, &env).is_some(),
+            "case/dots bypass: {}",
+            p.display()
+        );
+    }
+}
+
+// 5.63 (furo 2, MEASURED live: a planted .criados with an absolute
+// path made the revert delete the target): the snapshot manifest and
+// the walk paths must be plain RELATIVE paths (Normal components only)
+#[test]
+fn snap_rel_safe_rejects_escape_paths() {
+    assert!(snap_rel_safe(Path::new("a.txt")));
+    assert!(snap_rel_safe(Path::new("sub/dir/a.txt")));
+    assert!(!snap_rel_safe(Path::new("")));
+    assert!(!snap_rel_safe(Path::new("../a.txt")));
+    assert!(!snap_rel_safe(Path::new("sub/../../a.txt")));
+    assert!(!snap_rel_safe(Path::new("/etc/passwd")));
+    #[cfg(windows)]
+    {
+        assert!(!snap_rel_safe(Path::new(r"C:\Windows\x")));
+        assert!(!snap_rel_safe(Path::new(r"..\a.txt")));
+        assert!(!snap_rel_safe(Path::new(r"\x")));
+    }
+}
+
+// 5.63 (furo 3): the data-dir master secrets are refused by file_read
+// (the boot registration in the vault masks them everywhere anyway)
+#[test]
+fn tool_file_read_refuses_the_master_secret_files() {
+    let dd = std::env::temp_dir().join(format!("nous-563-dd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dd);
+    std::fs::create_dir_all(&dd).unwrap();
+    let tokfile = dd.join("api-token");
+    std::fs::write(&tokfile, "abcdef0123456789abcdef0123456789").unwrap();
+    let reg = Arc::new(ProcReg::new());
+    let todos = Arc::new(Mutex::new(HashMap::new()));
+    let mut env = test_toolenv(&reg, &todos);
+    env.data_dir = Some(&dd);
+    let r = tool_file_read(
+        Some(&env),
+        &json!({"path": tokfile.to_string_lossy().to_string()}),
+    );
+    assert!(
+        matches!(&r, ToolResult::Error(e) if e.contains("master secret")),
+        "{}",
+        toolres_str(&r)
+    );
+    // an ordinary data file is still readable
+    let okf = dd.join("notes.txt");
+    std::fs::write(&okf, "hello").unwrap();
+    let r2 = tool_file_read(
+        Some(&env),
+        &json!({"path": okf.to_string_lossy().to_string()}),
+    );
+    assert!(
+        matches!(&r2, ToolResult::Material(_)),
+        "{}",
+        toolres_str(&r2)
+    );
+    let _ = std::fs::remove_dir_all(&dd);
+}
+
+// 5.63 (furo 3b, MEASURED live: the chat loop pushed the tool result
+// raw into the model's messages): mask_tool_result = the level-1 gate
+// on every tool result the chat sees
+#[test]
+fn mask_tool_result_masks_known_values_and_fails_closed_when_locked() {
+    let d = std::env::temp_dir().join(format!("nous-563-mask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let st = SecretStore::open(&d).unwrap();
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    st.store_scoped("api:token", "", hex).unwrap();
+    let out = mask_tool_result(&st, &format!("o ficheiro tem {hex} dentro")).unwrap();
+    assert!(!out.contains(hex), "the registered value must not survive: {out}");
+    assert!(out.contains("[[SEGREDO:api:token]]"), "{out}");
+    // a secret-shaped value the detector knows is stored + masked too
+    let out2 = mask_tool_result(&st, "a password e MinhaSenhaForte123").unwrap();
+    assert!(!out2.contains("MinhaSenhaForte123"), "{out2}");
+    // locked vault = the result is blocked (fail-closed)
+    let dl = std::env::temp_dir().join(format!("nous-563-maskl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dl);
+    std::fs::create_dir_all(&dl).unwrap();
+    let lk = SecretStore::open_locked(&dl).unwrap();
+    assert!(mask_tool_result(&lk, "qualquer texto").is_err());
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&dl);
+}
+
 // 5.13 (new session): the /novo — the exchanges before the marker
 // leave the session, the ones after stay; the memory (claims) is not
 // a session

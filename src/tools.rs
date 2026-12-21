@@ -1036,6 +1036,21 @@ fn http() -> &'static reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent("Mozilla/5.0 (compatible; nous; memoria pessoal)")
+            // 5.63 (furo 4): the guard checks the URL the model gave —
+            // the client FOLLOWED redirects (the reqwest default) so a
+            // public 302 to 127.0.0.1 / 169.254.169.254 walked around
+            // it. Every hop is re-checked by the SAME guard; a blocked
+            // target (or a chain over 5 hops) stops with an error
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.stop();
+                }
+                if let Some(reason) = ssrf_block(attempt.url().as_str()) {
+                    let url = attempt.url().to_string();
+                    return attempt.error(format!("redirect refused ({reason}): {url}"));
+                }
+                attempt.follow()
+            }))
             .build()
             .expect("web_fetch: criar cliente HTTP")
     })

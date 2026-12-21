@@ -90,6 +90,52 @@ built + deployed by self_update)".to_string(),
             }
         }
     }
+    // 5.62 (furo 3, MEASURED live): the tools that RUN files the model
+    // wrote. 5.63: the checks live in protected_write_core (shared with
+    // the snapshot revert) — the config.toml and the self-update source
+    // stay here (they need the ToolEnv)
+    protected_write_core(resolved)
+}
+
+/// 5.63 (furo 1, MEASURED live): compare a path component with a fixed
+/// name the way the OS does. On Windows the filesystem is
+/// case-insensitive and ignores trailing dots/spaces (MEASURED: a
+/// write to ".GIT/hooks/..." landed in the real .git/hooks) — the
+/// 5.62 exact `==` let ".GIT" through the guard. POSIX stays byte-exact
+fn comp_is(c: &std::path::Component, name: &str) -> bool {
+    let s = c.as_os_str().to_string_lossy();
+    #[cfg(windows)]
+    {
+        s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(name)
+    }
+    #[cfg(not(windows))]
+    {
+        s == name
+    }
+}
+
+/// 5.63: the file-name normalisation of the protected list — lowercase
+/// everywhere, and trailing dots/spaces stripped on Windows (the OS
+/// drops them: ".gitconfig " is the same file as ".gitconfig")
+fn protected_name(name: &str) -> String {
+    let nl = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        nl.trim_end_matches([' ', '.']).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        nl
+    }
+}
+
+/// 5.63: the ENV-INDEPENDENT part of protected_write (the autostart
+/// targets + the run-the-file targets: .git internals, .gitconfig,
+/// .cargo/config, .ssh/config, rust-toolchain). Shared by the write
+/// tools (protected_write) and by the snapshot revert (the model can
+/// plant snapshot entries; a revert must not write/delete a protected
+/// path either)
+pub(super) fn protected_write_core(resolved: &Path) -> Option<String> {
     // 5.61: the auto-execution targets (a dropped file runs at login /
     // reboot / a scheduler tick — persistence the user never asked for)
     for d in autostart_targets() {
@@ -106,9 +152,11 @@ runs at login/reboot without your knowledge",
     // pre-commit and fire it with an allowlisted `git commit` (MEASURED:
     // the hook executed with zero asks). The same class: a .gitconfig
     // alias with "!", the .cargo config (build/aliases), the .ssh config
-    // (ProxyCommand), a rust-toolchain pin (cargo downloads + runs it)
+    // (ProxyCommand), a rust-toolchain pin (cargo downloads + runs it).
+    // 5.63: component/name comparisons are case- and dot/space-normalised
+    // on Windows (comp_is / protected_name)
     for c in resolved.components() {
-        if c.as_os_str() == ".git" {
+        if comp_is(&c, ".git") {
             return Some(
                 "a git-internal file (.git/ — a hook or the config runs on \
 the next git action; MEASURED 5.62: a pre-commit hook executed with no ask)"
@@ -117,7 +165,7 @@ the next git action; MEASURED 5.62: a pre-commit hook executed with no ask)"
         }
     }
     if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
-        let nl = name.to_ascii_lowercase();
+        let nl = protected_name(name);
         if nl == ".gitconfig" {
             return Some(
                 "a git config (an alias with '!' runs on the next git command)"
@@ -126,13 +174,13 @@ the next git action; MEASURED 5.62: a pre-commit hook executed with no ask)"
         }
         if nl == "config.toml" || nl == "config" {
             for c in resolved.components() {
-                if c.as_os_str() == ".cargo" {
+                if comp_is(&c, ".cargo") {
                     return Some(
                         "a cargo config (build overrides, aliases and runners \
 run on the next cargo command)".to_string(),
                     );
                 }
-                if c.as_os_str() == ".ssh" && nl == "config" {
+                if comp_is(&c, ".ssh") && nl == "config" {
                     return Some(
                         "the ssh config (ProxyCommand runs on the next ssh)"
                             .to_string(),
@@ -145,6 +193,24 @@ run on the next cargo command)".to_string(),
                 "a toolchain pin (cargo downloads + runs that toolchain)"
                     .to_string(),
             );
+        }
+    }
+    None
+}
+
+/// 5.63 (furo 3): the data-dir MASTER files the model must not read
+/// directly. They are also registered in the vault at boot (the
+/// universal redaction masks the values everywhere), so this is the
+/// explicit refusal in front of that: the model gets a clear error
+/// instead of a redacted blob
+fn protected_read(resolved: &Path, env: &ToolEnv) -> Option<String> {
+    let dd = env.data_dir?;
+    for name in ["api-token", "secret.key", "secrets.enc", "enable-banking.pem"] {
+        if same_path(resolved, &dd.join(name)) {
+            return Some(format!(
+                "{name} is a master secret of the house (the value never enters \
+the model's context)"
+            ));
         }
     }
     None
@@ -407,6 +473,14 @@ pub(super) fn tool_file_read(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
     if path.trim().is_empty() {
         return ToolResult::Error("error: missing 'path' argument".to_string());
+    }
+    // 5.63 (furo 3): the data-dir master secrets (api token, the vault
+    // key, the vault itself, the bank key) are refused here — the boot
+    // registration in the vault would redact them anyway; this is the
+    // explicit door
+    let resolved = crate::fstools::resolve_path(&env.cwd, &path);
+    if let Some(why) = protected_read(&resolved, env) {
+        return ToolResult::Error(format!("error: {why}"));
     }
     let offset = args.get("offset").and_then(|o| o.as_u64()).unwrap_or(1).max(1) as usize;
     let limit = args.get("limit").and_then(|o| o.as_u64()).unwrap_or(0) as usize;

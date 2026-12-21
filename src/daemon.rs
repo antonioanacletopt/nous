@@ -1050,6 +1050,15 @@ o modelo '{}' nao resolve nos providers",
 /// call here lands a line in the brain's call log (stage + request
 /// id from the caller) — the agent loop and the proxy were the only
 /// brain path the old kernel's log never saw
+/// 5.63 (furo 3b): the level-1 gate on a tool result before it enters
+/// the chat's messages. Known vault values become [[SEGREDO:id]]
+/// tokens (auto_vault = detect + store + redact); a vault error
+/// (locked) blocks the result — the caller answers the model with the
+/// blocked notice (fail-closed)
+fn mask_tool_result(secrets: &SecretStore, raw: &str) -> Result<String, String> {
+    secrets.auto_vault(raw).map_err(|e| e.to_string())
+}
+
 fn upstream_call(
     up: &Upstream,
     stage: &str,
@@ -2008,6 +2017,40 @@ impl Daemon {
         crate::notify_channel::migrate_notify_to_vault(cfg.notify.as_ref(), &vault, &|m| {
             append_log(&data_dir.join("daemon.log"), m)
         });
+        // 5.63 (furo 3, MEASURED by code): the MASTER secrets live in
+        // plain files the model can file_read and exfil via web_fetch
+        // (the detector ignores them: a bare 64-hex has no prefix and
+        // no keyword; the vault JSON has no keyword either). Register
+        // them IN the vault at boot: the universal redaction
+        // (auto_vault -> redact, every tool result and prompt) then
+        // replaces any occurrence with its [[SEGREDO:id]] token — the
+        // model never sees the value. Idempotent (store replaces; the
+        // audit of an existing entry is preserved)
+        let api_token = Self::load_or_new_api_token(data_dir);
+        {
+            let logv = |m: &str| append_log(&data_dir.join("daemon.log"), m);
+            let reg = |id: &str, value: &str| {
+                let v = value.trim();
+                if v.is_empty() {
+                    return;
+                }
+                if let Err(e) = vault.store_scoped(id, "", v) {
+                    logv(&format!(
+                        "vault: could not register {id} ({e}) — the redaction of that value is off"
+                    ));
+                }
+            };
+            // the API master token (the login and the clients use it)
+            reg("api:token", &api_token);
+            // the vault's own key (random mode: the hex in secret.key)
+            if let Ok(k) = std::fs::read_to_string(data_dir.join("secret.key")) {
+                reg("vault:key", &k);
+            }
+            // the bank's private key (a plain PEM in the data dir)
+            if let Ok(p) = std::fs::read_to_string(data_dir.join("enable-banking.pem")) {
+                reg("bank:pem", &p);
+            }
+        }
         let mut mcp = crate::mcp::McpRegistry::start(
             &cfg.mcp.servers,
             accept_language,
@@ -2162,7 +2205,7 @@ impl Daemon {
                 &|m| append_log(&data_dir.join("daemon.log"), m),
             ),
             data_dir: data_dir.to_path_buf(),
-            api_token: Self::load_or_new_api_token(data_dir),
+            api_token,
             // 2026-12-20: the embed endpoint is OPTIONAL (the local
             // kernel was removed): the [embed] section of the config
             // names an OpenAI-compatible /embeddings server. Absent
@@ -4316,13 +4359,26 @@ raw-archive.jsonl (buffer keeps only the pending)"
         };
         let sdir = snap_dir(&root, &rid);
         let mut restored: Vec<String> = Vec::new();
+        let mut skipped = 0usize; // 5.63: entries refused by the confinement/protection guards
         let mut n = 50; // bounded
         walk_snap(&sdir, &mut n, &mut |snap, rel| {
             // 5.11 (S6): the creations manifest is not a snapshot
             if rel == Path::new(".criados") {
                 return;
             }
+            // 5.63 (furo 2, MEASURED live): the snapshot dir lives in the
+            // project's .nous (the model can write it) — only a plain
+            // RELATIVE path is restored, and never a protected one (a
+            // planted entry must not plant a hook)
+            if !snap_rel_safe(rel) {
+                skipped += 1;
+                return;
+            }
             let target = root.join(rel);
+            if tool_impls::protected_write_core(&target).is_some() {
+                skipped += 1;
+                return;
+            }
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -4333,17 +4389,36 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // 5.11 (S6): this ask's creations are DELETED (the revert
         // undoes the ask completely); only paths inside the CWD
         // (the manifest already passed the snap_created guards)
+        // 5.63 (furo 2, MEASURED live): the manifest is UNTRUSTED (it is
+        // model-writable): a line with an absolute path or `..` deleted
+        // ANY file on the revert (MEASURED: a dummy victim was deleted
+        // by a planted .criados) — now every line must be a Normal
+        // relative path and never a protected target
         let mut deleted: Vec<String> = Vec::new();
         let mut m = 50; // bounded
         for rel in snap_created_files(&root, &rid) {
             if m <= 0 {
                 break;
             }
-            let p = root.join(&rel);
+            let rp = Path::new(&rel);
+            if !snap_rel_safe(rp) {
+                skipped += 1;
+                continue;
+            }
+            let p = root.join(rp);
+            if tool_impls::protected_write_core(&p).is_some() {
+                skipped += 1;
+                continue;
+            }
             if p.is_file() && std::fs::remove_file(&p).is_ok() {
                 m -= 1;
                 deleted.push(rel);
             }
+        }
+        if skipped > 0 {
+            self.log(&format!(
+                "revert {rid}: {skipped} snapshot entrie(s) refused (outside the CWD or protected)"
+            ));
         }
         let _ = std::fs::remove_dir_all(&sdir);
         if restored.is_empty() && deleted.is_empty() {
@@ -7687,10 +7762,33 @@ proceder."
             // the OpenAI protocol wants one result per call, in
             // the order of the calls; what didn't run (the client left
             // mid-way) comes back empty
+            // 5.63 (furo 3b, MEASURED live: a python script that printed
+            // the api-token showed the raw hex to the model): the
+            // level-1 gate on what the model SEES from a tool. The
+            // pre-5.63 chat loop pushed the tool output raw into the
+            // messages (the 5.7 loop had the gate; this one did not).
+            // Now EVERY result (tool, approval, sub-agent) goes through
+            // mask_tool_result (auto_vault): known values become
+            // [[SEGREDO:id]] tokens; a locked vault blocks the result
+            // (fail-closed). Redact BEFORE the 4000-char cut (a cut
+            // could split a value into fragments the detector no longer
+            // recognises)
             let tool_results: Vec<(String, String)> = parsed
                 .iter()
                 .zip(results)
-                .map(|((id, _, _, _), r)| (id.clone(), r.unwrap_or_default()))
+                .map(|((id, _, _, _), r)| {
+                    let raw = r.unwrap_or_default();
+                    let masked = match mask_tool_result(&self.secrets, &raw) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.log(&format!(
+                                "{rid}: chat tools: result blocked (vault: {e})"
+                            ));
+                            "error: the tool result was blocked (secrets)".to_string()
+                        }
+                    };
+                    (id.clone(), masked)
+                })
                 .collect();
             // append the messages (OpenAI protocol): the assistant
             // with the tool_calls + one result per call
@@ -12429,6 +12527,21 @@ fn snap_created_files(root: &Path, rid: &str) -> Vec<String> {
         .map(str::to_string)
         .filter(|l| !l.trim().is_empty())
         .collect()
+}
+
+/// 5.63 (furo 2, MEASURED live): a snapshot manifest/walk path is only
+/// ever a RELATIVE path made of Normal components (no root, no drive
+/// prefix, no ".."). The pre-5.63 revert did `root.join(rel)` raw: a
+/// model-planted `.criados` line with an absolute path (or `..`)
+/// deleted ANY file on the revert (MEASURED: a dummy victim was
+/// deleted by a planted manifest). The snapshot dir lives in the
+/// project's .nous, which the model can write — the manifest is
+/// untrusted input
+fn snap_rel_safe(rel: &Path) -> bool {
+    !rel.as_os_str().is_empty()
+        && rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 /// 5.10 (A4): walks the snapshot directory of an rid (bounded);

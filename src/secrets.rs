@@ -1193,4 +1193,28 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // 5.63 (furo 3): a master secret registered in the vault (the boot
+    // registers api:token / vault:key / bank:pem) is masked by the
+    // universal redaction even when the detector does not recognise its
+    // shape (a bare 64-hex has no prefix and no keyword)
+    #[test]
+    fn auto_vault_redacts_a_registered_master_secret() {
+        let d = tmp("master");
+        let store = SecretStore::open(&d).unwrap();
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let text = format!("o ficheiro tem {hex} dentro");
+        // before the registration the detector ignores the bare hex
+        assert!(detect_secret_values(&text).is_empty());
+        store.store_scoped("api:token", "", hex).unwrap();
+        let out = store.auto_vault(&text).unwrap();
+        assert!(!out.contains(hex), "the registered value must not survive: {out}");
+        assert!(out.contains("[[SEGREDO:api:token]]"), "{out}");
+        // the tripwire sees it too (ids only, never the value)
+        assert_eq!(
+            store.value_ids_in(&format!("x {hex} y")),
+            vec!["api:token".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
