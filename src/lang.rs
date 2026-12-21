@@ -369,6 +369,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("gate_proposed", "proposed (fora do prompt)", "proposed (outside the prompt)"),
     ("gate_ativo", "ATIVO (no prompt)", "ACTIVE (in the prompt)"),
     ("sem_excecoes", "(sem excecoes: por defeito tudo pede autorizacao)", "(no exceptions: by default everything asks for authorization)"),
+    ("topics_nenhum", "(sem topics: nenhuma conversa tem foco marcado)", "(no topics: no conversation has a marked focus)"),
     ("daemon_nao_encontra", "daemon em curso nao encontrado (arranca com `nous daemon`)", "no running daemon found (start with `nous daemon`)"),
     ("catalogo", "catalogo do provider ({}): {} modelos", "provider catalog ({}): {} models"),
     ("renovado", "renovado agora", "refreshed now"),

@@ -739,7 +739,12 @@ fn expand(
             };
             // false and deprecated (3.6: expired deadline) do not
             // enter expansion — only superseded enters, as history
-            if c.kind == "gate" || c.status == "false" || c.status == "deprecated" {
+            // (5.58: the topic's control record follows the same rule)
+            if c.kind == "gate"
+                || c.kind == crate::graph::TOPICO_KIND
+                || c.status == "false"
+                || c.status == "deprecated"
+            {
                 continue;
             }
             // the SUPERSEDES edge links the new to the old; with no
@@ -786,7 +791,11 @@ fn expand(
             if out.len() >= MAX_EXPANDED {
                 break;
             }
-            if claim.kind == "gate" || claim.status == "false" || claim.status == "deprecated" {
+            if claim.kind == "gate"
+                || claim.kind == crate::graph::TOPICO_KIND
+                || claim.status == "false"
+                || claim.status == "deprecated"
+            {
                 continue;
             }
             let label = match kind.as_str() {
@@ -825,6 +834,9 @@ pub fn alive(claims: &[Claim]) -> Vec<Claim> {
                 // page_requirements)
                 && c.kind != crate::graph::ROUTE_KIND
                 && c.kind != crate::graph::REQUISITO_KIND
+                // 5.58: the topic focus is control data (which claims
+                // enter the context), never a memory for the model
+                && c.kind != crate::graph::TOPICO_KIND
                 && c.status != "false"
                 && c.status != "superseded"
                 && c.status != "deprecated"

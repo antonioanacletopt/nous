@@ -200,6 +200,23 @@ tools={tools_s})",
             },
             _ => None,
         };
+        // 5.58: the TOPIC FOCUS — the fixed phrases move the topics
+        // of this conversation (deterministic, zero LLM): "ok, esta
+        // parte ja esta bem" closes the active topic; "deixa esta por
+        // enquanto" parks it (the problem is NOT resolved) and opens a
+        // new one; "voltamos ao X" resumes a topic. The state lives in
+        // the graph; what changes is the context injected HERE
+        if let Some(last) = last_user.as_deref() {
+            if let Some(intent) = crate::topics::detect(last) {
+                let mut temas = crate::topics::load(&d.graph, &ctx.label);
+                if let Some(desc) = crate::topics::apply_intent(&mut temas, &intent) {
+                    if let Err(e) = crate::topics::save(&d.graph, &ctx.label, &temas) {
+                        d.log(&format!("{rid}: topicos: save falhou: {e}"));
+                    }
+                    d.log(&format!("{rid}: topicos: {desc}"));
+                }
+            }
+        }
         let (sections, dropped) = match d.agent_sections(
             &ctx.label,
             last_user.as_deref(),

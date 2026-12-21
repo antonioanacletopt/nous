@@ -62,6 +62,7 @@ mod tasks;
 mod taskrules;
 mod tunnel;
 mod text;
+mod topics;
 mod tools;
 mod tui;
 mod verdict;
@@ -208,6 +209,10 @@ enum Cmd {
     Migrate { path: String },
     /// View the gates (v5): level 1 in config, level 2 in the graph
     Gates,
+    /// 5.58: the topic focus per conversation (active / parked /
+    /// resolved + the claims discovered under each). The graph keeps
+    /// everything; this shows what is out of each conversation's context
+    Topics,
     /// build 2 (g): the action policy — the exceptions in the graph
     /// (what stays auto-approved). By default EVERYTHING asks for
     /// authorization; exceptions only grow via the "sempre" (always)
@@ -3462,6 +3467,44 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                 println!("{}", ct("sem_excecoes"));
             }
             for c in items {
+                println!("{}", graph::claim_line_full(&c));
+            }
+        }
+        Cmd::Topics => {
+            if let Some(base) = daemon_base(&cfg) {
+                let v: serde_json::Value =
+                    house_client().get(format!("{base}/v1/claims?limit=100000")).send()?
+                        .error_for_status()?
+                        .json()?;
+                let claims: Vec<serde_json::Value> = v["claims"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let l: Vec<&str> = claims
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|l| l.contains("[tipo: topico]"))
+                    .collect();
+                if l.is_empty() {
+                    println!("{}", ct("topics_nenhum"));
+                }
+                for line in l {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            let g = graph
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}", ct("grafo_casa")));
+            let regs: Vec<_> = g
+                .list_claims(100_000)?
+                .into_iter()
+                .filter(|c| c.kind == crate::graph::TOPICO_KIND)
+                .collect();
+            if regs.is_empty() {
+                println!("{}", ct("topics_nenhum"));
+            }
+            for c in regs {
                 println!("{}", graph::claim_line_full(&c));
             }
         }

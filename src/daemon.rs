@@ -37,6 +37,7 @@ use crate::retrieval;
 use crate::secrets::{self, SecretStore};
 use crate::sleep;
 use crate::sysmon;
+use crate::topics;
 use crate::taskrules;
 use crate::telemetry::{CallLog, OpTracker, RequestTrace, TraceRing};
 use crate::tools;
@@ -6379,6 +6380,42 @@ bounded probe of the catalog (max {})",
             }
             _ => (Vec::new(), Vec::new()),
         };
+        // 5.58: the TOPIC FOCUS of this conversation — the claims of
+        // parked/resolved topics stay out of the prompt (the graph
+        // keeps them alive: the state of the solution is preserved);
+        // a direct question about a parked topic reopens it for this
+        // answer only. The claims selected under the active topic
+        // become its claims (the topic is discovered by the questions
+        // asked while it is the focus)
+        let mut temas = topics::load(&self.graph, ctx_label);
+        // the conversation's current focus is always born on an ask
+        // (an active empty topic): from then on the claims selected
+        // under it become its claims, and later there is something to
+        // park/resolve ("deixa esta por enquanto" / "ok, esta parte
+        // ja esta bem"). It is created on the first ask and again
+        // after a "resolvido" (no active topic left). Until a second
+        // topic exists the filter is a no-op (nothing is held) — the
+        // default behavior is unchanged
+        if !temas.iter().any(|t| t.estado == topics::Estado::Ativo) {
+            temas.push(topics::Tema {
+                titulo: format!("tema {}", temas.len() + 1),
+                estado: topics::Estado::Ativo,
+                claims: Vec::new(),
+            });
+            if let Err(e) = topics::save(&self.graph, ctx_label, &temas) {
+                self.log(&format!("topicos: save falhou: {e}"));
+            }
+        }
+        let (primary, expanded) = topics::focus_filter(&primary, &expanded, &temas);
+        if !primary.is_empty() {
+            let mut t2 = temas.clone();
+            let ids: Vec<String> = primary.iter().map(|c| c.id.clone()).collect();
+            if topics::associate(&mut t2, &ids) {
+                if let Err(e) = topics::save(&self.graph, ctx_label, &t2) {
+                    self.log(&format!("topicos: save falhou: {e}"));
+                }
+            }
+        }
         // the approved behavior rules (level 2 gates) —
         // verified and alive; cap so the prompt doesn't explode.
         // 5.42: direct content = no gates (the prompt stays minimal)

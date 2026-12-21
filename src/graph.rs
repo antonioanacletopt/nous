@@ -106,6 +106,16 @@ pub const ROUTE_MAX: usize = 100;
 /// the claim to change the requirement — zero rebuild.
 pub const REQUISITO_KIND: &str = "requisito";
 
+/// 5.58 (the topic focus): the per-conversation control record —
+/// which topic is the ACTIVE focus of the conversation, which are
+/// parked ("deixa esta por enquanto") or resolved ("ok, esta parte
+/// ja esta bem"), and the claims discovered under each. Like the
+/// routes and requirements, a topico claim is the house's control
+/// data: it NEVER enters the prompt (every consumer filters it out
+/// by kind) — what it controls is which of the OTHER claims enter
+/// the context of that conversation.
+pub const TOPICO_KIND: &str = "topico";
+
 /// How the claim is shown in the LLM context. Secrets: NEVER the value
 /// (it does not even exist here - it stays in secrets.enc), only the metadata.
 pub fn claim_line(c: &Claim) -> String {

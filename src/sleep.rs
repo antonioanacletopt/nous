@@ -661,6 +661,9 @@ the rest stays pending",
                     .filter(|c| {
                         c.kind != crate::graph::ROUTE_KIND
                             && c.kind != crate::graph::REQUISITO_KIND
+                            // 5.58: the topic's control record is not the
+                            // user's vocabulary
+                            && c.kind != crate::graph::TOPICO_KIND
                     })
                     .map(|c| c.domain.clone())
                     .collect();
