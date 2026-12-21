@@ -190,7 +190,7 @@ enum Cmd {
     /// and the 30min session opens with unlock
     #[command(name = "vault")]
     Vault {
-        /// status | enable | unlock | rotate | list | get <id>
+        /// status | enable | unlock | rotate | list | get <id> | delete <id>
         op: String,
         #[arg(long)]
         passphrase: Option<String>,
@@ -3158,6 +3158,14 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                     let want = id.as_deref().ok_or_else(|| {
                         anyhow::anyhow!("{}", ct("falta_id_get"))
                     })?;
+                    // 5.57: with the daemon running the CLI cannot read
+                    // the salt (the daemon owns the graph's storage
+                    // lock) and would silently fall to the Random key
+                    // and die with a misleading aead error — the
+                    // failure is measured and now names the cause
+                    if graph.is_none() {
+                        anyhow::bail!("{}", ct("vault_daemon_ligado"));
+                    }
                     if vault.is_locked() {
                         let pp = passphrase.as_deref().ok_or_else(|| {
                             anyhow::anyhow!("{}", ct("falta_pp_get"))
@@ -3172,6 +3180,31 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                         Some(v) => println!("{v}"),
                         None => anyhow::bail!("{}", cf1("cofre_sem_id", want)),
                     }
+                    return Ok(());
+                }
+                // 5.57: delete an entry (the data cleanup of the
+                // poisoned auto_vault entries had no command: the
+                // method existed (SecretStore::delete) but only
+                // `forget` exposed it, and `forget` needs a claim)
+                "delete" => {
+                    let want = id.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!("{}", ct("falta_id_get"))
+                    })?;
+                    if graph.is_none() {
+                        anyhow::bail!("{}", ct("vault_daemon_ligado"));
+                    }
+                    if vault.is_locked() {
+                        let pp = passphrase.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!("{}", ct("falta_pp_get"))
+                        })?;
+                        let salt = graph
+                            .as_ref()
+                            .and_then(secrets::SecretStore::read_salt)
+                            .unwrap_or_default();
+                        vault.unlock(pp, &salt)?;
+                    }
+                    vault.delete(want)?;
+                    println!("{}", cf1("vault_apagado", want));
                     return Ok(());
                 }
                 "status" => {

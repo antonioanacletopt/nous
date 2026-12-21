@@ -730,6 +730,37 @@ fn run_end(s: &str) -> usize {
     .unwrap_or(s.len())
 }
 
+/// 5.57: remove the [[SEGREDO:...]] spans (references to known
+/// secrets — NEVER values). The detector and the extractor must see
+/// only the FREE text: the keywords "token"/"segredo" are inside
+/// the token's own shape, and scanning a token stored the token
+/// itself as a new secret (measured 2026-12-21: 7 poisoned vault
+/// entries — "secret:90e331771087]]", "[[SEGREDO:secret:...]]" —
+/// that blocked every sleep on the gate tripwire)
+pub fn strip_token_spans(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(TOKEN_OPEN) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        match tail.find(TOKEN_CLOSE) {
+            Some(j) => rest = &tail[j + TOKEN_CLOSE.len()..],
+            // an unterminated open: the tail is a broken token —
+            // drop to the end of the line (the scans are line-based)
+            None => {
+                if let Some(nl) = tail.find('\n') {
+                    rest = &tail[nl..];
+                } else {
+                    rest = "";
+                }
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 5.50: the deterministic secret detector (zero LLM): the values
 /// that look like credentials. Two doors: (1) a well-known prefix
 /// alone (ghp_, AKIA, sk-, JWT, Bearer, ...); (2) a credential-ish
@@ -739,6 +770,12 @@ fn run_end(s: &str) -> usize {
 pub fn detect_secret_values(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
+        // 5.57: a token is a reference, not a value — the detector
+        // never sees a [[SEGREDO:...]] span
+        let line = strip_token_spans(line);
+        if line.is_empty() {
+            continue;
+        }
         let lower = line.to_lowercase();
         // the well-known prefixes, every occurrence in the line
         for (prefix, min) in PREFIXES {
@@ -990,6 +1027,47 @@ mod tests {
         assert!(got.is_empty(), "{got:?}");
         let got = detect_secret_values("o processo correu bem no dia 2026-12-15");
         assert!(got.is_empty(), "{got:?}");
+    }
+
+    // 5.57: a masked token is a REFERENCE, never a value. Measured
+    // 2026-12-21: the keywords "token"/"segredo" are inside the
+    // token's own shape, so the detector stored the tokens
+    // themselves as new secrets (7 poisoned vault entries that
+    // blocked every sleep on the gate tripwire)
+    #[test]
+    fn the_detector_never_sees_the_tokens() {
+        // the "token" keyword (in the label) followed by the token
+        let got = detect_secret_values(
+            "tu: CLOUDFLARE_API_TOKEN=[[SEGREDO:secret:90e331771087]]",
+        );
+        assert!(got.is_empty(), "{got:?}");
+        // the "segredo" keyword INSIDE the token + a real value
+        // before it: the real value is still caught, the token not
+        let got = detect_secret_values(
+            "o segredo e Xk9mQ2vT8wR4pL7nB1cZ6 e o velho e [[SEGREDO:c77]]",
+        );
+        assert_eq!(got, vec!["Xk9mQ2vT8wR4pL7nB1cZ6".to_string()], "{got:?}");
+    }
+
+    // 5.57: the span strip (used by the detector and by the sleep's
+    // extraction guard)
+    #[test]
+    fn strip_token_spans_removes_only_the_spans() {
+        assert_eq!(
+            strip_token_spans("a [[SEGREDO:c1]] b [[SEGREDO:secret:ab12]] c"),
+            "a  b  c"
+        );
+        // an unterminated open: the rest of the line is a broken
+        // token (dropped); the next line is kept
+        assert_eq!(
+            strip_token_spans("antes [[SEGREDO:c1 depois\nlinha2 intacta"),
+            "antes \nlinha2 intacta"
+        );
+        // no tokens: unchanged
+        assert_eq!(
+            strip_token_spans("sem tokens aqui"),
+            "sem tokens aqui"
+        );
     }
 
     // 5.50: auto_vault = detect + store + redact in one pass (the

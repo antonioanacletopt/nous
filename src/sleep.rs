@@ -418,14 +418,22 @@ If there are no claims in the text, respond [].";
             // A [[SEGREDO:cID]] token is not a value: it is a
             // reference to an existing secret (after gate redaction,
             // the model only sees tokens for already known values).
-            // No value in the text, the claim downgrades to fact.
+            // A FRAGMENT of a token (the id, the tail, the whole
+            // token) is the same: measured 2026-12-21, the 8B
+            // transcribed "46a673c7e284" as secret_value from the
+            // token [[SEGREDO:secret:46a673c7e284]] — the poisoned
+            // entry that blocked every sleep on the gate tripwire.
+            // So the check runs on the FREE text (the token spans
+            // removed). No value in the text, the claim downgrades
+            // to fact.
             if ex.kind == "secret" {
+                let free = crate::secrets::strip_token_spans(&user);
                 let ok = ex
                     .secret_value
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !s.starts_with("[[SEGREDO:"))
-                    .map(|v| user.contains(v))
+                    .map(|v| free.contains(v))
                     .unwrap_or(false);
                 if !ok {
                     ex.kind = "fact".to_string();

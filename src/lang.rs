@@ -346,11 +346,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("vault_auto_unlock", "cofre desbloqueado pelo env NOUS_VAULT_PASSPHRASE (sessao de {}s; re-unlock no proximo arranque).", "vault unlocked by the NOUS_VAULT_PASSPHRASE env ({}s session; re-unlock at the next boot)."),
     ("vault_auto_unlock_falhou", "auto-unlock falhou (passphrase errada?): o cofre fica BLOQUEADO e os MCP/notify morrem com erro limpo ate ao unlock manual. detalhe: {}", "auto-unlock failed (wrong passphrase?): the vault stays LOCKED and the MCP/notify die with clean errors until a manual unlock. detail: {}"),
     ("vault_sem_env", "cofre LOCKED e NOUS_VAULT_PASSPHRASE ausente: desbloqueia com `nous vault unlock --passphrase <pp>` ou define o env (docs/vault.md).", "vault LOCKED and NOUS_VAULT_PASSPHRASE missing: unlock with `nous vault unlock --passphrase <pp>` or set the env (docs/vault.md)."),
-    ("vault_op", "op desconhecida '{}' (status | enable | unlock | rotate | list | get)", "unknown op '{}' (status | enable | unlock | rotate | list | get)"),
+    ("vault_op", "op desconhecida '{}' (status | enable | unlock | rotate | list | get | delete)", "unknown op '{}' (status | enable | unlock | rotate | list | get | delete)"),
     // 5.50: the vault's list/get
     ("falta_id_get", "falta o id: nous vault get --id <id>", "missing the id: nous vault get --id <id>"),
     ("falta_pp_get", "o cofre esta bloqueado (passphrase): nous vault get --id <id> --passphrase <pp>", "the vault is locked (passphrase): nous vault get --id <id> --passphrase <pp>"),
     ("cofre_sem_id", "o cofre nao tem o id '{}'. ve a lista: nous vault list", "the vault has no id '{}'. see the list: nous vault list"),
+    // 5.57: the vault's get/delete with the daemon running (the CLI
+    // cannot read the salt: the daemon owns the graph's storage lock)
+    ("vault_daemon_ligado", "o daemon esta a correr e tem o cofre: esta operacao e local (o valor so sai para o teu terminal) — para o daemon (o processo nous) e volta a tentar", "the daemon is running and owns the vault: this op is local (the value only leaves to your terminal) — stop the daemon (the nous process) and retry"),
+    ("vault_apagado", "segredo apagado do cofre: {}", "secret deleted from the vault: {}"),
     ("daemon_para_warm", "daemon parado (o warmup corre dentro da casa)", "daemon stopped (the warmup runs inside the house)"),
     ("warm_iniciado", "embed-warm iniciado (fio a fundo) — segue em /v1/stats                      (warmup_em_curso, cache_entries) e no daemon.log", "embed-warm started (background thread) - follow in /v1/stats (warmup_em_curso, cache_entries) and in daemon.log"),
     ("warm_curso", "embed-warm ja esta em curso", "embed-warm already in progress"),
