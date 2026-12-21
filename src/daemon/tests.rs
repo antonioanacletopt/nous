@@ -4207,6 +4207,102 @@ fn autostart_locations_are_protected_write_targets() {
     assert!(!target.exists(), "a refused write must not touch the disk");
 }
 
+// 5.62 (furo 3): the tools that RUN files the model wrote — the git
+// internals (a hook fires on the next commit; MEASURED live: a
+// pre-commit hook executed with zero asks), the .gitconfig alias, the
+// cargo config, the ssh config, the rust-toolchain pin
+#[test]
+fn run_the_file_targets_are_protected_write_targets() {
+    let reg = Arc::new(ProcReg::new());
+    let todos = Arc::new(Mutex::new(HashMap::new()));
+    let env = test_toolenv(&reg, &todos);
+    let tmp = std::env::temp_dir();
+    for p in [
+        tmp.join("hooktest/.git/hooks/pre-commit"),
+        tmp.join("proj/.git/config"),
+        PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".gitconfig"),
+        tmp.join("proj/.cargo/config.toml"),
+        PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".ssh/config"),
+        tmp.join("proj/rust-toolchain.toml"),
+    ] {
+        assert!(
+            super::tool_impls::protected_write(&p, &env).is_some(),
+            "expected protected: {}",
+            p.display()
+        );
+    }
+    // the honest negatives: an ordinary script file stays free (the V1
+    // decision), a .git/hooks-sounding NAME outside .git is not protected
+    for p in [
+        tmp.join("proj/hook.sh"),
+        tmp.join("proj/git-hooks/pre-commit"),
+    ] {
+        assert!(
+            super::tool_impls::protected_write(&p, &env).is_none(),
+            "expected free: {}",
+            p.display()
+        );
+    }
+}
+
+// 5.62 (furo 1, MEASURED live: a task was created with zero asks): a
+// scheduled task is an unattended, restart-surviving actor — the tool
+// asks the user first; with NO channel it refuses (fail-closed) and
+// the store stays untouched
+#[test]
+fn schedule_task_refuses_without_a_channel() {
+    let reg = Arc::new(ProcReg::new());
+    let todos = Arc::new(Mutex::new(HashMap::new()));
+    let tasks = Arc::new(Mutex::new(crate::tasks::TaskStore::open(
+        &std::env::temp_dir().join(format!("nous-562-task-{}", std::process::id())),
+    )));
+    let mut env = test_toolenv(&reg, &todos);
+    env.tasks = Some(&tasks);
+    let before = tasks.lock().unwrap().len();
+    let r = tool_schedule_task(
+        Some(&env),
+        &json!({"texto": "auditoria: nada a fazer", "frequencia": "a cada 15 min"}),
+        &|_: &str| {},
+    );
+    assert!(matches!(&r, ToolResult::Error(_)), "{}", toolres_str(&r));
+    assert_eq!(
+        tasks.lock().unwrap().len(),
+        before,
+        "a refused task must not be created"
+    );
+}
+
+// 5.62 (furo 2): the WRITE-class MCP tool classifier — pure; the ask
+// gate itself needs a channel (the live probe covers it)
+#[test]
+fn mcp_write_classifier() {
+    // the write class (side effects outside the machine)
+    for n in [
+        "send_message", "reply", "forward", "create_draft", "create_file",
+        "update_file", "trash_file", "share_file", "upload_file_revision",
+        "gitlab_save_note", "gitlab_accept_merge_request", "gitlab_add_commit",
+        "gitlab_link_work_items", "gitlab_fork_repository", "resolve_comment_thread",
+        "apply_sensitive_thread_label", "label_message", "mark_thread_spam",
+        "delete_event", "complete_task", "copy_file", "request_access",
+        "respond_to_event", "uncomplete_task",
+    ] {
+        assert!(crate::mcp::is_write_tool(n), "write: {n}");
+    }
+    // the read class (runs free)
+    for n in [
+        "list_labels", "list_recent_files", "get_file_metadata",
+        "get_file_permissions", "search_files", "search_threads",
+        "get_thread", "get_message", "list_events", "get_event",
+        "search_events", "suggest_time", "list_task_lists", "get_task",
+        "list_drafts", "get_draft", "gitlab_get_project", "gitlab_list_commits",
+        "gitlab_semantic_search", "download_file_content", "read_file_content",
+        "list_file_revisions", "list_shared_drives", "list_filters",
+        "gitlab_list_work_item_saved_views",
+    ] {
+        assert!(!crate::mcp::is_write_tool(n), "read: {n}");
+    }
+}
+
 // 5.13 (new session): the /novo — the exchanges before the marker
 // leave the session, the ones after stay; the memory (claims) is not
 // a session

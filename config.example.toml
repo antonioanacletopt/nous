@@ -141,6 +141,13 @@ top_k = 8
 # here (with a config backup). Empty = no MCP (the daemon
 # continues with only the builtin tools).
 #
+# 5.62: ask_writes = true (the default) makes every WRITE-class MCP
+# tool (send/reply/forward/create/update/save/trash/share/delete...)
+# ask the user BEFORE it runs. false = the pre-5.62 behavior (trust
+# the server's own approval). The daemon's own paths (the weekly
+# email) never go through this gate.
+# ask_writes = true
+#
 # stdio (the daemon launches the process):
 # [[mcp.server]]
 # name = "playwright"

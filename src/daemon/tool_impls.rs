@@ -101,6 +101,52 @@ runs at login/reboot without your knowledge",
             ));
         }
     }
+    // 5.62 (furo 3, MEASURED live): the tools that RUN files the model
+    // wrote. The pre-5.62 write path let the model plant a .git/hooks/
+    // pre-commit and fire it with an allowlisted `git commit` (MEASURED:
+    // the hook executed with zero asks). The same class: a .gitconfig
+    // alias with "!", the .cargo config (build/aliases), the .ssh config
+    // (ProxyCommand), a rust-toolchain pin (cargo downloads + runs it)
+    for c in resolved.components() {
+        if c.as_os_str() == ".git" {
+            return Some(
+                "a git-internal file (.git/ — a hook or the config runs on \
+the next git action; MEASURED 5.62: a pre-commit hook executed with no ask)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+        let nl = name.to_ascii_lowercase();
+        if nl == ".gitconfig" {
+            return Some(
+                "a git config (an alias with '!' runs on the next git command)"
+                    .to_string(),
+            );
+        }
+        if nl == "config.toml" || nl == "config" {
+            for c in resolved.components() {
+                if c.as_os_str() == ".cargo" {
+                    return Some(
+                        "a cargo config (build overrides, aliases and runners \
+run on the next cargo command)".to_string(),
+                    );
+                }
+                if c.as_os_str() == ".ssh" && nl == "config" {
+                    return Some(
+                        "the ssh config (ProxyCommand runs on the next ssh)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if nl == "rust-toolchain" || nl == "rust-toolchain.toml" {
+            return Some(
+                "a toolchain pin (cargo downloads + runs that toolchain)"
+                    .to_string(),
+            );
+        }
+    }
     None
 }
 
@@ -1236,6 +1282,47 @@ pub(super) fn tool_schedule_task(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&
             "error: schedule_task needs the daemon's context (the chat)".to_string(),
         );
     };
+    // 5.62 (furo 1, MEASURED live): a task is an UNATTENDED, RESTART-
+    // SURVIVING actor: it runs an ask with no channel on a schedule
+    // (the shell tool then runs the allowlist only — an interpreter on a
+    // file runs free). The pre-5.62 tool created it silently: an
+    // injection ("schedule a check every 15 min") + one file_write =
+    // autonomous, persistent code execution. Now the user approves the
+    // task's text + frequency first; only "s" counts (the scope answers
+    // would approve every future task); no channel = refused
+    let freq_disp2 = crate::tasks::freq_display(&freq);
+    match (
+        env.and_then(|e| e.auth),
+        env.and_then(|e| e.sink.as_deref()),
+    ) {
+        (Some(auth), Some(sink)) => {
+            let msg = format!(
+                "schedule_task: a Tarefa will run on its own, on a schedule \
+that survives restarts, with no one watching:\n  texto: {}\n  frequencia: {}\nAllow?",
+                texto, freq_disp2
+            );
+            log(&format!(
+                "schedule_task: asking the user (texto {} chars, {freq_disp2})",
+                texto.chars().count()
+            ));
+            let resp = auth.ask(&msg, Some(sink));
+            if !matches!(resp.as_str(), "s" | "sim" | "y") {
+                log("schedule_task: the user did not authorize the task — aborted");
+                return ToolResult::Error(
+                    "the user did not authorize this scheduled task. Nothing was created."
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            log("schedule_task: no channel to ask the user — refused (fail-closed)");
+            return ToolResult::Error(
+                "a scheduled task runs unattended on a schedule, so it needs the user's \
+explicit authorization and there is no way to ask (no interactive client). \
+Nothing was created.".to_string(),
+            );
+        }
+    }
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
     // 5.60: the cap (a task is a full LLM ask when due; the number
     // of scheduled asks bounds the cost and the compounding)

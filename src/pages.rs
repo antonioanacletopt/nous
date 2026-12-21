@@ -661,7 +661,32 @@ pub fn render_house(
         .ok_or_else(|| anyhow!("template not found: data/templates/{tipo}/{tipo}.html"))?;
     let ctx = context(data_dir, db, tipo, params, house, fin_source)?;
     let html = render_source(&src, &ctx)?;
+    // 5.62 (furo 4): the token-gated pages serve model-writable HTML in
+    // the OWNER'S session (the nous_token cookie lives on this origin).
+    // The pre-5.62 door sanitized only /public/ (V7) — a model-written
+    // <script> here runs with the cookie: it can call every /v1/*
+    // (including /v1/ask — it acts as the owner) and fetch() out to any
+    // URL (no CSP). The gate: a page whose FILE matches the shipped
+    // default byte-for-byte is house code (its scripts are the
+    // templates') — served as-is; ANY other content was written by the
+    // model (page_set/page_edit — free tools) and is sanitized on serve
+    // (the same rules as /public/: <script>, on*=, javascript: out)
+    let html = if shipped_default_html(tipo) == Some(src.as_str()) {
+        html
+    } else {
+        sanitize_public(&html)
+    };
     Ok((html, ctx))
+}
+
+/// the shipped default's html source for this tipo, if one exists (the
+/// include_str!-compiled content). None = a model-created kind (every
+/// render is sanitized)
+fn shipped_default_html(tipo: &str) -> Option<&'static str> {
+    DEFAULTS
+        .iter()
+        .find(|(t, k, _)| *t == tipo && *k == "html")
+        .map(|(_, _, c)| *c)
 }
 
 /// validate then write one of a page's files (the assistant's door):
@@ -1025,5 +1050,43 @@ mod tests {
         let s = sanitize_public("<meta content=\"ok\"><span>font-face</span>");
         assert!(s.contains("content=\"ok\""), "{s}");
         assert!(s.contains("font-face"), "{s}");
+    }
+
+    // 5.62 (furo 4): the token-gated pages serve model-writable HTML in
+    // the owner's session. The shipped default (untouched house code)
+    // keeps its scripts; ANY other content (the model's page_set/edit —
+    // free tools) is sanitized on serve
+    #[test]
+    fn render_house_serves_the_shipped_default_raw_and_sanitizes_edits() {
+        let d = dir("rendersan");
+        seed_defaults(&d).unwrap();
+        let db = crate::db::Db::open(&d).unwrap();
+        // the shipped default: untouched → the template's own <script> stays
+        let (h1, _) = render_house(
+            &d, Some(&db), "pagamentos", &BTreeMap::new(), None, None,
+        )
+        .unwrap();
+        assert!(h1.contains("<script"), "the shipped template keeps its scripts");
+        // the model edits it: the same script → stripped on serve
+        let src = read_file(&d, "pagamentos", "html").unwrap();
+        write_file(
+            &d, Some(&db), "pagamentos", "html",
+            &(src.clone() + "<script>steal()</script>"),
+        )
+        .unwrap();
+        let (h2, _) = render_house(
+            &d, Some(&db), "pagamentos", &BTreeMap::new(), None, None,
+        )
+        .unwrap();
+        assert!(!h2.contains("<script"), "an edited page is sanitized: {h2}");
+        // a model-CREATED kind (no shipped default) is always sanitized
+        write_file(&d, Some(&db), "zz", "html", "<p>oi</p><script>evil()</script>").unwrap();
+        let (h3, _) = render_house(
+            &d, Some(&db), "zz", &BTreeMap::new(), None, None,
+        )
+        .unwrap();
+        assert!(!h3.contains("<script"), "a created page is sanitized: {h3}");
+        assert!(h3.contains("<p>oi</p>"), "the free text stays: {h3}");
+        drop(db);
     }
 }

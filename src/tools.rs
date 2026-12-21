@@ -588,7 +588,7 @@ per call; call again for each distinct fact."
         ToolDef {
             name: "schedule_task".to_string(),
             read_only_hint: None,
-            description: "Schedules a RECURRING task that the daemon runs on its own (it survives the window closed and the restarts). Use when the user asks for something that happens AGAIN and AGAIN or to WATCH something ('fica atento ao ...', 'avisa-me a cada ...', 'todos os dias as ...'). 'texto' is the instruction sent on EVERY run: write it complete by itself, in the user's language (the run has no other context than the previous runs of this SAME task). 'frequencia' is 'a cada 15 min', 'a cada 2 h' or 'diario 09:00'. After creating it, confirm in 1 sentence (the id is in the result; the user stops it with the command `tarefa parar <id>`)."
+            description: "Schedules a RECURRING task that the daemon runs on its own (it survives the window closed and the restarts). Use when the user asks for something that happens AGAIN and AGAIN or to WATCH something ('fica atento ao ...', 'avisa-me a cada ...', 'todos os dias as ...'). 'texto' is the instruction sent on EVERY run: write it complete by itself, in the user's language (the run has no other context than the previous runs of this SAME task). 'frequencia' is 'a cada 15 min', 'a cada 2 h' or 'diario 09:00'. Creating the task ALWAYS asks the user for authorization (a task runs unattended on a schedule, so it is never created silently). After creating it, confirm in 1 sentence (the id is in the result; the user stops it with the command `tarefa parar <id>`)."
                 .to_string(),
             parameters: json!({
                 "type": "object",

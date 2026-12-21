@@ -2008,12 +2008,16 @@ impl Daemon {
         crate::notify_channel::migrate_notify_to_vault(cfg.notify.as_ref(), &vault, &|m| {
             append_log(&data_dir.join("daemon.log"), m)
         });
-        let mcp = crate::mcp::McpRegistry::start(
+        let mut mcp = crate::mcp::McpRegistry::start(
             &cfg.mcp.servers,
             accept_language,
             Some(vault.clone()),
             &|m| append_log(&data_dir.join("daemon.log"), m),
         );
+        // 5.62 (furo 2): the local gate for the write-class MCP tools
+        // (the model's door; the house's own code paths never go through
+        // it). Default true — a config that never mentions it is gated
+        mcp.ask_writes = cfg.mcp.ask_writes;
         // build 3: the model router (born with the brain). 5.37: it
         // routes across ALL the providers
         let models = Some(Arc::new(crate::modelrouter::ModelRouter::with_providers(
@@ -12913,44 +12917,105 @@ way to ask (no interactive client). Aborted: nothing was compiled or loaded.".to
                 "subagent_reload: {total} sub-agent(s) loaded (the 2 fixed + the configurable from data/subagents/). The next task call sees them."
             ))
         }
-        other => match mcp.and_then(|r| r.call(other, args)) {
-            Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
-                if t.trim().is_empty() =>
-            {
-                ToolResult::Empty("(the tool returned nothing)".to_string())
-            }
-            Some((_, Ok(crate::mcp::McpCallResult::Text(t)))) => {
-                ToolResult::Material(t)
-            }
-            // 5.16l: the server paused the call for a human
-            // decision (the loop with the user resolves it)
-            Some((server, Ok(crate::mcp::McpCallResult::Approval(req)))) => {
-                ToolResult::Approval {
-                    server,
-                    request: req,
-                }
-            }
-            Some((_, Err(e))) => ToolResult::Error(format!("error: {e}")),
-            // 5.12 (P2.6): unknown tool with GUIDANCE —
-            // the model sees the ones that exist and uses one of them (instead of
-            // repeating the invented name)
-            None => {
-                let mut available: Vec<String> = tools::builtin_defs()
-                    .into_iter()
-                    .map(|d| d.name)
-                    .collect();
-                if let Some(r) = mcp {
-                    for d in r.tools() {
-                        available.push(d.name.clone());
+        other => {
+            // 5.62 (furo 2, MEASURED live): a WRITE-class MCP tool runs
+            // through the user first. The pre-5.62 path called the server
+            // directly — the only pause was the SERVER's own approval
+            // (5.16l), and a read tool ran with zero asks (MEASURED:
+            // list_recent_files, no auth). The write class
+            // (send_message, save_*, share_file, trash_...) is the exfil
+            // door: an injection steering the model to "email this to X"
+            // rides it. Only "s" counts; no channel = refused
+            // (fail-closed: unattended runs never write outside)
+            let mut gated: Option<String> = None;
+            if let Some(reg) = mcp {
+                if reg.ask_writes && crate::mcp::is_write_tool(other) {
+                    let args_s = {
+                        let s = serde_json::to_string(args)
+                            .unwrap_or_else(|_| args.to_string());
+                        s.chars().take(600).collect::<String>()
+                    };
+                    match (
+                        env.and_then(|e| e.auth),
+                        env.and_then(|e| e.sink.as_deref()),
+                    ) {
+                        (Some(auth), Some(sink)) => {
+                            let msg = format!(
+                                "MCP tool '{}' (write-class) on the server:\n  {}\
+\nAllow?",
+                                other, args_s
+                            );
+                            log(&format!(
+                                "mcp: write-class tool {other} — asking the user"
+                            ));
+                            let resp = auth.ask(&msg, Some(sink));
+                            if !matches!(resp.as_str(), "s" | "sim" | "y") {
+                                log(&format!(
+                                    "mcp: {other} refused by the user"
+                                ));
+                                gated = Some(
+                                    "the user did not authorize this MCP tool call. \
+Nothing was sent or changed. Do not retry it; tell the user."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        _ => {
+                            log(&format!(
+                                "mcp: {other} is write-class and there is no channel \
+to ask — refused (fail-closed)"
+                            ));
+                            gated = Some(format!(
+                                "error: the tool '{other}' has side effects outside the \
+machine (write-class), so it needs the user's explicit authorization and \
+there is no way to ask (no interactive client). Nothing was sent or changed."
+                            ));
+                        }
                     }
                 }
-                ToolResult::Error(format!(
-                    "unknown tool: {other}. The available ones \
-are: {}",
-                    available.join(", ")
-                ))
             }
-        },
+            match gated {
+                Some(e) => ToolResult::Error(e),
+                None => match mcp.and_then(|r| r.call(other, args)) {
+                    Some((_, Ok(crate::mcp::McpCallResult::Text(t))))
+                        if t.trim().is_empty() =>
+                    {
+                        ToolResult::Empty("(the tool returned nothing)".to_string())
+                    }
+                    Some((_, Ok(crate::mcp::McpCallResult::Text(t)))) => {
+                        ToolResult::Material(t)
+                    }
+                    // 5.16l: the server paused the call for a human
+                    // decision (the loop with the user resolves it)
+                    Some((server, Ok(crate::mcp::McpCallResult::Approval(req)))) => {
+                        ToolResult::Approval {
+                            server,
+                            request: req,
+                        }
+                    }
+                    Some((_, Err(e))) => ToolResult::Error(format!("error: {e}")),
+                    // 5.12 (P2.6): unknown tool with GUIDANCE —
+                    // the model sees the ones that exist and uses one of them (instead of
+                    // repeating the invented name)
+                    None => {
+                        let mut available: Vec<String> = tools::builtin_defs()
+                            .into_iter()
+                            .map(|d| d.name)
+                            .collect();
+                        if let Some(r) = mcp {
+                            for d in r.tools() {
+                                available.push(d.name.clone());
+                            }
+                        }
+                        ToolResult::Error(format!(
+                            "unknown tool: {other}. The available ones \
+are: {}",
+                            available.join(", ")
+                        ))
+                    }
+                },
+            }
+        }
     }
 }
 

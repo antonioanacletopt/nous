@@ -42,10 +42,33 @@ use std::time::{Duration, Instant};
 /// TOML key is `server` (the config format, singular); the Rust
 /// field is `servers` — the rename keeps the two in sync (without
 /// it the daemon silently loads ZERO servers: serde(default))
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct McpConfig {
     #[serde(default, rename = "server")]
     pub servers: Vec<McpServerCfg>,
+    /// 5.62 (furo 2): when true (the default), a model-driven call to a
+    /// WRITE-class MCP tool (crate::mcp::is_write_tool) asks the user
+    /// first; false = the pre-5.62 behavior (trust the server to pause).
+    /// The daemon's own code paths (the weekly email) never go through
+    /// this gate — it is only the model's door
+    #[serde(default = "default_ask_writes")]
+    pub ask_writes: bool,
+}
+
+/// the default of [mcp] ask_writes: TRUE (the 5.62 gate). Both the
+/// deserializer (field absent) and Default::default() agree: a config
+/// that never mentions it still gets the gate
+fn default_ask_writes() -> bool {
+    true
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            ask_writes: true,
+        }
+    }
 }
 
 /// an MCP server. Two transports, by which field is present:
@@ -1149,6 +1172,29 @@ pub fn question_mentions_exact(words: &[String], question: &str) -> bool {
     false
 }
 
+/// 5.62 (furo 2): is this MCP tool WRITE-CLASS (it has side effects
+/// outside the machine — it sends, writes, shares, deletes)? Pure
+/// (testable): the decision is the tool's NAME tokens, because the
+/// tools' descriptions are the servers' (not auditable here). The
+/// daemon ASKS the user before running one of these; a read tool
+/// (list/get/search/read/suggest...) runs free. The first 3 name
+/// tokens carry the verb (gitlab_save_note -> [gitlab, save, note])
+pub fn is_write_tool(name: &str) -> bool {
+    const WRITE: &[&str] = &[
+        "send", "reply", "forward", "create", "update", "save", "accept",
+        "trash", "untrash", "delete", "undelete", "uncomplete", "move",
+        "complete", "share", "upload", "fork", "apply", "label", "unlabel",
+        "mark", "unmark", "add", "copy", "resolve", "respond", "request",
+        "link",
+    ];
+    let tokens: Vec<String> = name
+        .split(['-', '_', '.'])
+        .map(|t| t.to_ascii_lowercase())
+        .take(3)
+        .collect();
+    tokens.iter().any(|t| WRITE.contains(&t.as_str()))
+}
+
 pub struct McpRegistry {
     servers: Vec<(McpServer, Vec<ToolDef>)>,
     /// 5.16: the servers that FAILED at start (the /mcps state
@@ -1159,6 +1205,16 @@ pub struct McpRegistry {
     /// /mcp off <name>). Ephemeral: the config is the source of
     /// truth at the next start (a pause is a switch, not an edit)
     paused: Mutex<std::collections::HashSet<String>>,
+    /// 5.62 (furo 2, MEASURED live): when true, a model-driven call to a
+    /// WRITE-class tool asks the user FIRST (the daemon's own gate — the
+    /// pre-5.62 behavior trusted the remote server to pause the call;
+    /// MEASURED: a read tool ran with zero asks, and the write class
+    /// (send_message, save_*, share_file...) rides the same path).
+    /// Set from the config's [mcp] ask_writes (default true); the
+    /// registry constructs with false and the daemon assigns it, so the
+    /// existing tests (which build the registry directly) keep the
+    /// silent behavior
+    pub ask_writes: bool,
 }
 
 impl McpRegistry {
@@ -1206,6 +1262,7 @@ impl McpRegistry {
             servers,
             failed,
             paused: Mutex::new(std::collections::HashSet::new()),
+            ask_writes: false,
         }
     }
 
@@ -1999,6 +2056,7 @@ mod tests {
             servers: vec![(s, vec![])],
             failed: vec![],
             paused: Mutex::new(std::collections::HashSet::new()),
+            ask_writes: false,
         };
         assert!(reg.find_server("gmail").is_some(), "the name");
         assert!(reg.find_server("GMAIL").is_some(), "casefold");
