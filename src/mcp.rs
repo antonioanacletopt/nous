@@ -119,6 +119,20 @@ pub struct McpServerCfg {
     /// rename the server or the aliases and the trigger follows)
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// 5.55 (A/B, 2026-12-21): EXACT trigger — the server is
+    /// mentioned only by its exact word (the name or an alias,
+    /// casefold + accent-normalized): NO singular/plural folding
+    /// (the trailing-'s' trim of question_mentions). For servers
+    /// whose name is a COMMON WORD (the 'tasks' server: the generic
+    /// EN word "task" in a coding instruction must not point at it).
+    /// The config decides, not the code (the house's rule). Default
+    /// (absent) = the current folding behavior. MEASURED: the A/B's
+    /// "complete the task" false-triggered the 'tasks' server
+    /// through the fold; with exact, the user's PT phrasings still
+    /// match through the exact aliases ("verifica as tarefas",
+    /// "verifica a tarefa")
+    #[serde(default)]
+    pub exact: bool,
     /// 5.16l: the MCP protocol version the server speaks (HTTP
     /// transport). When set, the daemon uses the STATELESS wire of
     /// that version: no initialize/session — the version and the
@@ -1113,6 +1127,28 @@ pub fn question_mentions(words: &[String], question: &str) -> bool {
     false
 }
 
+/// 5.55 (A/B, 2026-12-21): the EXACT mention (the server's `exact`
+/// flag): the whole word equals the name or an alias (casefold +
+/// accent-normalized, like the folding version) — but NO
+/// singular/plural folding. MEASURED: the generic EN word "task"
+/// must not point at the 'tasks' server, while the user's PT
+/// phrasings still match through the exact aliases. Pure
+/// (testable); the same shape as question_mentions
+pub fn question_mentions_exact(words: &[String], question: &str) -> bool {
+    let q = crate::text::norm_pt(question);
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for w in words {
+        let wn = crate::text::norm_pt(w);
+        if tokens.iter().any(|t| *t == wn) {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct McpRegistry {
     servers: Vec<(McpServer, Vec<ToolDef>)>,
     /// 5.16: the servers that FAILED at start (the /mcps state
@@ -1326,7 +1362,16 @@ impl McpRegistry {
                     .iter()
                     .map(|a| a.to_lowercase()),
             );
-            if question_mentions(&words, question) {
+            // 5.55: the server's exact flag (the config decides,
+            // not the code): a common-word name like 'tasks'
+            // matches only the exact word, no singular/plural
+            // folding
+            let mentioned = if s.cfg.exact {
+                question_mentions_exact(&words, question)
+            } else {
+                question_mentions(&words, question)
+            };
+            if mentioned {
                 let names: Vec<String> = ts.iter().map(|t| t.name.clone()).collect();
                 out.push((s.cfg.name.clone(), names));
             }
@@ -1532,6 +1577,43 @@ mod tests {
             &["rss".to_string()],
             "qual e o rss da casa"
         ));
+    }
+
+    // 5.55 (A/B, 2026-12-21): the EXACT mention (the server's
+    // `exact` flag) — the same casefold/accents as the folding
+    // version, but NO singular/plural folding. MEASURED: the A/B's
+    // coding task ("complete the task exactly as it describes")
+    // false-triggered the 'tasks' server through the fold (the
+    // generic EN word "task"); with the exact flag the user's PT
+    // phrasings still match through the exact name/aliases
+    #[test]
+    fn question_mentions_exact_555() {
+        // the user's real 'tasks' server: name + aliases
+        let tw = vec![
+            "tasks".to_string(),
+            "tarefas".to_string(),
+            "tarefa".to_string(),
+        ];
+        // the user's PT phrasings: the exact name/alias still matches
+        assert!(question_mentions_exact(
+            &tw,
+            "verifica as minhas tarefas do google tasks por favor"
+        ));
+        assert!(question_mentions_exact(&tw, "quais tarefas estao abertas"));
+        assert!(question_mentions_exact(&tw, "verifica a tarefa de amanha"));
+        // casefold: like the folding's version
+        assert!(question_mentions_exact(
+            &["gitlab".to_string()],
+            "o merge request 42 no GitLab ja foi mergeado?"
+        ));
+        // the A/B's false positive: the generic EN word "task" does
+        // NOT point at the 'tasks' server anymore
+        assert!(!question_mentions_exact(
+            &tw,
+            "read TASK.md in that directory and complete the task exactly as it describes"
+        ));
+        // no partial word, like the folding's version
+        assert!(!question_mentions_exact(&tw, "o que e tasking em software"));
     }
 
     // 5.16n: the accents (MEASURED in the daemon log: the question
@@ -1747,6 +1829,7 @@ mod tests {
             client_secret_file: String::new(),
             headers: std::collections::BTreeMap::new(),
             aliases: Vec::new(),
+            exact: false,
             protocol_version: None,
         }
     }
@@ -2482,6 +2565,7 @@ mod tests {
             client_secret_file: String::new(),
             headers: std::collections::BTreeMap::new(),
             aliases: Vec::new(),
+            exact: false,
             protocol_version: None,
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2805,6 +2889,7 @@ mod tests {
                 client_secret_file: String::new(),
                 headers: Default::default(),
                 aliases: vec![],
+                exact: false,
                 protocol_version: None,
             },
             McpServerCfg {

@@ -46,14 +46,54 @@ pub fn asks_for_real_image(q: &str) -> bool {
     image_word && show_verb && !is_drawing
 }
 
+/// 5.55 (A/B, 2026-12-21): the EN word "report" is a VERB too
+/// ("report a short summary") — the A/B's coding task
+/// false-triggered the page's guard through it ("then report a
+/// short summary of the changes" + "edit code": both the object
+/// and the change were present, and the guard bounced the valid
+/// final answer). It counts as the page's OBJECT only in the
+/// NOUN'S FORM: the whole word with a determiner/preposition in
+/// front ("the report", "a report", "do relatório" — and one
+/// adjective in between: "the monthly reports"). The PT
+/// "relatorio" has no verb's form (the verb is "relatar") and
+/// stays as the plain substring, like the other objects
+/// (MEASURED: the A/B's task text must not trigger — "then report
+/// a short summary" has no determiner before the verb; "add a
+/// column to the report" must still trigger — the existing test)
+fn report_as_object(low: &str) -> bool {
+    const DET: &[&str] = &[
+        "the", "a", "an", "this", "that", "these", "those", "my",
+        "your", "our", "his", "her", "its", "their", "um", "uma",
+        "uns", "umas", "do", "da", "dos", "das", "de", "esse",
+        "essa", "esses", "essas",
+    ];
+    let tokens: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(i, t)| {
+        if *t != "report" && *t != "reports" {
+            return false;
+        }
+        // a determiner in the 3 tokens in front (the 1 = the
+        // plain noun; the 2-3 = one adjective in between)
+        (1usize..=3)
+            .filter(|d| i >= *d)
+            .any(|d| DET.iter().any(|x| tokens[i - d] == *x))
+    })
+}
+
 /// 5.38: the question asks to CREATE or CHANGE a page (a page, a
 /// report, a template + a verb of change). Pure (testable); the
 /// signal is lexical, like asks_for_fin_report
 pub fn asks_for_page_change(q: &str) -> bool {
     let low = crate::text::norm_pt(q);
-    let object = ["pagina", "page", "relatorio", "report", "template"]
+    let object = ["pagina", "page", "relatorio", "template"]
         .iter()
-        .any(|w| low.contains(w));
+        .any(|w| low.contains(w))
+        // 5.55: the EN "report" needs the noun's form (the verb
+        // "report X" is not a page — see report_as_object)
+        || report_as_object(&low);
     let change = [
         "cria", "criar", "crie", "muda", "mudar", "altera", "alterar", "acrescenta",
         "acrescentar", "adiciona", "adicionar", "remove", "remover", "tira", "tirar",

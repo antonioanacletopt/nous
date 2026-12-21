@@ -2953,6 +2953,32 @@ fn asks_for_page_change_needs_an_object_and_a_change() {
     assert!(!asks_for_page_change("por favor mostra-me o relatorio"), "por favor is not a change");
 }
 
+// 5.55 (A/B, 2026-12-21): the EN VERB "report" is not the page's
+// object — the measured false positive was the A/B's coding task
+// ("...then report a short summary of the changes you made" +
+// "edit code"): both the object and the change were "present" and
+// the guard bounced the valid final answer (2 nudges + the
+// warning, at a 2x wall-time cost)
+#[test]
+fn asks_for_page_change_the_verb_report_is_not_the_object() {
+    // the A/B's task text (the measured false positive): NO trigger
+    assert!(!asks_for_page_change(
+        "read the file and complete the task exactly as it describes; \
+         use your tools to read files, edit code and run the test \
+         command; keep working until the whole test suite passes, \
+         then report a short summary of the changes you made"
+    ));
+    // the verb in other positions: NO trigger
+    assert!(!asks_for_page_change("report the results"));
+    assert!(!asks_for_page_change("please report any issues you find"));
+    // the NOUN'S form (a determiner in front): still triggers
+    assert!(asks_for_page_change("add a column to the report"));
+    assert!(asks_for_page_change("edit the report title"));
+    assert!(asks_for_page_change("muda o titulo do relatorio"));
+    // "reports" (the plural noun) with a determiner: still triggers
+    assert!(asks_for_page_change("change the monthly reports"));
+}
+
 #[test]
 fn asks_for_fin_report_is_the_signal_of_the_mandatory_tool() {
     // the user's actual phrasing (pt, with the accent)

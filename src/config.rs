@@ -794,6 +794,36 @@ headers = { "X-Gitlab-Mcp-Server-Tool-Name-Prefix" = "gitlab_" }
         );
     }
 
+    // 5.55 (A/B, 2026-12-21): the server's EXACT trigger flag (the
+    // config decides, not the code) — absent = the current folding
+    // behavior (the backward compatibility of every existing config)
+    #[test]
+    fn mcp_server_exact_flag_deserializes_with_the_default() {
+        let mcp: crate::mcp::McpConfig =
+            toml::from_str(
+                r#"
+[[server]]
+name = "tasks"
+url = "https://tasksmcp.googleapis.com/mcp/v1"
+aliases = ["tarefas", "tarefa"]
+exact = true
+"#,
+            )
+            .expect("o formato do config tem de parsear");
+        assert!(mcp.servers[0].exact, "o exact = true deserializa");
+        // the absent key = false (the folding behavior, the default)
+        let mcp2: crate::mcp::McpConfig =
+            toml::from_str(
+                r#"
+[[server]]
+name = "gitlab"
+url = "https://gitlab.example.com/api/v4/mcp"
+"#,
+            )
+            .expect("o formato do config tem de parsear");
+        assert!(!mcp2.servers[0].exact, "ausente = false");
+    }
+
     // 5.13 (fix, MEASURED from the user): harmless programs enter the
     // allowlist by default (the compound "git log && echo ---"
     // stops asking) — but exec/network/delete NEVER enters
