@@ -685,6 +685,65 @@ repaired; state: {input:?}",
         }
     }
 
+    /// 5.66: the cursor's CHAR offset in its line (cur_col is bytes;
+    /// the selection lives in chars)
+    fn in_char_off(&self) -> usize {
+        self.input[self.cur_line][..self.cur_col].chars().count()
+    }
+
+    /// 5.66: Shift+arrow — extend the selection from the anchor to
+    /// (line, char_off). `from` is the cursor position BEFORE the
+    /// move (the arms capture it; the first Shift+arrow becomes the
+    /// anchor). A mouse drag in progress keeps ITS anchor — the
+    /// selection continues from where the mouse left it
+    fn in_extend(&mut self, from: (usize, usize), line: usize, char_off: usize) {
+        if line >= self.input.len() {
+            return;
+        }
+        let n = self.input[line].chars().count();
+        let char_off = char_off.min(n);
+        let (al, ac) = match self.in_anchor {
+            Some(a) => a,
+            None => {
+                self.in_anchor = Some(from);
+                from
+            }
+        };
+        self.in_sel = Some([al, ac, line, char_off]);
+    }
+
+    /// 5.66: the plain Left move (extracted so the Shift+Left arm
+    /// reuses it and moves + extends in one gesture)
+    fn in_left(&mut self) {
+        if self.cur_col > 0 {
+            let start = self.input[self.cur_line][..self.cur_col]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.cur_col = start;
+        } else if self.cur_line > 0 {
+            self.cur_line -= 1;
+            self.cur_col = self.input[self.cur_line].len();
+        }
+    }
+
+    /// 5.66: the plain Right move (same as in_left)
+    fn in_right(&mut self) {
+        let line = &self.input[self.cur_line];
+        if self.cur_col < line.len() {
+            let next = line[self.cur_col..]
+                .char_indices()
+                .next()
+                .map(|(_, c)| c.len_utf8())
+                .unwrap_or(1);
+            self.cur_col += next;
+        } else if self.cur_line + 1 < self.input.len() {
+            self.cur_line += 1;
+            self.cur_col = 0;
+        }
+    }
+
     /// 5.66: Ctrl+arrow — jump to the previous/next word edge (the
     /// word = a run of alphanumeric + '_')
     fn in_word_move(&mut self, forward: bool) {
@@ -931,6 +990,7 @@ exit 1\r\n";
         let burst = now.duration_since(self.last_key) < Duration::from_millis(30);
         self.last_key = now;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
             // 5.13 (T3): Ctrl+C is NO LONGER the exit — MEASURED
             // by the user: he uses it to copy and it was leaving
@@ -1116,39 +1176,66 @@ exit 1\r\n";
                     self.hist = None;
                 }
             }
+            // 5.66: the keyboard selection (Shift+arrow) — the
+            // editor's standard for the keyboard-only user. The
+            // Shift+Ctrl+arrow extends WORD by word. A plain arrow
+            // with a selection CLEARS it (the cursor keeps moving)
+            KeyCode::Left if ctrl && shift => {
+                let from = (self.cur_line, self.in_char_off());
+                self.in_word_move(false);
+                self.in_extend(from, self.cur_line, self.in_char_off());
+            }
+            KeyCode::Right if ctrl && shift => {
+                let from = (self.cur_line, self.in_char_off());
+                self.in_word_move(true);
+                self.in_extend(from, self.cur_line, self.in_char_off());
+            }
             // 5.66: Ctrl+arrow jumps word by word (the editor's
             // standard; long questions are the norm here)
-            KeyCode::Left if ctrl => self.in_word_move(false),
-            KeyCode::Right if ctrl => self.in_word_move(true),
+            KeyCode::Left if ctrl => {
+                self.in_clear_sel();
+                self.in_word_move(false);
+            }
+            KeyCode::Right if ctrl => {
+                self.in_clear_sel();
+                self.in_word_move(true);
+            }
+            KeyCode::Left if shift => {
+                let from = (self.cur_line, self.in_char_off());
+                self.in_left();
+                self.in_extend(from, self.cur_line, self.in_char_off());
+            }
+            KeyCode::Right if shift => {
+                let from = (self.cur_line, self.in_char_off());
+                self.in_right();
+                self.in_extend(from, self.cur_line, self.in_char_off());
+            }
             KeyCode::Left => {
-                if self.cur_col > 0 {
-                    let start = self.input[self.cur_line][..self.cur_col]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    self.cur_col = start;
-                } else if self.cur_line > 0 {
-                    self.cur_line -= 1;
-                    self.cur_col = self.input[self.cur_line].len();
-                }
+                self.in_clear_sel();
+                self.in_left();
             }
             KeyCode::Right => {
-                let line = &self.input[self.cur_line];
-                if self.cur_col < line.len() {
-                    let next = line[self.cur_col..]
-                        .char_indices()
-                        .next()
-                        .map(|(_, c)| c.len_utf8())
-                        .unwrap_or(1);
-                    self.cur_col += next;
-                } else if self.cur_line + 1 < self.input.len() {
-                    self.cur_line += 1;
-                    self.cur_col = 0;
-                }
+                self.in_clear_sel();
+                self.in_right();
             }
-            KeyCode::Home => self.cur_col = 0,
-            KeyCode::End => self.cur_col = self.input[self.cur_line].len(),
+            KeyCode::Home if shift => {
+                let from = (self.cur_line, self.in_char_off());
+                self.cur_col = 0;
+                self.in_extend(from, self.cur_line, 0);
+            }
+            KeyCode::End if shift => {
+                let from = (self.cur_line, self.in_char_off());
+                self.cur_col = self.input[self.cur_line].len();
+                self.in_extend(from, self.cur_line, self.in_char_off());
+            }
+            KeyCode::Home => {
+                self.in_clear_sel();
+                self.cur_col = 0;
+            }
+            KeyCode::End => {
+                self.in_clear_sel();
+                self.cur_col = self.input[self.cur_line].len();
+            }
             KeyCode::Esc => {
                 // 5.66: Esc first drops the INPUT selection (the
                 // least destructive thing on screen)
@@ -1211,8 +1298,16 @@ exit 1\r\n";
                         boundary_at_most(&self.input[self.cur_line], self.cur_col);
                 }
             }
-            KeyCode::Up => self.hist_prev(),
-            KeyCode::Down => self.hist_next(),
+            // the history REPLACES the input — a stale selection
+            // would point at text that is no longer there
+            KeyCode::Up => {
+                self.in_clear_sel();
+                self.hist_prev();
+            }
+            KeyCode::Down => {
+                self.in_clear_sel();
+                self.hist_next();
+            }
             // build 5.3.3: in the prompt there is no scroll (the
             // user proposed the focus: tab goes to the answer, and
             // that is where the scrolling happens)
@@ -2047,9 +2142,14 @@ fn input_box(
     let end = (start + max_lines).min(total);
     // 5.66: the selection mask (one row per drawn line, one bool per
     // drawn char) — a drawn char is the logical char at
-    // start + lead + k of its line
+    // start + lead + k of its line.
+    // 5.66b (MEASURED in the field, the user's run: "range end index
+    // 1 out of range for slice of length 0" at the first typed char):
+    // the mask row is ALWAYS parallel to the drawn line (false when
+    // nothing is selected) — the draw slices mask[..cur_col], and an
+    // empty row panicked on the first keystroke
     let sel_mask: Vec<Vec<bool>> = match tui.in_sel {
-        None => (0..disp.len()).map(|_| Vec::new()).collect(),
+        None => disp.iter().map(|d| vec![false; d.chars().count()]).collect(),
         Some(s) => {
             use std::collections::HashMap;
             let ranges: HashMap<usize, (usize, usize)> =
@@ -3941,9 +4041,13 @@ mod tests {
         t.input = vec!["hello world".to_string()];
         t.cur_line = 0;
         t.cur_col = 5;
-        // no selection: the mask is empty (nothing selected)
-        let (_, _, _, _, mask) = input_box(&t, 40, 4);
-        assert!(mask[0].is_empty() || mask[0].iter().all(|&b| !b));
+        // no selection: the mask is all false — and ALWAYS parallel
+        // to the drawn line (5.66b: the draw slices mask[..cur_col];
+        // an empty row panicked at the first typed char, measured in
+        // the field by the user)
+        let (lines, _, _, _, mask) = input_box(&t, 40, 4);
+        assert_eq!(mask[0].len(), lines[0].chars().count());
+        assert!(mask[0].iter().all(|&b| !b));
         // select "world" (chars 5..10)
         t.in_sel = Some([0, 5, 0, 10]);
         let (lines, _, _, _, mask) = input_box(&t, 40, 4);
@@ -3952,6 +4056,53 @@ mod tests {
         assert!((0..5).all(|i| !m[i]));
         assert!((5..10).all(|i| m[i]));
         assert!((10..11).all(|i| !m[i]));
+    }
+
+    // 5.66b: the draw's exact slicing pattern, at EVERY cursor
+    // position, with and without a selection (the field panic was
+    // mask[..1] on an empty row — the first typed char)
+    #[test]
+    fn the_draw_slicing_never_panics_on_the_mask() {
+        let mut t = Tui::new();
+        // multi-byte text: char count != byte count
+        t.input = vec!["café çá".to_string()];
+        t.cur_line = 0;
+        // every valid cursor position (a char boundary — the 5.66
+        // invariant: the writes only create boundaries; sanitize
+        // repairs a desync before the draw)
+        let bounds: Vec<usize> = t.input[0]
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(t.input[0].len()))
+            .collect();
+        for &cc in &bounds {
+            t.cur_col = cc;
+            let (lines, cur_disp, cur_col, _, mask) = input_box(&t, 40, 4);
+            let txt = &lines[cur_disp];
+            let chs: Vec<char> = txt.chars().collect();
+            // the invariant the draw relies on
+            assert_eq!(
+                mask[cur_disp].len(),
+                chs.len(),
+                "the mask row must be parallel to the drawn line"
+            );
+            let cc = cur_col.min(chs.len());
+            // the exact slices of the draw (the 5.66b furo)
+            let _before: Vec<bool> = mask[cur_disp][..cc].to_vec();
+            let _after: Vec<bool> = mask[cur_disp][cc..].to_vec();
+            // and the spans
+            let _ = sel_runs(&chs[..cc], &mask[cur_disp][..cc], Style::default());
+            let _ = sel_runs(&chs[cc..], &mask[cur_disp][cc..], Style::default());
+        }
+        // with a selection too
+        t.in_sel = Some([0, 2, 0, 5]);
+        for &cc in &bounds {
+            t.cur_col = cc;
+            let (lines, cur_disp, cur_col, _, mask) = input_box(&t, 40, 4);
+            let cc = cur_col.min(lines[cur_disp].chars().count());
+            let _before: Vec<bool> = mask[cur_disp][..cc].to_vec();
+            let _after: Vec<bool> = mask[cur_disp][cc..].to_vec();
+        }
     }
 
     // double-click (the method, not the mouse plumbing)
@@ -4092,6 +4243,58 @@ mod tests {
         assert_eq!(t.input[0], "");
         t.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
         assert_eq!(t.input[0], "");
+    }
+
+    // Shift+arrow: the keyboard selection (the keyboard-only user
+    // gets the same editor as the mouse)
+    #[test]
+    fn shift_arrows_select_like_the_mouse() {
+        let mut t = Tui::new();
+        t.input = vec!["ola mundo".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 9; // at the end
+        // three Shift+Left select "ndo" (the anchor is the position
+        // BEFORE the first move)
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(t.in_sel, Some([0, 9, 0, 6]));
+        assert_eq!(in_sel_text(&t.input, [0, 9, 0, 6]), "ndo");
+        // a plain arrow CLEARS the selection and keeps moving
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(t.in_sel.is_none());
+        assert_eq!(t.cur_col, 5);
+        // Shift+Home selects to the start
+        t.key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+        assert_eq!(t.in_sel, Some([0, 5, 0, 0]));
+        // typing replaces the keyboard selection too ("ola m" -> "X")
+        t.key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(t.input[0], "Xundo");
+    }
+
+    #[test]
+    fn shift_ctrl_arrows_extend_word_by_word() {
+        let mut t = Tui::new();
+        t.input = vec!["hello world".to_string()];
+        t.cur_line = 0;
+        t.cur_col = 11; // at the end
+        t.key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(t.in_sel, Some([0, 11, 0, 6]), "the whole word");
+        // the 2nd press is on the space: it moves by one (emacs)
+        t.key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(t.in_sel, Some([0, 11, 0, 5]), "…plus the space");
+        // the 3rd press eats 'hello'
+        t.key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(t.in_sel, Some([0, 11, 0, 0]), "the whole line");
     }
 
     // the draw: the selected runs get the REVERSED modifier
