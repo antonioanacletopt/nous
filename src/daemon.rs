@@ -2023,6 +2023,17 @@ impl Daemon {
             data_dir,
             &cfg.guardrails,
         )));
+        // 5.60 (R12): a CORRUPT tasks file is logged (pre-5.60 the
+        // daemon started with zero tasks and the user's schedule was
+        // silently gone — the only trace was a file the user never
+        // looked at)
+        let tasks_store = crate::tasks::TaskStore::open(data_dir);
+        if let Some(e) = tasks_store.load_error() {
+            append_log(
+                &data_dir.join("daemon.log"),
+                &format!("tasks: file corrupt, starting empty: {e}"),
+            );
+        }
         Ok(Self {
             cfg: Arc::new(cfg.clone()),
             config_path: config_path.to_string(),
@@ -2076,7 +2087,7 @@ impl Daemon {
             ),
             // 5.16t: the scheduled tasks (the file is loaded here:
             // a restart never loses the user's tasks)
-            tasks: Arc::new(Mutex::new(crate::tasks::TaskStore::open(data_dir))),
+            tasks: Arc::new(Mutex::new(tasks_store)),
             alerts: Arc::new(Mutex::new(Vec::new())),
             ui_seen: Arc::new(AtomicI64::new(0)),
             task_running: Arc::new(Mutex::new(None)),
@@ -2254,7 +2265,7 @@ impl Daemon {
                 cfg: &cfg, g: &graph, raw: &raw, upstream: &upstream,
                 m: &mut m, max_entries: Some(max_entries),
                 secrets: &secrets, gates: &gates, ops: &ops,
-                lint_path: &lint_path, traces: &traces,
+                lint_path: &lint_path, traces: &traces, log_path: &log_path,
             }) {
                 Ok(rep) => {
                     m.raw_entries = raw.total().unwrap_or(0);
@@ -2298,12 +2309,7 @@ impl Daemon {
                     // notification channel (Telegram/WhatsApp/webhook)
                     if !rep.tuning_summary.is_empty() {
                         let msg = format!("auto-melhoramento: {}", rep.tuning_summary);
-                        alerts.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(crate::tasks::Alert {
-                                ts: now_ts(),
-                                texto: msg.clone(),
-                            });
+                        crate::tasks::push_alert(&mut alerts.lock().unwrap_or_else(|e| e.into_inner()), msg.clone());
                         crate::notify_channel::send(
                             cfg.notify.as_ref(),
                             Some(secrets.as_ref()),
@@ -2888,7 +2894,26 @@ raw-archive.jsonl (buffer keeps only the pending)"
                 let d = std::sync::Arc::clone(&daemon);
                 move || loop {
                     std::thread::sleep(Duration::from_secs(30));
-                    d.tick_tasks();
+                    // 5.60: the tick runs a FULL ask (a task due = a
+                    // normal ask on this thread). One panic used to
+                    // kill the scheduler FOREVER (no more tasks, no
+                    // alert delivery, no proc endings, no canaries —
+                    // while the HTTP side kept serving, so the
+                    // failure was silent). Catch it: the tick dies,
+                    // the scheduler lives (the same pattern as the
+                    // compaction thread)
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        d.tick_tasks();
+                    }));
+                    if let Err(e) = r {
+                        let msg = format!(
+                            "scheduler: panic caught in the tick ({}); the scheduler keeps running",
+                            e.downcast_ref::<String>()
+                                .map(String::as_str)
+                                .unwrap_or("non-String panic")
+                        );
+                        d.log(&msg);
+                    }
                 }
             }) {
             daemon.log(&format!("tarefas: falha ao arrancar o scheduler: {e}"));
@@ -3366,8 +3391,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // not persisted (the cross-process race) — skip the judging
         let sig: std::collections::BTreeSet<String> =
             pending.iter().map(|t| t.rid.clone()).collect();
-        let stuck = *self.verdict_last_pending.lock().unwrap() == sig;
-        *self.verdict_last_pending.lock().unwrap() = sig;
+        let stuck = *self.verdict_last_pending.lock().unwrap_or_else(|e| e.into_inner()) == sig;
+        *self.verdict_last_pending.lock().unwrap_or_else(|e| e.into_inner()) = sig;
         if stuck {
             return;
         }
@@ -3676,13 +3701,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
                     let mut st2 = st.clone();
                     st2.last_alert = now;
                     st2.save(&self.data_dir).ok();
-                    self.alerts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(crate::tasks::Alert {
-                            ts: now,
-                            texto: crate::lang::t(self.lang(), "eb_alerta_expirado").to_string(),
-                        });
+                    crate::tasks::push_alert(
+                        &mut self.alerts.lock().unwrap_or_else(|e| e.into_inner()),
+                        crate::lang::t(self.lang(), "eb_alerta_expirado").to_string(),
+                    );
                 }
             }
             "nao_ligado" => {} // not linked: nothing to do
@@ -3745,13 +3767,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
             let _ = std::fs::write(&stamp, s);
         }
         for line in &lines {
-            self.alerts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(crate::tasks::Alert {
-                    ts: now,
-                    texto: line.clone(),
-                });
+            crate::tasks::push_alert(
+                &mut self.alerts.lock().unwrap_or_else(|e| e.into_inner()),
+                line.clone(),
+            );
         }
         self.log(&format!(
             "plugin health: {} plugin(s) flagged (the alert goes to the panel)",
@@ -3773,19 +3792,16 @@ raw-archive.jsonl (buffer keeps only the pending)"
             let id = e["id"].as_str().unwrap_or("?").to_string();
             let cmd = e["cmd"].as_str().unwrap_or("").chars().take(80).collect::<String>();
             let code = e["codigo"].as_i64().unwrap_or(-1);
-            self.alerts
-                .lock()
-                .unwrap()
-                .push(crate::tasks::Alert {
-                    ts: now_ts(),
-                    texto: crate::lang::tf3(
-                        self.lang(),
-                        "proc_fim_aviso",
-                        &id,
-                        &cmd,
-                        code.to_string(),
-                    ),
-                });
+            crate::tasks::push_alert(
+                &mut self.alerts.lock().unwrap_or_else(|e| e.into_inner()),
+                crate::lang::tf3(
+                    self.lang(),
+                    "proc_fim_aviso",
+                    &id,
+                    &cmd,
+                    code.to_string(),
+                ),
+            );
             self.procs.mark_notified(&id);
         }
         self.procs.save(&|m| self.log(m));
@@ -3819,7 +3835,12 @@ raw-archive.jsonl (buffer keeps only the pending)"
             if let Some(t) = store.get_mut(id) {
                 t.ultima = now;
             }
-            let _ = store.save();
+            // 5.60: a failed persist is LOGGED (the pre-5.60 `let _`
+            // swallowed it: the task's "last run" would silently revert
+            // on the next restart and the run could re-fire)
+            if let Err(e) = store.save() {
+                self.log(&format!("task {id}: save failed ({e}) — the run timestamp is not persisted"));
+            }
         }
         // the run's time in the ctx: (1) the 16r cache's
         // fingerprint includes the context -> each run is its own
@@ -3866,7 +3887,11 @@ raw-archive.jsonl (buffer keeps only the pending)"
             if let Some(t) = store.get_mut(id) {
                 t.obs = obs.chars().take(500).collect();
             }
-            let _ = store.save();
+            // 5.60: logged (the observation is the next run's context;
+            // a lost write would silently re-run with the old context)
+            if let Err(e) = store.save() {
+                self.log(&format!("task {id}: save failed ({e}) — the observation is not persisted"));
+            }
         }
     }
 
@@ -3967,7 +3992,11 @@ raw-archive.jsonl (buffer keeps only the pending)"
         {
             let mut store = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if store.remove(id) {
-                let _ = store.save();
+                // 5.60: logged (a lost write here would RESURRECT the
+                // stopped task on the next restart)
+                if let Err(e) = store.save() {
+                    self.log(&format!("tarefas: stop of {id} not persisted ({e}) — it may return on restart"));
+                }
                 self.log(&format!("tarefas: task {id} stopped (by the user)"));
                 return (json!({"ok": true, "parada": id}), 200);
             }
@@ -4074,9 +4103,25 @@ raw-archive.jsonl (buffer keeps only the pending)"
         if msg.is_empty() {
             return (json!({"error": "msg is required"}), 400);
         }
+        // 5.60: the caps. The queue had no length or per-message
+        // bound: messages queued while no ask is running (or never
+        // injected) accumulated for the process' lifetime, and the
+        // body was an arbitrary-length client string
+        const QUEUE_CAP: usize = 50;
+        const QUEUE_MSG_MAX: usize = 4000;
         let mut q = self.user_queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(msg.to_string());
-        self.log(&format!("queue: added message ({} chars)", msg.len()));
+        if q.len() >= QUEUE_CAP {
+            self.log("queue: full (cap) — message dropped");
+            return (json!({"ok": false, "error": "queue full (50)"}), 413);
+        }
+        let msg: String = if msg.chars().count() > QUEUE_MSG_MAX {
+            let t: String = msg.chars().take(QUEUE_MSG_MAX).collect();
+            format!("{t}…")
+        } else {
+            msg.to_string()
+        };
+        q.push(msg);
+        self.log("queue: added message");
         (json!({"ok": true, "queue_len": q.len()}), 200)
     }
 
@@ -4358,7 +4403,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flags
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(rid.clone(), cancel.clone());
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let self2 = self.clone();
@@ -5296,9 +5341,18 @@ bounded probe of the catalog (max {})",
         if !approved {
             return (json!({"error": crate::lang::t(self.lang(), "auth_necessaria")}), 403);
         }
+        // 5.60 (R18): the process runs with a REAL timeout (slightly
+        // under the handler's 120s wait). The pre-5.60 path used
+        // run_shell (timeout None): a command that outran the 120s
+        // wait left the THREAD and the PROCESS orphaned — the thread
+        // held the channel until the (unbounded) process ended, and
+        // every such timeout leaked a thread + a running process. Now
+        // wait_child kills the child at the timeout and the thread
+        // returns cleanly
+        const RUN_TIMEOUT_SECS: u64 = 115;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let out = run_shell(&cmd, &cwd);
+            let out = run_shell_t(&cmd, &cwd, Some(RUN_TIMEOUT_SECS), None);
             let _ = tx.send(out);
         });
         match rx.recv_timeout(std::time::Duration::from_secs(120)) {
@@ -6442,11 +6496,12 @@ bounded probe of the catalog (max {})",
         // topic exists the filter is a no-op (nothing is held) — the
         // default behavior is unchanged
         if !temas.iter().any(|t| t.estado == topics::Estado::Ativo) {
-            temas.push(topics::Tema {
-                titulo: format!("tema {}", temas.len() + 1),
-                estado: topics::Estado::Ativo,
-                claims: Vec::new(),
-            });
+            // 5.60: the FIRST focus goes through add_tema (the pub
+            // door) so the registry's cap is enforced here too — the
+            // pre-5.60 direct `push` bypassed the eviction and a
+            // long-lived conversation stored 11 topics (measured)
+            let n = temas.len() + 1;
+            topics::add_tema(&mut temas, &format!("tema {n}"));
             if let Err(e) = topics::save(&self.graph, ctx_label, &temas) {
                 self.log(&format!("topicos: save falhou: {e}"));
             }
@@ -6454,7 +6509,16 @@ bounded probe of the catalog (max {})",
         let (primary, expanded) = topics::focus_filter(&primary, &expanded, &temas);
         if !primary.is_empty() {
             let mut t2 = temas.clone();
-            let ids: Vec<String> = primary.iter().map(|c| c.id.clone()).collect();
+            // 5.60: a claim ALREADY held by a parked/resolved topic
+            // must not be re-associated to the active one (double
+            // ownership: the held_map re-keys it and the parked topic
+            // re-exposes it on a resume). Drop the held ids
+            let held = topics::held_map(&t2);
+            let ids: Vec<String> = primary
+                .iter()
+                .map(|c| c.id.clone())
+                .filter(|id| !held.contains_key(id))
+                .collect();
             if topics::associate(&mut t2, &ids) {
                 if let Err(e) = topics::save(&self.graph, ctx_label, &t2) {
                     self.log(&format!("topicos: save falhou: {e}"));
@@ -6557,7 +6621,9 @@ bounded probe of the catalog (max {})",
         let Some(sink) = sink else {
             return true;
         };
-        let id = format!("rev{}", now_ts());
+        // 5.60: unique id (the same same-second collision as the
+        // shell auth — see ask())
+        let id = format!("rev{}-{}", now_ts(), self.req_seq.fetch_add(1, Ordering::SeqCst));
         let slot = Arc::new(AuthSlot::with_info(json!({
             "t": "revisao",
             "ficheiro": file,
@@ -6565,7 +6631,7 @@ bounded probe of the catalog (max {})",
         })));
         self.auth_pending
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), slot.clone());
         // dead channel (the client left) = refusal (conservative: don't
         // write without someone who saw the diff)
@@ -8205,15 +8271,23 @@ proceder."
         });
         let total_ms = t0.elapsed().as_millis() as u64;
         if ok {
-            if user {
-                // capture (v6): you don't talk to the baby without it learning.
-                // step 2: structured turn (question + answer
-                // + status) — the RAW stores the WITH-TOKEN version (never
-                // the value: plain file) and the context of where it came
-                // from. 5.50: the with-token version is not a promise
-                // anymore — auto_vault detects, STORES and redacts in the
-                // same pass (the ask already passed = the vault is open)
-                let user_v = match self.secrets.auto_vault(user_text) {
+            // 5.60: the question persisted is ALWAYS the tokenized
+            // version (never the raw value). The RAW already stored
+            // the token — but the ask_log stored `user_text` (the
+            // ORIGINAL): a pasted secret the detector caught landed
+            // in ask_log.jsonl in CLEARTEXT (the feedback file, 88 KB
+            // and growing, no rotation). Now the ask_log shares the
+            // RAW's token
+            let user_v = if user {
+                // capture (v6): you don't talk to the baby without it
+                // learning. step 2: structured turn (question + answer
+                // + status) — the RAW stores the WITH-TOKEN version
+                // (never the value: plain file) and the context of
+                // where it came from. 5.50: the with-token version is
+                // not a promise anymore — auto_vault detects, STORES
+                // and redacts in the same pass (the ask already passed
+                // = the vault is open)
+                match self.secrets.auto_vault(user_text) {
                     Ok(r) => r,
                     // in practice unreachable (the ask already passed
                     // = the vault is open; the values are already in
@@ -8224,7 +8298,11 @@ proceder."
                         self.log(&format!("auto-vault (raw): {e} — the capture keeps the original"));
                         user_text.to_string()
                     }
-                };
+                }
+            } else {
+                user_text.to_string()
+            };
+            if user {
                 if let Err(e) = self.raw.append_answer(
                     "api",
                     Some(ctx_label),
@@ -8236,12 +8314,26 @@ proceder."
                 }
             }
             // 4.1: persistent log of asks — the feedback's key.
-            // Stores the answer WITH THE TOKEN (raw, never the value)
+            // Stores the question AND the answer WITH THE TOKEN
+            // (never the value). 5.60: the answer is redacted before
+            // it is stored (the pre-5.60 code stored the raw model
+            // answer: a response carrying a secret value persisted it
+            // as-is — the response tripwire only LOGS, it never
+            // redacts)
+            let answer_v = match self.secrets.redact(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    // the vault locked mid-ask (rare): keep the raw
+                    // answer (the pre-5.60 behavior) but name it
+                    self.log(&format!("ask {rid}: answer redact failed ({e}) — stored raw"));
+                    raw.clone()
+                }
+            };
             if let Err(e) = self.ask_log.append(&AskRecord {
                 id: rid.clone(),
                 ts: now_ts(),
-                question: user_text.to_string(),
-                answer: raw.clone(),
+                question: user_v,
+                answer: answer_v,
                 status: status.clone(),
                 claim_ids: claim_ids.clone(),
             }) {
@@ -8350,13 +8442,26 @@ fn spawn_eval_from_parts(p: EvalParams) -> bool {
     *r = true;
     drop(r);
     let running_t = running.clone();
+    let log_path_t = log_path.clone();
     let ok = std::thread::Builder::new()
         .name("nous-eval".into())
         .spawn(move || {
-            eval_thread(EvalParams {
-                graph, upstream, secrets, gates, ops, traces,
-                golden, top_k, running: running_t, last, log_path, embed,
-            })
+            // 5.60: a panic in eval_thread used to leave the
+            // `running` flag stuck at true FOREVER (every later
+            // manual run and on-sleep eval was silently rejected by
+            // the guard). Catch it: reset the flag + log, so the
+            // next eval runs (the same pattern as compaction)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                eval_thread(EvalParams {
+                    graph, upstream, secrets, gates, ops, traces,
+                    golden, top_k, running: running_t.clone(), last, log_path: log_path_t.clone(), embed,
+                })
+            }));
+            if r.is_err() {
+                *running_t.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                let msg = "eval: panic caught; the running flag was reset (the next eval will run)";
+                append_log(&log_path_t, msg);
+            }
         })
         .is_ok();
     if !ok {
@@ -8913,8 +9018,16 @@ static BAT_SEQ: std::sync::atomic::AtomicU64 =
 #[cfg(windows)]
 fn next_bat() -> PathBuf {
     let n = BAT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // 5.60: + a RANDOM suffix. The pre-5.60 name was `pid-counter` —
+    // fully PREDICTABLE to any other process on the box (and the .bat
+    // sits in the world-visible %TEMP%). A sibling process could pre-
+    // create (symlink/hardlink) the next name and have our
+    // File::create land on IT, or race-read our command before
+    // cmd /C runs it. The random tail makes the name unguessable
+    // (the counter stays for uniqueness within the daemon)
+    let rnd = rand::random::<u64>();
     std::env::temp_dir()
-        .join(format!("nous-run-{}-{}.bat", std::process::id(), n))
+        .join(format!("nous-run-{}-{}-{rnd:016x}.bat", std::process::id(), n))
 }
 
 /// build 2: run the command in the user's shell (the Windows .bat
@@ -11340,6 +11453,14 @@ const SHELL_TIMEOUT_SECS: u64 = 120;
 /// cancelled — the auth may be essential for the solution). The user
 /// responds when they come back (TUI or web)
 const SHELL_AUTH_TIMEOUT_SECS: u64 = 300;
+/// 5.60: the HARD cap on the shell-auth wait (2 h). After it the
+/// daemon auto-refuses (a refusal is always safe) and logs it. The
+/// pre-5.60 "no hard timeout" policy parked the ask thread and a
+/// permanent /v1/status entry forever for a connected-but-gone
+/// client (a hung tab, the user walked away). 2 h covers a real
+/// absence (lunch, a meeting) without leaking a thread per abandoned
+/// auth
+const AUTH_HARD_TIMEOUT_SECS: u64 = 7200;
 /// 5.16l: the time the daemon waits for the user's APPROVAL of a
 /// paused tool call (they read the server's preview and decide;
 /// the timeout is a refusal, like the shell's — the server-side
@@ -11456,6 +11577,46 @@ fn git_destructive(seg: &str) -> bool {
     }
 }
 
+/// 5.60 (the user's approved fix for the A/B 5.55 hole): the
+/// interpreters (python/node/pwsh) are in the allowlist, so
+/// `python x.py` runs without an ask — the benefit the user wanted.
+/// But the SAME allowlist entry also covered INLINE CODE:
+/// `python -c "<arbitrary>"` / `node -e ...` / `pwsh -EncodedCommand ...`
+/// = remote code execution without an ask (a prompt-injection via a
+/// doc/webpage was a one-liner away). And `python -m pip install X`
+/// = package install (supply chain). Now: when the program is an
+/// interpreter, the segment ASKS if it carries an inline-code flag
+/// (-c / --command / -e / --eval / --exec / -EncodedCommand) or a
+/// pip/ensurepip -m. Running a FILE (`python x.py`) still runs free
+fn interp_inline(prog: &str, seg: &str) -> bool {
+    const INTERPRETERS: &[&str] =
+        &["python", "python3", "py", "node", "nodejs", "pwsh", "powershell"];
+    if !INTERPRETERS.contains(&prog) {
+        return false;
+    }
+    let mut toks = seg.split_whitespace().skip(1);
+    let mut after_m: Option<String> = None;
+    while let Some(t) = toks.next() {
+        let t = t.trim_matches(['"', '\'']);
+        let tl = t.to_lowercase();
+        // inline-code flags (any of these = arbitrary code runs)
+        if matches!(
+            tl.as_str(),
+            "-c" | "--command" | "-command" | "-e" | "--eval" | "--exec" | "-encodedcommand"
+        ) {
+            return true;
+        }
+        // -m <module>: pip / ensurepip = package install (supply
+        // chain) — ask; the other modules run like a file
+        if tl == "-m" {
+            if let Some(m) = toks.next() {
+                after_m = Some(m.trim_matches(['"', '\'']).to_lowercase());
+            }
+        }
+    }
+    matches!(after_m.as_deref(), Some("pip") | Some("ensurepip"))
+}
+
 fn shell_decision(
     allow: &[String],
     always: &[String],
@@ -11487,8 +11648,12 @@ fn shell_decision(
             .iter()
             .any(|l| l.iter().any(|a| a.eq_ignore_ascii_case(p)))
     };
-    // ALL the programs covered and no destructive git
-    if segs.iter().all(|(p, s)| ok(p) && !git_destructive(s)) {
+    // ALL the programs covered and no destructive git and no
+    // interpreter with inline code (the 5.60 ask gate)
+    if segs
+        .iter()
+        .all(|(p, s)| ok(p) && !git_destructive(s) && !interp_inline(p, s))
+    {
         ShellDecision::Run
     } else {
         ShellDecision::Ask
@@ -11697,11 +11862,20 @@ trait AskAuth: Send + Sync {
 /// the panel's /v1/stats): the REQUEST'S content (the kind "t" +
 /// the payload: the cmd, the diff, the choices) + the id — the web
 /// renders the same card it would have rendered in the stream and
-/// answers from there (POST /v1/auth or /v1/approval)
-pub(crate) fn pending_item(id: &str, slot: &AuthSlot) -> J {
+/// answers from there (POST /v1/auth or /v1/approval).
+/// 5.60 (B12): the `aviso` came back — the human text per kind,
+/// the one the panel's line and the web's dot show (the pre-5.59
+/// field that the 5.59 refactor dropped)
+fn pending_item(id: &str, slot: &AuthSlot) -> J {
     let mut v = slot.info.clone();
     v["id"] = json!(id);
     v["estado"] = json!("a_esperar_autorizacao");
+    v["aviso"] = json!(match v.get("t").and_then(|t| t.as_str()).unwrap_or("") {
+        "auth" => "a command awaits your authorization",
+        "revisao" => "a file change awaits your review",
+        "aprovacao" => "a decision awaits your choice",
+        _ => "a request awaits your response",
+    });
     v
 }
 
@@ -11720,14 +11894,21 @@ impl Daemon {
 
 impl AskAuth for Daemon {
     fn ask(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String {
-        let id = format!("auth{}", now_ts());
+        // 5.60: a UNIQUE id. The pre-5.60 `auth<unix-sec>` collided
+        // for two raises in the same second (two concurrent asks):
+        // the second insert overwrote the first map entry, so the
+        // first waiter polled an orphaned slot forever (no timeout)
+        // and the user's answer unblocked the WRONG ask. A
+        // per-daemon counter makes it unique (the same pattern as
+        // the proc ids and the task ids)
+        let id = format!("auth{}-{}", now_ts(), self.req_seq.fetch_add(1, Ordering::SeqCst));
         let slot = Arc::new(AuthSlot::with_info(json!({
             "t": "auth",
             "cmd": cmd
         })));
         self.auth_pending
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), slot.clone());
         // if there is no stream (or the client already left), there is no way to ask
         let alive = match sink {
@@ -11746,6 +11927,13 @@ impl AskAuth for Daemon {
         // solution). The user responds when they come back (TUI or
         // web)
         let warn_at = Duration::from_secs(SHELL_AUTH_TIMEOUT_SECS);
+        // 5.60: the HARD cap. The "no hard timeout" policy kept a
+        // connected-but-unresponsive client (a hung tab, the user
+        // walked away) parking this ask thread AND a permanent
+        // /v1/status entry forever. Now: after the cap the daemon
+        // auto-REFUSES (a refusal is always safe — the command does
+        // not run) and logs it. The user can re-ask
+        let hard_at = Duration::from_secs(AUTH_HARD_TIMEOUT_SECS);
         let mut warned = false;
         // poll (the authorization is a rare event; 200ms of grain is
         // enough and avoids the borrow traps of wait_timeout)
@@ -11757,6 +11945,17 @@ impl AskAuth for Daemon {
                 break;
             }
             drop(g);
+            // the HARD cap (the auto-refusal)
+            if start.elapsed() >= hard_at {
+                self.log(&format!(
+                    "shell: authorization {id} — no response in {}s; auto-refused (the command did not run; the user can re-ask)",
+                    AUTH_HARD_TIMEOUT_SECS
+                ));
+                if let Some(s) = &sink {
+                    let _ = s.event(json!({"t": "status", "msg": format!("authorization: no response in {}s — auto-refused", AUTH_HARD_TIMEOUT_SECS)}));
+                }
+                break;
+            }
             // the WARN (5 min): the TUI/web shows the warning (the
             // user sees it when they come back)
             if !warned && start.elapsed() >= warn_at {
@@ -11771,9 +11970,10 @@ impl AskAuth for Daemon {
                     let _ = s.event(json!({"t": "status", "msg": warn_msg}));
                 }
             }
-            // NO hard timeout: the daemon KEEPS WAITING (the auth may
-            // be essential). The only exit is the user's response or
-            // the client leaving (cancel)
+            // the daemon KEEPS WAITING until the hard cap (5.60): the
+            // auth may be essential, so a refusal is only automatic
+            // after the cap — before it, the only exits are the
+            // user's response or the client leaving (cancel)
             // 5.12 (P2.5): the client left — don't keep the ask alive
             if sink.is_some_and(|s| s.cancelled()) {
                 break;
@@ -11782,7 +11982,11 @@ impl AskAuth for Daemon {
         }
         self.auth_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         if resp.is_empty() {
-            let por_que: &str = "o client saiu (the user cancelled)";
+            let por_que: &str = if start.elapsed() >= hard_at {
+                "timeout (the hard cap) — auto-refused"
+            } else {
+                "o client saiu (the user cancelled)"
+            };
             self.log(&format!(
                 "shell: authorization {por_que} — treated as refusal"
             ));
@@ -12420,8 +12624,8 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         "code_index" => tool_code_index(graph, env, args, log),
         // 5.10 (A2/A3): the coding agent — files and shell
         "file_read" => tool_file_read(env, args),
-        "file_write" => tool_file_write(env, args),
-        "file_edit" => tool_file_edit(env, args),
+        "file_write" => tool_file_write(env, args, log),
+        "file_edit" => tool_file_edit(env, args, log),
         "file_search" => tool_file_search(env, args),
         "file_glob" => tool_file_glob(env, args),
         "run" => tool_run(env, args, log),
@@ -12487,6 +12691,53 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
                     "error: the data dir is not available".to_string(),
                 );
             };
+            // 5.60: plugin_reload COMPILES AND LOADS the crates in
+            // data/plugins/ — code written by the MODEL (plugin_create
+            // + file_write). Pre-5.60 it ran with no ask: a
+            // prompt-injection ("improve yourself, add a plugin") ended
+            // with arbitrary Rust COMPILED AND LINKED into the running
+            // daemon, with the daemon's full capabilities (vault,
+            // tools, network) and surviving until the restart. Now: an
+            // explicit ask showing the crates that will be compiled;
+            // only "s" counts. No channel = abort (fail-closed)
+            let pdir = crate::plugins::plugins_dir(dd);
+            let crates: Vec<String> = std::fs::read_dir(&pdir)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            let list = if crates.is_empty() {
+                "(no plugin crates found)".to_string()
+            } else {
+                crates.join(", ")
+            };
+            match (
+                env.and_then(|e| e.auth),
+                env.and_then(|e| e.sink.as_deref()),
+            ) {
+                (Some(auth), Some(sink)) => {
+                    let msg = format!(
+                        "plugin_reload: the following crates will be COMPILED AND LOADED into the daemon (model-written Rust): {list}. Allow?"
+                    );
+                    log(&format!("plugin_reload: {list} — asking the user"));
+                    let resp = auth.ask(&msg, Some(sink));
+                    if !matches!(resp.as_str(), "s" | "sim" | "y") {
+                        log("plugin_reload: the user did not authorize the reload — aborted");
+                        return ToolResult::Error(
+                            "the user did not authorize the plugin reload. Nothing was compiled or loaded.".to_string(),
+                        );
+                    }
+                }
+                _ => {
+                    log("plugin_reload: no channel to ask the user — aborted (fail-closed)");
+                    return ToolResult::Error(
+                        "plugin_reload needs the user's explicit authorization and there is no \
+way to ask (no interactive client). Aborted: nothing was compiled or loaded.".to_string(),
+                    );
+                }
+            }
             let mut reg = pl.lock().unwrap_or_else(|x| x.into_inner());
             let (loaded, failed) = {
                 let mut r = std::mem::take(&mut *reg);
@@ -13058,7 +13309,7 @@ impl SleepWatcher {
             cfg: &self.cfg, g: &self.graph, raw: &self.raw, upstream: upstream.as_ref(),
             m: &mut m, max_entries: Some(max_entries),
             secrets: &self.secrets, gates: &self.gates, ops: &self.ops,
-            lint_path: &self.lint_path, traces: &self.traces,
+            lint_path: &self.lint_path, traces: &self.traces, log_path: &self.log_path,
         }) {
             Ok(rep) => {
                 m.raw_entries = self.raw.total().unwrap_or(0);
@@ -13105,13 +13356,10 @@ impl SleepWatcher {
                 // channel (Telegram/WhatsApp/webhook, if configured)
                 if !rep.tuning_summary.is_empty() {
                     let msg = format!("auto-melhoramento: {}", rep.tuning_summary);
-                    self.alerts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(crate::tasks::Alert {
-                            ts: now_ts(),
-                            texto: msg.clone(),
-                        });
+                    crate::tasks::push_alert(
+                        &mut self.alerts.lock().unwrap_or_else(|e| e.into_inner()),
+                        msg.clone(),
+                    );
                     crate::notify_channel::send(
                         self.cfg.notify.as_ref(),
                         Some(self.secrets.as_ref()),
@@ -13185,6 +13433,23 @@ pub(crate) fn plugin_health_unhealthy(snapshot: &J) -> Vec<(String, u64, u64)> {
         .unwrap_or_default()
 }
 
+/// 5.60: the daemon.log's rotation threshold (20 MB). The log was
+/// unbounded (measured 12.8 MB and growing — every ask, tool call,
+/// auth and shell command lands there): a long-lived daemon grew it
+/// without bound, and it carries the cleartext cmd strings
+pub(crate) const LOG_ROTATE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 5.60: rotate the log in place (daemon.log -> daemon.log.1,
+/// overwriting the previous generation). One previous generation is
+/// kept (enough for a "what happened last night" look-back without
+/// keeping a year of cleartext commands)
+fn rotate_log(path: &Path) {
+    let file = path.file_name().unwrap_or_default();
+    let old = path.with_file_name(format!("{}.1", file.to_string_lossy()));
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::rename(path, &old);
+}
+
 pub(crate) fn append_log(path: &Path, msg: &str) {
     // one whole line per write, under a lock: writeln! issues several
     // writes and the parallel tool threads interleaved them (MEASURED
@@ -13193,6 +13458,14 @@ pub(crate) fn append_log(path: &Path, msg: &str) {
     let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
+    }
+    // 5.60: rotate before the append when the log is over the cap
+    // (under the same lock, so a concurrent writer does not interleave
+    // with the rename)
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > LOG_ROTATE_BYTES {
+            rotate_log(path);
+        }
     }
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

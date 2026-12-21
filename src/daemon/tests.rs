@@ -4108,6 +4108,57 @@ fn git_destructive_asks_even_with_git_in_the_allowlist() {
     );
 }
 
+// 5.60 (the user's approved fix for the A/B 5.55 hole): the
+// interpreters are in the allowlist, so running a FILE runs without an
+// ask, but inline code (-c / -e / -EncodedCommand / -m pip) ALWAYS asks
+#[test]
+fn interp_inline_file_runs_but_inline_code_asks() {
+    // the default allowlist has NO interpreter (the conservative set).
+    // The user's config adds them (the A/B 5.55): the whole point of the
+    // 5.60 gate is what happens ONCE an interpreter is allowlisted — a
+    // file runs, inline code asks
+    let mut allow = crate::config::ShellConfig::default().allow;
+    for p in ["python", "python3", "node", "pwsh", "powershell"] {
+        allow.push(p.to_string());
+    }
+    let vazias: &[String] = &[];
+    let d = |cmd: &str| shell_decision(&allow, vazias, vazias, vazias, cmd);
+    // a FILE runs free (the benefit the user wanted)
+    assert_eq!(d("python x.py"), ShellDecision::Run, "ficheiro roda");
+    assert_eq!(d("python3 main.py --fast"), ShellDecision::Run);
+    assert_eq!(d("node app.js"), ShellDecision::Run);
+    // a benign -m module runs free
+    assert_eq!(d("python -m json.tool data.json"), ShellDecision::Run);
+    // INLINE CODE always asks (RCE without an ask was the hole)
+    assert_eq!(
+        d(r#"python -c "import os; os.system('del x')""#),
+        ShellDecision::Ask,
+        "python -c pede"
+    );
+    assert_eq!(d("python -c x"), ShellDecision::Ask);
+    assert_eq!(d("python --command x"), ShellDecision::Ask);
+    assert_eq!(d("node -e 'console.log(1)'"), ShellDecision::Ask);
+    assert_eq!(d("node --eval x"), ShellDecision::Ask);
+    assert_eq!(d("pwsh -command (iex (iwr x))"), ShellDecision::Ask);
+    assert_eq!(
+        d("pwsh -EncodedCommand QQBC"),
+        ShellDecision::Ask,
+        "EncodedCommand pede"
+    );
+    // package install (supply chain) always asks
+    assert_eq!(d("python -m pip install X"), ShellDecision::Ask);
+    assert_eq!(d("python3 -m pip install X"), ShellDecision::Ask);
+    assert_eq!(d("python -m ensurepip"), ShellDecision::Ask);
+    // the ask survives even a global "sempre" on the interpreter
+    // (the inline code is what is dangerous, not the program)
+    let sempre = vec!["python".to_string()];
+    assert_eq!(
+        shell_decision(&allow, &sempre, vazias, vazias, "python -c x"),
+        ShellDecision::Ask,
+        "inline pede mesmo com 'sempre' no interprete"
+    );
+}
+
 // 5.13 (new session): the /novo — the exchanges before the marker
 // leave the session, the ones after stay; the memory (claims) is not
 // a session

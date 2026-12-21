@@ -354,6 +354,46 @@ fn tstr(s: &str) -> String {
         .to_string()
 }
 
+/// 5.60: keep only the 3 NEWEST `.bak-mcp-*` backups of the config.
+/// The pre-5.60 path kept every backup forever (measured 18 on disk,
+/// some carrying api_key lines in cleartext). The backups are named
+/// `<cfg>.bak-mcp-<ts>[-<n>]`; the ts is the sort key (newer last).
+/// Best-effort: a read_dir failure is ignored (the backup itself
+/// already happened)
+fn prune_mcp_backups(cfg_file: &Path) {
+    let Some(dir) = cfg_file.parent() else {
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    const MARKER: &str = ".bak-mcp-";
+    let mut baks: Vec<(u64, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(pos) = name.find(MARKER) else {
+            continue;
+        };
+        // the ts is the digits right after the marker
+        let ts_s = &name[pos + MARKER.len()..];
+        let ts: u64 = ts_s
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        baks.push((ts, e.path()));
+    }
+    if baks.len() <= 3 {
+        return;
+    }
+    baks.sort_by_key(|(ts, _)| *ts);
+    let drop = baks.len() - 3;
+    for (_, p) in baks.into_iter().take(drop) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// /mcps add <key> [arg]: appends the [[mcp.server]] section to
 /// the config. `arg` (the second word) means what the entry says
 /// (the `arg` field): "client_id" (the google OAuth ones —
@@ -512,6 +552,10 @@ pub fn add(
     }
     std::fs::copy(path, &bak)
         .map_err(|err| cf1("mcps_config_erro", format!("backup: {err}")))?;
+    // 5.60: the backup CAP — keep only the 3 newest .bak-mcp-* (the
+    // pre-5.60 path kept every one forever: measured 18 on disk, some
+    // carrying api_key lines in cleartext). The oldest are dropped
+    prune_mcp_backups(path);
     std::fs::write(path, &novo)
         .map_err(|err| cf1("mcps_config_erro", format!("escrita: {err}")))?;
     // the instructions the user follows

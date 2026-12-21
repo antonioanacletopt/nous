@@ -373,8 +373,9 @@ impl PluginRegistry {
         self.db_ffi
     }
     /// register a plugin (the loader calls this after a successful
-    /// load). A duplicate name is refused (the first wins, the
-    /// second is logged)
+    /// load). A duplicate name is refused (the first wins, the second
+    /// is a quiet no-op — 5.60: it used to log an "already registered"
+    /// error on every boot)
     pub fn register(
         &mut self,
         plugin: Arc<dyn Plugin>,
@@ -383,7 +384,10 @@ impl PluginRegistry {
     ) {
         let name = plugin.name().to_string();
         if self.plugins.iter().any(|p| p.name() == name) {
-            log(&format!("plugin: '{name}' already registered — the new one is refused"));
+            // 5.60: a REFUSED duplicate is a quiet no-op, not an error
+            // (the pre-5.60 line logged "already registered" on every
+            // boot: the built-in `hello` toy vs the `hello` crate in
+            // data/plugins/ — a normal, expected overlap, not a fault)
             return;
         }
         let provided = if manifest.provides.is_empty() {

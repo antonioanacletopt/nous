@@ -186,11 +186,17 @@ pub struct SleepParams<'a> {
     /// 5.40: the traces ring (the latency of the asks, in memory) —
     /// the retrieval tuner reads the window from here
     pub traces: &'a crate::telemetry::TraceRing,
+    /// 5.60: the daemon's log. Sleep runs on a detached thread and the
+    /// daemon is deployed detached (no console): an `eprintln!` here
+    /// goes NOWHERE (measured). The per-claim diagnostics that matter
+    /// (a verdict falling to 'new' on a bad classification) write to
+    /// the daemon log through this path
+    pub log_path: &'a Path,
 }
 
 pub fn run(p: &mut SleepParams) -> Result<Report> {
     let SleepParams {
-        cfg, g, raw, upstream, m, max_entries, secrets, gates, ops, lint_path, traces,
+        cfg, g, raw, upstream, m, max_entries, secrets, gates, ops, lint_path, traces, log_path,
     } = p;
     let cursor = g.meta_value("raw_cursor")? as u64;
     let mut entries = raw.pending(cursor)?;
@@ -512,7 +518,7 @@ If there are no claims in the text, respond [].";
                 g, existing: &existing, upstream, gates, secrets,
                 new: claim, new_source: &entries[i].source,
                 sleep_ts, llm_calls: &mut llm_calls, max_calls,
-                pace: &mut pace, err_log: &err_log,
+                pace: &mut pace, err_log: &err_log, log_path,
             })?;
             // caps: merges (duplicates with a valid target) and
             // invalidations (supersedes / contradicts)
@@ -885,12 +891,13 @@ struct ClassifyParams<'a> {
     max_calls: u64,
     pace: &'a mut Pace,
     err_log: &'a feedback::ErrorLog,
+    log_path: &'a Path,
 }
 
 fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
     let ClassifyParams {
         g, existing, upstream, gates, secrets, new, new_source,
-        sleep_ts, llm_calls, max_calls, pace, err_log,
+        sleep_ts, llm_calls, max_calls, pace, err_log, log_path,
     } = p;
     let mut best: Option<Verdict> = None;
     let mut best_chunk: &[Claim] = &[];
@@ -932,7 +939,8 @@ fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
         // 5.4: minimum pace between calls
         pace.wait();
         **llm_calls += 1;
-        let v = classify_one(gates, secrets, upstream, chunk, &new.text, new_source, &rid)?;
+        let ctx = ClassifyCtx { gates, secrets, upstream, log_path };
+        let v = classify_one(&ctx, chunk, &new.text, new_source, &rid)?;
         if v.action != "new" {
             let better = !matches!(&best, Some(b) if rank(&b.action) <= rank(&v.action));
             if better {
@@ -945,7 +953,7 @@ fn classify(p: &mut ClassifyParams) -> Result<Verdict> {
     sanity(&mut SanityParams {
         g, upstream, gates, secrets,
         chunk: best_chunk, new, v: &v,
-        llm_calls,
+        llm_calls, log_path,
     })
 }
 
@@ -962,11 +970,12 @@ struct SanityParams<'a> {
     new: &'a Extracted,
     v: &'a Verdict,
     llm_calls: &'a mut u64,
+    log_path: &'a Path,
 }
 
 fn sanity(p: &mut SanityParams) -> Result<Verdict> {
     let SanityParams {
-        g, upstream, gates, secrets, chunk, new, v, llm_calls,
+        g, upstream, gates, secrets, chunk, new, v, llm_calls, log_path,
     } = p;
     let mut out = v.clone();
     if out.action == "new" {
@@ -1071,7 +1080,8 @@ fn sanity(p: &mut SanityParams) -> Result<Verdict> {
     // disputed, no guessing (3.2).
     if out.action != "new" && out.ref_id.is_some() && out.reason.trim().len() < 4 {
         **llm_calls += 1;
-        let strict = match classify_one_strict(gates, secrets, upstream, chunk, &new.text, v, "reask") {
+        let ctx = ClassifyCtx { gates, secrets, upstream, log_path };
+        let strict = match classify_one_strict(&ctx, chunk, &new.text, v, "reask") {
             Ok(s) => s,
             Err(e) => {
                 // the re-ask failed (LLM): keep the original verdict
@@ -1120,10 +1130,18 @@ fn rank(action: &str) -> u8 {
     }
 }
 
+/// 5.60: the classification's shared context (5.60's log_path pushed
+/// classify_one past clippy's 7-argument cap; the struct groups the
+/// call's dependencies, the same pattern as ApplyParams in 5.40c)
+struct ClassifyCtx<'a> {
+    gates: &'a Gates,
+    secrets: &'a SecretStore,
+    upstream: &'a Upstream,
+    log_path: &'a Path,
+}
+
 fn classify_one(
-    gates: &Gates,
-    secrets: &SecretStore,
-    upstream: &Upstream,
+    ctx: &ClassifyCtx,
     existing: &[Claim],
     new_text: &str,
     new_source: &str,
@@ -1181,16 +1199,14 @@ equivalente\"}}\n\
 respond with ONLY a JSON object: {{\"action\": \"...\", \"ref_id\": \
 \"cX\" or null, \"reason\": \"...\"}}",
     );
-    parse_verdict(gates, secrets, upstream, system, &body, rid)
+    parse_verdict(ctx, system, &body, rid)
 }
 
 /// 3.2: the strict re-ask — a DIFFERENT prompt (the same prompt only
 /// reproduces the same brain error), without examples, with the doubt
 /// explicit.
 fn classify_one_strict(
-    gates: &Gates,
-    secrets: &SecretStore,
-    upstream: &Upstream,
+    ctx: &ClassifyCtx,
     existing: &[Claim],
     new_text: &str,
     v: &Verdict,
@@ -1213,19 +1229,21 @@ Existing claims:\n\
 respond with ONLY a JSON object: {{\"action\": \"...\", \"ref_id\": \
 \"cX\" or null, \"reason\": \"...\"}}"
     );
-    parse_verdict(gates, secrets, upstream, &system, &body, tag)
+    parse_verdict(ctx, &system, &body, tag)
 }
 
 /// classifier call + tolerant parsing (shared by the normal verdict
 /// and the strict re-ask).
 fn parse_verdict(
-    gates: &Gates,
-    secrets: &SecretStore,
-    upstream: &Upstream,
+    ctx: &ClassifyCtx,
     system: &str,
     body: &str,
     rid: &str,
 ) -> Result<Verdict> {
+    let gates = ctx.gates;
+    let secrets = ctx.secrets;
+    let upstream = ctx.upstream;
+    let log_path = ctx.log_path;
     // level 1 gates (v5): secret values never enter the LLM context
     // (the new fact's text can contain one)
     let system = gates::prompt_gated(gates, secrets, system)?;
@@ -1241,7 +1259,14 @@ fn parse_verdict(
                 // without a link) - classification is best-effort and
                 // sleep cannot block on one capricious call. The
                 // other chunks can still find links.
-                eprintln!("classification without a valid answer in this chunk (default: new): {msg}");
+                // 5.60: to the daemon's LOG (the detached deploy has
+                // no console — an eprintln here was invisible)
+                crate::daemon::append_log(
+                    log_path,
+                    &format!(
+                        "sleep {rid}: classification without a valid answer (default: new): {msg}"
+                    ),
+                );
                 return Ok(Verdict {
                     action: "new".to_string(),
                     ref_id: None,

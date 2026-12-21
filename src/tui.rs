@@ -2533,6 +2533,11 @@ pub fn panel_row(s: &str) -> (String, String, &'static str) {
             } else if value.contains(crate::lang::ct("pn_w_open"))
                 || value == crate::lang::ct("pn_w_dormir")
                 || value.contains(crate::lang::ct("pn_w_ativos"))
+                // 5.60 (B11): a pending authorization is the SAME
+                // kind of "this needs you" as an open breaker — the
+                // warn tone (the pre-5.60 line fell through to
+                // "plain": invisible against the noise)
+                || value.contains(crate::lang::ct("pn_auth_ate"))
             {
                 "warn"
             } else if value == crate::lang::ct("pn_w_fechado")

@@ -827,7 +827,7 @@ per call; call again for each distinct fact."
         ToolDef {
             name: "self_update".to_string(),
             read_only_hint: None,
-            description: "Rebuilds and RESTARTS the daemon from its own source, so the user can ask the Nous to change its own Rust code and see it live — no external editor. Steps: cargo build --release in the config's [self_update] src (the build asks the user for authorization, exactly like a shell command), back up the running binary to the data dir, deploy the new one, re-launch the daemon, probe /health. If the new daemon does not come up healthy, it ROLLS BACK to the previous binary automatically (the house never ends dead). Use when the user asks to update, rebuild, deploy, or restart the Nous after a code change ('actualiza o nous', 'recompila', 'faze o deploy do nosso novo codigo', 'reinicia com o novo binario'). It takes no arguments: the source dir and the port come from the config."
+            description: "Rebuilds and RESTARTS the daemon from its own source, so the user can ask the Nous to change its own Rust code and see it live — no external editor. Steps: cargo build --release in the config's [self_update] src (the build ALWAYS asks the user for explicit authorization, even though cargo is on the shell allowlist — a build is the daemon changing its own code, so it never runs unattended), back up the running binary to the data dir, deploy the new one, re-launch the daemon, probe /health. If the new daemon does not come up healthy, it ROLLS BACK to the previous binary automatically (the house never ends dead). Use when the user asks to update, rebuild, deploy, or restart the Nous after a code change ('actualiza o nous', 'recompila', 'faze o deploy do nosso novo codigo', 'reinicia com o novo binario'). It takes no arguments: the source dir and the port come from the config."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -1038,6 +1038,80 @@ fn http() -> &'static reqwest::blocking::Client {
     })
 }
 
+/// 5.60 (V5): is this an address we must not fetch (private /
+/// loopback / link-local / metadata)? A literal IP is checked
+/// directly; a hostname is resolved and EVERY resolved address is
+/// checked (a name pointing at a private range is blocked — the DNS
+/// rebinding / internal-name case). `0.0.0.0` and the unspecified
+/// ranges count as private too
+fn private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_broadcast()
+            || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_unicast_link_local()
+            || (v6.segments()[0] & 0xfe00) == 0xfc00, // fc00::/7 (unique local)
+    }
+}
+
+/// 5.60 (V5): the SSRF guard over a full http(s) url. Returns a short
+/// reason when the target is blocked, None when it may proceed. It
+/// does NOT connect — it only inspects the host (and resolves it)
+fn ssrf_block(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // strip a `:port` (digits only) and the `[...]` of an IPv6 literal
+    let host = hostport
+        .rsplit_once(':')
+        .map(|(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { hostport })
+        .unwrap_or(hostport)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.is_empty() {
+        return Some("no host in the url".to_string());
+    }
+    // a literal IP
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return if private_ip(ip) {
+            Some(format!("private/loopback ip {ip}"))
+        } else {
+            None
+        };
+    }
+    // well-known internal names
+    let hl = host.to_lowercase();
+    if hl == "localhost"
+        || hl.ends_with(".local")
+        || hl.ends_with(".internal")
+        || hl == "metadata"
+        || hl == "metadata.google.internal"
+    {
+        return Some(format!("internal host name {host}"));
+    }
+    // resolve and check every address
+    use std::net::ToSocketAddrs;
+    match (host, 0u16).to_socket_addrs() {
+        Ok(addrs) => {
+            for a in addrs {
+                if private_ip(a.ip()) {
+                    return Some(format!(
+                        "host {host} resolves to a private address ({})",
+                        a.ip()
+                    ));
+                }
+            }
+            None
+        }
+        Err(_) => Some(format!("host {host} does not resolve")),
+    }
+}
+
 /// fetches a page and returns the extracted text (the same extractor
 /// as /v1/web — one single path for "web to memory"). The error is
 /// a String: the loop returns it to the model in text (the model can
@@ -1048,6 +1122,19 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
         return Err(format!(
             "invalid url (it must start with http:// or https://): {url}"
         ));
+    }
+    // 5.60 (V5): the SSRF guard. The MODEL controls this URL (the tool
+    // is called by the brain, steerable by a doc/webpage). Without the
+    // guard, web_fetch could reach 127.0.0.1 (the daemon itself and
+    // local services), 169.254.169.254 (the cloud metadata endpoint —
+    // instance credentials), or the private LAN. The user's own door
+    // (/v1/web, token-gated, an explicit user choice) is NOT guarded:
+    // there the human named the URL. The guard checks the literal IP,
+    // the well-known names, and every RESOLVED address (a hostname
+    // that resolves to a private range is blocked too — the DNS
+    // rebinding / internal-name case)
+    if let Some(reason) = ssrf_block(url) {
+        return Err(format!("blocked url ({reason})"));
     }
     let resp = http()
         .get(url)
@@ -1222,5 +1309,38 @@ stroke=\"blue\" fill=\"none\"/></svg>";
     fn web_fetch_rejects_invalid_url_without_network() {
         assert!(web_fetch("ftp://x").is_err());
         assert!(web_fetch("nao-uma-url").is_err());
+    }
+
+    // 5.60 (V5): the SSRF guard — the model's URL must not reach the
+    // private ranges, the loopback, or the metadata endpoint
+    #[test]
+    fn ssrf_blocks_private_and_loopback() {
+        // literal IPs
+        assert!(ssrf_block("http://127.0.0.1/x").is_some());
+        assert!(ssrf_block("http://127.0.0.1:8642/v1/status").is_some());
+        assert!(ssrf_block("http://10.0.0.5/").is_some());
+        assert!(ssrf_block("http://192.168.1.1/").is_some());
+        assert!(ssrf_block("http://172.16.0.1/").is_some());
+        assert!(ssrf_block("http://169.254.169.254/latest/meta-data/").is_some());
+        assert!(ssrf_block("http://0.0.0.0/").is_some());
+        assert!(ssrf_block("http://[::1]/").is_some());
+        assert!(ssrf_block("http://[fc00::1]/").is_some());
+        // well-known internal names
+        assert!(ssrf_block("http://localhost/x").is_some());
+        assert!(ssrf_block("http://foo.local/").is_some());
+        assert!(ssrf_block("http://metadata/").is_some());
+        assert!(ssrf_block("http://metadata.google.internal/").is_some());
+        // a public literal IP is allowed (no network call here — the
+        // guard only inspects the host)
+        assert!(ssrf_block("http://8.8.8.8/").is_none());
+    }
+
+    #[test]
+    fn ssrf_allows_public_hostnames() {
+        // a resolvable public hostname passes (the test environment
+        // must resolve example.com; if it cannot, the guard reports
+        // "does not resolve" which is also a block — so we only
+        // assert the non-private literal-IP path for determinism)
+        assert!(ssrf_block("http://93.184.216.34/").is_none());
     }
 }

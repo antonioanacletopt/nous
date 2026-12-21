@@ -556,6 +556,10 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("pn_grafo", "grafo: {} claims", "graph: {} claims"),
     ("pn_pendentes", "  {} pendentes", "  {} pending"),
     ("pn_auth_pend", "autorizacoes: {} ativa(s) — responde na web", "authorizations: {} active — answer from the web"),
+    // 5.60 (B11): the tone's marker — the stable tail of the pending
+    // auths' line (panel_row turns it into the "warn" tone: the
+    // attention color, the same the "ABERTO/active" lines use)
+    ("pn_auth_ate", "responde na web", "answer from the web"),
     ("pn_sono_dormir", "sono: a dormir", "sleep: sleeping"),
     ("pn_sono_activo", "sono: activo", "sleep: active"),
     // 5.26: this line shows the CUMULATIVE total (stats.asks, the
@@ -624,6 +628,10 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_pensar", "a pensar...", "thinking..."),
     ("wb_sem_resp", "sem resposta", "no answer"),
     ("wb_erro_lig", "erro de ligacao", "connection error"),
+    // 5.60 (B1): the failed ANSWER's message — shown INSIDE the
+    // card (the buttons stay: the user retries; the pre-5.60 card
+    // vanished and the pending was stuck in the daemon)
+    ("wb_erro_resp", "erro ao enviar a resposta — o pedido continua pendente; tenta de novo", "error sending the answer — the request stays pending; try again"),
     ("wb_sem_lig", "sem ligacao", "no connection"),
     ("wb_estado", "estado", "status"),
     ("wb_relatorio", "relatorio", "report"),

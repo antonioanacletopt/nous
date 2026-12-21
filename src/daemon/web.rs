@@ -127,6 +127,7 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__PENSAR__", &l("wb_pensar"))
         .replace("__SEM_RESP__", &l("wb_sem_resp"))
         .replace("__ERRO_LIG__", &l("wb_erro_lig"))
+        .replace("__ERRO_RESP__", &l("wb_erro_resp"))
         .replace("__SEM_LIG__", &l("wb_sem_lig"))
         .replace("__IMG__", &l("wb_img"))
         .replace("__IMG_ERR__", &l("wb_img_err"))
@@ -330,6 +331,7 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </div>
 <script>
 var L={pensar:"__PENSAR__",sem_resp:"__SEM_RESP__",erro_lig:"__ERRO_LIG__",
+erro_resp:"__ERRO_RESP__",
 sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__",
 parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",modelo:"__MODELO__",aprovar:"__APROVAR__",
 recusar:"__RECUSAR__",sim:"__SIM__",nao:"__NAO__",sempre:"__SEMPRE__",
@@ -766,12 +768,14 @@ else if(j.t==="subagente"){
 if(curSt&&curSt.st){curSt.st.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
 else if(j.t==="modelo"){
 if(curSt&&curSt.st){curSt.st.textContent=L.modelo.replace("{}",j.etapa||"").replace("{}",j.modelo||"")}}
-else if(j.t==="auth"){var el=authCard(j);
-if(el){pendIds[j.id]=el}}
-else if(j.t==="revisao"){el=revCard(j);
-if(el){pendIds[j.id]=el}}
-else if(j.t==="aprovacao"){el=aprCard(j);
-if(el){pendIds[j.id]=el}}
+// 5.60 (B13): an event without an id registered the card under
+// pendIds["undefined"] (a map key, no way to answer or sync it)
+else if(j.t==="auth"){if(!j.id){return}
+var el=authCard(j);if(el){pendPut(j.id,el)}}
+else if(j.t==="revisao"){if(!j.id){return}
+el=revCard(j);if(el){pendPut(j.id,el)}}
+else if(j.t==="aprovacao"){if(!j.id){return}
+el=aprCard(j);if(el){pendPut(j.id,el)}}
 else if(j.t==="f"){finish(j.payload||{})}}
 fetch("/v1/ask-stream",{method:"POST",signal:curCtrl.signal,
 headers:{"Content-Type":"application/json"},
@@ -832,35 +836,50 @@ var dl=load();dl.push({r:"err",t:m});save(dl);add("err",m)}});}
 // card broke (MEASURED on the user's phone: "erro de ligacao
 // (ReferenceError answer is not defined)"). answer() takes no closure
 // state, so global is safe
-function answer(url,body,rm){return function(){
+// 5.60 (B1): a FAILED answer (the server refused, the network
+// dropped) used to remove the card anyway (.then/.catch both rm()):
+// the pending authorization was stuck in the daemon, the user had no
+// card to click, and /v1/status showed it forever. Now: success
+// removes; failure shows the error INSIDE the card and keeps the
+// buttons (the user retries; the pending stays alive and honest)
+function answer(url,body,cardEl,rm){return function(){
 fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
-body:JSON.stringify(body)}).then(function(){rm()}).catch(function(){rm()})}}
+body:JSON.stringify(body)}).then(function(r){
+if(r.ok){rm();return}
+var e=document.createElement("div");e.className="err";
+e.textContent=L.erro_resp;cardEl.appendChild(e)})
+.catch(function(){
+var e=document.createElement("div");e.className="err";
+e.textContent=L.erro_resp;cardEl.appendChild(e)})}}
 function authCard(j){
 var c=card(L.shell);
 var p=document.createElement("pre");p.textContent=j.cmd||"";
 c.appendChild(p);
-var rm=function(){c.remove()};
-btns(c,[[L.sim,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
-[L.sempre,answer("/v1/auth",{id:j.id,resposta:"sempre"},rm)],
-[L.nao,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]]);
+var id=j.id;
+var rm=function(){c.remove();if(pendIds[id]===c){delete pendIds[id]}};
+btns(c,[[L.sim,answer("/v1/auth",{id:id,resposta:"s"},c,rm)],
+[L.sempre,answer("/v1/auth",{id:id,resposta:"sempre"},c,rm)],
+[L.nao,answer("/v1/auth",{id:id,resposta:"n"},c,rm)]]);
 return c}
 function revCard(j){
 var c=card(L.revisao+" - "+(j.ficheiro||""));
 var p=document.createElement("pre");p.textContent=j.diff||"";
 c.appendChild(p);
-var rm=function(){c.remove()};
-btns(c,[[L.aprovar,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
-[L.recusar,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]]);
+var id=j.id;
+var rm=function(){c.remove();if(pendIds[id]===c){delete pendIds[id]}};
+btns(c,[[L.aprovar,answer("/v1/auth",{id:id,resposta:"s"},c,rm)],
+[L.recusar,answer("/v1/auth",{id:id,resposta:"n"},c,rm)]]);
 return c}
 function aprCard(j){
 var c=card(j.titulo||L.aprovacao);
 if(j.mensagem){var m=document.createElement("div");m.className="txt";
 m.textContent=j.mensagem;c.appendChild(m)}
-var rm=function(){c.remove()};
+var id=j.id;
+var rm=function(){c.remove();if(pendIds[id]===c){delete pendIds[id]}};
 var items=[];
 (j.escolhas||[]).forEach(function(e,i){
-items.push([e.n||(""+(i+1)),answer("/v1/approval",{id:j.id,escolha:""+i},rm)])});
-items.push([L.recusar,answer("/v1/approval",{id:j.id,escolha:"-1"},rm)]);
+items.push([e.n||(""+(i+1)),answer("/v1/approval",{id:id,escolha:""+i},c,rm)])});
+items.push([L.recusar,answer("/v1/approval",{id:id,escolha:"-1"},c,rm)]);
 btns(c,items);
 return c}
 env.addEventListener("click",ask);
@@ -937,33 +956,54 @@ panel.appendChild(row)})}).catch(function(){});}
 // phone) so the user can unblock from this page, and the dot shows
 // what is running (asks active + the pending count)
 var dot=document.getElementById("dot");
-var pendIds={},pendN=0;
+// 5.60 (B10): pendN was written every tick and read nowhere — gone
+var pendIds={};
+// 5.60 (B2): a card whose element LEFT the DOM (an old /novo, a
+// manual remove) is a dead registration: re-putting it would keep a
+// map entry with no element (orphan with live buttons, or a map
+// entry the answer() can never find). Drop it — the next pendSync
+// re-renders the card from the server's list
+function pendPut(id,el){
+if(!el||!el.isConnected){delete pendIds[id];return}
+pendIds[id]=el}
 function pendSync(d){
 var pend=(d.autorizacoes_pendentes)||[];
 Object.keys(pendIds).forEach(function(id){
-if(!pend.some(function(p){return p.id===id})){
-pendIds[id].remove();delete pendIds[id]}});
+var el=pendIds[id];
+var live=el&&el.isConnected;
+if(!live||!pend.some(function(p){return p.id===id})){
+if(live){el.remove()}
+delete pendIds[id]}});
 pend.forEach(function(p){
 if(pendIds[p.id]){return}
 var el=null;
 if(p.t==="auth"){el=authCard(p)}
 else if(p.t==="revisao"){el=revCard(p)}
 else if(p.t==="aprovacao"){el=aprCard(p)}
-if(el){pendIds[p.id]=el}});
-pendN=pend.length;
+if(el){pendPut(p.id,el)}});
 return pend}
+// 5.60 (B9): the tick's RESPONSES RACE. A slow /v1/status that
+// STARTED before the user answered (or before the card was removed)
+// can RETURN after the answer and carry a stale list — the old
+// code then re-rendered the answered card from the stale entry
+// (a ghost card, buttons included). A sequence token discards any
+// response that is not from the NEWEST tick
+var tickSeq=0;
 function tick(){
+var seq=++tickSeq;
 fetch("/health").then(function(r){return r.json()})
 .then(function(h){
 return fetch("/v1/status").then(function(r){return r.json()})
 .then(function(d){
+if(seq!==tickSeq){return}
 var pend=pendSync(d);
 dot.className="dot "+((h.status==="ok"&&pend.length===0)?"ok":"bad");
 dot.title=String(h.status)+": "+String(h.model||"")+" | "+
 L.a_correr+": "+(d.asks_activos||0)+" | "+L.pend+": "+pend.length;
 }).catch(function(){
-dot.className="dot bad";dot.title=L.sem_lig})})
-.catch(function(){dot.className="dot bad";dot.title=L.sem_lig});
+if(seq===tickSeq){dot.className="dot bad";dot.title=L.sem_lig}})})
+.catch(function(){
+if(seq===tickSeq){dot.className="dot bad";dot.title=L.sem_lig}});
 var a=document.getElementById("alertas");
 fetch("/v1/tarefas").then(function(r){return r.json()}).then(function(d){
 a.innerHTML="";

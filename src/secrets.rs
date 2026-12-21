@@ -335,7 +335,14 @@ impl SecretStore {
             out.push_str(&serde_json::to_string(e)?);
             out.push('\n');
         }
-        std::fs::write(&self.path, out)?;
+        // 5.60: ATOMIC (tmp + rename, the 5.38 pattern): the retrieve
+        // rewrites the WHOLE file on every access, so a hard kill
+        // mid-write used to corrupt the vault (a half-written line
+        // fails the load and EVERY ask fails its gates — the
+        // failure mode is total, not degraded). Now a crash leaves
+        // the previous file intact
+        crate::fstools::write_atomic(&self.path, out)
+            .map_err(|e| anyhow!("secrets.enc: {e}"))?;
         Ok(())
     }
 
@@ -455,7 +462,13 @@ impl SecretStore {
     pub fn auto_vault(&self, text: &str) -> Result<String> {
         for v in detect_secret_values(text) {
             let id = secret_id(&v);
-            let _ = self.store_scoped(&id, "", &v);
+            // 5.60: the store MUST succeed — a failed store (vault
+            // locked, disk) leaves the value unredacted in the text
+            // this call returns, breaking the invariant "the LLM
+            // context, the RAW and the tool results never hold the
+            // value". Fail like the prompt gates: the caller blocks
+            // (the pre-5.60 `let _ =` swallowed exactly that case)
+            self.store_scoped(&id, "", &v)?;
         }
         self.redact(text)
     }
@@ -476,7 +489,9 @@ impl SecretStore {
         if id != CHECK_ID {
             let e = map.get_mut(id).unwrap();
             e.last_access = crate::raw::now_ts();
-            e.access_count += 1;
+            // 5.60: saturating (a u32 counter in a hot loop would
+            // wrap/panic at the 4.29-billionth access)
+            e.access_count = e.access_count.saturating_add(1);
             self.save_map(&map)?;
         }
         Ok(Some(v))
@@ -709,7 +724,26 @@ fn secret_shaped(v: &str, min: usize) -> bool {
     if v.contains('/') || v.contains('@') || v.contains('#') {
         return false; // an url, an email, a fragment
     }
-    true
+    // 5.60: a TOKEN FRAGMENT is not a value. A broken span
+    // ("[[SEGREDO:" lopped by a 1200-char truncate, or the tail of
+    // a token the model echoed) leaves a fragment like
+    // "secret:90e331771087]]" — the EXACT poisoned shape 5.57
+    // measured, still born by the detector today (keyword "token"
+    // + secret_shaped passes: 22 chars, no /@#, 2 classes). Stored,
+    // it is a substring of the well-formed token, so redact nests a
+    // token inside a token and value_ids_in trips on every sleep.
+    // A real credential never carries a bracket, and never its own
+    // keyword: reject both
+    if v.contains('[') || v.contains(']') {
+        return false;
+    }
+    // the vault's own id shape ("secret:<12hex>") and the token's
+    // open ("SEGREDO:") — a value carrying the colon form is a
+    // fragment of OUR token system, never a credential (a password
+    // that merely starts with the word "segredo" is not touched:
+    // the check is the colon form, not the word)
+    let low = v.to_lowercase();
+    !low.starts_with("secret:") && !low.contains("segredo:")
 }
 
 /// 5.50: the end of a value run (the delimiters that end a token in
@@ -743,16 +777,20 @@ pub fn strip_token_spans(text: &str) -> String {
     while let Some(i) = rest.find(TOKEN_OPEN) {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        match tail.find(TOKEN_CLOSE) {
+        // 5.60: the token is single-line BY CONSTRUCTION (the id is
+        // hex; the spans are written inline). The close search must
+        // NOT cross a newline: a BROKEN open ("[[SEGREDO:" lopped by
+        // a truncate) followed later by an innocent `]]` (a bash
+        // test, a markdown line) used to swallow the free text
+        // between the two — a real secret on an intermediate line
+        // was downgraded to fact and never vaulted (measured 5.60
+        // probe). Now: the close is searched in the OPEN's own line;
+        // no close there = broken token, drop to the end of the line
+        let line_end = tail.find('\n').unwrap_or(tail.len());
+        match tail[..line_end].find(TOKEN_CLOSE) {
             Some(j) => rest = &tail[j + TOKEN_CLOSE.len()..],
-            // an unterminated open: the tail is a broken token —
-            // drop to the end of the line (the scans are line-based)
             None => {
-                if let Some(nl) = tail.find('\n') {
-                    rest = &tail[nl..];
-                } else {
-                    rest = "";
-                }
+                rest = &tail[line_end..];
                 break;
             }
         }
@@ -1068,6 +1106,65 @@ mod tests {
             strip_token_spans("sem tokens aqui"),
             "sem tokens aqui"
         );
+    }
+
+    // 5.60: the close search does NOT cross a newline. A broken open
+    // (the token lopped by a truncate) followed later by an innocent
+    // `]]` (a bash test) used to swallow the free text between the
+    // two — a real secret on an intermediate line was downgraded to
+    // fact and never vaulted (the 5.60 probe, measured)
+    #[test]
+    fn strip_token_spans_never_crosses_a_line() {
+        let text = "linha1 [[SEGREDO:abc\nlinha2 o valor real e Xk9mQ2vT8wR4pL7nB1cZ6\nlinha3 [[ -f x ]]";
+        let free = strip_token_spans(text);
+        assert!(free.contains("Xk9mQ2vT8wR4pL7nB1cZ6"), "{free:?}");
+        assert!(free.contains("linha3 [[ -f x ]]"), "{free:?}");
+        assert!(!free.contains("abc"), "the broken open drops only its own line: {free:?}");
+        // the same line still strips the whole span (the old behavior;
+        // the free text around the span, including its space, stays)
+        assert_eq!(
+            strip_token_spans("a [[SEGREDO:c1]] b\n[[SEGREDO:c2]] c"),
+            "a  b\n c"
+        );
+    }
+
+    // 5.60: a TOKEN FRAGMENT (the 1200-char truncate lopping the
+    // span's open, leaving "secret:90e331771087]]") is the EXACT
+    // poisoned shape 5.57 measured — the detector must not store it
+    #[test]
+    fn the_detector_rejects_token_fragments() {
+        // the measured poison shape: keyword + the fragment
+        let got = detect_secret_values("o token e secret:90e331771087]]");
+        assert!(got.is_empty(), "{got:?}");
+        // the vault's id shape (the colon form) is never a value
+        let got = detect_secret_values("a chave e secret:46a673c7e284");
+        assert!(got.is_empty(), "{got:?}");
+        // a broken open with the keyword inside
+        let got = detect_secret_values("x [[SEGREDO:secret:90e331771087");
+        assert!(got.is_empty(), "{got:?}");
+        // a password that merely STARTS with the word (no colon)
+        // still counts
+        let got = detect_secret_values("a senha e SegredoForte9x2mQ7vL3p");
+        assert_eq!(got, vec!["SegredoForte9x2mQ7vL3p".to_string()], "{got:?}");
+        // a real value next to a well-formed token: the value is
+        // still caught (5.57's guarantee, unchanged)
+        let got = detect_secret_values(
+            "o segredo e Xk9mQ2vT8wR4pL7nB1cZ6 e o velho e [[SEGREDO:c77]]",
+        );
+        assert_eq!(got, vec!["Xk9mQ2vT8wR4pL7nB1cZ6".to_string()], "{got:?}");
+    }
+
+    // 5.60: auto_vault FAILS CLOSED when the vault is locked (the
+    // pre-5.60 `let _ =` swallowed the store failure and returned
+    // the UNREDACTED text — the invariant was broken in exactly
+    // that case)
+    #[test]
+    fn auto_vault_fails_closed_when_locked() {
+        let dir = tmp("autovault-locked");
+        let store = SecretStore::open_locked(&dir).unwrap();
+        assert!(store.is_locked());
+        assert!(store.auto_vault("a password é MinhaSenhaForte123").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // 5.50: auto_vault = detect + store + redact in one pass (the

@@ -126,10 +126,135 @@ pub fn public_path(data_dir: &Path, name: &str) -> Option<PathBuf> {
     valid_tipo(name).then(|| data_dir.join("public").join(format!("{name}.html")))
 }
 
-/// the public page `name` (an optional ".html" suffix is accepted)
+/// 5.60 (V7): the public pages are served WITHOUT the token at
+/// /public/*, and the model can WRITE them (file_write to
+/// data/public/*.html). A `<script>` in a model-written page runs in
+/// the daemon's ORIGIN (the auth cookie lives on that domain): a
+/// prompt-injection that "publish a page" could carry a
+/// session-hijack. The sanitizer strips the executable constructs —
+/// `<script>` blocks, inline `on*=` event handlers, `javascript:`
+/// urls — BEFORE the page is served. It is a gate on the SERVE path
+/// (what must never leave the daemon is executable code); the file on
+/// disk is left as the user wrote it
+pub fn sanitize_public(html: &str) -> String {
+    let chars: Vec<char> = html.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    // pass 1: drop every <script ...> ... </script> block (case-
+    // insensitive, multiline). An unterminated <script drops to EOF
+    while i < n {
+        if chars[i] == '<' && starts_ci(&chars, i, "<script") {
+            let mut j = i + "<script".len();
+            let mut closed = false;
+            while j + "</script>".len() <= n {
+                if starts_ci(&chars, j, "</script>") {
+                    j += "</script>".len();
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            i = if closed { j } else { n };
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    strip_inline(&out)
+}
+
+/// case-insensitive prefix test at a char index
+fn starts_ci(chars: &[char], i: usize, pat: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    if i + p.len() > chars.len() {
+        return false;
+    }
+    p.iter()
+        .enumerate()
+        .all(|(k, c)| chars[i + k].eq_ignore_ascii_case(c))
+}
+
+/// pass 2: drop inline `on*=` event-handler attributes and
+/// `javascript:` urls (case-insensitive). The `on` must be a word
+/// start (the previous char is not alphanumeric) so that ordinary
+/// words/attributes containing "on" (content=, font-…) are untouched
+fn strip_inline(html: &str) -> String {
+    let chars: Vec<char> = html.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < n {
+        // on\w+=  (a word-start "on", a name, then '=')
+        if chars[i].is_ascii_alphabetic()
+            && starts_ci(&chars, i, "on")
+            && i + 2 < n
+            && chars[i + 2].is_ascii_alphanumeric()
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 2;
+            while j < n && chars[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j < n && chars[j] == '=' {
+                let mut k = j + 1;
+                if k < n && (chars[k] == '"' || chars[k] == '\'') {
+                    let q = chars[k];
+                    k += 1;
+                    while k < n && chars[k] != q {
+                        k += 1;
+                    }
+                    if k < n {
+                        k += 1;
+                    }
+                } else {
+                    while k < n && !chars[k].is_whitespace() && chars[k] != '>' {
+                        k += 1;
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+        // javascript:  (the value, to its closing quote or delimiter)
+        if starts_ci(&chars, i, "javascript:") {
+            let mut j = i + "javascript:".len();
+            if j < n && (chars[j] == '"' || chars[j] == '\'') {
+                let q = chars[j];
+                j += 1;
+                while j < n && chars[j] != q {
+                    j += 1;
+                }
+                if j < n {
+                    j += 1;
+                }
+            } else {
+                while j < n
+                    && !chars[j].is_whitespace()
+                    && chars[j] != '>'
+                    && chars[j] != ';'
+                    && chars[j] != ','
+                {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// the public page `name` (an optional ".html" suffix is accepted).
+/// 5.60 (V7): the content is sanitized before it leaves the daemon
+/// (the page is served on the daemon's origin without a token)
 pub fn public_page(data_dir: &Path, name: &str) -> Option<String> {
     let name = name.strip_suffix(".html").unwrap_or(name);
-    public_path(data_dir, name).and_then(|p| std::fs::read_to_string(p).ok())
+    public_path(data_dir, name)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|h| sanitize_public(&h))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -870,5 +995,35 @@ mod tests {
         assert!(public_page(&d, "../config").is_none());
         assert!(public_page(&d, "..%2Fconfig").is_none());
         assert!(public_page(&d, "").is_none());
+    }
+
+    // 5.60 (V7): a public page is served on the daemon's origin without
+    // a token; the model can write it. The sanitizer must strip the
+    // executable constructs before the page leaves the daemon
+    #[test]
+    fn sanitize_public_strips_scripts_handlers_and_javascript_urls() {
+        // <script> blocks are dropped (case-insensitive, multiline)
+        let h = "<html><body><p>oi</p><SCRIPT>\ndocument.cookie\n</script><p>tchau</p></body></html>";
+        let s = sanitize_public(h);
+        assert!(!s.to_lowercase().contains("<script"), "{s}");
+        assert!(!s.contains("document.cookie"), "{s}");
+        assert!(s.contains("<p>oi</p>"), "legit content stays: {s}");
+        assert!(s.contains("<p>tchau</p>"), "{s}");
+        // an unterminated <script drops to the end
+        let s = sanitize_public("<p>a</p><script>evil()");
+        assert!(!s.contains("evil"), "{s}");
+        assert!(s.contains("<p>a</p>"), "{s}");
+        // inline on*= handlers are dropped
+        let s = sanitize_public("<body onload=\"steal()\"><a onclick=\"x()\">l</a></body>");
+        assert!(!s.to_lowercase().contains("onload"), "{s}");
+        assert!(!s.to_lowercase().contains("onclick"), "{s}");
+        assert!(s.contains("<a >l</a>") || s.contains("<a>l</a>"), "the link text stays: {s}");
+        // javascript: urls are dropped
+        let s = sanitize_public("<a href=\"javascript:steal()\">x</a>");
+        assert!(!s.to_lowercase().contains("javascript:"), "{s}");
+        // ordinary words/attributes containing "on" are untouched
+        let s = sanitize_public("<meta content=\"ok\"><span>font-face</span>");
+        assert!(s.contains("content=\"ok\""), "{s}");
+        assert!(s.contains("font-face"), "{s}");
     }
 }

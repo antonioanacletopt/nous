@@ -72,9 +72,15 @@ pub enum Intent {
 }
 
 /// The trigger table (normalized text: lowercase, no accents). The
-/// check is a substring, but `max_len` guards the short ambiguous
-/// ones: "fechado" triggers, "fechar o PR" doesn't. The order
-/// matters: the most specific phrases come first.
+/// order matters: the most specific phrases come first. 5.60: the
+/// check is ANCHORED, not a free substring (measured false
+/// positives: "vamos a outra cidade em janeiro" parked the topic on
+/// "vamos a outra"; "quando voltamos a casa" resumed with the hint
+/// "casa"). `max_len` still bounds the whole message:
+///   Resolvido / Estacionar -> the trigger must END the message
+///   (trailing punctuation tolerated: "fechado.", "fechado!").
+///   Retomar -> the trigger must BEGIN the message (the rest is the
+///   topic's hint).
 const TRIGGERS: &[(&str, Intent, usize)] = &[
     // resumed (explicit "back to" — checked first)
     ("voltamos ao", Intent::Retomar(None), 80),
@@ -113,31 +119,58 @@ const TRIGGERS: &[(&str, Intent, usize)] = &[
 /// Deterministic detection over the user's message (after norm_pt:
 /// lowercase + no accents, so "já está bem" and "ja esta bem" are
 /// the same). None = no trigger (the message is an ordinary ask).
+/// 5.60: ANCHORED matching (see the TRIGGERS doc): a closing intent
+/// (Resolvido/Estacionar) only fires when the trigger ENDS the
+/// message; a Retomar only fires when the trigger BEGINS it. This
+/// kills the measured false positives ("vamos a outra cidade em
+/// janeiro" is a sentence ABOUT another city, not a park; "quando
+/// voltamos a casa" is a question about going home, not a resume)
 pub fn detect(text: &str) -> Option<Intent> {
     let n = norm_pt(text.trim());
     if n.is_empty() {
         return None;
     }
+    // strip the surrounding punctuation/whitespace so an anchored
+    // match works on "fechado." / "fechado!" / " (fechado)"
+    let s = n
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';'))
+        .to_string();
+    if s.is_empty() {
+        return None;
+    }
     for (t, intent, max_len) in TRIGGERS {
-        if n.len() > *max_len {
+        if s.len() > *max_len {
             continue;
         }
-        if let Some(pos) = n.find(t) {
-            if matches!(intent, Intent::Retomar(_)) {
-                // the name: what follows the phrase is the topic's
-                // title ("voltamos ao modulo de faturas")
-                let resto = n[pos + t.len()..]
-                    .trim()
-                    .trim_matches(|c: char| c == ',' || c == '.' || c == '?');
-                let hint = if resto.trim().is_empty() {
-                    None
-                } else {
-                    Some(resto.trim().chars().take(60).collect())
-                };
-                return Some(Intent::Retomar(hint));
+        if matches!(intent, Intent::Retomar(_)) {
+            // BEGIN-anchored: the phrase starts the message; the rest
+            // is the topic's hint ("voltamos ao modulo de faturas")
+            if !s.starts_with(t) {
+                continue;
             }
-            return Some(intent.clone());
+            let resto = s[t.len()..]
+                .trim()
+                .trim_matches(|c: char| c == ',' || c == '.' || c == '?');
+            let hint = if resto.trim().is_empty() {
+                None
+            } else {
+                Some(resto.trim().chars().take(60).collect())
+            };
+            return Some(Intent::Retomar(hint));
         }
+        // END-anchored: the phrase closes the message
+        if !s.ends_with(t) {
+            continue;
+        }
+        // the char before the trigger must not be a word character
+        // glued to it (guards "jafechado" -> not "fechado")
+        let pre = &s[..s.len() - t.len()];
+        if let Some(c) = pre.chars().last() {
+            if !c.is_whitespace() && !matches!(c, ',' | '(' | '[' | '-' | ':') {
+                continue;
+            }
+        }
+        return Some(intent.clone());
     }
     None
 }
@@ -250,8 +283,11 @@ fn find_active(temas: &[Tema]) -> Option<usize> {
 
 /// Add a new active topic (the previous active one becomes parked;
 /// the registry's cap evicts the oldest resolved, then the oldest
-/// parked)
-fn add_tema(temas: &mut Vec<Tema>, titulo: &str) {
+/// parked). 5.60: pub — the conversation's first focus (born on the
+/// first ask, in the daemon) used to `push` DIRECTLY, bypassing the
+/// eviction: a long-lived conversation grew past MAX_TEMAS (measured
+/// 11 topics stored)
+pub fn add_tema(temas: &mut Vec<Tema>, titulo: &str) {
     if let Some(i) = find_active(temas) {
         temas[i].estado = Estado::Estacionado;
     }
@@ -449,6 +485,7 @@ mod tests {
 
     #[test]
     fn detect_estacionar() {
+        // END-anchored (5.60): the phrase must CLOSE the message
         assert_eq!(
             detect("deixa esta por enquanto e vamos trabalhar na outra"),
             Some(Intent::Estacionar)
@@ -457,11 +494,17 @@ mod tests {
             detect("Deixa isto por enquanto"),
             Some(Intent::Estacionar)
         );
+        assert_eq!(detect("vamos trabalhar na outra"), Some(Intent::Estacionar));
         assert_eq!(
-            detect("vamos trabalhar na outra funcionalidade"),
-            Some(Intent::Estacionar)
+            detect("deixa esta por enquanto."),
+            Some(Intent::Estacionar),
+            "trailing punctuation is tolerated"
         );
         assert_eq!(detect("passamos para a outra"), Some(Intent::Estacionar));
+        // a sentence that merely CONTAINS the phrase in the middle is
+        // an ordinary ask (the measured false positive)
+        assert_eq!(detect("vamos trabalhar na outra funcionalidade"), None);
+        assert_eq!(detect("vamos a outra cidade em janeiro"), None);
     }
 
     #[test]
@@ -494,6 +537,19 @@ mod tests {
         assert_eq!(detect("esta bem, faz a tabela"), None);
         assert_eq!(detect("vamos trabalhar no outro ficheiro"), None);
         assert_eq!(detect("qual e a password da netflix?"), None);
+        // 5.60 (B7): the measured false positives — common sentences
+        // that merely CONTAIN a trigger must not move the focus
+        assert_eq!(
+            detect("quando voltamos a casa?"),
+            None,
+            "a question about going home is not a resume (the trigger is mid-sentence)"
+        );
+        assert_eq!(detect("vamos a outra cidade em janeiro"), None);
+        assert_eq!(
+            detect("quando fica resolvido o processo de vistoria?"),
+            None,
+            "a question about WHEN something resolves is not a resolve"
+        );
     }
 
     // ----- the registry (idempotent per conversation) -----
@@ -648,6 +704,29 @@ mod tests {
         assert_eq!(t[1].titulo, "modulo novo");
         assert_eq!(t[1].estado, Estado::Ativo);
         assert_eq!(t[0].estado, Estado::Estacionado);
+    }
+
+    // 5.60 (B4): the conversation's FIRST focus is born on the first
+    // ask via add_tema. Before the fix that path used a direct push
+    // and bypassed the eviction, so a registry that was already full
+    // (no active topic) grew past the cap. Now add_tema evicts first
+    #[test]
+    fn add_tema_respeita_o_cap_sem_topico_ativo() {
+        // a registry that is FULL of resolved/parked topics (no active)
+        let mut t: Vec<Tema> = (1..=MAX_TEMAS)
+            .map(|i| tema(&format!("t{i}"), Estado::Resolvido, 0))
+            .collect();
+        assert_eq!(t.len(), MAX_TEMAS);
+        assert!(find_active(&t).is_none(), "precondition: no active topic");
+        // the first-focus path (add_tema) must not grow past the cap
+        add_tema(&mut t, "tema novo");
+        assert!(t.len() <= MAX_TEMAS, "the cap holds: {}", t.len());
+        assert_eq!(
+            t.iter().filter(|x| x.estado == Estado::Ativo).count(),
+            1,
+            "exactly one active"
+        );
+        assert_eq!(t.last().unwrap().titulo, "tema novo");
     }
 
     #[test]

@@ -192,7 +192,10 @@ impl CacheStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.path, serde_json::to_string_pretty(cf)?)?;
+        // 5.60: ATOMIC (tmp + rename): a kill mid-write used to leave a
+        // half-written cache file; a reader saw it as corrupt and
+        // dropped the whole cache (a silent cold start)
+        crate::fstools::write_atomic(&self.path, serde_json::to_string_pretty(cf)?)?;
         Ok(())
     }
 

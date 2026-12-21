@@ -277,7 +277,11 @@ impl EmbedCacheStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(
+        // 5.60: ATOMIC (tmp + rename): embeddings.json is large and is
+        // rewritten whole on each save; a kill mid-write used to leave a
+        // corrupt file the reader dropped (a silent full re-embed on
+        // next boot). The rename swaps the whole file in one step
+        crate::fstools::write_atomic(
             &self.path,
             serde_json::to_string(c).map_err(|e| anyhow!("embeddings.json: {e}"))?,
         )?;

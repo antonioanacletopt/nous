@@ -3,6 +3,112 @@
 //! the daemon's private helpers through `super::*`.
 use super::*;
 
+/// 5.60: redact a string for the LOG (the daemon.log is a plain
+/// file that used to carry the cleartext cmd — if the detector
+/// missed a secret value, it would persist there). The cmd SENT to
+/// the user (auth.ask) and the one in /v1/status are NOT redacted
+/// (the user must see the real command to authorize it; those are
+/// token-gated). redact maps any known value to its token; a cmd
+/// that already carries tokens is unchanged
+fn redact_for_log(vault: Option<&SecretStore>, s: &str) -> String {
+    match vault {
+        Some(v) => v.redact(s).unwrap_or_else(|_| s.to_string()),
+        None => s.to_string(),
+    }
+}
+
+/// 5.60 (V13): the PROTECTED write targets — files the model must not
+/// write or edit without an explicit user authorization. Writing these
+/// is SELF-PRIVILEGE: the daemon's config.toml holds the shell
+/// allowlist/always (edit it and the model grants ITSELF commands that
+/// no longer ask), and the self-update source (edit it and self_update
+/// builds + deploys the model's own code). Returns the reason when the
+/// resolved path is protected
+fn protected_write(resolved: &Path, env: &ToolEnv) -> Option<String> {
+    // the daemon's config.toml: a sibling of the data dir in the
+    // installed home (%LOCALAPPDATA%\Nous\config.toml, with data_dir
+    // = %LOCALAPPDATA%\Nous\data)
+    if let Some(dd) = env.data_dir {
+        if let Some(home) = dd.parent() {
+            if same_path(resolved, &home.join("config.toml")) {
+                return Some(
+                    "the daemon's config.toml (it holds the shell's allowlist — \
+writing it is self-privilege)".to_string(),
+                );
+            }
+        }
+    }
+    // the self-update's source dir (any file under it)
+    if let Some(su) = env.self_update_cfg {
+        let src = su.src.trim();
+        if !src.is_empty() {
+            let sp = crate::fstools::resolve_path(&env.cwd, src);
+            if is_under(resolved, &sp) {
+                return Some(
+                    "the daemon's self-update source (the model's code would be \
+built + deployed by self_update)".to_string(),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+fn is_under(p: &Path, dir: &Path) -> bool {
+    let cp = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let cd = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    cp.starts_with(&cd)
+}
+
+/// 5.60 (V13): if the resolved path is protected, ask the user — only
+/// "s" counts (the scopes would re-open the door). No channel = refused
+/// (fail-closed: a self-privilege write never happens unattended)
+fn authorize_protected(resolved: &Path, env: &ToolEnv, log: &dyn Fn(&str)) -> Result<(), String> {
+    let Some(reason) = protected_write(resolved, env) else {
+        return Ok(());
+    };
+    match (env.auth, env.sink.as_deref()) {
+        (Some(auth), Some(sink)) => {
+            let msg = format!(
+                "write to a PROTECTED path: {} — {}. Allow this write?",
+                resolved.display(),
+                reason
+            );
+            log(&format!(
+                "protected path: {} — asking the user",
+                resolved.display()
+            ));
+            let resp = auth.ask(&msg, Some(sink));
+            if matches!(resp.as_str(), "s" | "sim" | "y") {
+                Ok(())
+            } else {
+                log(&format!(
+                    "protected path: {} — refused by the user",
+                    resolved.display()
+                ));
+                Err("the user did not authorize writing to this protected path"
+                    .to_string())
+            }
+        }
+        _ => {
+            log(&format!(
+                "protected path: {} — no channel to ask; refused",
+                resolved.display()
+            ));
+            Err(format!(
+                "writing to this protected path ({reason}) needs the user's explicit \
+authorization and there is no way to ask — refused"
+            ))
+        }
+    }
+}
+
 /// build 5.7: the tools loop of the answer — the model can
 /// ACT (opencode concept: the agent iterates tool calls until
 /// it has material to answer). Bounded: MAX_TOOL_ROUNDS rounds
@@ -180,7 +286,7 @@ pub(super) fn tool_file_read(env: Option<&ToolEnv>, args: &J) -> ToolResult {
 }
 
 /// 5.10 (A2): write — creates/rewrites the file
-pub(super) fn tool_file_write(env: Option<&ToolEnv>, args: &J) -> ToolResult {
+pub(super) fn tool_file_write(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
     };
@@ -196,12 +302,17 @@ pub(super) fn tool_file_write(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     // creations gets registered AFTER the write (the canonicalize only
     // matches when the file exists) — the revert deletes it and the diff
     // shows it (all the lines "+")
-    let new_file = std::fs::metadata(crate::fstools::resolve_path(
-        &env.cwd,
-        &path,
-    ))
-    .map(|m| !m.is_file())
-    .unwrap_or(true);
+    // 5.60 (V13): a PROTECTED path asks the user first (the model
+    // writing the daemon's config.toml = self-privilege; writing the
+    // self-update source = code that self_update would deploy). No
+    // channel = refused (fail-closed)
+    let resolved = crate::fstools::resolve_path(&env.cwd, &path);
+    if let Err(e) = authorize_protected(&resolved, env, log) {
+        return ToolResult::Error(e);
+    }
+    let new_file = std::fs::metadata(&resolved)
+        .map(|m| !m.is_file())
+        .unwrap_or(true);
     match crate::fstools::write_file(&env.cwd, &path, content) {
         Ok(t) => {
             if new_file {
@@ -216,7 +327,7 @@ pub(super) fn tool_file_write(env: Option<&ToolEnv>, args: &J) -> ToolResult {
 }
 
 /// 5.10 (A2): edit — old_string/new_string (exact + unique match)
-pub(super) fn tool_file_edit(env: Option<&ToolEnv>, args: &J) -> ToolResult {
+pub(super) fn tool_file_edit(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
     let Some(env) = env else {
         return ToolResult::Error("error: the file tools need the user's CWD".to_string());
     };
@@ -226,6 +337,11 @@ pub(super) fn tool_file_edit(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     let replace_all = args.get("replace_all").and_then(|r| r.as_bool()).unwrap_or(false);
     if path.trim().is_empty() {
         return ToolResult::Error("error: missing 'path' argument".to_string());
+    }
+    // 5.60 (V13): the protected-path gate (same as file_write)
+    let resolved = crate::fstools::resolve_path(&env.cwd, &path);
+    if let Err(e) = authorize_protected(&resolved, env, log) {
+        return ToolResult::Error(e);
     }
     if let Some(rid) = &env.snap_rid {
         snap_coow(rid, &env.cwd, &path);
@@ -294,7 +410,7 @@ pub(super) fn tool_run(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> T
         // No channel (non-interactive path) = fail-soft: does not run
         match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
-                log(&format!("shell: {cmd} outside the allowlist — asking the user"));
+                log(&format!("shell: {} outside the allowlist — asking the user", redact_for_log(env.vault, &cmd)));
                 let resp = auth.ask(&cmd, Some(sink));
                 // 5.13 (T2): the user chooses the SCOPE of the authorization —
                 // s (just this time) / sessao (until the daemon restarts)
@@ -398,7 +514,8 @@ to kill it, process_kill (id: \"{id}\").",
             let output = format_output(&o);
             let exit = o.status.code().unwrap_or(-1);
             log(&format!(
-                "shell: executed {cmd} (exit {exit}, {} chars)",
+                "shell: executed {} (exit {exit}, {} chars)",
+                redact_for_log(env.vault, &cmd),
                 output.chars().count()
             ));
             if o.status.success() {
@@ -1035,7 +1152,14 @@ pub(super) fn tool_schedule_task(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&
         );
     };
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-    let t = s.add(texto, freq);
+    // 5.60: the cap (a task is a full LLM ask when due; the number
+    // of scheduled asks bounds the cost and the compounding)
+    let Some(t) = s.add(texto, freq) else {
+        return ToolResult::Error(format!(
+            "error: the task list is full ({} is the cap). Stop a task first (`tarefa parar <id>`) — the user's schedule is the priority",
+            crate::tasks::MAX_TASKS
+        ));
+    };
     let id = t.id.clone();
     let freq_disp = crate::tasks::freq_display(&t.freq);
     if let Err(e) = s.save() {
@@ -1119,9 +1243,7 @@ pub(super) fn tool_notify(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -
             "error: notify needs the daemon's context (the chat)".to_string(),
         );
     };
-    q.lock()
-        .unwrap()
-        .push(crate::tasks::Alert { ts: now_ts(), texto: msg.to_string() });
+    crate::tasks::push_alert(&mut q.lock().unwrap_or_else(|e| e.into_inner()), msg.to_string());
     log(&format!(
         "notify: alert enqueued: '{}'",
         msg.chars().take(120).collect::<String>()
@@ -2021,66 +2143,43 @@ source dir that builds nous)".to_string(),
             src_path.display()
         ));
     }
-    // the build: `cargo build --release` in the source dir. The command
-    // goes through the shell's policy exactly like the `run` tool would:
-    // a `cargo` outside the allowlist asks the user (s / sessao / sempre)
+    // the build: `cargo build --release` in the source dir.
+    // 5.60: self_update ALWAYS asks the user, independent of the
+    // shell's allowlist. The pre-5.60 path ran the build through
+    // shell_decision — but `cargo` is in the allowlist (the user's
+    // A/B 5.55), so the decision was ALWAYS Run and the ask never
+    // fired. That is the prompt-injection RCE door: a malicious
+    // doc/webpage steers the model to edit the source and call
+    // self_update, which builds + auto-deploys code that SURVIVES
+    // every restart. Now: an explicit ask, every time. Only "s"
+    // counts — the scopes (sessao/projeto/global) are refused,
+    // because an "always" self_update would re-open the exact door
+    // this closes
     let cmd = "cargo build --release";
-    let session_now = env.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let decision = shell_decision(&env.allow, &env.always, &env.always_proj, &session_now, cmd);
-    let mut authorized = matches!(decision, ShellDecision::Run);
-    if !authorized {
-        match (env.auth, env.sink.as_deref()) {
+    match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
-                log(&format!("self_update: {cmd} outside the allowlist — asking the user"));
+                log(&format!("self_update: {cmd} — asking the user (always, even with cargo allowlisted)"));
                 let resp = auth.ask(cmd, Some(sink));
-                let progs = shell_programs(cmd);
                 match resp.as_str() {
-                    "s" | "sim" | "y" => authorized = true,
-                    "sessao" => {
-                        let mut s = env.session.lock().unwrap_or_else(|e| e.into_inner());
-                        for p in &progs {
-                            if !s.iter().any(|x| x.eq_ignore_ascii_case(p)) {
-                                s.push(p.clone());
-                            }
-                        }
-                        log(&format!("self_update: {progs:?} authorized for the session"));
-                        authorized = true;
+                    "s" | "sim" | "y" => {
+                        log("self_update: the user authorized this build");
                     }
-                    "projeto" => {
-                        if let Some(p) = env.always_proj_path.as_ref() {
-                            for prog in &progs {
-                                shell_always_add(p, prog, log);
-                            }
-                        }
-                        log(&format!("self_update: {progs:?} authorized for the project"));
-                        authorized = true;
+                    _ => {
+                        log("self_update: the user did not authorize the build — aborted");
+                        return ToolResult::Error(
+                            "the user did not authorize the build. The self-update is aborted \
+(none was changed)".to_string(),
+                        );
                     }
-                    "global" | "sempre" => {
-                        if let Some(p) = env.always_path.as_ref() {
-                            for prog in &progs {
-                                shell_always_add(p, prog, log);
-                            }
-                        }
-                        log(&format!("self_update: {progs:?} authorized forever (global)"));
-                        authorized = true;
-                    }
-                    _ => {}
-                }
-                if !authorized {
-                    return ToolResult::Error(
-                        "the user did not authorize the build. The self-update is aborted \
-(nothing was changed)".to_string(),
-                    );
                 }
             }
             _ => {
-                log("self_update: the build is outside the allowlist and no channel to ask — aborted");
+                log("self_update: no channel to ask the user — aborted (fail-closed)");
                 return ToolResult::Error(
-                    "the build needs the user's authorization and there is no way to ask \
-(no interactive client). The self-update is aborted (nothing was changed)".to_string(),
+                    "self_update always needs the user's explicit authorization and there is no \
+way to ask (no interactive client). The self-update is aborted (nothing was changed)".to_string(),
                 );
             }
-        }
     }
     // the build (a release build is slow: a generous timeout; the partial
     // output comes back so the user sees where it stalled)

@@ -2860,11 +2860,16 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
             // (empty ring: the tuner sees only the verdicts)
             let traces = telemetry::TraceRing::new();
             let lint_path = data.join("lint.jsonl");
+            // 5.60: the CLI's sleep logs its per-claim diagnostics to a
+            // file too (the console stays clean; the daemon uses its own
+            // log path) — the same append_log format, a separate file so
+            // the two writers do not interleave
+            let sleep_log = data.join("sleep.log");
             let rep = sleep::run(&mut sleep::SleepParams {
                 cfg: &cfg, g, raw: &raw, upstream: &up,
                 m: &mut m, max_entries: None,
                 secrets: &vault, gates: &gates, ops: &ops,
-                lint_path: &lint_path, traces: &traces,
+                lint_path: &lint_path, traces: &traces, log_path: &sleep_log,
             })?;
             m.raw_entries = raw.total()?;
             m.save(&mpath)?;

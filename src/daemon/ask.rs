@@ -436,18 +436,29 @@ degraded={degraded})"
                     "{rid}: session: degenerate answer ({} non-ws chars) stored as a failed ask — the model would imitate its own junk",
                     raw.chars().filter(|c| !c.is_whitespace()).count()
                 ));
-                d.raw
+                // 5.60: a failed RAW capture is LOGGED (the pre-5.60
+                // `.ok()` swallowed it: the feedback dataset lost turns
+                // silently, and no one could tell why)
+                if let Err(e) = d.raw
                     .append_answer("cli", Some(&ctx_raw), &raw_q, None, Some("error"))
-                    .ok();
+                {
+                    d.log(&format!("{rid}: RAW capture failed: {e}"));
+                }
             } else {
-                d.raw
+                // 5.60: logged (see above)
+                if let Err(e) = d.raw
                     .append_answer("cli", Some(&ctx_raw), &raw_q, Some(&raw), Some(&status))
-                    .ok();
+                {
+                    d.log(&format!("{rid}: RAW capture failed: {e}"));
+                }
             }
         } else {
-            d.raw
+            // 5.60: logged (see above)
+            if let Err(e) = d.raw
                 .append_answer("cli", Some(&ctx_raw), &raw_q, None, Some("error"))
-                .ok();
+            {
+                d.log(&format!("{rid}: RAW capture failed: {e}"));
+            }
         }
         if ok {
             // the CONTINUOUS TASK (the user's standard: "make it to the

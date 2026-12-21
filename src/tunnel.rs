@@ -147,7 +147,10 @@ pub fn state(data_dir: &Path) -> serde_json::Value {
 }
 
 fn write_state(data_dir: &Path, v: &serde_json::Value) {
-    let _ = std::fs::write(data_dir.join(STATE_FILE), v.to_string());
+    // 5.60: ATOMIC (tmp + rename). A hard kill mid-write used to leave a
+    // half-written state file that `state()` read as Null — the panel
+    // showed "no tunnel" for a tunnel that was running
+    let _ = crate::fstools::write_atomic(&data_dir.join(STATE_FILE), v.to_string());
 }
 
 /// is the pid alive? (a small probe, cross-platform). MEASURED on
@@ -246,10 +249,15 @@ fn wait_healthy(
             last_ok = now;
             continue;
         }
-        if now - last_ok >= STUCK_SECS as i64 {
+        // 5.60: saturating (a clock step backwards made `now - last_ok`
+        // a raw i64 subtraction: underflow = a panic in debug, a wrap in
+        // release). The stuck window is measured from the last healthy
+        // poll; a backwards step just resets the window, it never kills
+        let since_ok = now.saturating_sub(last_ok);
+        if since_ok >= STUCK_SECS as i64 {
             log(&format!(
                 "tunnel: alive but no connection to the edge for {}s (pid {pid}) - killing to respawn (self-healing)",
-                now - last_ok
+                since_ok
             ));
             pid_kill(pid);
             return code(child);
@@ -374,7 +382,9 @@ retry in 30s (the manual says where it must be)",
         };
         let pid = child.id();
         let since = crate::raw::now_ts();
-        let _ = std::fs::write(data_dir.join(PID_FILE), pid.to_string());
+        // 5.60: atomic (a torn pid file = a stale pid the cleanup
+        // could kill — or a dead pid it thinks is alive)
+        let _ = crate::fstools::write_atomic(&data_dir.join(PID_FILE), pid.to_string());
         write_state(data_dir, &state_json("ativo", pid, since));
         log(&format!("tunnel: cloudflared started (pid {pid})"));
         // 5.20: the watch = process death OR alive-but-disconnected
