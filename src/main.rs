@@ -4011,7 +4011,14 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
             // 2026-12-20: the brain (the upstream) is built INSIDE
             // Daemon::new (build_upstream) — the daemon refuses to
             // start without a resolvable model (loud error)
-            let d = daemon::Daemon::new(&cfg, g, raw, &data, vault)?;
+            // 5.56: which config was loaded (CWD wins over the installed
+            // home) — the daemon logs it at start. The A/B trap
+            // (2026-12-21) was exactly a stale dev config.toml in the
+            // CWD winning silently over the installed one
+            let cfg_file = config::Config::resolve(&cli.config)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let d = daemon::Daemon::new(&cfg, g, raw, &data, vault, &cfg_file)?;
             d.run()?;
         }
     }

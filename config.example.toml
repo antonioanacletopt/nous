@@ -161,6 +161,14 @@ top_k = 8
 # token_url = "" means the google token endpoint:
 # [[mcp.server]]
 # name = "tasks"
+# # 5.55: aliases = the words that make this server's tools
+# # MANDATORY in a chat ask that mentions them. `exact = true`
+# # matches only the exact word (no singular/plural fold — the
+# # generic EN word "task" no longer triggers a server named
+# # "tasks"); the user's PT phrasings still match through the
+# # aliases. Absent / false = the previous folding behavior.
+# aliases = ["tarefas", "tarefa"]
+# exact = true
 # url = "https://tasksmcp.googleapis.com/mcp/v1"
 # token_file = "C:\Users\voce\AppData\Local\Nous\tokens\tasks.txt"
 # client_id = "1234567890-abcdef.apps.googleusercontent.com"

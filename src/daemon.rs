@@ -1513,6 +1513,12 @@ pub struct Daemon {
     subagents: std::sync::Arc<crate::subagents::Subagents>,
     /// the data dir (the task CWDs + tasks.json live here)
     data_dir: PathBuf,
+    /// 5.56: the config file actually loaded (resolved by the same
+    /// rule as load: CWD wins, then the installed home). Logged at
+    /// start — the CWD-priority trap (A/B, 2026-12-21): a stale dev
+    /// config.toml in the CWD silently beat the installed one, and
+    /// no log line said which file the daemon had read
+    config_path: String,
     /// 5.17 remote: the shared API token (data/api-token, generated on
     /// first start, never in git). The house is public via the Cloudflare
     /// tunnel; a REMOTE /v1/* (the tunnel's headers mark it) must present
@@ -1916,6 +1922,7 @@ impl Daemon {
         raw: RawLog,
         data_dir: &Path,
         secrets: SecretStore,
+        config_path: &str,
     ) -> Result<Self> {
         let mpath = data_dir.join("metrics.json");
         let m = Metrics::load(&mpath);
@@ -1972,6 +1979,7 @@ impl Daemon {
         )));
         Ok(Self {
             cfg: Arc::new(cfg.clone()),
+            config_path: config_path.to_string(),
             graph: Arc::new(graph),
             raw: Arc::new(raw),
             upstream,
@@ -2652,10 +2660,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // "lost", with the pid)
         self.procs.restore(&|m| self.log(m));
         self.log(&format!(
-            "daemon started: api localhost:{}, model {}, sleep: cpu<{}% and free ram>{}% \
+            "daemon started: api localhost:{}, model {}, config {}, sleep: cpu<{}% and free ram>{}% \
              for {}min (check every {}s)",
-            port, self.cfg.upstream.model, idle.cpu_max_percent, idle.ram_free_min_percent,
-            idle.idle_for_minutes, idle.check_interval_secs
+            port, self.cfg.upstream.model, self.config_path, idle.cpu_max_percent,
+            idle.ram_free_min_percent, idle.idle_for_minutes, idle.check_interval_secs
         ));
         println!("a casa esta habitada.");
         println!("  api:   http://localhost:{port}/v1 (compativel OpenAI)");
@@ -2665,6 +2673,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
             idle.cpu_max_percent, idle.ram_free_min_percent, idle.idle_for_minutes
         );
         println!("  log:   {}", self.log_path.display());
+        println!("  config: {}", self.config_path);
 
         let watcher = SleepWatcher {
             cfg: self.cfg.clone(),
