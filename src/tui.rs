@@ -2272,6 +2272,28 @@ pub fn info_lines_from_data(
     if let Some(a) = stats["asks"].as_u64() {
         l.push(crate::lang::cf1("pn_asks", a.to_string()));
     }
+    // 5.59: the pending authorizations (from ANY client) — the
+    // user's standard: "does it need my decision or authorization?".
+    // The web renders the answerable card (its poll reads the same
+    // data); the panel shows the line + the content (the answer
+    // comes from the web or from the stream that raised it)
+    if let Some(a) = stats["auths_pendentes"].as_array() {
+        if !a.is_empty() {
+            l.push(crate::lang::cf1("pn_auth_pend", a.len().to_string()));
+            for p in a.iter().take(3) {
+                let q = match p["t"].as_str().unwrap_or("") {
+                    "auth" => p["cmd"].as_str().unwrap_or("?"),
+                    "revisao" => p["ficheiro"].as_str().unwrap_or("?"),
+                    "aprovacao" => p["titulo"]
+                        .as_str()
+                        .unwrap_or(p["tool"].as_str().unwrap_or("?")),
+                    _ => "?",
+                };
+                let q: String = q.chars().take(60).collect();
+                l.push(format!("  [{}] {}", p["id"].as_str().unwrap_or("?"), q));
+            }
+        }
+    }
     // 5.17.2: the background — what is running NOW and the last
     // results (the user does not have to ask "is it still working
     // or did it crash?"). Absent field (an old daemon) = the

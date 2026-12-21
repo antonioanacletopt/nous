@@ -1597,14 +1597,21 @@ pub struct Daemon {
 /// 5.10 (A3): an authorization in progress (the user has not answered yet).
 /// The answer arrives via /v1/auth (another request, another thread —
 /// the server is thread-per-connection) and whoever waits polls (rare event)
+/// 5.59: `info` keeps the REQUEST'S content (the kind + the payload):
+/// /v1/status can show it, and the user who opens the web/TUI later
+/// sees what is being asked and answers from there (before, the
+/// content only existed in the stream of the client that raised it —
+/// a block raised by OpenCode was unanswerable from the web)
 struct AuthSlot {
     ans: Mutex<Option<String>>,
+    info: J,
 }
 
 impl AuthSlot {
-    fn new() -> Self {
+    fn with_info(info: J) -> Self {
         Self {
             ans: Mutex::new(None),
+            info,
         }
     }
 }
@@ -1765,6 +1772,119 @@ impl Daemon {
             .map(|t| {
                 json!({"id": t.id, "ts": t.ultima, "ok": !t.obs.starts_with("erro:")})
             });
+        // 5.59: the pending authorizations (the content: the kind +
+        // the payload) — the panel says "something is waiting for
+        // your decision" from any surface (the web renders the
+        // answerable card on the same data). A variable (not a call
+        // inside the json!): the macro's recursion limit
+        let auths_pendentes = self.pending_auths();
+        // 5.17.2: what is running in the background (the
+        // panel: the user does not have to ask "is it still
+        // working or did it crash?") — the asks in progress,
+        // the task running (the scheduler), the eval, the
+        // embed warm-up, the background processes. A variable
+        // (not nested in the json!): the macro's recursion limit
+        let fundo = {
+            // every door (the stream, the buffered, the
+            // tasks): the in-flight counter, not the cancels
+            let tarefa = self
+                .task_running
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, t0)| json!({"id": id, "segs": t0.elapsed().as_secs()}));
+            json!({
+                "asks": self.asks_active.load(Ordering::Relaxed),
+                "tarefa": tarefa,
+                "eval": *self.eval_running.lock().unwrap_or_else(|e| e.into_inner()),
+                "warmup": self.embed_warm_running.load(Ordering::Relaxed),
+                "procs": procs_json
+            })
+        };
+        // 5.17.3: the bank (the auto-import's state)
+        let banco = json!({
+            "ligado": banco_st.linked(),
+            "ultimo_sync": banco_st.last_sync,
+            "valid_until": banco_st.valid_until,
+            "obs": banco_st.last_sync_obs
+        });
+        // 5.18: the tunnel (the phone's door) — the state
+        // file the tunnel's thread writes (Null = not
+        // configured: no token file)
+        let tunel = crate::tunnel::state(&self.data_dir);
+        let claims_total = self.graph.total_claims().unwrap_or(0);
+        // 3.6 (RAG plan): the by-status count (the deadlines
+        // expired by the decay)
+        let by_status = json!({
+            "doxa": self.graph.count_by_status("doxa").unwrap_or(0),
+            "verified": self.graph.count_by_status("verified").unwrap_or(0),
+            "disputed": self.graph.count_by_status("disputed").unwrap_or(0),
+            "false": self.graph.count_by_status("false").unwrap_or(0),
+            "superseded": self.graph.count_by_status("superseded").unwrap_or(0),
+            "deprecated": self.graph.count_by_status("deprecated").unwrap_or(0)
+        });
+        // 5.1: the silent deadlock of a provider as an event
+        let breaker = json!({
+            "abertos": self.upstream.breaker().open_stages(),
+            "aberturas_totais": self.upstream.breaker().opens_total(),
+            "estados": self.upstream.breaker().all_states().iter()
+                .map(|(k, s)| format!("{k}: {}", s.as_str()))
+                .collect::<Vec<_>>()
+        });
+        // 6.4: the answer cache (entries of the current generation)
+        let cache = json!({
+            "entries": self.cache.load().map(|c| c.entries.len()).unwrap_or(0),
+            "geracao": self.cache.load().map(|c| c.gen).unwrap_or_default()
+        });
+        // build 5.8: who answered in the chat (transparency: the
+        // routing measurement stays here, like everything else)
+        let roteios = json!({
+            "direto": self.routing_direct.load(Ordering::SeqCst),
+            "upstream": self.routing_upstream.load(Ordering::SeqCst),
+            "upstream_fallback": self
+                .routing_upstream_fallback
+                .load(Ordering::SeqCst),
+            "visao": self.routing_vision.load(Ordering::SeqCst)
+        });
+        // 5.17: the generic tabular layer (state only; Null = it
+        // did not open, the daemon runs without it)
+        let db = self
+            .db
+            .as_ref()
+            .map(|d| {
+                json!({
+                    "arquivo": d.path().display().to_string(),
+                    "versao": d.version()
+                })
+            })
+            .unwrap_or(serde_json::Value::Null);
+        // 6.6: the semantic path (the optional [embed]; absent =
+        // lexical only)
+        let embed = json!({
+            "disponivel": self.embed.is_some(),
+            "modelo": self.embed.as_deref().map(|e| e.model.clone()).unwrap_or_default(),
+            "attempted": self.embed.as_deref().map(|e| e.attempted()).unwrap_or(false),
+            "breaker_aberto": self.embed.as_deref().map(|e| e.breaker().is_open("embed")).unwrap_or(false),
+            "cache_entries": self.embed_cache.load().map(|c| c.entries.len()).unwrap_or(0),
+            "warmup_em_curso": self.embed_warm_running.load(Ordering::Relaxed)
+        });
+        // build 3: the proxy's model router (catalog of
+        // GET /models, declared capabilities, metrics per
+        // model, breaker per model). No upstream = absent.
+        let modelos = self
+            .models
+            .as_ref()
+            .map(|r| {
+                r.maybe_refresh();
+                r.json()
+            })
+            .unwrap_or(serde_json::Value::Null);
+        // 6.7: the vault (state; the values NEVER)
+        let vault = json!({
+            "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { crate::lang::t(self.lang(), "modo_aleatorio_v") },
+            "bloqueado": self.secrets.is_locked(),
+            "sessao_expira_em": self.secrets.session_expires_in()
+        });
         let payload = json!({
             "raw_entries": m.raw_entries,
             "sleep_runs": m.sleep_runs,
@@ -1787,122 +1907,47 @@ impl Daemon {
             "ultimo_sono": last_sleep,
             // 5.17.2: what is running in the background (the
             // panel: the user does not have to ask "is it still
-            // working or did it crash?") — the asks in progress,
-            // the task running (the scheduler), the eval, the
-            // embed warm-up, the background processes
-            "fundo": {
-                // every door (the stream, the buffered, the
-                // tasks): the in-flight counter, not the cancels
-                "asks": self.asks_active.load(Ordering::Relaxed),
-                "tarefa": self
-                    .task_running
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(id, t0)| {
-                        json!({"id": id, "segs": t0.elapsed().as_secs()})
-                    }),
-                "eval": *self.eval_running.lock().unwrap_or_else(|e| e.into_inner()),
-                "warmup": self.embed_warm_running.load(Ordering::Relaxed),
-                "procs": procs_json
-            },
+            // working or did it crash?")
+            "fundo": fundo,
+            // 5.59: the pending authorizations (the content: the
+            // kind + the payload) — the panel says "something is
+            // waiting for your decision" from any surface (the web
+            // renders the answerable card on the same data)
+            "auths_pendentes": auths_pendentes,
             // 5.17.2: the last task that ran + the heartbeat
             "ultima_tarefa": ultima_tarefa,
             "ultima_actividade": self.last_activity.load(Ordering::Relaxed),
             // 5.17.3: the bank (the auto-import's state)
-            "banco": {
-                "ligado": banco_st.linked(),
-                "ultimo_sync": banco_st.last_sync,
-                "valid_until": banco_st.valid_until,
-                "obs": banco_st.last_sync_obs
-            },
+            "banco": banco,
             // 8c: the plugins' METRICS (the auto-improvement's feedback,
             // visible in the panel)
             "plugins": self.plugins_payload(),
-            // 5.18: the tunnel (the phone's door) — the state
-            // file the tunnel's thread writes (Null = not
-            // configured: no token file)
-            "tunel": crate::tunnel::state(&self.data_dir),
+            // 5.18: the tunnel (the phone's door)
+            "tunel": tunel,
             "pending_raw": pending,
-            "claims_total": self.graph.total_claims().unwrap_or(0),
-            "by_status": {
-                "doxa": self.graph.count_by_status("doxa").unwrap_or(0),
-                "verified": self.graph.count_by_status("verified").unwrap_or(0),
-                "disputed": self.graph.count_by_status("disputed").unwrap_or(0),
-                "false": self.graph.count_by_status("false").unwrap_or(0),
-                "superseded": self.graph.count_by_status("superseded").unwrap_or(0),
-                // 3.6 (RAG plan): deadlines expired by the decay
-                "deprecated": self.graph.count_by_status("deprecated").unwrap_or(0)
-            },
+            "claims_total": claims_total,
+            "by_status": by_status,
             // phase 1.4: brain health per operation (600s window)
             "cerebro": self.brain_json(),
             // 5.1: the silent deadlock of a provider as an event
-            "breaker": {
-                "abertos": self.upstream.breaker().open_stages(),
-                "aberturas_totais": self.upstream.breaker().opens_total(),
-                "estados": self.upstream.breaker().all_states().iter()
-                    .map(|(k, s)| format!("{k}: {}", s.as_str()))
-                    .collect::<Vec<_>>()
-            },
+            "breaker": breaker,
             // 6.4: the answer cache (entries of the current generation)
-            "cache": {
-                "entries": self.cache.load().map(|c| c.entries.len()).unwrap_or(0),
-                "geracao": self.cache.load().map(|c| c.gen).unwrap_or_default()
-            },
-            // build 5.8: who answered in the chat (transparency:
-            // the routing measurement stays here, like everything else)
-            "roteios": {
-                "direto": self.routing_direct.load(Ordering::SeqCst),
-                "upstream": self.routing_upstream.load(Ordering::SeqCst),
-                "upstream_fallback": self
-                    .routing_upstream_fallback
-                    .load(Ordering::SeqCst),
-                "visao": self.routing_vision.load(Ordering::SeqCst)
-            },
+            "cache": cache,
+            // build 5.8: who answered in the chat (transparency)
+            "roteios": roteios,
             // 5.16t: the scheduled tasks (the panel shows the
             // counts only when non-zero; the details are in
             // /v1/tarefas)
             "tarefas": self.tasks.lock().unwrap_or_else(|e| e.into_inner()).len(),
             "alertas": self.alerts.lock().unwrap_or_else(|e| e.into_inner()).len(),
-            // 5.17: the generic tabular layer (state only; Null
-            // = it did not open, the daemon runs without it)
-            "db": self
-                .db
-                .as_ref()
-                .map(|d| {
-                    json!({
-                        "arquivo": d.path().display().to_string(),
-                        "versao": d.version()
-                    })
-                })
-                .unwrap_or(serde_json::Value::Null),
-            // 6.6: the semantic path (the optional [embed]; absent
-            // = lexical only)
-            "embed": {
-                "disponivel": self.embed.is_some(),
-                "modelo": self.embed.as_deref().map(|e| e.model.clone()).unwrap_or_default(),
-                "attempted": self.embed.as_deref().map(|e| e.attempted()).unwrap_or(false),
-                "breaker_aberto": self.embed.as_deref().map(|e| e.breaker().is_open("embed")).unwrap_or(false),
-                "cache_entries": self.embed_cache.load().map(|c| c.entries.len()).unwrap_or(0),
-                "warmup_em_curso": self.embed_warm_running.load(Ordering::Relaxed)
-            },
-            // build 3: the proxy's model router (catalog of
-            // GET /models, declared capabilities, metrics per
-            // model, breaker per model). No upstream = absent.
-            "modelos": self
-                .models
-                .as_ref()
-                .map(|r| {
-                    r.maybe_refresh();
-                    r.json()
-                })
-                .unwrap_or(serde_json::Value::Null),
+            // 5.17: the generic tabular layer (state only)
+            "db": db,
+            // 6.6: the semantic path (the optional [embed])
+            "embed": embed,
+            // build 3: the proxy's model router
+            "modelos": modelos,
             // 6.7: the vault (state; the values NEVER)
-            "vault": {
-                "modo": if self.secrets.mode() == crate::secrets::VaultMode::Passphrase { "passphrase" } else { crate::lang::t(self.lang(), "modo_aleatorio_v") },
-                "bloqueado": self.secrets.is_locked(),
-                "sessao_expira_em": self.secrets.session_expires_in()
-            },
+            "vault": vault,
             // 5.41: the providers (quota, usage, reset) — the panel
             // shows the cost visibility the user needs
             "providers": self.upstream.providers.json()
@@ -6513,7 +6558,11 @@ bounded probe of the catalog (max {})",
             return true;
         };
         let id = format!("rev{}", now_ts());
-        let slot = Arc::new(AuthSlot::new());
+        let slot = Arc::new(AuthSlot::with_info(json!({
+            "t": "revisao",
+            "ficheiro": file,
+            "diff": diff
+        })));
         self.auth_pending
             .lock()
             .unwrap()
@@ -6584,16 +6633,23 @@ bounded probe of the catalog (max {})",
     ) -> Option<usize> {
         let sink = sink?;
         let id = format!("apr{rid}",);
-        let slot = Arc::new(AuthSlot::new());
-        self.auth_pending
-            .lock()
-            .unwrap()
-            .insert(id.clone(), slot.clone());
         let choices: Vec<J> = req
             .choices
             .iter()
             .map(|(v, n)| json!({"v": v, "n": n}))
             .collect();
+        let slot = Arc::new(AuthSlot::with_info(json!({
+            "t": "aprovacao",
+            "server": server,
+            "tool": tool,
+            "titulo": req.title,
+            "mensagem": req.message,
+            "escolhas": choices
+        })));
+        self.auth_pending
+            .lock()
+            .unwrap()
+            .insert(id.clone(), slot.clone());
         // dead channel (the client left) = refusal (the call must
         // not run without the human who saw the card)
         if !sink.event(json!({
@@ -11637,10 +11693,38 @@ trait AskAuth: Send + Sync {
     fn ask(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String;
 }
 
+/// 5.59: the pending item for the payloads (the web's /v1/status,
+/// the panel's /v1/stats): the REQUEST'S content (the kind "t" +
+/// the payload: the cmd, the diff, the choices) + the id — the web
+/// renders the same card it would have rendered in the stream and
+/// answers from there (POST /v1/auth or /v1/approval)
+pub(crate) fn pending_item(id: &str, slot: &AuthSlot) -> J {
+    let mut v = slot.info.clone();
+    v["id"] = json!(id);
+    v["estado"] = json!("a_esperar_autorizacao");
+    v
+}
+
+impl Daemon {
+    /// 5.59: the pending authorizations WITH their content (the
+    /// web's /v1/status payload)
+    pub(crate) fn pending_auths(&self) -> Vec<J> {
+        self.auth_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, slot)| pending_item(id, slot))
+            .collect()
+    }
+}
+
 impl AskAuth for Daemon {
     fn ask(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String {
         let id = format!("auth{}", now_ts());
-        let slot = Arc::new(AuthSlot::new());
+        let slot = Arc::new(AuthSlot::with_info(json!({
+            "t": "auth",
+            "cmd": cmd
+        })));
         self.auth_pending
             .lock()
             .unwrap()

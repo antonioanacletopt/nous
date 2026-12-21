@@ -3993,6 +3993,29 @@ fn default_allowlist_covers_reading_and_asks_on_the_dangerous() {
     assert_eq!(d("for %f in (*) do rm %f"), ShellDecision::Ask);
 }
 
+// 5.59: the pending item carries the REQUEST'S content (the kind +
+// the payload + the id): the web's /v1/status and the panel show
+// what is being asked, and the user answers from there (the slot
+// stays open until /v1/auth)
+#[test]
+fn pending_item_carries_the_request_content() {
+    let slot = AuthSlot::with_info(json!({"t": "auth", "cmd": "curl --version"}));
+    let v = pending_item("auth123", &slot);
+    assert_eq!(v["t"], "auth");
+    assert_eq!(v["cmd"], "curl --version");
+    assert_eq!(v["id"], "auth123");
+    assert_eq!(v["estado"], "a_esperar_autorizacao");
+    // the answer has not arrived yet (the slot is open)
+    assert!(slot.ans.lock().unwrap().is_none());
+    // the review's card (the diff) rides the same way
+    let slot2 = AuthSlot::with_info(json!({"t": "revisao", "ficheiro": "a.rs", "diff": "+x"}));
+    let v2 = pending_item("rev1", &slot2);
+    assert_eq!(v2["t"], "revisao");
+    assert_eq!(v2["ficheiro"], "a.rs");
+    assert_eq!(v2["diff"], "+x");
+    assert_eq!(v2["id"], "rev1");
+}
+
 // 5.13 (fix, the user's MEASURED): "git is not always harmless,
 // it can destroy code, it depends on the cases" — the daily git
 // runs; the short list of what deletes work asks

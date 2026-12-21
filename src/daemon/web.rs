@@ -147,6 +147,8 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__SHELL__", &l("wb_shell"))
         .replace("__REVISAO__", &l("wb_revisao"))
         .replace("__APROVACAO__", &l("wb_aprovacao"))
+        .replace("__A_CORRER__", &l("wb_a_correr"))
+        .replace("__PEND__", &l("wb_pend"))
         .replace("__PARADO__", &l("wb_parado"))
         .replace("__AJUDA__", &l("wb_ajuda"))
         .replace("__CMD_NOVO__", &l("wb_cmd_novo"))
@@ -332,6 +334,7 @@ sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__
 parar:"__PARAR__",ferr:"__FERR__",subag:"__SUBAG__",modelo:"__MODELO__",aprovar:"__APROVAR__",
 recusar:"__RECUSAR__",sim:"__SIM__",nao:"__NAO__",sempre:"__SEMPRE__",
 shell:"__SHELL__",revisao:"__REVISAO__",aprovacao:"__APROVACAO__",
+a_correr:"__A_CORRER__",pend:"__PEND__",
 parado:"__PARADO__",env:"__ENV__",
 img:"__IMG__",img_err:"__IMG_ERR__",ficheiro:"__FICHEIRO__",
 ajuda:"__AJUDA__",cmd_novo:"__CMD_NOVO__",cmd_cancelar:"__CMD_CANCELAR__",
@@ -763,9 +766,12 @@ else if(j.t==="subagente"){
 if(curSt&&curSt.st){curSt.st.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
 else if(j.t==="modelo"){
 if(curSt&&curSt.st){curSt.st.textContent=L.modelo.replace("{}",j.etapa||"").replace("{}",j.modelo||"")}}
-else if(j.t==="auth"){authCard(j)}
-else if(j.t==="revisao"){revCard(j)}
-else if(j.t==="aprovacao"){aprCard(j)}
+else if(j.t==="auth"){var el=authCard(j);
+if(el){pendIds[j.id]=el}}
+else if(j.t==="revisao"){el=revCard(j);
+if(el){pendIds[j.id]=el}}
+else if(j.t==="aprovacao"){el=aprCard(j);
+if(el){pendIds[j.id]=el}}
 else if(j.t==="f"){finish(j.payload||{})}}
 fetch("/v1/ask-stream",{method:"POST",signal:curCtrl.signal,
 headers:{"Content-Type":"application/json"},
@@ -836,14 +842,16 @@ c.appendChild(p);
 var rm=function(){c.remove()};
 btns(c,[[L.sim,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
 [L.sempre,answer("/v1/auth",{id:j.id,resposta:"sempre"},rm)],
-[L.nao,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]])}
+[L.nao,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]]);
+return c}
 function revCard(j){
 var c=card(L.revisao+" - "+(j.ficheiro||""));
 var p=document.createElement("pre");p.textContent=j.diff||"";
 c.appendChild(p);
 var rm=function(){c.remove()};
 btns(c,[[L.aprovar,answer("/v1/auth",{id:j.id,resposta:"s"},rm)],
-[L.recusar,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]])}
+[L.recusar,answer("/v1/auth",{id:j.id,resposta:"n"},rm)]]);
+return c}
 function aprCard(j){
 var c=card(j.titulo||L.aprovacao);
 if(j.mensagem){var m=document.createElement("div");m.className="txt";
@@ -853,7 +861,8 @@ var items=[];
 (j.escolhas||[]).forEach(function(e,i){
 items.push([e.n||(""+(i+1)),answer("/v1/approval",{id:j.id,escolha:""+i},rm)])});
 items.push([L.recusar,answer("/v1/approval",{id:j.id,escolha:"-1"},rm)]);
-btns(c,items)}
+btns(c,items);
+return c}
 env.addEventListener("click",ask);
 q.addEventListener("keydown",function(e){
 if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();ask()}});
@@ -892,6 +901,7 @@ body:JSON.stringify({cwd:"__global__"})})
 .then(function(r){return r.json()})
 .then(function(d){try{localStorage.removeItem(K)}catch(e){}
 msgs.innerHTML="";
+Object.keys(pendIds).forEach(function(id){delete pendIds[id]});
 add("sys",(d&&d.ok)?L.novo_ok:((d&&d.error)||L.sem_resp))})
 .catch(function(){add("err",L.erro_lig)});
 q.focus();}
@@ -921,12 +931,39 @@ lb.className="plb";lb.textContent=x.l+": ";row.appendChild(lb)}
 var vl=document.createElement("span");
 vl.className="pvl";vl.textContent=x.v;row.appendChild(vl);
 panel.appendChild(row)})}).catch(function(){});}
+// 5.59: the pending authorizations from ANY client — the cards of
+// this stream are already in the chat (they register in pendIds);
+// the poll renders the ones that arrived elsewhere (TUI, OpenCode,
+// phone) so the user can unblock from this page, and the dot shows
+// what is running (asks active + the pending count)
 var dot=document.getElementById("dot");
+var pendIds={},pendN=0;
+function pendSync(d){
+var pend=(d.autorizacoes_pendentes)||[];
+Object.keys(pendIds).forEach(function(id){
+if(!pend.some(function(p){return p.id===id})){
+pendIds[id].remove();delete pendIds[id]}});
+pend.forEach(function(p){
+if(pendIds[p.id]){return}
+var el=null;
+if(p.t==="auth"){el=authCard(p)}
+else if(p.t==="revisao"){el=revCard(p)}
+else if(p.t==="aprovacao"){el=aprCard(p)}
+if(el){pendIds[p.id]=el}});
+pendN=pend.length;
+return pend}
 function tick(){
-fetch("/health").then(function(r){return r.json()}).then(function(d){
-dot.className="dot "+((d.status==="ok")?"ok":"bad");
-dot.title=String(d.status)+": "+String(d.model||"")}).
-catch(function(){dot.className="dot bad";dot.title=L.sem_lig});
+fetch("/health").then(function(r){return r.json()})
+.then(function(h){
+return fetch("/v1/status").then(function(r){return r.json()})
+.then(function(d){
+var pend=pendSync(d);
+dot.className="dot "+((h.status==="ok"&&pend.length===0)?"ok":"bad");
+dot.title=String(h.status)+": "+String(h.model||"")+" | "+
+L.a_correr+": "+(d.asks_activos||0)+" | "+L.pend+": "+pend.length;
+}).catch(function(){
+dot.className="dot bad";dot.title=L.sem_lig})})
+.catch(function(){dot.className="dot bad";dot.title=L.sem_lig});
 var a=document.getElementById("alertas");
 fetch("/v1/tarefas").then(function(r){return r.json()}).then(function(d){
 a.innerHTML="";

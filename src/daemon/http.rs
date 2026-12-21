@@ -142,19 +142,12 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             // and wants to know the status + authorize from the web).
             // GET: the status (asks active, tasks running, auths
             // pending with the reason)
-            let auths: Vec<J> = d
-                .auth_pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .keys()
-                .map(|id| {
-                    json!({
-                        "id": id,
-                        "estado": "a_esperar_autorizacao",
-                        "aviso": "the daemon is waiting for your authorization (respond with POST /v1/auth)"
-                    })
-                })
-                .collect();
+            // 5.59: each pending item carries the REQUEST'S content
+            // (the kind "t" + the payload: the cmd, the diff, the
+            // choices) — the web renders the same card it would
+            // have rendered in the stream, and answers from there
+            // (POST /v1/auth or /v1/approval)
+            let auths = d.pending_auths();
             let asks_active = d.asks_active.load(std::sync::atomic::Ordering::Relaxed);
             let task_running = d
                 .task_running

@@ -555,6 +555,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("pn_plugin_falha", "  {} FALHOU", "  {} FAILED"),
     ("pn_grafo", "grafo: {} claims", "graph: {} claims"),
     ("pn_pendentes", "  {} pendentes", "  {} pending"),
+    ("pn_auth_pend", "autorizacoes: {} ativa(s) — responde na web", "authorizations: {} active — answer from the web"),
     ("pn_sono_dormir", "sono: a dormir", "sleep: sleeping"),
     ("pn_sono_activo", "sono: activo", "sleep: active"),
     // 5.26: this line shows the CUMULATIVE total (stats.asks, the
@@ -638,6 +639,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_nao", "nao", "no"),
     ("wb_sempre", "sempre", "always"),
     ("wb_shell", "autorizar o comando", "authorize the command"),
+    ("wb_a_correr", "a correr", "running"),
+    ("wb_pend", "pendentes", "pending"),
     ("wb_revisao", "revisao", "review"),
     ("wb_aprovacao", "aprovacao", "approval"),
     ("wb_parado", "parado (pediste para parar)", "stopped (you asked to stop)"),
