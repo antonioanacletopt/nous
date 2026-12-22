@@ -149,12 +149,20 @@ pub(super) fn agent_proxy<'a>(
         // in an active session goes with the LITE memory (top claims
         // only) — the answer lives in the conversation, not in a
         // memory dump (MEASURED: 31k chars of RAG for "estás pronto?"
-        // -> the 27b returned "Sim, agora" and never acted)
+        // -> the 27b returned "Sim, agora" and never acted).
+        // 5.68: the CONTINUATION is the exception — "consegues
+        // continuar???", "o que falta" are topically empty: the
+        // answer lives in the WORKS (the project's fronts, kept in
+        // the graph) and in the claims of the work, not in the
+        // conversation's tail. They go FULL (MEASURED 2026-12-22:
+        // the LITE window + the archived RAW -> "nao sei")
         let lite = from_chat
             && !session_entries.is_empty()
-            && last_user
-                .as_deref()
-                .is_some_and(|q| !q.trim().is_empty() && super::is_followup(q));
+            && last_user.as_deref().is_some_and(
+                |q| !q.trim().is_empty()
+                    && super::is_followup(q)
+                    && !crate::trabalhos::is_continuation(q),
+            );
         // 5.12 (P2.4): the personalized agent of the conversation (chat
         // only: the TUI asks for it in the body; external agents carry
         // their own context). The project (the ask's cwd) beats the house.

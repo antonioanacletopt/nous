@@ -739,9 +739,12 @@ fn expand(
             };
             // false and deprecated (3.6: expired deadline) do not
             // enter expansion — only superseded enters, as history
-            // (5.58: the topic's control record follows the same rule)
+            // (5.58: the topic's control record follows the same rule;
+            // 5.68: the works' registry claim too — the works enter
+            // the context by their own section, never by retrieval)
             if c.kind == "gate"
                 || c.kind == crate::graph::TOPICO_KIND
+                || c.kind == crate::graph::TRABALHO_KIND
                 || c.status == "false"
                 || c.status == "deprecated"
             {
@@ -793,6 +796,7 @@ fn expand(
             }
             if claim.kind == "gate"
                 || claim.kind == crate::graph::TOPICO_KIND
+                || claim.kind == crate::graph::TRABALHO_KIND
                 || claim.status == "false"
                 || claim.status == "deprecated"
             {
@@ -835,8 +839,10 @@ pub fn alive(claims: &[Claim]) -> Vec<Claim> {
                 && c.kind != crate::graph::ROUTE_KIND
                 && c.kind != crate::graph::REQUISITO_KIND
                 // 5.58: the topic focus is control data (which claims
-                // enter the context), never a memory for the model
+                // enter the context), never a memory for the model;
+                // 5.68: the works' registry follows the same rule
                 && c.kind != crate::graph::TOPICO_KIND
+                && c.kind != crate::graph::TRABALHO_KIND
                 && c.status != "false"
                 && c.status != "superseded"
                 && c.status != "deprecated"

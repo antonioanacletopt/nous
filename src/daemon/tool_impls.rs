@@ -1339,6 +1339,131 @@ the user in 1 short sentence; do not repeat the record in full.",
     ))
 }
 
+/// 5.68: the project's WORKS tool (the parallel fronts). The model
+/// keeps the registry: a new goal (op novo), the progress (op
+/// notas), the state (op estado), the list (op lista). The registry
+/// lives in the graph (one claim per project, kind "trabalho") and
+/// is injected into the project's context on EVERY ask (TIER 1,
+/// outside the RAG budget). MEASURED 2026-12-22: "consegues
+/// continuar agora ???" answered with "nao sei" — the work's goal
+/// lived only in the RAW (already archived) and in doxa claims the
+/// LITE window did not surface. With the registry, the front (and
+/// its subtasks and state) is structurally present
+pub(super) fn tool_trabalho(
+    graph: &Graph,
+    env: Option<&ToolEnv>,
+    args: &J,
+    log: &dyn Fn(&str),
+) -> ToolResult {
+    // the works are per PROJECT — without a cwd there is no registry
+    let Some(env) = env else {
+        return ToolResult::Error(
+            "error: this tool needs the project's context (no CWD on this path)"
+                .to_string(),
+        );
+    };
+    let cwd = env.cwd.to_string_lossy().to_string();
+    let op = args.get("op").and_then(|o| o.as_str()).unwrap_or("");
+    let ts = crate::raw::now_ts();
+    // op lista: a read (no save) — the project's works as they are
+    if op == "lista" {
+        let works = crate::trabalhos::load(graph, &cwd);
+        if works.is_empty() {
+            return ToolResult::Empty(
+                "sem trabalhos registados neste projeto".to_string(),
+            );
+        }
+        let mut s = String::new();
+        for t in &works {
+            let pai = t
+                .parte_de
+                .as_deref()
+                .map(|p| format!(" (parte de {p})"))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "[{}] {} ({}){}\n",
+                t.id,
+                t.titulo,
+                crate::trabalhos::estado_str(t.estado),
+                pai
+            ));
+            if !t.notas.is_empty() {
+                s.push_str(&format!("  notas: {}\n", t.notas));
+            }
+        }
+        return ToolResult::Material(s);
+    }
+    let mut works = crate::trabalhos::load(graph, &cwd);
+    let msg = match op {
+        "novo" => {
+            let titulo = args
+                .get("titulo")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let parte_de = args
+                .get("parte_de")
+                .and_then(|p| p.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let notas = args
+                .get("notas")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let id = crate::trabalhos::novo_id(&cwd, &titulo, ts);
+            crate::trabalhos::novo(&mut works, &id, &titulo, parte_de, &notas, ts)
+        }
+        "notas" => {
+            let id = args.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            let notas = args
+                .get("notas")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            crate::trabalhos::set_notas(&mut works, id, &notas, ts)
+        }
+        "estado" => {
+            let id = args.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            let e = args
+                .get("estado")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let Some(estado) = crate::trabalhos::estado_parse(e) else {
+                return ToolResult::Error(format!(
+                    "error: 'estado' must be one of: em_curso, estacionado, \
+concluido (got '{e}')"
+                ));
+            };
+            crate::trabalhos::set_estado(&mut works, id, estado, ts)
+        }
+        other => {
+            return ToolResult::Error(format!(
+                "error: 'op' must be one of: novo, notas, estado, lista (got '{other}')"
+            ))
+        }
+    };
+    match msg {
+        Ok(m) => match crate::trabalhos::save(graph, &cwd, &works) {
+            Ok(()) => {
+                log(&format!("trabalho: {m}"));
+                ToolResult::Material(format!(
+                    "{m}. The works of this project stay in the context \
+(section '### TRABALHOS'); do not repeat the list in the answer."
+                ))
+            }
+            Err(e) => {
+                log(&format!("trabalho: save falhou: {e}"));
+                ToolResult::Error(format!("error: the registry write failed: {e}"))
+            }
+        },
+        Err(m) => ToolResult::Error(format!("error: {m}")),
+    }
+}
+
 /// 5.16t: the schedule_task tool — the model creates the task the
 /// user asked for (the recurring work: "fica atento ao ...",
 /// "avisa-me a cada ..."). The daemon runs it on its own (the

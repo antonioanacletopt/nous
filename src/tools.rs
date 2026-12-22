@@ -579,6 +579,51 @@ per call; call again for each distinct fact."
                 "required": ["text"]
             }),
         },
+        // 5.68: the project's WORKS (the parallel fronts) — the
+        // user's work goals per project. The model keeps them: a
+        // new goal = op novo, progress = op notas, the state = op
+        // estado, the list = op lista. The works are injected into
+        // the context of the project on EVERY ask (TIER 1): "sabes
+        // o que estamos a fazer" is answered by the fronts (MEASURED
+        // 2026-12-22: it was answered with "nao sei")
+        ToolDef {
+            name: "trabalho".to_string(),
+            read_only_hint: None,
+            description: "Registers and keeps the WORKS of this project (the user's parallel work fronts — the user works on several at once, some with subtasks). Use op 'novo' when the user states a work goal ('vou resolver o CI', 'temos que fazer X') — titulo = the goal in <=80 chars (not the steps); 'parte_de' = the id of the parent work when it is a subtask of a bigger one; 'notas' = the current state (what is done, what is missing, the obstacle). Use op 'notas' as the work progresses (update the state — the user will ask 'continuar' and the answer comes from these notes). Use op 'estado' when a work pauses (estacionado), resumes (em_curso) or is done (concluido). Use op 'lista' to see the project's works. The works are visible in the context section '### TRABALHOS' — do NOT repeat the list in the answer."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["novo", "notas", "estado", "lista"],
+                        "description": "novo: register a new work; notas: update a work's state notes; estado: change a work's state; lista: list the project's works"
+                    },
+                    "titulo": {
+                        "type": "string",
+                        "description": "op novo: the work's short title (<=80 chars) — the goal, in the user's words"
+                    },
+                    "parte_de": {
+                        "type": "string",
+                        "description": "op novo: the id (tr-...) of the parent work when this one is a subtask of a bigger work"
+                    },
+                    "notas": {
+                        "type": "string",
+                        "description": "op novo/notas: the state of the work — what is done, what is missing, the current obstacle (<=500 chars, in the user's language)"
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "op notas/estado: the work's id (tr-...; it is in the context section '### TRABALHOS' and in the result of op 'novo'/'lista')"
+                    },
+                    "estado": {
+                        "type": "string",
+                        "enum": ["em_curso", "estacionado", "concluido"],
+                        "description": "op estado: the new state"
+                    }
+                },
+                "required": ["op"]
+            }),
+        },
         // 5.16t: the scheduled tasks — the user asked for the long-
         // duration work ("fica atento ao meu inbox e avisa-me").
         // The daemon (always alive) runs the task on its own: the
@@ -1221,7 +1266,9 @@ mod tests {
         // 5.54: -1 (fin_category_set moved to the financas plugin)
         // 8: +1 (plugin_create — the auto-improvement's scaffold door)
         // 8c: +2 (plugin_state — the metrics; plugin_disable — the unload)
-        assert_eq!(defs.len(), 35);
+        // 5.68: +1 (trabalho — the project's works, the parallel
+        // fronts the model keeps: register/notes/state/list)
+        assert_eq!(defs.len(), 36);
         let v = defs[0].to_openai();
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "web_fetch");
@@ -1230,6 +1277,7 @@ mod tests {
         for n in [
             "memory_search",
             "memory_record",
+            "trabalho",
             "canvas_draw",
             "file_read",
             "file_write",

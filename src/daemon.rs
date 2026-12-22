@@ -41,6 +41,7 @@ use crate::webauth::{
     now_secs, sess_cookie_from, AuthFile, Lockouts, LoginOutcome, Preflight, SessionStore,
 };
 use crate::topics;
+use crate::trabalhos;
 use crate::taskrules;
 use crate::telemetry::{CallLog, OpTracker, RequestTrace, TraceRing};
 use crate::tools;
@@ -6880,8 +6881,37 @@ bounded probe of the catalog (max {})",
         // For direct content, the prompt stays minimal: core text
         // + ctx only (no RAG, no gates, no idioms, no errors).
         let direct_content = question.is_some_and(prompt::is_direct_content);
+        // 5.68: the project's WORKS (the parallel fronts) — the
+        // registry's claim NEVER enters the RAG (alive/select filter
+        // it by kind); the works enter the context by their own
+        // section (TIER 1, always, OUTSIDE the budget): "continuar"
+        // is topically empty — relevance cannot select the task, the
+        // task must be structurally present
+        let cwd_ctx = prompt::cwd_from_context(ctx_label);
+        let todos = trabalhos::listar_todos(&claims);
+        let trabalhos_sec = trabalhos::seccao(cwd_ctx.as_deref(), &todos);
+        // the CONTINUATION's RAG anchor: the question is topically
+        // empty ("continuar", "o que falta?") — the retrieval runs on
+        // the project's works (titles + notes): the past claims of
+        // the work (the decisions, the obstacles) come back through
+        // the same door the golden set validates. No works / no cwd
+        // = the question goes as it is (the pre-5.68 behavior)
+        let cont_anchor = question
+            .filter(|q| trabalhos::is_continuation(q))
+            .and_then(|_q| {
+                let proj = cwd_ctx.as_deref()?;
+                let cn = prompt::cwd_norm(proj);
+                let works = &todos
+                    .iter()
+                    .find(|(p, _)| prompt::cwd_norm(p) == cn)?
+                    .1;
+                trabalhos::ancora_rag(works, 300)
+            });
         let (primary, expanded) = match question {
             Some(q) if !q.trim().is_empty() && !direct_content => {
+                // 5.68: the continuation retrieves on the anchor
+                // (the project's works), not on the empty question
+                let q_use: &str = cont_anchor.as_deref().unwrap_or(q);
                 // the same pipeline as the oracle (6.6/7): alive +
                 // hybrid + budgets — the memory enters through
                 // the same door that the golden set validates
@@ -6892,12 +6922,12 @@ bounded probe of the catalog (max {})",
                             .iter()
                             .map(|c| (c.id.clone(), retrieval::claim_hay_embed(c, &ents)))
                             .collect();
-                        crate::embed::build_hybrid(ec, &self.embed_cache, q, &texts).ok()
+                        crate::embed::build_hybrid(ec, &self.embed_cache, q_use, &texts).ok()
                     }
                     None => None,
                 };
                 let sel = retrieval::select(
-                    q,
+                    q_use,
                     &claims,
                     &|id| self.graph.relations(id).unwrap_or_default(),
                     &ents,
@@ -7019,6 +7049,7 @@ bounded probe of the catalog (max {})",
             errors: &errors,
             ctx_label,
             budget: if lite { MEMORY_BUDGET_LITE } else { MEMORY_BUDGET },
+            trabalhos: &trabalhos_sec,
         });
         Ok((text, dropped))
     }
@@ -13120,6 +13151,10 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
         // record (born doxa; the user confirms)
         "gate_add" => tool_gate_add(graph, args, log),
         "memory_record" => tool_memory_record(graph, args, log),
+        // 5.68: the project's works (the parallel fronts) — the
+        // model registers the user's work goals and keeps their
+        // state (novo/notas/estado/lista)
+        "trabalho" => tool_trabalho(graph, env, args, log),
         // 5.16t: the scheduled tasks — the model creates the task
         // the user asked for and, while running a task, alerts.
         // Both need the daemon's state (the env): without it, an
@@ -14411,6 +14446,9 @@ const MEMORY_BUDGET_LITE: usize = 5_000;
 const CLAIM_LINE_MAX: usize = 300;
 /// a gate (a binding rule): capped the same way
 const GATE_LINE_MAX: usize = 200;
+/// 5.68: the works section's hard cap (the section is compact by
+/// construction; the cap guards a registry full of EmCurso)
+const TRABALHOS_MAX_CHARS: usize = 4000;
 
 fn budget_truncate(s: &str, max: usize) -> String {
     let c: Vec<char> = s.chars().collect();
@@ -14432,6 +14470,9 @@ struct MemoryInput<'a> {
     errors: &'a [feedback::ErrorEntry],
     ctx_label: &'a str,
     budget: usize,
+    /// 5.68: the project's works section (TIER 1 — always injected,
+    /// outside the RAG budget: the LITE window never hides the fronts)
+    trabalhos: &'a str,
 }
 
 /// the budget-aware rendering of the memory sections. Returns
@@ -14448,6 +14489,7 @@ fn render_agent_sections(i: &MemoryInput<'_>) -> (String, Vec<String>) {
         errors,
         ctx_label,
         budget,
+        trabalhos: trabalhos_sec,
     } = i;
     let budget = *budget; // (i is a reference; the budget is Copy)
     let mut s = String::new();
@@ -14490,6 +14532,19 @@ fn render_agent_sections(i: &MemoryInput<'_>) -> (String, Vec<String>) {
             }
             s.push_str(&line);
             used += line.chars().count();
+        }
+    }
+    // 5.68: the project's works (TIER 1 — always, OUTSIDE the RAG
+    // budget: "continuar" must never lose the fronts to the LITE
+    // window). Not counted in `used` (the budget is the memory's
+    // own; the works are the current state, the memory is the past).
+    // Own hard cap: compact by construction (title 80, notes 500
+    // per work) but the registry holds up to 20 works
+    if !trabalhos_sec.is_empty() {
+        let body = budget_truncate(trabalhos_sec, TRABALHOS_MAX_CHARS);
+        s.push_str(&body);
+        if body.chars().count() < trabalhos_sec.chars().count() {
+            dropped.push("trabalhos (truncada)".to_string());
         }
     }
     // TIER 2 (the rest fills the remainder in priority order):

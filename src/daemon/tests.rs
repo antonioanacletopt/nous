@@ -876,6 +876,7 @@ fn the_agent_sections_gather_memory_rules_error_and_context() {
         errors: &errors,
         ctx_label: "projeto 'CLOAK'",
         budget: super::MEMORY_BUDGET,
+        trabalhos: "",
     });
     assert!(dropped.is_empty(), "small input fits: {dropped:?}");
     assert!(s.contains("LOCAL MEMORY"));
@@ -906,6 +907,7 @@ fn the_agent_sections_gather_memory_rules_error_and_context() {
         errors: &[],
         ctx_label: "desconhecido",
         budget: super::MEMORY_BUDGET,
+        trabalhos: "",
     });
     assert!(dropped2.is_empty());
     assert!(s2.contains("LOCAL MEMORY"));
@@ -954,6 +956,7 @@ fn the_memory_budget_drops_low_priority_and_keeps_binding() {
         errors: &[],
         ctx_label: "projeto teste",
         budget: super::MEMORY_BUDGET_LITE,
+        trabalhos: "",
     });
     // the binding rule ALWAYS enters
     assert!(s.contains("regra binding que nunca sai"));
@@ -972,6 +975,63 @@ fn the_memory_budget_drops_low_priority_and_keeps_binding() {
     assert!(s.contains("facto relevante numero 0"));
     // the expanded (lowest priority) is the first casualty
     assert!(dropped.iter().any(|d| d.contains("expandidas")));
+}
+
+#[test]
+fn the_works_section_enters_the_lite_window() {
+    // 5.68: the project's WORKS enter even in the LITE budget —
+    // "consegues continuar???" is a LITE follow-up and, pre-5.68,
+    // the answer was "nao sei" (the work's goal lived in the RAW,
+    // archived out of the conversation, and in doxa claims outside
+    // the top-claims window). The section is TIER 1: outside the
+    // RAG budget, always
+    let works = vec![
+        crate::trabalhos::Trabalho {
+            id: "tr-1".into(),
+            titulo: "resolver o CI do API".into(),
+            estado: crate::trabalhos::Estado::EmCurso,
+            parte_de: None,
+            desde: 1_000,
+            atualizado: 1_000,
+            notas: "package-lock desincronizado; falta o deploy".into(),
+        },
+        crate::trabalhos::Trabalho {
+            id: "tr-2".into(),
+            titulo: "regenerar o package-lock".into(),
+            estado: crate::trabalhos::Estado::EmCurso,
+            parte_de: Some("tr-1".into()),
+            desde: 1_001,
+            atualizado: 1_001,
+            notas: String::new(),
+        },
+    ];
+    let sec = crate::trabalhos::seccao(
+        Some(r"C:\x\Lysis"),
+        &[(r"C:\x\Lysis".to_string(), works)],
+    );
+    assert!(!sec.is_empty(), "the section is built");
+    let (s, dropped) = render_agent_sections(&super::MemoryInput {
+        core_text: "",
+        primary: &[],
+        expanded: &[],
+        gates: &[],
+        idioms: &[],
+        errors: &[],
+        ctx_label: "CWD: C:\\x\\Lysis",
+        budget: super::MEMORY_BUDGET_LITE,
+        trabalhos: &sec,
+    });
+    assert!(s.contains("### TRABALHOS (projeto Lysis"), "{s}");
+    assert!(s.contains("resolver o CI do API"), "{s}");
+    assert!(s.contains("package-lock desincronizado"), "{s}");
+    // nothing dropped (the section is outside the budget, not in it)
+    assert!(dropped.is_empty(), "{dropped:?}");
+    // the total stays bounded: the budget + the section + the ctx line
+    assert!(
+        s.chars().count() <= super::MEMORY_BUDGET_LITE + sec.chars().count() + 200,
+        "budget exceeded: {} chars",
+        s.chars().count()
+    );
 }
 
 #[test]

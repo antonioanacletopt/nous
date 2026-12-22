@@ -99,8 +99,10 @@ pub fn alive_claims(claims: &[Claim]) -> Vec<Claim> {
             c.kind != "gate"
                 && c.kind != crate::graph::ROUTE_KIND
                 && c.kind != crate::graph::REQUISITO_KIND
-                // 5.58: the topic's control record never summarizes
+                // 5.58: the topic's control record never summarizes;
+                // 5.68: the works' registry neither
                 && c.kind != crate::graph::TOPICO_KIND
+                && c.kind != crate::graph::TRABALHO_KIND
                 && c.status != "false"
                 && c.status != "superseded"
                 && c.status != "deprecated"

@@ -116,6 +116,16 @@ pub const REQUISITO_KIND: &str = "requisito";
 /// the context of that conversation.
 pub const TOPICO_KIND: &str = "topico";
 
+/// 5.68: the per-project WORKS registry (the parallel fronts) —
+/// the user's work goals per project: what they are, their state
+/// (em curso / estacionado / concluido), the subtasks and the
+/// current notes. Like the topics, it is the house's control
+/// data: the registry claim NEVER enters the RAG (every consumer
+/// filters it out by kind) — the works enter the context by their
+/// own section (TIER 1, always, outside the budget): "continuar"
+/// is topically empty, relevance cannot select the task.
+pub const TRABALHO_KIND: &str = "trabalho";
+
 /// How the claim is shown in the LLM context. Secrets: NEVER the value
 /// (it does not even exist here - it stays in secrets.enc), only the metadata.
 pub fn claim_line(c: &Claim) -> String {

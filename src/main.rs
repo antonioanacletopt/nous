@@ -63,6 +63,7 @@ mod taskrules;
 mod tunnel;
 mod text;
 mod topics;
+mod trabalhos;
 mod tools;
 mod tui;
 mod verdict;
