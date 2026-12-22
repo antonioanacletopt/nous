@@ -821,6 +821,35 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 .min(200);
             let payload = json!({"traces": d.traces.recent(limit)});
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
+        } else if !is_post && (path == "/v1/rasto" || path == "/v1/rasto.json") {
+            // 5.70: the action trail (the tools the agent used, the
+            // targets, the states, the outputs, the diffs of the
+            // edits) — the user SEES what the agent did (the TUI's
+            // /rasto + the web's canvas). The rasto's ring (the
+            // daemon's memory: a restart clears it — the permanent
+            // record is the daemon.log)
+            let limit = url
+                .split('?')
+                .nth(1)
+                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("limit=")))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(50)
+                .min(crate::rasto::RASTO_KEEP);
+            if path == "/v1/rasto.json" {
+                let r = d.rasto.recent(limit);
+                Daemon::respond_json(request, json!({"rasto": r}), 200);
+            } else {
+                // the HTML door (the web's canvas: the page's script
+                // is re-blessed with the main page's nonce;
+                // standalone: the nonce's CSP). A fixed page of the
+                // house (in the binary, never the model's text)
+                let nonce = crate::webauth::new_nonce();
+                let csp = crate::webauth::csp_header(&nonce);
+                let html = web::rasto_page(d.lang(), &nonce);
+                request
+                    .respond(Daemon::html_response(html, 200, Some(&csp)))
+                    .ok();
+            }
         } else if url.starts_with("/v1/debug/select") {
             // 7 (calibration): the retrieval WITHOUT the LLM — components per
             // candidate to see the margins (Daemon::debug_select)

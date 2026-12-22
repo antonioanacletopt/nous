@@ -127,6 +127,7 @@ pub fn web_html(idioma: crate::lang::Idioma, nonce: &str) -> String {
         .replace("__SAIR__", &l("wb_sair"))
         .replace("__NOVO__", &l("wb_novo"))
         .replace("__PAINEL__", &l("wb_painel"))
+        .replace("__RASTO__", &l("wb_rasto"))
         .replace("__PH__", &l("wb_ph"))
         .replace("__ENV__", &l("wb_env"))
         .replace("__OK__", &l("wb_ok"))
@@ -162,6 +163,7 @@ pub fn web_html(idioma: crate::lang::Idioma, nonce: &str) -> String {
         .replace("__CMD_CANCELAR__", &l("wb_cmd_cancelar"))
         .replace("__CMD_MCP__", &l("wb_cmd_mcp"))
         .replace("__CMD_SESSOES__", &l("wb_cmd_sessoes"))
+        .replace("__CMD_RASTO__", &l("wb_cmd_rasto"))
         .replace("__SUBAGENTS_LISTA__", &l("wb_subagents_lista"))
         .replace("__TERMINAIS_LISTA__", &l("wb_terminais_lista"))
         .replace("__SESSOES_LISTA__", &l("wb_sessoes_lista"))
@@ -173,6 +175,117 @@ pub fn web_html(idioma: crate::lang::Idioma, nonce: &str) -> String {
         .replace("__FILA__", &l("wb_fila"))
         .replace("__NONCE__", nonce)
 }
+
+// ----- 5.70: the rasto's page (the agent's action trail) -----
+
+/// a per-request element id (two canvases with the same page in the
+/// same DOM must not collide: the canvas re-runs the page's script
+/// on injection, and getElementById would find the first one)
+static RASTO_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn rasto_token() -> String {
+    let n = RASTO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("r{}{}", std::process::id(), n)
+}
+
+/// 5.70: the rasto's page (the action trail). A FIXED page of the
+/// house (in the binary, never the model's text) — standalone (the
+/// browser's /v1/rasto, the cookie rides) and as a canvas (the chat
+/// re-blesses its script with the main page's nonce). The data
+/// (the targets, the outputs) is the daemon's /v1/rasto.json —
+/// every field goes through esc() (the shell's output is not
+/// trusted HTML)
+pub fn rasto_page(idioma: crate::lang::Idioma, nonce: &str) -> String {
+    let l = |k: &str| crate::lang::t(idioma, k).to_string();
+    RASTO_TEMPLATE
+        .replace("__LANG__", match idioma {
+            crate::lang::Idioma::Pt => "pt",
+            _ => "en",
+        })
+        .replace("__TOK__", &rasto_token())
+        .replace("__TITULO__", &l("rasto_web_titulo"))
+        .replace("__VAZIO__", &l("rasto_web_vazio"))
+        .replace("__ATUAL__", &l("rasto_web_atualizado"))
+        .replace("__ALVO__", &l("rasto_web_alvo"))
+        .replace("__SAIDA__", &l("rasto_web_saida"))
+        .replace("__DIFF__", &l("rasto_web_diff"))
+        .replace("__NONCE__", nonce)
+}
+
+/// 5.70: the rasto's page, template (EN/PT via the __KEY__ holes).
+/// The __*__ tokens are the only double underscores in the template
+const RASTO_TEMPLATE: &str = r##"<!doctype html>
+<html lang="__LANG__"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nous — __TITULO__</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#101418;color:#e8eef4;font-family:system-ui,sans-serif}
+#rasto-p{padding:1rem;font:13px/1.5 ui-monospace,Consolas,monospace;max-width:900px}
+#rasto-p h1{font-size:1rem;font-weight:600;margin:0 0 .4rem}
+#rasto-p .at{color:#6e7681;font-size:11px;margin:0 0 10px}
+#rasto-p .vz{color:#79b8ff}
+#rasto-p .e{border:1px solid #232b33;border-radius:8px;padding:.45rem .7rem;margin:0 0 .6rem;background:rgba(33,38,45,.6)}
+#rasto-p .e.er{border-color:#da3633}
+#rasto-p .e.rp{opacity:.75}
+#rasto-p .h{margin-bottom:.15rem}
+#rasto-p .h b{color:#79b8ff}
+#rasto-p .h .st{color:#3fb950;font-size:11px}
+#rasto-p .e.er .h .st{color:#f85149}
+#rasto-p .h i{color:#6e7681;font-style:normal;font-size:11px}
+#rasto-p .h u{color:#6e7681;text-decoration:none;font-size:11px}
+#rasto-p .a{font-size:12px}
+#rasto-p .a code{white-space:pre-wrap;word-break:break-all}
+#rasto-p pre{margin:.3rem 0 0;padding:.4rem .55rem;background:#0d1117;border-radius:6px;overflow-x:auto;white-space:pre-wrap;word-break:break-all;font-size:12px}
+#rasto-p pre.d .g{color:#3fb950}
+#rasto-p pre.d .r{color:#f85149}
+#rasto-p details{margin-top:.25rem}
+#rasto-p details summary{cursor:pointer;color:#6e7681;font-size:11px}
+</style></head><body>
+<div id="rasto-p" data-r="__TOK__">
+<h1>Nous — __TITULO__</h1>
+<p class="vz">__VAZIO__</p>
+</div>
+<script nonce="__NONCE__">
+(function(){
+var root=document.querySelector('[data-r="__TOK__"]');
+if(!root){return}
+var L={vazio:"__VAZIO__",alvo:"__ALVO__",saida:"__SAIDA__",atual:"__ATUAL__"};
+function esc(s){var d=document.createElement("div");d.textContent=String(s);return d.innerHTML}
+function hms(ts){var d=new Date(ts*1000);function p(n){return(n<10?"0":"")+n}
+return p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds())}
+function render(){
+fetch("/v1/rasto.json?limit=100").then(function(r){return r.json()}).then(function(d){
+var list=(d.rasto||[]).slice().reverse(); // chronological
+var html="<h1>Nous — "+L.titulo+"…</h1>";
+html+="<p class='at'>"+L.atual.replace("{}",new Date().toLocaleTimeString())+"</p>";
+if(!list.length){root.innerHTML=html+"<p class='vz'>"+L.vazio+"</p>";return}
+list.forEach(function(e){
+var cls=e.estado==="erro"?"er":(e.estado==="repetida"?"rp":"ok");
+html+="<div class='e "+cls+"'>";
+html+="<div class='h'>"+hms(e.ts)+" <b>"+esc(e.ferramenta)+"</b> <span class='st'>"+esc(e.estado)+"</span> <i>"+(e.dur_ms||0)+"ms</i> <u>"+esc(e.rid)+"</u></div>";
+if(e.alvo){html+="<div class='a'>"+L.alvo+": <code>"+esc(e.alvo)+"</code></div>"}
+if(e.diff){html+="<pre class='d'>"+esc(e.diff)+"</pre>"}
+if(e.saida){html+="<details><summary>"+L.saida+"</summary><pre>"+esc(e.saida)+"</pre></details>"}
+html+="</div>"});
+root.innerHTML=html;
+root.querySelectorAll("pre.d").forEach(function(p){
+p.innerHTML=p.textContent.split("\n").map(function(l){
+if(l.charAt(0)==="+"){return "<span class='g'>"+esc(l)+"</span>"}
+if(l.charAt(0)==="-"){return "<span class='r'>"+esc(l)+"</span>"}
+return esc(l)}).join("\n")})}).catch(function(){}}
+// the page does not know its own title's key (the holes are the
+// labels): the h1 comes from the server, the refresh keeps the
+// list (the title is static per language)
+var t0=document.querySelector("#rasto-p h1");
+if(t0){L.titulo=t0.textContent.replace(/^Nous — /,"")}
+render();
+setInterval(render,4000);
+})();
+</script>
+</body></html>
+"##;
 
 /// 5.18d: the WEB's page, template (EN/PT via the __KEY__ holes —
 /// web_html fills them with the config's language). The __*__
@@ -318,6 +431,7 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 <nav>
 <button id="novo" type="button">__NOVO__</button>
 <button id="sideb" type="button">__PAINEL__</button>
+<button id="rastob" type="button">__RASTO__</button>
 <a href="/logout">__SAIR__</a>
 </nav>
 </header>
@@ -348,7 +462,7 @@ a_correr:"__A_CORRER__",pend:"__PEND__",
 parado:"__PARADO__",env:"__ENV__",
 img:"__IMG__",img_err:"__IMG_ERR__",ficheiro:"__FICHEIRO__",
 ajuda:"__AJUDA__",cmd_novo:"__CMD_NOVO__",cmd_cancelar:"__CMD_CANCELAR__",
-cmd_mcp:"__CMD_MCP__",cmd_sessoes:"__CMD_SESSOES__",
+cmd_mcp:"__CMD_MCP__",cmd_sessoes:"__CMD_SESSOES__",cmd_rasto:"__CMD_RASTO__",
 subagents_lista:"__SUBAGENTS_LISTA__",
 terminais_lista:"__TERMINAIS_LISTA__",
 sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
@@ -619,7 +733,8 @@ add("sys",L.cmd_cancelar);
 add("sys",L.cmd_mcp);
 add("sys","/subagents - lista (fixo + user)");
 add("sys","/terminais - processos em curso (so leitura)");
-add("sys",L.cmd_sessoes)}
+add("sys",L.cmd_sessoes);
+add("sys",L.cmd_rasto)}
 function mcpLine(s){
 var st=s.pausado?L.mcp_pausado:(s.ativo?L.ok:L.mcp_fora);
 return s.nome+": "+st+" ("+s.ferramentas+" tools)"}
@@ -778,6 +893,11 @@ var j;try{j=JSON.parse(line)}catch(e){return}
 if(j.t==="ping"){return}
 if(j.t==="tool"){
 if(curSt&&curSt.st){curSt.st.textContent=L.ferr.replace("{}",j.name||"")}}
+// 5.70: the tool ENDED (the result as it arrives: the user follows
+// the agent working — the OpenCode style). The status line shows
+// the state; the full output + the diff are the /rasto's canvas
+else if(j.t==="tool_fim"){
+if(curSt&&curSt.st){curSt.st.textContent=L.ferr.replace("{}",((j.name||"")+" "+(j.estado||"")))}}
 else if(j.t==="subagente"){
 if(curSt&&curSt.st){curSt.st.textContent=L.subag.replace("{}",(j.tipo||"")+" "+(j.estado||""))}}
 else if(j.t==="modelo"){
@@ -959,6 +1079,11 @@ var side=document.getElementById("side"),panel=document.getElementById("panel");
 side.hidden=window.matchMedia("(max-width:860px)").matches;
 document.getElementById("sideb").addEventListener("click",function(){
 side.hidden=!side.hidden;});
+// 5.70: the rasto's door (the action trail: the tools, the
+// targets, the states, the outputs, the diffs) — a canvas, like
+// the report (the page re-blesses its script with the main's nonce)
+document.getElementById("rastob").addEventListener("click",function(){
+showDoc("/v1/rasto")});
 // 5.19e: the sidebar's rows with the TUI's colors (the label is
 // dim, the value in the state's color — the same decision the
 // daemon draws in the TUI, panel_row; "t" is the tone: dim, ok,

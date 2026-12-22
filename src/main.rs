@@ -50,6 +50,7 @@ mod notify_channel;
 mod pages;
 mod providers;
 mod raw;
+mod rasto;
 mod retrieval;
 mod retrieval_tuning;
 mod secrets;
@@ -1635,6 +1636,44 @@ fn ask_stream(
                         face.line(face::Tone::Meta, &s);
                     }
                 }
+                // 5.70: the tool ENDED (the user sees the RESULT as it
+                // arrives — the OpenCode style: the state, the output's
+                // head, the file's diff). The FULL output is the
+                // /rasto's door (the entry keeps the 1500)
+                Some("tool_fim") => {
+                    let nm = ev.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let estado = match ev.get("estado").and_then(|e| e.as_str()).unwrap_or("") {
+                        "erro" => ct("rasto_est_erro"),
+                        "repetida" => ct("rasto_est_rep"),
+                        _ => ct("rasto_est_ok"),
+                    };
+                    let dur = ev.get("dur_ms").and_then(|d| d.as_u64()).unwrap_or(0);
+                    face.line(
+                        face::Tone::Meta,
+                        &cf2("tool_fim", nm, format!("{estado} ({dur}ms)")),
+                    );
+                    // the output's head (5 lines, 200 chars each —
+                    // the daemon already cut at 500)
+                    let saida = ev
+                        .get("saida")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let mut n = 0usize;
+                    for l in saida.lines() {
+                        n += 1;
+                        if n > 5 {
+                            break;
+                        }
+                        let c: String = l.chars().take(200).collect();
+                        face.line(face::Tone::Meta, &format!("  | {c}"));
+                    }
+                    // the file's diff (the review's tone: the color
+                    // by sign, like the edit review)
+                    let diff = ev.get("diff").and_then(|d| d.as_str()).unwrap_or("");
+                    for l in diff.lines() {
+                        face.line(face::Tone::Diff, l);
+                    }
+                }
                 // 5.12 (P1.1): a background process changed
                 // state (started / finished / killed) — the meta
                 // line in the TUI (the user sees the build running/finishing)
@@ -2416,6 +2455,23 @@ fn conversation(
             new_session_action(base, face, cwd);
             continue;
         }
+        // 5.70: /rasto — the action trail (what the agent did: the
+        // tools, the targets, the state, the output, the diffs).
+        // /rasto <n> = the last n (max 200). The web has the same
+        // door as an HTML canvas (/v1/rasto, the nav's button)
+        if let Some(rest) = cmd_bil(&line, "/trace", "/rasto")
+            .or_else(|| cmd_bil(&line, "trace", "rasto"))
+        {
+            let n = rest
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|v| *v > 0)
+                .unwrap_or(25)
+                .min(200);
+            rasto_action(base, face, n)?;
+            continue;
+        }
         // 5.42: /sessoes — list the conversations; /sessao <n>
         // reopens conversation n (the global session's segments)
         if let Some(rest) = cmd_bil(&line, "/sessions", "/sessoes") {
@@ -2657,6 +2713,78 @@ fn new_session_action(base: &str, face: &mut dyn face::Face, cwd: &Path) {
         }
         Err(e) => face.line(face::Tone::Error, &cf1("nova_sessao_falha", e.to_string())),
     }
+}
+
+/// 5.70: /rasto — the trail of the agent's actions (what it did:
+/// the tools, the targets, the state, the output, the diffs). The
+/// data is the daemon's /v1/rasto.json (the SAME ring the web's
+/// /v1/rasto reads); the TUI and the text face (the REPL) draw the
+/// same lines (the logic is shared — the face is the canvas)
+fn rasto_action(base: &str, face: &mut dyn face::Face, n: usize) -> Result<()> {
+    let v = match get_json(base, &format!("/v1/rasto.json?limit={n}")) {
+        Ok(v) => v,
+        Err(e) => {
+            face.line(face::Tone::Error, &cf1("nova_sessao_falha", e.to_string()));
+            return Ok(());
+        }
+    };
+    let list = v
+        .get("rasto")
+        .and_then(|r| r.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if list.is_empty() {
+        face.line(face::Tone::Meta, ct("rasto_vazio"));
+        return Ok(());
+    }
+    face.line(
+        face::Tone::Title,
+        &cf1("rasto_titulo", list.len().to_string()),
+    );
+    // recent = newest first: flip it to a chronological timeline
+    for e in list.iter().rev() {
+        let ts = e.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+        let quando = chrono::DateTime::from_timestamp(ts, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+            .unwrap_or_default();
+        let f = e.get("ferramenta").and_then(|x| x.as_str()).unwrap_or("?");
+        let alvo = e.get("alvo").and_then(|x| x.as_str()).unwrap_or("");
+        let estado = match e.get("estado").and_then(|x| x.as_str()).unwrap_or("") {
+            "erro" => ct("rasto_est_erro"),
+            "repetida" => ct("rasto_est_rep"),
+            _ => ct("rasto_est_ok"),
+        };
+        let dur = e.get("dur_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+        let rid = e.get("rid").and_then(|x| x.as_str()).unwrap_or("");
+        let saida = e.get("saida").and_then(|x| x.as_str()).unwrap_or("");
+        let diff = e.get("diff").and_then(|x| x.as_str()).unwrap_or("");
+        face.line(
+            face::Tone::Meta,
+            &format!("[{quando}] {f} — {estado} ({dur}ms)  {rid}"),
+        );
+        if !alvo.is_empty() {
+            face.line(face::Tone::Meta, &format!("    {}: {alvo}", ct("rasto_alvo")));
+        }
+        if !saida.is_empty() {
+            face.line(face::Tone::Meta, &format!("    {}", ct("rasto_saida")));
+            let mut k = 0usize;
+            for l in saida.lines() {
+                k += 1;
+                if k > 8 {
+                    break;
+                }
+                let c: String = l.chars().take(200).collect();
+                face.line(face::Tone::Meta, &format!("    | {c}"));
+            }
+        }
+        if !diff.is_empty() {
+            face.line(face::Tone::Meta, &format!("    {}", ct("rasto_diff")));
+            for l in diff.lines() {
+                face.line(face::Tone::Diff, l);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 5.42: /sessoes — list the conversations (the global session's

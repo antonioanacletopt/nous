@@ -1449,6 +1449,10 @@ pub struct Daemon {
     ops: Arc<OpTracker>,
     /// last requests with the claims that entered the prompt (ring 200)
     traces: Arc<TraceRing>,
+    /// 5.70: the rasto (the trail of the agent's actions: every tool
+    /// call, the sub-agents included) — the TUI's /rasto + the web's
+    /// /v1/rasto (the user sees what the agent did)
+    rasto: Arc<crate::rasto::RastoRing>,
     /// eval: only one at a time
     eval_running: Arc<Mutex<bool>>,
     /// result of the last eval (for /v1/evals/stats)
@@ -1707,6 +1711,12 @@ struct FinishToolParams<'a> {
     authorized: &'a mut std::collections::HashSet<String>,
     results: &'a mut [Option<String>],
     idx: usize,
+    /// 5.70: the call's duration (the rasto's entry)
+    dur_ms: u64,
+    /// 5.70: the write tool's file ((the text BEFORE the call, the
+    /// resolved path) — the rasto's diff. None = not a write tool
+    /// (a new file: the before is "")
+    file: Option<(&'a str, &'a std::path::Path)>,
 }
 
 /// The subagents launch's parameters (5.40c: the struct replaces the 9 args)
@@ -2194,6 +2204,7 @@ impl Daemon {
             last_sleep: Arc::new(Mutex::new(None)),
             ops,
             traces: Arc::new(TraceRing::new()),
+            rasto: Arc::new(crate::rasto::RastoRing::new()),
             eval_running: Arc::new(Mutex::new(false)),
             last_eval: Arc::new(Mutex::new(None)),
             golden: data_dir.join("golden.json"),
@@ -3004,6 +3015,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         let rid = format!("c{}", d.req_seq.fetch_add(1, Ordering::SeqCst));
                         match d.run_tool(&env, &name, &args, &rid) {
                             ToolRun::Done(t) => t,
+                            ToolRun::Failed(t) => t,
                             ToolRun::Approval { server, request } => {
                                 d.resolve_approval(&rid, &server, &name, &args, &request, None)
                             }
@@ -7995,6 +8007,12 @@ retry failed ({e})"
                         "{rid}: tool {name}: repeated call — nudge \
 (not executed)"
                     ));
+                    // 5.70: the rasto (the repeated call too: the
+                    // user sees the agent tried to repeat and the
+                    // daemon stopped it)
+                    self.rasto.push(crate::rasto::TraceEntry::new(
+                        rid, name, "repetida (nao executada)", "repetida", "", 0,
+                    ));
                     if let Some(sc) = stream {
                         let _ = sc.sink.event(json!({
                             "t": "tool",
@@ -8046,6 +8064,7 @@ retry failed ({e})"
                         "{rid}: tools: {} read-only calls in parallel",
                         run_end - i
                     ));
+                    let batch_t0 = std::time::Instant::now();
                     std::thread::scope(|s| {
                         // the threads SHARE the env (reference): the
                         // read-only tools never write to it (the shell
@@ -8062,7 +8081,7 @@ retry failed ({e})"
                             let res = h
                                 .join()
                                 .unwrap_or_else(|_| {
-                                    ToolRun::Done(
+                                    ToolRun::Failed(
                                         "error: the tool thread failed".to_string(),
                                     )
                                 });
@@ -8073,6 +8092,10 @@ retry failed ({e})"
                                 authorized: &mut authorized,
                                 results: &mut results,
                                 idx: k,
+                                dur_ms: batch_t0.elapsed().as_millis() as u64,
+                                // the read-only batch: no write tool
+                                // (a mutation breaks the run)
+                                file: None,
                             });
                             called.push(parsed[k].1.clone());
                         }
@@ -8146,6 +8169,22 @@ proceder."
                         continue;
                     }
                 }
+                // 5.70: the file's state BEFORE the call (the rasto's
+                // diff; only the write tools — the reads change
+                // nothing). A new file = an empty before (the diff
+                // shows all the lines "+")
+                let file_before = if name == "file_write" || name == "file_edit" {
+                    let p = args
+                        .get("path")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let full = crate::fstools::resolve_path(&env.cwd, p);
+                    let txt = std::fs::read_to_string(&full).unwrap_or_default();
+                    Some((txt, full))
+                } else {
+                    None
+                };
+                let t0 = std::time::Instant::now();
                 let res = self.run_tool(&env, name, args, rid);
                 self.finish_tool_call(FinishToolParams {
                     rid, name, args, stream,
@@ -8153,6 +8192,10 @@ proceder."
                     authorized: &mut authorized,
                     results: &mut results,
                     idx: i,
+                    dur_ms: t0.elapsed().as_millis() as u64,
+                    file: file_before
+                        .as_ref()
+                        .map(|(t, p)| (t.as_str(), p.as_path())),
                 });
                 called.push(name.clone());
                 i += 1;
@@ -8382,10 +8425,10 @@ proceder."
                 ToolRun::Approval { server, request }
             }
             other => {
-                let txt = match other {
-                    ToolResult::Material(t) => t,
-                    ToolResult::Empty(t) => t,
-                    ToolResult::Error(t) => t,
+                let (txt, failed) = match other {
+                    ToolResult::Material(t) => (t, false),
+                    ToolResult::Empty(t) => (t, false),
+                    ToolResult::Error(t) => (t, true),
                     ToolResult::Approval { .. } => unreachable!(),
                 };
                 // the log shows the truncated size (what the model
@@ -8395,7 +8438,13 @@ proceder."
                     t0.elapsed().as_millis(),
                     tools::truncate_result(&txt).chars().count()
                 ));
-                ToolRun::Done(txt)
+                // 5.70: the state (the rasto's ok/erro) is the
+                // ToolResult's variant, not a guess on the text
+                if failed {
+                    ToolRun::Failed(txt)
+                } else {
+                    ToolRun::Done(txt)
+                }
             }
         }
     }
@@ -8405,17 +8454,61 @@ proceder."
     /// authorized (the answer may quote what the tool really said —
     /// 5.16n) and stored at the call's index (the OpenAI protocol)
     fn finish_tool_call(&self, p: FinishToolParams<'_>) {
-        let FinishToolParams { rid, name, args, stream, run, authorized, results, idx } = p;
-        let txt = match run {
-            ToolRun::Done(t) => t,
+        let FinishToolParams { rid, name, args, stream, run, authorized, results, idx, dur_ms, file } = p;
+        let (txt, estado) = match run {
+            ToolRun::Done(t) => (t, "ok"),
+            ToolRun::Failed(t) => (t, "erro"),
             ToolRun::Approval { server, request } => {
-                self.resolve_approval(rid, &server, name, args, &request, stream)
+                // the resolved text: the execution happened (the state
+                // is ok — the text may say error, and the user READS it
+                // in the output)
+                (self.resolve_approval(rid, &server, name, args, &request, stream), "ok")
             }
         };
         // 5.10 (C1): truncate the MIDDLE (head+tail), like the rest
         let txt = tools::truncate_result(&txt);
         for id in quoted_claim_ids(&txt) {
             authorized.insert(id);
+        }
+        // 5.70: the rasto — the user's view of the call (the target,
+        // the state, the output, the file's diff) + the live event
+        // (the TUI/web show the result AS it arrives: the user
+        // follows the agent working, the OpenCode style). The
+        // sub-agents pass here too (the same loop, stream None:
+        // they record in the rasto, no event)
+        let alvo = tool_target(name, args);
+        let diff = match (file, estado) {
+            (Some((before, path)), "ok") => {
+                // the after is the file ON DISK (the tool just wrote
+                // it — the authority; a refusal leaves before ==
+                // after and the diff is empty)
+                let after = std::fs::read_to_string(path).unwrap_or_default();
+                let d = crate::diff::diff_lines(before, &after);
+                let (plus, minus) = crate::diff::count(&d);
+                if plus + minus > 0 {
+                    Some(crate::diff::review_preview(&d))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        self.rasto
+            .push(crate::rasto::TraceEntry::new(rid, name, &alvo, estado, &txt, dur_ms).com_diff(diff.clone()));
+        if let Some(sc) = stream {
+            // the output's head (the user follows the call LIVE; the
+            // full output stays in the daemon.log, the /rasto's entry
+            // keeps the 1500)
+            let saida_curt: String = txt.chars().take(500).collect();
+            let _ = sc.sink.event(json!({
+                "t": "tool_fim",
+                "name": name,
+                "alvo": alvo,
+                "estado": estado,
+                "dur_ms": dur_ms,
+                "saida": saida_curt,
+                "diff": diff,
+            }));
         }
         results[idx] = Some(txt);
     }
@@ -11915,9 +12008,13 @@ fn read_only_tool_names(mcp: &mcp::McpRegistry) -> std::collections::HashSet<Str
 
 /// 5.16r (3): the result of ONE tool call in the loop — the text,
 /// or the UNRESOLVED approval (the user's card is the main
-/// thread's; a worker only returns the request)
+/// thread's; a worker only returns the request). 5.70: `Failed`
+/// is the SAME text with the state (the ToolResult::Error) — the
+/// rasto shows ok/erro accurately (the error TEXTS have no single
+/// prefix: "error: ...", "exit 1\n...", the refusals)
 pub enum ToolRun {
     Done(String),
+    Failed(String),
     Approval {
         server: String,
         request: crate::mcp::McpApproval,

@@ -696,6 +696,26 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_login_err_cfg", "a porta web nao esta configurada (roda `nous auth set`).", "the web door is not configured (run `nous auth set`)."),
     ("wb_login_err_big", "pedido demasiado grande.", "the request is too large."),
     ("wb_entrar", "entrar", "sign in"),
+    // 5.70: the rasto (the agent's action trail: the tools, the
+    // targets, the state, the output, the diffs) — the TUI's /rasto
+    // and the web's /v1/rasto
+    ("rasto_titulo", "rasto das acoes (ultimas {})", "action trail (last {})"),
+    ("rasto_vazio", "sem acoes registadas ainda (o rasto nasce no primeiro tool call)", "no actions recorded yet (the trail starts at the first tool call)"),
+    ("rasto_alvo", "alvo", "target"),
+    ("rasto_saida", "saida", "output"),
+    ("rasto_diff", "mudancas", "changes"),
+    ("rasto_est_ok", "ok", "ok"),
+    ("rasto_est_erro", "erro", "error"),
+    ("rasto_est_rep", "repetida", "repeated"),
+    ("tool_fim", "[ferramenta: {} — {}]", "[tool: {} — {}]"),
+    ("rasto_web_titulo", "rasto das acoes", "action trail"),
+    ("rasto_web_vazio", "sem acoes registadas", "no actions recorded"),
+    ("rasto_web_atualizado", "atualizado: {}", "updated: {}"),
+    ("rasto_web_alvo", "alvo", "target"),
+    ("rasto_web_saida", "saida", "output"),
+    ("rasto_web_diff", "mudancas", "changes"),
+    ("wb_rasto", "rasto", "trail"),
+    ("wb_cmd_rasto", "/rasto — o rasto das acoes (tools, comandos, saidas, diffs)", "/rasto — the action trail (tools, commands, outputs, diffs)"),
 ];
 
 /// the pt or en template of the key. Unknown key = the key itself
