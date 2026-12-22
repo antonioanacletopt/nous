@@ -54,12 +54,16 @@ pub enum Request {
     /// 5.16m: the selection CARD (the OpenCode style): the TUI
     /// draws the bordered block (title, body, options) and the
     /// user picks with the arrows + enter (or Esc = cancel, or a
-    /// digit, or a click). Returns the index (None = cancel)
+    /// digit, or a click). Returns the index (None = cancel).
+    /// 5.69: body_max = the body lines shown (the card wraps at
+    /// the width; the default cap is small, a decision the user
+    /// must READ — the shell's authorization — gets more)
     Select {
         title: String,
         body: String,
         options: Vec<String>,
         dev: mpsc::Sender<Option<usize>>,
+        body_max: usize,
     },
     End,
 }
@@ -91,7 +95,13 @@ impl Face for Remote {
             .map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu", e.to_string())))?;
         rx.recv().map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu_resp", e.to_string())))
     }
-    fn select(&mut self, title: &str, body: &str, options: &[String]) -> Result<Option<usize>> {
+    fn select(
+        &mut self,
+        title: &str,
+        body: &str,
+        options: &[String],
+        body_max: usize,
+    ) -> Result<Option<usize>> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Request::Select {
@@ -99,6 +109,7 @@ impl Face for Remote {
                 body: body.to_string(),
                 options: options.to_vec(),
                 dev: tx,
+                body_max,
             })
             .map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu", e.to_string())))?;
         rx.recv().map_err(|e| anyhow::anyhow!("{}", crate::lang::cf1("tui_saiu_resp", e.to_string())))
@@ -136,13 +147,16 @@ struct Msg {
 }
 
 /// 5.16m: the active selection card (the OpenCode style). While
-/// present, the keys go to the card (the prompt is not touched)
+/// present, the keys go to the card (the prompt is not touched).
+/// 5.69: body_max (the body lines shown; the draw wraps at the
+/// width — see selection_lines)
 struct Selection {
     title: String,
     body: String,
     options: Vec<String>,
     cursor: usize,
     dev: mpsc::Sender<Option<usize>>,
+    body_max: usize,
 }
 
 /// the drawable state of the TUI (the conversation logic NEVER
@@ -381,6 +395,7 @@ impl Tui {
                 body,
                 options,
                 dev,
+                body_max,
             } => {
                 self.selection = Some(Selection {
                     title,
@@ -388,6 +403,7 @@ impl Tui {
                     options,
                     cursor: 0,
                     dev,
+                    body_max,
                 });
                 self.in_stream = false;
                 self.back = 0;
@@ -1862,22 +1878,94 @@ fn interpret_pasted(output: &str, dest: &std::path::Path) -> Pasted {
 const MAX_IN: usize = 4;
 
 /// 5.16m: the body lines shown in the selection card (the card is
-/// a decision, not a reading area: the rest goes to "...")
-const SELECT_BODY_MAX: usize = 4;
+/// a decision, not a reading area: the rest goes to "..."). 5.69:
+/// the DEFAULT cap (the shell's authorization card and the MCP
+/// approval cards pass a bigger one: the user must READ what they
+/// are approving — the measured "I end up authorizing blind")
+pub(crate) const SELECT_BODY_MAX: usize = 4;
+
+/// 5.69: a styled char run back into one line (consecutive chars
+/// with the same style collapse into a span). The inverse of the
+/// span -> char flattening in selection_lines
+fn chars_to_line(ch: &[(char, Style)]) -> Line<'static> {
+    // built as (String, Style) pairs: a Span's content is a Cow and
+    // the Owned side is what we can append to
+    let mut runs: Vec<(String, Style)> = Vec::new();
+    for (c, s) in ch {
+        if let Some(last) = runs.last_mut() {
+            if last.1 == *s {
+                last.0.push(*c);
+                continue;
+            }
+        }
+        let mut t = String::new();
+        t.push(*c);
+        runs.push((t, *s));
+    }
+    Line::from(runs.into_iter().map(|(t, s)| Span::styled(t, s)).collect::<Vec<_>>())
+}
+
+/// 5.69: a body line as a styled char run, dimmed like before
+/// (the body is secondary text; the code lines keep their color —
+/// the DIM is added on top, the same rule dim_line applied)
+fn body_line_chars(l: &Line<'static>) -> Vec<(char, Style)> {
+    l.spans
+        .iter()
+        .flat_map(|s| {
+            s.content
+                .as_ref()
+                .chars()
+                .map(|c| (c, s.style.add_modifier(Modifier::DIM)))
+        })
+        .collect()
+}
 
 /// 5.16m: the selection card's CONTENT lines (the bordered block
 /// adds the title line on top — see selection_geom). The body is
 /// the server's text (markdown inline, dimmed, capped); the
 /// options are numbered by position (the cursor's one is the
 /// highlighted one); the last line is the navigation hint. Pure:
-/// testable without a terminal
-fn selection_lines(sel: &Selection) -> Vec<Line<'static>> {
+/// testable without a terminal.
+/// 5.69: the body is WRAPPED at the card's width (the measured
+/// TUI defect: the authorization's command was cut — 60 chars in
+/// the tool line, the terminal width in the card's title, and the
+/// card's body arrived EMPTY). Now: the full text, wrapped per
+/// line with the SAME wrap the messages use (the mouse's math
+/// stays in sync because selection_geom mirrors this exactly)
+fn selection_lines(sel: &Selection, width: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let body = render_markdown(&sel.body);
-    for l in body.iter().take(SELECT_BODY_MAX) {
-        out.push(dim_line(l));
+    let mut shown = 0usize;
+    let mut truncated = false;
+    'body: for l in body.iter() {
+        let ch = body_line_chars(l);
+        let wrapped = if ch.is_empty() {
+            Vec::new() // a blank line: one empty row (below)
+        } else {
+            wrap(&ch, width)
+                .into_iter()
+                .map(|(line, _s, _e)| line)
+                .collect::<Vec<_>>()
+        };
+        if ch.is_empty() {
+            if shown >= sel.body_max {
+                truncated = true;
+                break 'body;
+            }
+            out.push(Line::default());
+            shown += 1;
+            continue;
+        }
+        for wl in wrapped {
+            if shown >= sel.body_max {
+                truncated = true;
+                break 'body;
+            }
+            out.push(chars_to_line(&wl));
+            shown += 1;
+        }
     }
-    if body.len() > SELECT_BODY_MAX {
+    if truncated {
         out.push(Line::from(Span::styled(
             "...",
             Style::default().add_modifier(Modifier::DIM),
@@ -1907,30 +1995,37 @@ fn selection_lines(sel: &Selection) -> Vec<Line<'static>> {
 
 /// 5.16m: the card's geometry (pure — the mouse click needs the
 /// SAME math as the draw): (total CONTENT lines, the 1st option's
-/// content line). Content = the capped body + a blank + the
-/// options + a blank + the hint
-fn selection_geom(body: &str, n_opt: usize) -> (usize, usize) {
-    let body_lines = render_markdown(body).len();
-    let capped = body_lines.min(SELECT_BODY_MAX).saturating_add(
-        if body_lines > SELECT_BODY_MAX { 1 } else { 0 },
-    );
+/// content line). Content = the capped+wrapped body + a blank +
+/// the options + a blank + the hint. 5.69: the wrap (width) and
+/// the per-card cap (body_max) — it MUST mirror selection_lines
+/// or the click picks the wrong option
+fn selection_geom(
+    body: &str,
+    n_opt: usize,
+    body_max: usize,
+    width: usize,
+) -> (usize, usize) {
+    let rendered = render_markdown(body);
+    let mut shown = 0usize;
+    let mut truncated = false;
+    'body: for l in rendered.iter() {
+        let ch = body_line_chars(l);
+        let n = if ch.is_empty() {
+            1
+        } else {
+            wrap(&ch, width).len()
+        };
+        for _ in 0..n {
+            if shown >= body_max {
+                truncated = true;
+                break 'body;
+            }
+            shown += 1;
+        }
+    }
+    let capped = shown + usize::from(truncated);
     let opt_start = capped + 1;
     (opt_start + n_opt + 2, opt_start)
-}
-
-/// 5.16m: the line with every span dimmed (the card's body)
-fn dim_line(l: &Line<'static>) -> Line<'static> {
-    let spans: Vec<Span<'static>> = l
-        .spans
-        .iter()
-        .map(|s| {
-            Span::styled(
-                s.content.as_ref().to_string(),
-                s.style.add_modifier(Modifier::DIM),
-            )
-        })
-        .collect();
-    Line::from(spans)
 }
 
 /// build 5.5: the screen layout (header, messages, plan,
@@ -2492,8 +2587,15 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
     let todo_l = todo_lines(&tui.todo);
     let n_todo = todo_l.len();
     // 5.16m: the selection card (the content lines + the title
-    // line of the border; absent = height 0)
-    let sel_l = tui.selection.as_ref().map(selection_lines);
+    // line of the border; absent = height 0). 5.69: the body
+    // wraps at the card's width (the vertical layout spans rect;
+    // the LEFT border takes 1 column) — the mouse uses the SAME
+    // width (selection_geom), so the click stays in sync
+    let card_w = (rect.width.saturating_sub(1)).max(1) as usize;
+    let sel_l = tui
+        .selection
+        .as_ref()
+        .map(|s| selection_lines(s, card_w));
     let n_sel = sel_l.as_ref().map_or(0, |l| l.len() + 1);
     let parts = screen_layout(rect, in_lines.len(), n_todo, n_sel);
     let header = Line::from(vec![
@@ -3390,11 +3492,16 @@ fn run_inner(
                             let (in_lines, _, _, mapping, _) =
                                 input_box(&tui, rect.width as usize, MAX_IN);
                             // 5.16m: the card's height (the SAME
-                            // math as the draw)
-                            let n_sel = tui
-                                .selection
-                                .as_ref()
-                                .map_or(0, |s| selection_lines(s).len() + 1);
+                            // math as the draw; 5.69: wrapped at
+                            // the card's width, the border's 1 col)
+                            let n_sel = tui.selection.as_ref().map_or(0, |s| {
+                                selection_lines(
+                                    s,
+                                    (rect.width.saturating_sub(1)).max(1) as usize,
+                                )
+                                .len()
+                                    + 1
+                            });
                             let parts = screen_layout(
                                 rect,
                                 in_lines.len(),
@@ -3435,8 +3542,16 @@ fn run_inner(
                                     });
                                     if in_card {
                                         if let Some(s) = &tui.selection {
-                                            let (total, opt_start) =
-                                                selection_geom(&s.body, s.options.len());
+                                            // 5.69: the SAME wrap
+                                            // width as the draw (the
+                                            // border's 1 col)
+                                            let (total, opt_start) = selection_geom(
+                                                &s.body,
+                                                s.options.len(),
+                                                s.body_max,
+                                                (parts[3].width.saturating_sub(1)).max(1)
+                                                    as usize,
+                                            );
                                             // the border's title is
                                             // row 0; the content starts
                                             // at row 1
@@ -5288,13 +5403,14 @@ mod tests {
             options: (0..n).map(|i| format!("opcao {i}")).collect(),
             cursor: 0,
             dev: tx,
+            body_max: SELECT_BODY_MAX,
         }
     }
 
     #[test]
     fn the_card_lines_carry_body_options_and_hint() {
         let s = sel(3);
-        let l = selection_lines(&s);
+        let l = selection_lines(&s, 80);
         // body (2 lines) + blank + 3 options + blank + hint = 8
         assert_eq!(l.len(), 8);
         // the cursor's option (the 1st) is the highlighted one
@@ -5309,18 +5425,46 @@ mod tests {
     fn the_card_body_is_capped() {
         let mut s = sel(1);
         s.body = "a\nb\nc\nd\ne\nf".to_string();
-        let l = selection_lines(&s);
+        let l = selection_lines(&s, 80);
         // 4 body lines + "..." + blank + 1 option + blank + hint
         assert_eq!(l.len(), 9);
         assert_eq!(text_of(&l[4]), "...");
         // the geom agrees with the draw (the mouse uses it):
         // 4 body + "..." + blank + 1 option + blank + hint = 9
-        let (total, opt_start) = selection_geom(&s.body, 1);
+        let (total, opt_start) = selection_geom(&s.body, 1, s.body_max, 80);
         assert_eq!((total, opt_start), (9, 6));
         // a short body: no cap, the options right after
         let s2 = sel(2);
-        let (total, opt_start) = selection_geom(&s2.body, 2);
+        let (total, opt_start) = selection_geom(&s2.body, 2, s2.body_max, 80);
         assert_eq!((total, opt_start), (7, 3));
+    }
+
+    // 5.69: the authorization's card — the measured TUI defect was
+    // the command cut (60 chars in the tool line, the title's width
+    // in the card, the body EMPTY). Now: a big body_max shows the
+    // full text, and a long line WRAPS (the geom mirrors the draw)
+    #[test]
+    fn the_auth_card_shows_the_full_body_and_wraps() {
+        let mut s = sel(5);
+        s.body_max = 18;
+        // 12 short lines: all shown, no "..."
+        s.body = (0..12).map(|i| format!("linha {i}")).collect::<Vec<_>>().join("\n");
+        let l = selection_lines(&s, 80);
+        // 12 body + blank + 5 options + blank + hint = 20
+        assert_eq!(l.len(), 20);
+        assert!(text_of(&l[11]).contains("linha 11"));
+        assert!(l.iter().all(|x| text_of(x) != "..."), "sem truncagem");
+        let (total, opt_start) = selection_geom(&s.body, 5, s.body_max, 80);
+        assert_eq!((total, opt_start), (20, 13));
+        // a 120-char line at width 40: the wrap decides the rows
+        let mut s2 = sel(2);
+        s2.body_max = 18;
+        s2.body = format!("{} e fim", "x".repeat(120));
+        let l2 = selection_lines(&s2, 40);
+        let (total, opt_start) = selection_geom(&s2.body, 2, s2.body_max, 40);
+        // the geom agrees with the draw (the mouse's invariant)
+        assert_eq!(total, l2.len());
+        assert!(opt_start >= 3);
     }
 
     #[test]

@@ -1756,7 +1756,7 @@ fn ask_stream(
                         ct("review_op_nao").to_string(),
                     ];
                     let r = face
-                        .select(&cf1("review_pref", file), "", &opts)
+                        .select(&cf1("review_pref", file), "", &opts, crate::tui::SELECT_BODY_MAX)
                         .unwrap_or(None);
                     let norm = match r {
                         Some(0) => "s",
@@ -1787,6 +1787,51 @@ fn ask_stream(
                     // enter — it can no longer be lost in the
                     // stream, the 5.13 measured failure). The
                     // daemon keeps the old answer values
+                    // 5.69 (the measured TUI defect): the card is
+                    // SELF-CONTAINED — the FULL command (wrapped,
+                    // never cut) + the REASONS of the ask, so the
+                    // user approves what they can read. The
+                    // "sempre" that does not count (inline code)
+                    // says so, with the way out (script in a file)
+                    let motivos: Vec<serde_json::Value> = ev
+                        .get("motivos")
+                        .and_then(|m| m.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter(|v| v.get("tipo").is_some())
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut body = String::new();
+                    let mut has_inline = false;
+                    for m in &motivos {
+                        let tipo = m.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+                        let det = m.get("detalhe").and_then(|t| t.as_str()).unwrap_or("");
+                        let line = match tipo {
+                            "fora_lista" => cf1("auth_motivo_fora", det),
+                            "codigo_inline" => {
+                                has_inline = true;
+                                cf1("auth_motivo_inline", det)
+                            }
+                            "git_destructivo" => cf1("auth_motivo_git", det),
+                            _ => continue,
+                        };
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                    if has_inline {
+                        body.push_str(ct("auth_motivo_inline_dica"));
+                        body.push('\n');
+                    }
+                    body.push_str("```\n");
+                    body.push_str(&cmd);
+                    body.push_str("\n```");
+                    let title = if motivos.is_empty() {
+                        ct("auth_titulo").to_string()
+                    } else {
+                        ct("auth_titulo_shell").to_string()
+                    };
                     let opts = [
                         ct("shell_op_s").to_string(),
                         ct("shell_op_sessao").to_string(),
@@ -1795,7 +1840,7 @@ fn ask_stream(
                         ct("shell_op_n").to_string(),
                     ];
                     let r = face
-                        .select(&cf1("shell_auth", &cmd), "", &opts)
+                        .select(&title, &body, &opts, 18)
                         .unwrap_or(None);
                     let norm = match r {
                         Some(0) => "s",
@@ -1867,7 +1912,9 @@ fn ask_stream(
                     // are the server's — the code never names
                     // them); None = the user canceled ("-1")
                     let r = face
-                        .select(&title, &body, &escolhas)
+                        // 5.69: the action preview is READ before the
+                        // pick (the server's markdown, not a list)
+                        .select(&title, &body, &escolhas, 12)
                         .unwrap_or(None);
                     let escolha = match r {
                         Some(i) => i.to_string(),

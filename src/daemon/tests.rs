@@ -3868,12 +3868,13 @@ fn tool_target_extracts_the_short_target() {
         tool_target("memory_search", &json!({"query": "x"})),
         ""
     );
-    // cap of 60 chars
+    // 5.69 (the measured TUI defect): the 60-char cap is GONE — the
+    // user must see the FULL target before they approve it (the TUI
+    // wraps; a cut command was the "I end up authorizing blind")
     let long: String = std::iter::repeat('a').take(80).collect();
-    assert_eq!(
-        tool_target("file_read", &json!({"path": long})).len(),
-        60
-    );
+    assert_eq!(tool_target("file_read", &json!({"path": long})), long);
+    let longcmd = "powershell -NoProfile -Command \"Set-Location 'C:\\Users\\x'; git log --oneline | Out-File 'C:\\temp\\out.txt'\"";
+    assert_eq!(tool_target("run", &json!({"cmd": longcmd})), longcmd);
 }
 
 // 5.11 (C6): regression of the bug MEASURED in the smoke 5.11 — the
@@ -4150,6 +4151,115 @@ fn shell_decision_all_scopes_cover_the_command() {
     assert_eq!(d(r#"cd C:\Windows\System32"#), ShellDecision::Run);
     assert_eq!(d("cd /x"), ShellDecision::Run);
     assert_eq!(d(""), ShellDecision::Ask, "truly empty still asks");
+}
+
+// 5.69 (the MEASURED pollution, 2026-12-22): the pre-5.69 splitter
+// broke on `;` `|` `&` INSIDE quotes — `powershell -Command "a; b |
+// c"` parsed as 3 programs and the user's "sempre (neste projeto)"
+// saved the inline fragments to shell-always.json (247 entries, 210
+// junk, measured in one project). Now: the split respects quotes
+#[test]
+fn shell_segments_respects_quotes() {
+    // the measured command (the Lysis session): ONE segment
+    let cmd = r#"powershell -NoProfile -Command "Set-Location 'C:\Users\z004zz3y\source\Lysis'; git log --oneline -5 | Out-File 'out.txt'; Write-Output 'fim'""#;
+    assert_eq!(shell_programs(cmd), vec!["powershell"]);
+    // bash's \": the escaped quote stays inside
+    assert_eq!(
+        shell_programs(r#"node -e "console.log(\"a;b|c\")" && echo fim"#),
+        vec!["node", "echo"]
+    );
+    // PowerShell's "" (escaped double quote) stays inside
+    // (a plain string: a raw one ending in quotes is a trap)
+    assert_eq!(
+        shell_programs("powershell -Command \"echo \"\"x\"\"\""),
+        vec!["powershell"]
+    );
+    // PowerShell's '' (escaped single quote) stays inside
+    assert_eq!(
+        shell_programs("node -e 'console.log(''a;b'')' ; git status"),
+        vec!["node", "git"]
+    );
+    // a quoted `&&` is data, not a separator
+    assert_eq!(shell_programs(r#"echo "a && b" | git log"#), vec!["echo", "git"]);
+    // the old behavior is intact outside quotes
+    assert_eq!(shell_programs("git log; git status"), vec!["git"]);
+    assert_eq!(
+        shell_programs(r#"cd "C:\proj" && cargo build 2>&1 | tail -30"#),
+        vec!["cargo", "tail"]
+    );
+    // an unterminated quote: the rest is ONE segment (never a
+    // silent split of the user's data)
+    assert_eq!(shell_programs(r#"echo "aberta; b""#), vec!["echo"]);
+}
+
+// 5.69: the REASONS of the ask (the machine tokens the clients
+// localize) — the user's measured "I answered sempre (neste
+// projeto) and the same ask came back": now the card says why
+#[test]
+fn shell_motivos_reports_the_reasons() {
+    let allow = vec!["git".to_string(), "powershell".to_string()];
+    let vazias: &[String] = &[];
+    let d = |cmd: &str| shell_motivos(&allow, vazias, vazias, vazias, cmd);
+    // a program in no list
+    let m = d("wc -l x");
+    assert_eq!(m, vec![json!({"tipo": "fora_lista", "detalhe": "wc"})]);
+    // inline code: the interpreter IS allowlisted, the ask is the
+    // inline (the 5.60 rule) — the token says exactly that
+    let m = d(r#"powershell -NoProfile -Command "a; b""#);
+    assert_eq!(m, vec![json!({"tipo": "codigo_inline", "detalhe": "powershell"})]);
+    // destructive git: allowlisted, still asks (the 5.13 rule)
+    let m = d("git push");
+    assert_eq!(m, vec![json!({"tipo": "git_destructivo", "detalhe": "git push"})]);
+    // several reasons, deduped (git out of the list AND destructive)
+    let m = shell_motivos(vazias, vazias, vazias, vazias, "git push; git log");
+    assert_eq!(
+        m,
+        vec![
+            json!({"tipo": "fora_lista", "detalhe": "git"}),
+            json!({"tipo": "git_destructivo", "detalhe": "git push"}),
+        ]
+    );
+    // a full command, the measured one: inline is the story
+    let m = d(r#"powershell -Command "a; b | c; d""#);
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0]["tipo"], "codigo_inline");
+}
+
+// 5.69: the second line of defense — a "program" never carries
+// whitespace/quotes (the measured pollution's shape)
+#[test]
+fn always_add_skips_non_program_fragments() {
+    let dir =
+        std::env::temp_dir().join(format!("nous-always-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("shell-always.json");
+    let log = |_: &str| {};
+    // the measured junk: fragments of the inline scripts
+    shell_always_add(&p, "const [^\\\"]*\\\")/)", &log);
+    shell_always_add(&p, "$x++){", &log);
+    shell_always_add(&p, "console.log('ok:", &log);
+    shell_always_add(&p, "", &log);
+    assert!(
+        shell_always_load(&p).is_empty(),
+        "o lixo nao entra na lista"
+    );
+    // a real program enters (and only once)
+    shell_always_add(&p, "powershell", &log);
+    shell_always_add(&p, "Powershell", &log);
+    assert_eq!(shell_always_load(&p), vec!["powershell".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// 5.69: the prompt sends the multi-statement logic to a FILE
+// (python preferred — the user's words: more robust AND
+// multi-platform) and tells the model that inline code ALWAYS asks
+#[test]
+fn the_prompt_sends_scripts_to_files() {
+    assert!(CODING_AGENT.contains("Multi-statement logic goes in a FILE"));
+    assert!(CODING_AGENT.contains("PYTHON preferred"));
+    assert!(CODING_AGENT.contains(".nous/scripts/"));
+    assert!(CODING_AGENT.contains("ALWAYS asks the user for authorization"));
 }
 
 // 5.13 (fix, the user's MEASURED): the ALLOWLIST BY DEFAULT covers the

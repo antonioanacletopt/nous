@@ -229,7 +229,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("proc_fim_l", "[processo: {} {} (exit {})]", "[process: {} {} (exit {})]"),
     ("subagente_l", "[subagente {}: {}]", "[sub-agent {}: {}]"),
     ("modelo_l", "[{}: {}]", "[{}: {}]"),
-    ("shell_auth", "[shell] autorizacao pedida: `{}`", "[shell] authorization requested: `{}`"),
+    // 5.69: the authorization's card (the full command goes in the
+    // BODY, wrapped and never cut; the title is short)
+    ("auth_titulo_shell", "[shell] autorizacao pedida", "[shell] authorization requested"),
+    ("auth_titulo", "autorizacao pedida", "authorization requested"),
+    ("auth_motivo_fora", "programa fora da lista: {}", "program not in the list: {}"),
+    ("auth_motivo_inline", "codigo inline no interpreter: {}", "inline code in the interpreter: {}"),
+    ("auth_motivo_git", "operacao git que pode destruir trabalho: {}", "git operation that can destroy work: {}"),
+    ("auth_motivo_inline_dica", "o 'sempre' nao cobre codigo inline (seguranca). para parar de ser perguntado: escreve o script num ficheiro (python de preferencia) e executa o ficheiro — essa execucao fica coberta pelos teus 'sempre'.", "the 'always' lists do not cover inline code (safety). to stop being asked: write the script to a file (python preferred) and run the file — that execution is covered by your 'always' lists."),
     ("aprovacao_pref", "[aprovacao: {} {}]", "[approval: {} {}]"),
     // 5.16m: the selection card (the OpenCode style) — the shared
     // chrome (the options' labels are the caller's data: the

@@ -295,7 +295,7 @@ fn authorize_protected(resolved: &Path, env: &ToolEnv, log: &dyn Fn(&str)) -> Re
                 "protected path: {} — asking the user",
                 resolved.display()
             ));
-            let resp = auth.ask(&msg, Some(sink));
+            let resp = auth.ask(&msg, &[], Some(sink));
             if matches!(resp.as_str(), "s" | "sim" | "y") {
                 Ok(())
             } else {
@@ -630,7 +630,12 @@ pub(super) fn tool_run(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> T
         match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
                 log(&format!("shell: {} outside the allowlist — asking the user", redact_for_log(env.vault, &cmd)));
-                let resp = auth.ask(&cmd, Some(sink));
+                // 5.69: the REASONS of the ask (the card shows WHAT is
+                // proposed and WHY it asks — the user's measured
+                // "I end up authorizing blind")
+                let motivos =
+                    shell_motivos(&env.allow, &env.always, &env.always_proj, &session_now, &cmd);
+                let resp = auth.ask(&cmd, &motivos, Some(sink));
                 // 5.13 (T2): the user chooses the SCOPE of the authorization —
                 // s (just this time) / sessao (until the daemon restarts)
                 // / projeto (<cwd>/.nous/shell-always.json) / global
@@ -905,6 +910,13 @@ pub(super) fn tool_todo(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> 
 /// file, the command, the url). Empty for tools with no clear target
 /// (memory_search: the query is already visible in the daemon's log;
 /// MCP: arbitrary names). Pure (testable); <=60 chars
+/// the target shown in the tool line. 5.69 (the measured TUI
+/// defect): the pre-5.69 cap (60 chars) cut the command mid-way —
+/// the user saw `run powershell -NoProfile -Command "Set-Location
+/// 'C:\Users\z004z...` and had to approve what they could not read.
+/// The cap is GONE: the TUI wraps long lines (the messages area
+/// already wraps; the card wraps per line), so the full target is
+/// always visible
 pub(super) fn tool_target(name: &str, args: &J) -> String {
     let key = match name {
         "file_read" | "file_write" | "file_edit"
@@ -916,9 +928,7 @@ pub(super) fn tool_target(name: &str, args: &J) -> String {
     args.get(key)
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .chars()
-        .take(60)
-        .collect()
+        .to_string()
 }
 
 /// build 5.7: the memory_search tool — the SAME pipeline as
@@ -1518,7 +1528,7 @@ that survives restarts, with no one watching:\n  texto: {}\n  frequencia: {}\nAl
                 "schedule_task: asking the user (texto {} chars, {freq_disp2})",
                 texto.chars().count()
             ));
-            let resp = auth.ask(&msg, Some(sink));
+            let resp = auth.ask(&msg, &[], Some(sink));
             if !matches!(resp.as_str(), "s" | "sim" | "y") {
                 log("schedule_task: the user did not authorize the task — aborted");
                 return ToolResult::Error(
@@ -2544,7 +2554,7 @@ source dir that builds nous)".to_string(),
     match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
                 log(&format!("self_update: {cmd} — asking the user (always, even with cargo allowlisted)"));
-                let resp = auth.ask(cmd, Some(sink));
+                let resp = auth.ask(cmd, &[], Some(sink));
                 match resp.as_str() {
                     "s" | "sim" | "y" => {
                         log("self_update: the user authorized this build");

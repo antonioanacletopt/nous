@@ -58,11 +58,28 @@ pub trait Face {
     /// Returns the picked index (0-based); None = the user
     /// canceled (the code never picks for the user). Default
     /// (text face): the numbered list + a typed answer; the TUI
-    /// overrides it with the interactive card (arrows + enter)
-    fn select(&mut self, title: &str, body: &str, options: &[String]) -> Result<Option<usize>> {
+    /// overrides it with the interactive card (arrows + enter).
+    /// 5.69: `body_max` — the body lines the card shows (the text
+    /// face shows them all; the TUI caps and wraps at the width).
+    /// A decision the user must READ (the shell's authorization)
+    /// gets a bigger body than a plain list
+    fn select(
+        &mut self,
+        title: &str,
+        body: &str,
+        options: &[String],
+        body_max: usize,
+    ) -> Result<Option<usize>> {
         self.line(Tone::Title, title);
         if !body.is_empty() {
+            // 5.69: the text face honors the cap too (the same
+            // contract the TUI card has)
+            let mut n = 0;
             for l in body.lines() {
+                n += 1;
+                if n > body_max {
+                    break;
+                }
                 self.line(Tone::Meta, l);
             }
         }

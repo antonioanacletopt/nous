@@ -867,6 +867,19 @@ var e=document.createElement("div");e.className="err";
 e.textContent=L.erro_resp;cardEl.appendChild(e)})}}
 function authCard(j){
 var c=card(L.shell);
+// 5.69: the REASONS of the ask (the daemon's machine tokens; the
+// web is the operator console, English) — the user sees WHY it
+// asks, not only WHAT (the full command below)
+var mo={fora_lista:"program not in the list: ",
+codigo_inline:"inline code in the interpreter: ",
+git_destructivo:"git operation that can destroy work: "};
+(j.motivos||[]).forEach(function(m){
+var d=document.createElement("div");d.className="txt";
+d.textContent=(mo[m.tipo]||"")+(m.detalhe||"");c.appendChild(d)});
+if((j.motivos||[]).some(function(m){return m.tipo==="codigo_inline"})){
+var h=document.createElement("div");h.className="txt";
+h.textContent="the 'always' lists do not cover inline code (safety). to stop being asked: write the script to a file (python preferred) and run the file.";
+c.appendChild(h)}
 var p=document.createElement("pre");p.textContent=j.cmd||"";
 c.appendChild(p);
 var id=j.id;

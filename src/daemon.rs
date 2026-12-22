@@ -1204,6 +1204,17 @@ echo/type/cat/tail/head/ls/dir/grep/findstr/wc/sort/tree/where) asks the \
 user for authorization: do not promise what they have not authorized \
 yet. Prefer non-interactive commands (explicit flags -m/-y: a command \
 that prompts gets blocked and is cut by time).\n\
+- Multi-statement logic goes in a FILE, not inline: write the script \
+with file_write (PYTHON preferred - it runs on every OS; powershell/cmd \
+do not) and run the file (`python script.py`). Inline interpreter \
+code (`powershell -Command \"...\"`, `node -e ...`, `python -c ...`) \
+ALWAYS asks the user for authorization, even when the interpreter is \
+in their always lists: it is arbitrary-code execution by design, and \
+a repeated prompt the user cannot stop erodes their trust. One-liners \
+are fine; more than a couple of statements = a file (put working \
+scripts under .nous/scripts/). This is the one exception to the \
+rule \"do not create files on your own initiative\": scripts you are \
+about to run.\n\
 - Every command already runs IN THE USER'S CWD (the project directory): \
 NEVER use cd to move around — a bare cd is a no-op here and only \
 adds a pointless authorization prompt. Use relative paths or the \
@@ -12004,37 +12015,108 @@ enum ShellDecision {
 /// "cargo build 2>&1" always asked). Returns (program, segment)
 /// — the full segment is for the decisions that depend on what
 /// follows the program (e.g. git's destructive subcommands)
+/// 5.69 (the MEASURED pollution, 2026-12-22): the pre-5.69 version
+/// split on `&` `|` `;` ANYWHERE, including inside quotes —
+/// `powershell -Command "a; b | c"` parsed as 3 programs
+/// ("powershell", "b", "c"). The user's "sempre (neste projeto)"
+/// then saved the inline-code fragments to shell-always.json
+/// (measured: 247 entries, 210 of them fragments like `"$x++){` and
+/// `"console.log(..."` in one project). Now: a quote state machine
+/// (single/double, with the bash-style `\"` and the PowerShell
+/// `""` / `''` escapes) and the split happens ONLY outside quotes
 fn shell_segments(cmd: &str) -> Vec<(String, String)> {
-    let clean = cmd
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut cur: Vec<char> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        // quote can only be ' or ' — the `_` is the None arm
+        match quote {
+            Some('"') => {
+                cur.push(c);
+                if c == '\\' {
+                    // bash's \" (the escaped quote stays inside)
+                    if chars.peek() == Some(&'"') {
+                        cur.push(chars.next().unwrap());
+                    }
+                } else if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        // PowerShell's "" (escaped quote, still inside)
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            Some('\'') => {
+                cur.push(c);
+                if c == '\'' && chars.peek() == Some(&'\'') {
+                    // PowerShell's '' (escaped quote, still inside)
+                    cur.push(chars.next().unwrap());
+                } else if c == '\'' {
+                    quote = None;
+                }
+            }
+            _ => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '&' | '|' | ';' => {
+                    // a `&` followed by a `>` or a digit is a
+                    // redirection (2>&1, >&2), not a separator
+                    if c == '&' && chars.peek().is_some_and(|n| *n == '>' || n.is_ascii_digit()) {
+                        cur.push(c);
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        push_segment(&mut out, &cur);
+                        cur.clear();
+                        // && / || — swallow the second operator
+                        if chars.peek() == Some(&c) {
+                            chars.next();
+                        }
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    push_segment(&mut out, &cur);
+    out
+}
+
+/// 5.69: one segment of shell_segments (the pre-split core, kept
+/// separate so the state machine above stays readable): drops the
+/// `>&` redirection tokens from the program's detection and skips
+/// the harmless segments (cd/pushd/popd/redirects)
+fn push_segment(out: &mut Vec<(String, String)>, cur: &[char]) {
+    let raw: String = cur.iter().collect();
+    let clean = raw
         .split_whitespace()
         .filter(|t| !t.contains(">&"))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut out: Vec<(String, String)> = Vec::new();
-    for segment in clean.split(['&', '|', ';']) {
-        let p = segment
-            .split_whitespace()
+    let p = clean
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['"', '\''])
+        .to_lowercase();
+    // programming? no: redirection (>, <, 2>, ...)
+    let redir = p.starts_with('>')
+        || p.starts_with('<')
+        || (p
+            .chars()
             .next()
-            .unwrap_or("")
-            .trim_matches(['"', '\''])
-            .to_lowercase();
-        // programming? no: redirection (>, <, 2>, ...)
-        let redir = p.starts_with('>')
-            || p.starts_with('<')
-            || (p
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())
-                && (p.ends_with('>') || p.ends_with('<')));
-        if p.is_empty()
-            || matches!(p.as_str(), "cd" | "pushd" | "popd")
-            || redir
-        {
-            continue;
-        }
-        out.push((p, segment.trim().to_string()));
+            .is_some_and(|c| c.is_ascii_digit())
+            && (p.ends_with('>') || p.ends_with('<')));
+    if p.is_empty()
+        || matches!(p.as_str(), "cd" | "pushd" | "popd")
+        || redir
+    {
+        return;
     }
-    out
+    out.push((p, clean.trim().to_string()));
 }
 
 /// 5.13 (T2): ALL the programs of a command (unique)
@@ -12172,6 +12254,50 @@ fn shell_decision(
     } else {
         ShellDecision::Ask
     }
+}
+
+/// 5.69 (the MEASURED TUI defect, 2026-12-22): the REASONS of the
+/// ask — machine tokens + a detail, the clients localize (the TUI in
+/// the user's language, the web in English). The measured failure:
+/// the user answered "sempre (neste projeto)" and the SAME kind of
+/// ask came back with no explanation of why the "sempre" did not
+/// count (inline code is NEVER covered by design, 5.60) — so they
+/// kept approving blind. Now the card says WHY, per segment:
+/// fora_lista / codigo_inline / git_destructivo. Empty list = the
+/// non-shell asks (plugin reload, protected path, ...) whose text
+/// already explains itself
+pub(crate) fn shell_motivos(
+    allow: &[String],
+    always: &[String],
+    always_proj: &[String],
+    session: &[String],
+    cmd: &str,
+) -> Vec<J> {
+    let mut out: Vec<J> = Vec::new();
+    let lists: [&[String]; 4] = [allow, always, always_proj, session];
+    for (p, s) in shell_segments(cmd).iter() {
+        let ok = lists
+            .iter()
+            .any(|l| l.iter().any(|a| a.eq_ignore_ascii_case(p)));
+        if !ok {
+            out.push(json!({"tipo": "fora_lista", "detalhe": p}));
+        }
+        if git_destructive(s) {
+            // the short form (the 2 first tokens: "git push")
+            let d = s
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(json!({"tipo": "git_destructivo", "detalhe": d}));
+        }
+        if interp_inline(p, s) {
+            out.push(json!({"tipo": "codigo_inline", "detalhe": p}));
+        }
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    out.retain(|v| seen.insert(serde_json::to_string(v).unwrap_or_default()));
+    out
 }
 
 /// 5.12 (P1.3): the key of a tool call (the name + the
@@ -12368,8 +12494,17 @@ struct SubCtx<'a> {
 /// from one of them
 trait AskAuth: Send + Sync {
     /// asks the user (via stream); returns the normalized answer:
-    /// "s" | "sempre" | "n" (timeout / no stream = "n")
-    fn ask(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String;
+    /// "s" | "sempre" | "n" (timeout / no stream = "n"). 5.69:
+    /// `motivos` carries the REASONS of the ask (the shell's
+    /// shell_motivos; empty for the self-explanatory asks) — the
+    /// clients render them localized, so the user sees WHAT is
+    /// proposed and WHY it asks (no more blind approvals)
+    fn ask(
+        &self,
+        cmd: &str,
+        motivos: &[J],
+        sink: Option<&dyn StreamSink>,
+    ) -> String;
 }
 
 /// 5.59: the pending item for the payloads (the web's /v1/status,
@@ -12407,7 +12542,12 @@ impl Daemon {
 }
 
 impl AskAuth for Daemon {
-    fn ask(&self, cmd: &str, sink: Option<&dyn StreamSink>) -> String {
+    fn ask(
+        &self,
+        cmd: &str,
+        motivos: &[J],
+        sink: Option<&dyn StreamSink>,
+    ) -> String {
         // 5.60: a UNIQUE id. The pre-5.60 `auth<unix-sec>` collided
         // for two raises in the same second (two concurrent asks):
         // the second insert overwrote the first map entry, so the
@@ -12418,7 +12558,8 @@ impl AskAuth for Daemon {
         let id = format!("auth{}-{}", now_ts(), self.req_seq.fetch_add(1, Ordering::SeqCst));
         let slot = Arc::new(AuthSlot::with_info(json!({
             "t": "auth",
-            "cmd": cmd
+            "cmd": cmd,
+            "motivos": motivos
         })));
         self.auth_pending
             .lock()
@@ -12426,7 +12567,7 @@ impl AskAuth for Daemon {
             .insert(id.clone(), slot.clone());
         // if there is no stream (or the client already left), there is no way to ask
         let alive = match sink {
-            Some(s) => s.event(json!({"t": "auth", "id": id, "cmd": cmd})),
+            Some(s) => s.event(json!({"t": "auth", "id": id, "cmd": cmd, "motivos": motivos})),
             None => false,
         };
         if !alive {
@@ -13030,6 +13171,20 @@ fn shell_always_load(path: &Path) -> Vec<String> {
 
 /// 5.10 (A3): persist a "sempre" exception (the program prefix)
 fn shell_always_add(path: &Path, prog: &str, log: &dyn Fn(&str)) {
+    // 5.69 (the measured pollution): a program (or a path to one)
+    // never carries whitespace, quotes, code punctuation. The
+    // quote-aware segmentation prevents it at the source; this is
+    // the second line of defense (a future bug can no longer save
+    // an inline-code fragment as a "program"). The refusal is
+    // safe-direction: the worst case is one more ask
+    if prog.is_empty()
+        || prog.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(c, '"' | '\'' | '(' | ')' | '$' | '<' | '>' | '{' | '}')
+        })
+    {
+        return;
+    }
     let mut v = shell_always_load(path);
     if !v.iter().any(|p| p.eq_ignore_ascii_case(prog)) {
         v.push(prog.to_string());
@@ -13255,7 +13410,7 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
                         "plugin_reload: the following crates will be COMPILED AND LOADED into the daemon (model-written Rust): {list}. Allow?"
                     );
                     log(&format!("plugin_reload: {list} — asking the user"));
-                    let resp = auth.ask(&msg, Some(sink));
+                    let resp = auth.ask(&msg, &[], Some(sink));
                     if !matches!(resp.as_str(), "s" | "sim" | "y") {
                         log("plugin_reload: the user did not authorize the reload — aborted");
                         return ToolResult::Error(
@@ -13483,7 +13638,7 @@ way to ask (no interactive client). Aborted: nothing was compiled or loaded.".to
                             log(&format!(
                                 "mcp: write-class tool {other} — asking the user"
                             ));
-                            let resp = auth.ask(&msg, Some(sink));
+                            let resp = auth.ask(&msg, &[], Some(sink));
                             if !matches!(resp.as_str(), "s" | "sim" | "y") {
                                 log(&format!(
                                     "mcp: {other} refused by the user"
