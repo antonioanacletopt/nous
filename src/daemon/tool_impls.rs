@@ -214,6 +214,11 @@ fn protected_read(resolved: &Path, env: &ToolEnv) -> Option<String> {
         "secret.key",
         "secrets.enc",
         "enable-banking.pem",
+        // 5.67: the web door's files (the auth's hash + the live
+        // sessions) — the same discipline: the value never enters the
+        // model's context
+        "webauth.json",
+        "sessions.json",
     ] {
         if same_path(resolved, &dd.join(name)) {
             return Some(format!(
@@ -1743,7 +1748,7 @@ pub(super) fn tool_fin_report(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str
             f
         });
         match crate::pages::render(data_dir, Some(db), "relatorio_financeiro", &params, fin_source.as_deref()) {
-        Ok((html, ctx)) => {
+        Ok((html, ctx, _nonce)) => {
             let fin = &ctx["fin"];
             let aberto = fin["mes_aberto"].as_str().unwrap_or(&mes).to_string();
             // 5.18d: the ARTIFACT (reuse without regeneration)
@@ -1930,7 +1935,7 @@ pub(super) fn tool_page_show(env: Option<&ToolEnv>, args: &J) -> ToolResult {
             f
         });
         match crate::pages::render(data_dir, env.db, &tipo, &params, fin_source.as_deref()) {
-        Ok((html, _)) => {
+        Ok((html, _, _nonce)) => {
             let query = params
                 .iter()
                 .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))

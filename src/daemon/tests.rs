@@ -196,10 +196,13 @@ fn token_eq_is_exact() {
     assert!(token_eq("", ""));
 }
 
-// 5.17 remote: the two doors (Bearer header, nous_token cookie) and
-// the rejections (missing, wrong, other cookie)
+// 5.17 remote / 5.67: the MACHINE door is the Bearer header ONLY.
+// Before 5.67 the `nous_token` cookie presented the token too — but the
+// cookie WAS the credential (a stolen one operated the house for 10
+// years). The browser now rides a revocable SESSION (webauth), checked
+// by api_auth_ok, never through this token door
 #[test]
-fn headers_present_token_covers_both_doors() {
+fn headers_present_token_is_the_bearer_door_only() {
     let tok = "0123456789abcdef0123456789abcdef";
     // a valid Bearer (the CLI / API clients)
     assert!(headers_present_token(
@@ -211,11 +214,6 @@ fn headers_present_token_covers_both_doors() {
         &[("authorization".into(), format!("bearer {tok}"))],
         tok
     ));
-    // a valid cookie (the browser) — among other cookies
-    assert!(headers_present_token(
-        &[("Cookie".into(), format!("theme=dark; nous_token={tok}; x=1"))],
-        tok
-    ));
     // no headers at all
     assert!(!headers_present_token(&[], tok));
     // a wrong Bearer
@@ -223,9 +221,10 @@ fn headers_present_token_covers_both_doors() {
         &[("Authorization".into(), "Bearer wrongtoken".into())],
         tok
     ));
-    // the cookie present but with the WRONG value
+    // 5.67: the token in a cookie is NO LONGER a door (the cookie was
+    // the credential; the session is the credential now)
     assert!(!headers_present_token(
-        &[("Cookie".into(), "nous_token=wrong".into())],
+        &[("Cookie".into(), format!("theme=dark; nous_token={tok}; x=1"))],
         tok
     ));
     // an unrelated header set
@@ -236,15 +235,16 @@ fn headers_present_token_covers_both_doors() {
 }
 
 // 5.65: the doors — the per-boot ticket, the migration-window file
-// master and the vault master are each accepted (any door is a door);
-// a wrong value and an empty set are rejected
+// master and the vault master are each accepted (any door is a door),
+// by Bearer (5.67: the machine door only); a wrong value and an empty
+// set are rejected
 #[test]
 fn headers_present_any_accepts_any_door() {
     let ticket = "00".repeat(32);
     let file_master = "11".repeat(32);
     let vault_master = "22".repeat(32);
     let doors = vec![ticket.clone(), file_master.clone(), vault_master.clone()];
-    // each door, by Bearer and by cookie
+    // each door, by Bearer
     for d in &doors {
         assert!(
             headers_present_any(
@@ -253,12 +253,13 @@ fn headers_present_any_accepts_any_door() {
             ),
             "bearer door {d} accepted"
         );
+        // and NOT by the old token cookie (5.67)
         assert!(
-            headers_present_any(
+            !headers_present_any(
                 &[("Cookie".into(), format!("x=1; nous_token={d}"))],
                 &doors
             ),
-            "cookie door {d} accepted"
+            "the token cookie is dead (the session is the door now)"
         );
     }
     // a wrong value is rejected
@@ -2793,7 +2794,7 @@ fn canvas_html_has_the_smile_the_name_and_escapes_html() {
 #[test]
 fn web_html_has_the_chat_the_health_and_the_doors() {
     // 5.18d: the page speaks the config's language (PT here)
-    let h = web_html(crate::lang::Idioma::Pt);
+    let h = web_html(crate::lang::Idioma::Pt, "nonce");
     assert!(h.contains("<!doctype html>"), "the page");
     assert!(h.contains("viewport"), "mobile-first");
     assert!(h.contains("#101418"), "the dark background");
@@ -2831,7 +2832,7 @@ fn web_html_has_the_chat_the_health_and_the_doors() {
 // TABLE, never hardcoded)
 #[test]
 fn web_html_has_the_sidebar_the_novo_and_the_language() {
-    let h = web_html(crate::lang::Idioma::Pt);
+    let h = web_html(crate::lang::Idioma::Pt, "nonce");
     assert!(h.contains("/v1/painel"), "the sidebar's poll");
     assert!(h.contains("/v1/sessao/nova"), "the /novo's route");
     assert!(h.contains("__global__"), "the web's /novo (the global session)");
@@ -2839,7 +2840,7 @@ fn web_html_has_the_sidebar_the_novo_and_the_language() {
     assert!(h.contains("M32 32 m0 -3"), "the spiral's mark (the logo)");
     assert!(h.contains("sessao nova"), "the pt string from the TABLE");
     // the EN build has the en strings and no pt left hardcoded
-    let e = web_html(crate::lang::Idioma::En);
+    let e = web_html(crate::lang::Idioma::En, "nonce");
     assert!(e.contains("new session"), "the en string from the TABLE");
     assert!(!e.contains("a pensar..."), "no hardcoded pt in the EN build");
     assert!(!e.contains("sessao nova"), "no hardcoded pt in the EN build");
@@ -2850,7 +2851,7 @@ fn web_html_has_the_sidebar_the_novo_and_the_language() {
 // daemon emits while the ask runs)
 #[test]
 fn web_html_has_the_stream_the_stop_and_the_cards() {
-    let h = web_html(crate::lang::Idioma::Pt);
+    let h = web_html(crate::lang::Idioma::Pt, "nonce");
     assert!(h.contains("/v1/ask-stream"), "the streaming ask");
     assert!(h.contains("/v1/cancel"), "the stop's door");
     assert!(h.contains("Escape"), "the Esc stops the ask");
@@ -2868,7 +2869,7 @@ fn web_html_has_the_stream_the_stop_and_the_cards() {
     assert!(h.contains("r.text()"), "the no-stream fallback");
     assert!(h.contains("parar"), "the stop's button (the pt string)");
     assert!(h.contains("aprovar"), "the review's approve (pt)");
-    let e = web_html(crate::lang::Idioma::En);
+    let e = web_html(crate::lang::Idioma::En, "nonce");
     assert!(e.contains("stop"), "the stop's button (the en string)");
     assert!(e.contains("approve"), "the review's approve (en)");
 }
@@ -2877,7 +2878,7 @@ fn web_html_has_the_stream_the_stop_and_the_cards() {
 // the doors they speak + the /novo that also clears the canvas
 #[test]
 fn web_html_has_the_commands_and_the_clearing_novo() {
-    let h = web_html(crate::lang::Idioma::Pt);
+    let h = web_html(crate::lang::Idioma::Pt, "nonce");
     assert!(h.contains("/v1/mcp"), "the mcp's door (state + switch)");
     assert!(h.contains("/v1/sessoes"), "the conversations' list");
     assert!(h.contains("charAt(0)===\"/\""), "the slash's dispatch");
@@ -2890,7 +2891,7 @@ fn web_html_has_the_commands_and_the_clearing_novo() {
     assert!(h.contains("linhas_stil"), "the styled rows' payload");
     assert!(h.contains("t-ok"), "the state's color (the ok tone)");
     assert!(h.contains("t-bad"), "the state's color (the bad tone)");
-    let e = web_html(crate::lang::Idioma::En);
+    let e = web_html(crate::lang::Idioma::En, "nonce");
     assert!(e.contains("unknown command"), "the en's unknown (from the TABLE)");
     assert!(!e.contains("comando desconhecido"), "no pt in the en build");
 }
@@ -2900,7 +2901,7 @@ fn web_html_has_the_commands_and_the_clearing_novo() {
 // with the image
 #[test]
 fn web_html_has_the_image_doors() {
-    let h = web_html(crate::lang::Idioma::Pt);
+    let h = web_html(crate::lang::Idioma::Pt, "nonce");
     assert!(h.contains("id=\"plus\""), "the + door");
     assert!(h.contains("id=\"ficheiro\""), "the file's input");
     assert!(
@@ -2915,21 +2916,32 @@ fn web_html_has_the_image_doors() {
     );
     assert!(h.contains("juntar uma imagem"), "the pt's hint (from the TABLE)");
     assert!(h.contains("[imagem]"), "the pt's marker (from the TABLE)");
-    let e = web_html(crate::lang::Idioma::En);
+    let e = web_html(crate::lang::Idioma::En, "nonce");
     assert!(e.contains("attach an image"), "the en's hint (from the TABLE)");
     assert!(!e.contains("juntar uma imagem"), "no pt in the en build");
 }
 
-// 5.18d / 5.65: the login's page speaks the language too (the
-// instruction names the boot ticket — the door of this boot — or the
-// house master)
+// 5.18d / 5.67: the login's page is the USER + PASSWORD form (the
+// decision 6: the token paste is dead). It speaks the language, has
+// the remember checkbox (1 year), and shows the failure's reason when
+// there is one
 #[test]
-fn web_login_html_speaks_the_language() {
-    let p = web_login_html(crate::lang::Idioma::Pt);
-    assert!(p.contains("cola o ticket do arranque"), "the pt instruction");
-    let e = web_login_html(crate::lang::Idioma::En);
-    assert!(e.contains("paste the boot ticket"), "the en instruction");
+fn web_login_html_is_the_password_form() {
+    let p = web_login_html(crate::lang::Idioma::Pt, None);
+    assert!(p.contains("name=\"user\""), "the user's field");
+    assert!(p.contains("name=\"pass\""), "the password's field");
+    assert!(p.contains("name=\"lembrar\""), "the remember checkbox");
+    assert!(p.contains("action=\"/login\""), "posts to /login");
+    assert!(p.contains("utilizador"), "the pt's user label (from the TABLE)");
+    assert!(!p.contains("token"), "the token field is gone");
+    let e = web_login_html(crate::lang::Idioma::En, None);
+    assert!(e.contains("remember (1 year)"), "the en's remember (from the TABLE)");
     assert!(e.contains("rel=\"icon\""), "the favicon (the spiral)");
+    // the failure's reason (the lang key is translated, not echoed)
+    let f = web_login_html(crate::lang::Idioma::Pt, Some("wb_login_err_cred"));
+    assert!(f.contains("utilizador ou password errados"), "the pt's error (translated)");
+    let f2 = web_login_html(crate::lang::Idioma::En, Some("wb_login_err_lock"));
+    assert!(f2.contains("too many attempts"), "the en's error (translated)");
 }
 
 // 5.17.7: the email's attachments — the payload's walk (the
@@ -4536,6 +4548,21 @@ fn tool_file_read_refuses_the_master_secret_files() {
         "{}",
         toolres_str(&rbt)
     );
+    // 5.67: the web door's files too (the auth's hash + the live
+    // sessions — the model must not read the house's web credential)
+    for name in ["webauth.json", "sessions.json"] {
+        let f = dd.join(name);
+        std::fs::write(&f, "{}").unwrap();
+        let r = tool_file_read(
+            Some(&env),
+            &json!({"path": f.to_string_lossy().to_string()}),
+        );
+        assert!(
+            matches!(&r, ToolResult::Error(e) if e.contains("master secret")),
+            "{name} must be protected: {}",
+            toolres_str(&r)
+        );
+    }
     // an ordinary data file is still readable
     let okf = dd.join("notes.txt");
     std::fs::write(&okf, "hello").unwrap();

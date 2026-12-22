@@ -57,12 +57,14 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             return;
         }
         // the public pages (data/public/<name>.html): the links of the
-        // Google OAuth consent screen, reached through the tunnel
+        // Google OAuth consent screen, reached through the tunnel.
+        // 5.67: the strict CSP (no scripts — they were sanitized on
+        // write, and the policy keeps it that way)
         if !is_post && path.starts_with("/public/") {
             let name = &path["/public/".len()..];
             let r = match crate::pages::public_page(&d.data_dir, name) {
-                Some(html) => Daemon::html_response(html, 200),
-                None => Daemon::html_response("not found".to_string(), 404),
+                Some(html) => Daemon::html_response(html, 200, Some(crate::webauth::CSP_STRICT)),
+                None => Daemon::html_response("not found".to_string(), 404, None),
             };
             request.respond(r).ok();
             return;
@@ -581,7 +583,7 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 Some(f)
             };
             match crate::pages::render_house(&d.data_dir, d.db.as_ref(), &tipo, &params, Some(&house), fin_source.as_deref()) {
-                Ok((html, ctx)) => {
+                Ok((html, ctx, nonce)) => {
                     // 5.30: the delivery log — what the client RECEIVED
                     d.log(&format!(
                         "pagina: {tipo} {} ({} bytes){}",
@@ -597,7 +599,13 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                             .map(|m| format!(" aberto={m}"))
                             .unwrap_or_default()
                     ));
-                    request.respond(Daemon::html_response(html, 200)).ok();
+                    // 5.67: the CSP with the render's nonce (empty on
+                    // the sanitize path — then the page has no scripts
+                    // to bless, and the policy still closes the rest)
+                    let csp = crate::webauth::csp_header(
+                        &nonce,
+                    );
+                    request.respond(Daemon::html_response(html, 200, Some(&csp))).ok();
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");

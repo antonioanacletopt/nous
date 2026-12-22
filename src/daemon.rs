@@ -37,6 +37,9 @@ use crate::retrieval;
 use crate::secrets::{self, SecretStore};
 use crate::sleep;
 use crate::sysmon;
+use crate::webauth::{
+    login_decision, now_secs, sess_cookie_from, AuthFile, Lockouts, LoginOutcome, SessionStore,
+};
 use crate::topics;
 use crate::taskrules;
 use crate::telemetry::{CallLog, OpTracker, RequestTrace, TraceRing};
@@ -1312,9 +1315,12 @@ fn token_eq(a: &str, b: &str) -> bool {
 }
 
 /// 5.17 remote: the pure decision — does this set of headers present a
-/// valid token (by `Authorization: Bearer <t>` or the `nous_token`
-/// cookie)? Pure over header pairs, so it is unit-testable without a live
-/// request.
+/// valid token by `Authorization: Bearer <t>`? Pure over header pairs, so
+/// it is unit-testable without a live request.
+/// 5.67: the MACHINE door only. Before, the `nous_token` cookie
+/// presented the token too — but the cookie WAS the credential (a
+/// stolen cookie operated the house for 10 years). The browser now
+/// rides a SESSION (webauth::SESS_COOKIE), checked by api_auth_ok
 fn headers_present_token(headers: &[(String, String)], token: &str) -> bool {
     for (name, val) in headers {
         let name = name.to_ascii_lowercase();
@@ -1325,14 +1331,6 @@ fn headers_present_token(headers: &[(String, String)], token: &str) -> bool {
             {
                 if token_eq(b.trim(), token) {
                     return true;
-                }
-            }
-        } else if name == "cookie" {
-            for c in val.split(';') {
-                if let Some(v) = c.trim().strip_prefix("nous_token=") {
-                    if token_eq(v, token) {
-                        return true;
-                    }
                 }
             }
         }
@@ -1552,10 +1550,18 @@ pub struct Daemon {
     /// no DPAPI; nous will run on Linux)
     boot_ticket: String,
     /// 5.65: the master read from the vault at the last successful
-    /// unlock (accepted for the rest of THIS boot — the browser's 10y
-    /// cookie keeps working across the 30-min session). None until the
-    /// first unlock of the boot
+    /// unlock (accepted for the rest of THIS boot — a Bearer client
+    /// logged in with it before the 30-min session expires keeps
+    /// working; the browser no longer rides the token, it rides a
+    /// revocable session — 5.67). None until the first unlock of the
+    /// boot
     vault_master: Mutex<Option<String>>,
+    /// 5.67: the /login lockout (per address, this boot). The public
+    /// tunnel: the password is internet-exposed — 5 failures within
+    /// 15 minutes -> 5 minutes locked (argon2 is slow; the lockout
+    /// bounds the rest). In memory on purpose: a restart is a fresh
+    /// start (no stale lock after the owner's own typos)
+    lockouts: Mutex<Lockouts>,
     /// 6.6: embeddings (the OPTIONAL [embed] endpoint, OpenAI-
     /// compatible) + persisted cache. Not available = pure lexical
     /// retrieval (fallback)
@@ -2266,6 +2272,12 @@ impl Daemon {
             api_token,
             boot_ticket,
             vault_master,
+            // 5.67: the /login lockout (the public tunnel: bound the
+            // attempts). The sessions are NOT cached here: the file
+            // (data/sessions.json) is the source of truth, read per
+            // request — the CLI (`nous auth`) and the daemon always
+            // agree
+            lockouts: Mutex::new(Lockouts::default()),
             // 2026-12-20: the embed endpoint is OPTIONAL (the local
             // kernel was removed): the [embed] section of the config
             // names an OpenAI-compatible /embeddings server. Absent
@@ -3279,6 +3291,12 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// to the pure `headers_present_token` (unit-testable).
     /// 5.65: the VALUE may be any of the current doors (ticket / file
     /// master / vault master).
+    /// 5.67: a THIRD door, the HUMAN one — a live session cookie
+    /// (webauth::SESS_COOKIE, set by the password /login). The web
+    /// chat's fetch rides it. The session is revocable (/logout, a
+    /// password rotation); the token stays the machine door. The
+    /// sessions live in the file (read per request — the CLI and the
+    /// daemon always agree)
     fn api_auth_ok(&self, request: &tiny_http::Request) -> bool {
         let headers: Vec<(String, String)> = request
             .headers()
@@ -3289,7 +3307,18 @@ raw-archive.jsonl (buffer keeps only the pending)"
             ))
             .collect();
         let doors = self.token_doors();
-        headers_present_any(&headers, &doors)
+        if headers_present_any(&headers, &doors) {
+            return true;
+        }
+        if let Some(cookie) = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("cookie")) {
+            if let Some(id) = sess_cookie_from(&cookie.1) {
+                let mut s = SessionStore::load(&self.data_dir);
+                if s.valid(&self.data_dir, &id) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// 5.26b: the dynamic HTML (the chat page, the login form, the
@@ -3302,9 +3331,14 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// no-store on the document (the JS and CSS are inline, so there
     /// are no other assets that can go stale). A server-side fix, not
     /// a client trick.
+    /// 5.67: every HTML document leaves with a Content-Security-Policy
+    /// (the `csp` argument — a nonce'd policy for the pages with
+    /// scripts, the strict one for the rest). The decision-6 risk
+    /// (the scripts served with no policy at all) dies here
     fn html_response(
         html: String,
         status: u16,
+        csp: Option<&str>,
     ) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
         let mut r = tiny_http::Response::from_string(html).with_status_code(status);
         r = r.with_header(
@@ -3314,6 +3348,12 @@ raw-archive.jsonl (buffer keeps only the pending)"
             )
             .expect("header estatico valido"),
         );
+        if let Some(csp) = csp {
+            r = r.with_header(
+                tiny_http::Header::from_bytes(&b"Content-Security-Policy"[..], csp.as_bytes())
+                    .expect("header estatico valido"),
+            );
+        }
         r = r.with_header(
             tiny_http::Header::from_bytes(
                 &b"Cache-Control"[..],
@@ -3339,98 +3379,204 @@ raw-archive.jsonl (buffer keeps only the pending)"
     }
 
     /// 5.17 remote: the browser door (GET /). Already in (a valid
-    /// cookie): the WEB CHAT (5.17.4) — the tablet's face of the
-    /// house (chat + the status dot + the alerts + the doors to the
-    /// report and the exit). Not in: the token form (POST /login).
+    /// session, 5.67): the WEB CHAT (5.17.4) — the tablet's face of
+    /// the house (chat + the status dot + the alerts + the doors to
+    /// the report and the exit). Not in: the login form (POST /login).
     /// Served with or without the tunnel markers — it is not a
     /// /v1/* route, so it is never gated.
+    /// 5.67: both pages leave with a CSP (the chat's nonce'd, the
+    /// login's strict) — the nonce is generated PER RESPONSE
     fn handle_root(&self, request: tiny_http::Request) {
         // 5.18d: both pages speak the config's language (the base
         // is English)
-        let html = if self.api_auth_ok(&request) {
-            web_html(self.lang())
+        let nonce = crate::webauth::new_nonce();
+        let (html, csp) = if self.api_auth_ok(&request) {
+            (web_html(self.lang(), &nonce), crate::webauth::csp_header(&nonce))
         } else {
-            web_login_html(self.lang())
+            (
+                web_login_html(self.lang(), None),
+                crate::webauth::CSP_STRICT.to_string(),
+            )
         };
-        request.respond(Self::html_response(html, 200)).ok();
+        request.respond(Self::html_response(html, 200, Some(&csp))).ok();
     }
 
-    /// 5.17 remote: the login (POST /login, form body `token=...`). A
-    /// valid token sets the session cookie (HttpOnly + Secure +
-    /// SameSite=Strict) and redirects to /. An invalid one is a 401 with
-    /// the form again (the message tells what failed).
+    /// 5.67 (the decision 6): the login (POST /login, form body
+    /// `user=...&pass=...&lembrar=on`). A valid user+password opens a
+    /// SESSION (30 days, 365 with the "lembrar" checkbox) — a random
+    /// id in data/sessions.json with an expiry. The cookie is the
+    /// session id (HttpOnly + Secure + SameSite=Strict), never the
+    /// credential: /logout invalidates it server-side, a password
+    /// rotation kills every session, and its theft buys at most the
+    /// session's life (revocable), not the house forever.
+    /// The old `token=` field still PARSes but never opens a door
+    /// (the 5.17/5.65 token-in-cookie is dead).
+    /// The public tunnel: the password is internet-exposed, so the
+    /// attempts are bounded (the per-address lockout, 5.67)
     fn handle_login(&self, mut request: tiny_http::Request) {
         let mut body = String::new();
         let _ = request.as_reader().read_to_string(&mut body);
-        // form-encoded: token=<value> (the token is hex, so no percent
-        // escapes to worry about; trim is enough)
-        let token = body
-            .split(['&', '\r', '\n'])
-            .filter_map(|kv| kv.trim().strip_prefix("token="))
-            .map(|v| v.trim().to_string())
-            .next()
-            .unwrap_or_default();
-        // 5.65: any door is accepted (the per-boot ticket, the
-        // migration-window file master, the vault master). The cookie
-        // carries the PRESENTED value: a ticket login dies on the next
-        // restart (fine — the ticket is for this boot); a master login
-        // is the 10y one. 5.17.1: the cookie is effectively permanent
-        // (the user pastes once per browser; "sair" still clears it)
-        let doors = self.token_doors();
-        if doors.iter().any(|t| token_eq(&token, t)) {
-            let cookie = format!(
-                "nous_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=315360000",
-                token
-            );
-            let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
-                .expect("header estatico valido");
-            let ck = tiny_http::Header::from_bytes(
-                &b"Set-Cookie"[..],
-                cookie.as_bytes(),
-            )
-            .expect("header valido");
-            request
-                .respond(
-                    tiny_http::Response::from_string(String::new())
-                        .with_status_code(302)
-                        .with_header(loc)
-                        .with_header(ck),
-                )
-                .ok();
-        } else {
-            let html = r#"<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nous — entrar</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:420px;margin:4rem auto;padding:0 1rem;line-height:1.5">
-<h1 style="font-size:1.4rem">Nous</h1>
-<p style="color:#b00">token invalido. cola o conteudo do ficheiro <code>boot-ticket</code> (este arranque) ou o token master da casa.</p>
-<form method="post" action="/login">
-<input name="token" type="password" placeholder="token" autofocus
- style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">
-<br><br>
-<button type="submit" style="padding:.6rem 1.4rem;font-size:1rem">entrar</button>
-</form>
-</body></html>"#
-                .to_string();
-            request.respond(Self::html_response(html, 401)).ok();
+        // form-encoded (the password may carry percent escapes — the
+        // same url-decode the page query uses)
+        let params = crate::pages::parse_query(&body);
+        let user = params.get("user").cloned().unwrap_or_default();
+        let pass = params.get("pass").cloned().unwrap_or_default();
+        let remember = params
+            .get("lembrar")
+            .is_some_and(|v| v == "on" || v == "1");
+        // the lockout's key: the client address. Behind the tunnel
+        // that is the local endpoint (ONE shared bucket — for a
+        // single-owner house that is the correct semantics: the
+        // public door is rate-limited as a whole)
+        let ip = request
+            .remote_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| "desconhecido".to_string());
+        let now = now_secs();
+        let outcome = {
+            let mut lockouts = self
+                .lockouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let auth = AuthFile::load(&self.data_dir);
+            match login_decision(&lockouts, auth.as_ref(), &ip, &user, &pass, now) {
+                LoginOutcome::Ok => {
+                    lockouts.clear(&ip);
+                    LoginOutcome::Ok
+                }
+                LoginOutcome::BadCreds => {
+                    lockouts.record_failure(&ip, now);
+                    LoginOutcome::BadCreds
+                }
+                other => other,
+            }
+        };
+        // the failure reply (each arm): the form again, with the
+        // reason's lang key (translated in web_login_html), the
+        // strict CSP — the form is the only content
+        match outcome {
+            LoginOutcome::Ok => {
+                let days = if remember { 365 } else { 30 };
+                let mut sessions = SessionStore::load(&self.data_dir);
+                match sessions.create(&self.data_dir, &user, days) {
+                    Ok(id) => {
+                        let max_age = days * 86400;
+                        let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
+                            .expect("header estatico valido");
+                        // the SESSION id (not a credential) + the
+                        // legacy token cookie CLEARED (the 5.17
+                        // browsers hold it; it no longer opens a door)
+                        let ck1 = tiny_http::Header::from_bytes(
+                            &b"Set-Cookie"[..],
+                            format!(
+                                "nous_sess={id}; HttpOnly; Secure; SameSite=Strict; \
+                                 Path=/; Max-Age={max_age}"
+                            )
+                            .as_bytes(),
+                        )
+                        .expect("header valido");
+                        let ck2 = tiny_http::Header::from_bytes(
+                            &b"Set-Cookie"[..],
+                            b"nous_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+                        )
+                        .expect("header valido");
+                        request
+                            .respond(
+                                tiny_http::Response::from_string(String::new())
+                                    .with_status_code(302)
+                                    .with_header(loc)
+                                    .with_header(ck1)
+                                    .with_header(ck2),
+                            )
+                            .ok();
+                        self.log(&format!("web login: user {user} (sessao {days}d, {id})"));
+                    }
+                    Err(e) => {
+                        self.log(&format!("web login: session not created: {e}"));
+                        let html = web_login_html(self.lang(), Some("wb_login_err_cred"));
+                        request
+                            .respond(Self::html_response(
+                                html,
+                                401,
+                                Some(crate::webauth::CSP_STRICT),
+                            ))
+                            .ok();
+                    }
+                }
+            }
+            LoginOutcome::BadCreds => {
+                let html = web_login_html(self.lang(), Some("wb_login_err_cred"));
+                request
+                    .respond(Self::html_response(
+                        html,
+                        401,
+                        Some(crate::webauth::CSP_STRICT),
+                    ))
+                    .ok();
+            }
+            LoginOutcome::Locked => {
+                let html = web_login_html(self.lang(), Some("wb_login_err_lock"));
+                request
+                    .respond(Self::html_response(
+                        html,
+                        429,
+                        Some(crate::webauth::CSP_STRICT),
+                    ))
+                    .ok();
+            }
+            LoginOutcome::Unconfigured => {
+                let html = web_login_html(self.lang(), Some("wb_login_err_cfg"));
+                request
+                    .respond(Self::html_response(
+                        html,
+                        503,
+                        Some(crate::webauth::CSP_STRICT),
+                    ))
+                    .ok();
+            }
         }
     }
 
-    /// 5.17 remote: the logout (GET /logout) — clears the session cookie
-    /// and redirects to the (now anonymous) login page.
+    /// 5.17 remote: the logout (GET /logout). 5.67: a REAL logout —
+    /// the session dies in the file (a stolen cookie no longer opens
+    /// a door; the 10-year cookie's disease), and BOTH cookies are
+    /// cleared locally (the legacy nous_token too — the migration
+    /// cleanup for the 5.17 browsers). Redirects to the login page.
     fn handle_logout(&self, request: tiny_http::Request) {
-        let cookie =
-            "nous_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0";
+        let headers: Vec<(String, String)> = request
+            .headers()
+            .iter()
+            .map(|h| (
+                h.field.as_str().to_string(),
+                h.value.as_str().to_string(),
+            ))
+            .collect();
+        if let Some(cookie) = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("cookie")) {
+            if let Some(id) = sess_cookie_from(&cookie.1) {
+                let mut sessions = SessionStore::load(&self.data_dir);
+                sessions.invalidate(&self.data_dir, &id);
+                self.log(&format!("web logout: sessao {id} invalidada"));
+            }
+        }
         let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
             .expect("header estatico valido");
-        let ck = tiny_http::Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes())
-            .expect("header valido");
+        let ck1 = tiny_http::Header::from_bytes(
+            &b"Set-Cookie"[..],
+            b"nous_sess=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+        )
+        .expect("header valido");
+        let ck2 = tiny_http::Header::from_bytes(
+            &b"Set-Cookie"[..],
+            b"nous_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+        )
+        .expect("header valido");
         request
             .respond(
                 tiny_http::Response::from_string(String::new())
                     .with_status_code(302)
                     .with_header(loc)
-                    .with_header(ck),
+                    .with_header(ck1)
+                    .with_header(ck2),
             )
             .ok();
     }
@@ -3729,7 +3875,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
         let house = self.stats_payload();
         let params = std::collections::BTreeMap::new();
         match crate::pages::render_house(&self.data_dir, self.db.as_ref(), "relatorio_semanal", &params, Some(&house), None) {
-            Ok((html, _)) => {
+            Ok((html, _, _)) => {
                 self.log(&format!("weekly report: page rendered ({} bytes)", html.len()));
                 self.send_weekly_email(&html);
             }

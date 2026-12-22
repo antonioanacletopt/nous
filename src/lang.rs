@@ -680,8 +680,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_fila", "na fila: {}", "in the queue: {}"),
     ("pn_pausado", "pausado", "paused"),
     ("wb_login_titulo", "Nous — entrar", "Nous — sign in"),
-    ("wb_login_p", "Para entrar, cola o ticket do arranque (o ficheiro boot-ticket na pasta de dados) ou o token master da casa.", "To sign in, paste the boot ticket (the boot-ticket file in the data folder) or the house master token."),
-    ("wb_login_token", "token", "token"),
+    ("wb_login_p", "Para entrar, usa o utilizador e a password da porta web (configurados com `nous auth set`).", "To sign in, use the web door's user and password (set with `nous auth set`)."),
+    ("wb_login_user", "utilizador", "user"),
+    ("wb_login_pass", "password", "password"),
+    ("wb_login_lembrar", "lembrar (1 ano)", "remember (1 year)"),
+    ("wb_login_err_cred", "utilizador ou password errados.", "wrong user or password."),
+    ("wb_login_err_lock", "demasiadas tentativas. espera 5 minutos.", "too many attempts. wait 5 minutes."),
+    ("wb_login_err_cfg", "a porta web nao esta configurada (roda `nous auth set`).", "the web door is not configured (run `nous auth set`)."),
     ("wb_entrar", "entrar", "sign in"),
 ];
 

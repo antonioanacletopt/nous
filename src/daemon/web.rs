@@ -111,7 +111,13 @@ pub fn canvas_html(name: &str, msg: &str) -> String {
 ///   The data never goes through innerHTML (textContent only — the
 ///   answers are the model's and the page is the user's screen);
 ///   the clears (innerHTML="") are the exception, like before
-pub fn web_html(idioma: crate::lang::Idioma) -> String {
+///
+/// 5.67: `nonce` is THIS response's CSP nonce — it goes in the page's
+/// own `<script>` tag AND into the `CSPN` variable (the canvas re-
+/// blesses the report's scripts with it when it injects them into the
+/// DOM). The daemon sends the matching `script-src 'self' 'nonce-...'`
+/// header (webauth::csp_header)
+pub fn web_html(idioma: crate::lang::Idioma, nonce: &str) -> String {
     let l = |k: &str| crate::lang::t(idioma, k).to_string();
     WEB_TEMPLATE
         .replace("__LANG__", match idioma {
@@ -165,6 +171,7 @@ pub fn web_html(idioma: crate::lang::Idioma) -> String {
         .replace("__MCP_PAUSADO__", &l("wb_mcp_pausado"))
         .replace("__MCP_FORA__", &l("wb_mcp_fora"))
         .replace("__FILA__", &l("wb_fila"))
+        .replace("__NONCE__", nonce)
 }
 
 /// 5.18d: the WEB's page, template (EN/PT via the __KEY__ holes —
@@ -329,7 +336,8 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </footer>
 </div>
 </div>
-<script>
+<script nonce="__NONCE__">
+var CSPN="__NONCE__";
 var L={pensar:"__PENSAR__",sem_resp:"__SEM_RESP__",erro_lig:"__ERRO_LIG__",
 erro_resp:"__ERRO_RESP__",
 sem_lig:"__SEM_LIG__",ok:"__OK__",relatorio:"__RELATORIO__",novo_ok:"__NOVO_OK__",
@@ -534,13 +542,19 @@ function showDoc(url){
   if(st){c.classList.add("pg");var sc=scopeCss(st.textContent||"",".pg");if(sc){var ns=document.createElement("style");ns.textContent=sc;c.appendChild(ns)}}
   var bd=doc.querySelector("body");
   if(bd){bd.querySelectorAll("script").forEach(function(s){s.remove()});
-  // the page's own scripts (the month picker, the tabs): a small
-  // eval, same-origin code only (the daemon serves the page — the
-  // user's own house, not the model's text)
+  // the page's own scripts (the month picker, the tabs): same-origin
+  // code only (the daemon serves the page — the user's own house, not
+  // the model's text). 5.67: NO eval (the nonce CSP forbids it) — the
+  // code runs in a <script> element re-blessed with THIS page's nonce
+  // (the report's own nonce does not work in the chat's DOM)
   var js=[];doc.querySelectorAll("script").forEach(function(s){
    if(s.textContent&&s.textContent.trim()){js.push(s.textContent)}});
   c.appendChild(bd)}
-  try{js.forEach(function(code){eval(code)})}catch(e){}
+  try{js.forEach(function(code){
+   var s=document.createElement("script");
+   s.setAttribute("nonce",CSPN);
+   s.textContent=code;
+   document.head.appendChild(s)})}catch(e){}
   // the page's own close door (the template's button posts
   // {tipo:'fechar_relatorio'}): the window's message listener
   // removes the last canvas (5.42)
@@ -1025,8 +1039,17 @@ q.focus();
 </body></html>"##;
 
 /// 5.18d: the login's page (the same language as the chat's page)
-pub fn web_login_html(idioma: crate::lang::Idioma) -> String {
+/// 5.67: `err` is the reason's lang key (the form is shown again after
+/// a failed login, with the message). None = the plain form
+pub fn web_login_html(idioma: crate::lang::Idioma, err: Option<&str>) -> String {
     let l = |k: &str| crate::lang::t(idioma, k).to_string();
+    let err_html = match err {
+        Some(k) => format!(
+            "<p style=\"color:#b00\">{}</p>",
+            l(k)
+        ),
+        None => String::new(),
+    };
     WEB_LOGIN_TEMPLATE
         .replace("__LANG__", match idioma {
             crate::lang::Idioma::Pt => "pt",
@@ -1034,7 +1057,10 @@ pub fn web_login_html(idioma: crate::lang::Idioma) -> String {
         })
         .replace("__TITULO__", &l("wb_login_titulo"))
         .replace("__P__", &l("wb_login_p"))
-        .replace("__TOKEN__", &l("wb_login_token"))
+        .replace("__ERR__", &err_html)
+        .replace("__USER__", &l("wb_login_user"))
+        .replace("__PASS__", &l("wb_login_pass"))
+        .replace("__LEMBRAR__", &l("wb_login_lembrar"))
         .replace("__ENTRAR__", &l("wb_entrar"))
 }
 
@@ -1051,9 +1077,16 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 <circle cx="32" cy="32" r="5" fill="#e8eef4"/>
 </svg>Nous</h1>
 <p>__P__</p>
+__ERR__
 <form method="post" action="/login">
-<input name="token" type="password" placeholder="__TOKEN__" autofocus
+<input name="user" type="text" placeholder="__USER__" autofocus autocomplete="username"
+ style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem;margin-bottom:.6rem">
+<input name="pass" type="password" placeholder="__PASS__" autocomplete="current-password"
  style="width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem">
+<br>
+<label style="display:flex;gap:.4rem;align-items:center;margin-top:.5rem;font-size:.85rem;opacity:.85">
+<input name="lembrar" type="checkbox" value="on" style="width:auto"> __LEMBRAR__
+</label>
 <br><br>
 <button type="submit" style="padding:.6rem 1.4rem;font-size:1rem">__ENTRAR__</button>
 </form>

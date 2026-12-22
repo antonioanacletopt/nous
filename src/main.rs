@@ -66,6 +66,7 @@ mod topics;
 mod tools;
 mod tui;
 mod verdict;
+mod webauth;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -198,6 +199,23 @@ enum Cmd {
         /// the secret's id (for the `get` op)
         #[arg(long)]
         id: Option<String>,
+    },
+    /// 5.67 (the decision 6): the WEB DOOR (user + password -> a
+    /// revocable session). `set` writes the argon2id hash (the password
+    /// never sits on disk) and kills every live session (a rotation);
+    /// `status` shows the user and the live sessions (never the hash).
+    /// Works with the daemon running (the file is the source of truth)
+    #[command(name = "auth")]
+    Auth {
+        /// set | status
+        op: String,
+        /// the web user (for `set`)
+        #[arg(long)]
+        user: Option<String>,
+        /// the web password (for `set` — never printed, never stored
+        /// in the clear)
+        #[arg(long)]
+        pass: Option<String>,
     },
     /// 7: warmup of the embeds cache (the daemon runs in a background
     /// thread; resumable — what already went up is skipped)
@@ -3148,6 +3166,40 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
             vault.delete(&id)?;
             println!("{}", cf1("segredo_destruido", &id));
             println!("{}", ct("claim_permanece"));
+        }
+        // 5.67 (the decision 6): the web door. `data` is already the
+        // resolved data dir (in scope); no graph / vault needed — the
+        // webauth.json + sessions.json files are the whole state, and
+        // they are the source of truth even with the daemon running
+        Cmd::Auth { op, user, pass } => {
+            use webauth::{AuthFile, SessionStore};
+            match op.as_str() {
+                "set" => {
+                    let u = user
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("falta --user"))?;
+                    let pw = pass
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("falta --pass"))?;
+                    let f = AuthFile::set(&data, u, pw)?;
+                    // a rotation kills every live session (all browsers
+                    // re-login) — the 10-year cookie's disease
+                    SessionStore::load(&data).invalidate_all(&data);
+                    println!("porta web: user {u} (a password fica so em hash argon2id)");
+                    println!("todas as sessoes antigas morreram (re-login em todos os browsers)");
+                    let _ = f;
+                }
+                "status" => match AuthFile::load(&data) {
+                    Some(f) => {
+                        let s = SessionStore::load(&data);
+                        println!("user: {}", f.user);
+                        println!("sessoes vivas: {}", s.len());
+                    }
+                    None => println!("a porta web nao esta configurada (nous auth set --user X --pass Y)"),
+                },
+                other => anyhow::bail!("op desconhecida: {other} (set | status)"),
+            }
+            return Ok(());
         }
         Cmd::Vault { op, passphrase, id } => {
             match op.as_str() {

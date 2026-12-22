@@ -635,20 +635,24 @@ pub fn render_source(source: &str, ctx: &J) -> Result<String> {
         .map_err(|e| anyhow!("render: {e:#}"))
 }
 
-/// the page: (html, context). Missing template = an error the door
-/// answers with a 404
+/// the page: (html, context, the CSP nonce). Missing template = an
+/// error the door answers with a 404
 pub fn render(
     data_dir: &Path,
     db: Option<&crate::db::Db>,
     tipo: &str,
     params: &BTreeMap<String, String>,
     fin_source: Option<&FinSourceFn<'_>>,
-) -> Result<(String, J)> {
+) -> Result<(String, J, String)> {
     render_house(data_dir, db, tipo, params, None, fin_source)
 }
 
 /// the page WITH the house's live state (the weekly report: the
-/// daemon passes its `stats_payload` as `house`)
+/// daemon passes its `stats_payload` as `house`). Returns the CSP
+/// nonce (5.67): the house path's scripts were prepared for it — the
+/// HTTP door serves the page with the `script-src 'self' 'nonce-...'`
+/// policy. The sanitize path has no scripts, so its nonce is empty
+/// (the door sends the policy anyway — with nothing to bless)
 pub fn render_house(
     data_dir: &Path,
     db: Option<&crate::db::Db>,
@@ -656,27 +660,35 @@ pub fn render_house(
     params: &BTreeMap<String, String>,
     house: Option<&J>,
     fin_source: Option<&FinSourceFn<'_>>,
-) -> Result<(String, J)> {
+) -> Result<(String, J, String)> {
     let src = read_file(data_dir, tipo, "html")
         .ok_or_else(|| anyhow!("template not found: data/templates/{tipo}/{tipo}.html"))?;
     let ctx = context(data_dir, db, tipo, params, house, fin_source)?;
-    let html = render_source(&src, &ctx)?;
     // 5.62 (furo 4): the token-gated pages serve model-writable HTML in
-    // the OWNER'S session (the nous_token cookie lives on this origin).
-    // The pre-5.62 door sanitized only /public/ (V7) — a model-written
-    // <script> here runs with the cookie: it can call every /v1/*
-    // (including /v1/ask — it acts as the owner) and fetch() out to any
-    // URL (no CSP). The gate: a page whose FILE matches the shipped
-    // default byte-for-byte is house code (its scripts are the
-    // templates') — served as-is; ANY other content was written by the
-    // model (page_set/page_edit — free tools) and is sanitized on serve
-    // (the same rules as /public/: <script>, on*=, javascript: out)
-    let html = if shipped_default_html(tipo) == Some(src.as_str()) {
-        html
+    // the OWNER'S session. The pre-5.62 door sanitized only /public/
+    // (V7) — a model-written <script> here ran with the cookie: it
+    // could call every /v1/* (including /v1/ask — it acts as the owner)
+    // and fetch() out to any URL (no CSP). The gate: a page whose FILE
+    // matches the shipped default byte-for-byte is house code (its
+    // scripts are the templates') — served as-is; ANY other content
+    // was written by the model (page_set/page_edit — free tools) and is
+    // sanitized on serve (the same rules as /public/: <script>, on*=,
+    // javascript: out).
+    // 5.67 (the decision 6): the house path also gets the CSP nonce —
+    // the template's SOURCE is prepared (its <script> blessed, its
+    // inline handlers rewritten into a nonce'd adapter) BEFORE the
+    // data renders in: an injected <script> (even through a `| safe`)
+    // lands in the output without a nonce, so the policy kills it.
+    // The sanitize path needs no nonce (it has no scripts)
+    if shipped_default_html(tipo) == Some(src.as_str()) {
+        let nonce = crate::webauth::new_nonce();
+        let prepared = crate::webauth::csp_prepare(&src, &nonce);
+        let html = render_source(&prepared, &ctx)?;
+        Ok((html, ctx, nonce))
     } else {
-        sanitize_public(&html)
-    };
-    Ok((html, ctx))
+        let html = render_source(&src, &ctx)?;
+        Ok((sanitize_public(&html), ctx, String::new()))
+    }
 }
 
 /// the shipped default's html source for this tipo, if one exists (the
@@ -908,7 +920,7 @@ mod tests {
         std::fs::write(file_path(&d, "contas", "html").unwrap(), "{{ title }}:{% for r in rows %}[{{ r.nome }}]{% endfor %}").unwrap();
         let mut params = BTreeMap::new();
         params.insert("tipo".to_string(), "cartao".to_string());
-        let (html, _) = render(&d, Some(&db), "contas", &params, None).unwrap();
+        let (html, _, _) = render(&d, Some(&db), "contas", &params, None).unwrap();
         assert_eq!(html, "T:[Cartao B]");
         assert_eq!(list(&d), vec!["contas"]);
         // an edit applies at once (no restart)
@@ -1061,12 +1073,21 @@ mod tests {
         let d = dir("rendersan");
         seed_defaults(&d).unwrap();
         let db = crate::db::Db::open(&d).unwrap();
-        // the shipped default: untouched → the template's own <script> stays
-        let (h1, _) = render_house(
+        // the shipped default: untouched → the template's own <script>
+        // stays, 5.67 with the CSP nonce (blessed, its inline handlers
+        // rewritten into the nonce'd adapter)
+        let (h1, _, nonce1) = render_house(
             &d, Some(&db), "pagamentos", &BTreeMap::new(), None, None,
         )
         .unwrap();
         assert!(h1.contains("<script"), "the shipped template keeps its scripts");
+        assert!(!nonce1.is_empty(), "the house path has a nonce");
+        assert!(
+            h1.contains(&format!("nonce=\"{nonce1}\"")),
+            "the template's script is blessed: {h1}"
+        );
+        assert!(!h1.contains("onclick=") && !h1.contains("onchange="),
+            "the inline handlers are rewritten: {h1}");
         // the model edits it: the same script → stripped on serve
         let src = read_file(&d, "pagamentos", "html").unwrap();
         write_file(
@@ -1074,19 +1095,21 @@ mod tests {
             &(src.clone() + "<script>steal()</script>"),
         )
         .unwrap();
-        let (h2, _) = render_house(
+        let (h2, _, nonce2) = render_house(
             &d, Some(&db), "pagamentos", &BTreeMap::new(), None, None,
         )
         .unwrap();
         assert!(!h2.contains("<script"), "an edited page is sanitized: {h2}");
+        assert!(nonce2.is_empty(), "the sanitize path has no nonce (no scripts)");
         // a model-CREATED kind (no shipped default) is always sanitized
         write_file(&d, Some(&db), "zz", "html", "<p>oi</p><script>evil()</script>").unwrap();
-        let (h3, _) = render_house(
+        let (h3, _, nonce3) = render_house(
             &d, Some(&db), "zz", &BTreeMap::new(), None, None,
         )
         .unwrap();
         assert!(!h3.contains("<script"), "a created page is sanitized: {h3}");
         assert!(h3.contains("<p>oi</p>"), "the free text stays: {h3}");
+        assert!(nonce3.is_empty(), "a created page has no nonce");
         drop(db);
     }
 }
