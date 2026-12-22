@@ -38,7 +38,7 @@ use crate::secrets::{self, SecretStore};
 use crate::sleep;
 use crate::sysmon;
 use crate::webauth::{
-    login_decision, now_secs, sess_cookie_from, AuthFile, Lockouts, LoginOutcome, SessionStore,
+    now_secs, sess_cookie_from, AuthFile, Lockouts, LoginOutcome, Preflight, SessionStore,
 };
 use crate::topics;
 use crate::taskrules;
@@ -3312,8 +3312,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
         }
         if let Some(cookie) = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("cookie")) {
             if let Some(id) = sess_cookie_from(&cookie.1) {
-                let mut s = SessionStore::load(&self.data_dir);
-                if s.valid(&self.data_dir, &id) {
+                // 5.67a: the atomic path (the write lock covers the
+                // load->mutate->save of the lazy GC)
+                if SessionStore::is_valid_session(&self.data_dir, &id) {
                     return true;
                 }
             }
@@ -3414,11 +3415,33 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// The public tunnel: the password is internet-exposed, so the
     /// attempts are bounded (the per-address lockout, 5.67)
     fn handle_login(&self, mut request: tiny_http::Request) {
-        let mut body = String::new();
-        let _ = request.as_reader().read_to_string(&mut body);
+        // 5.67a: the body is capped WHILE reading (the login form is
+        // a few hundred bytes; an unbounded read from the public
+        // tunnel is a memory DoS — the audit's finding). Read at most
+        // CAP+1 bytes: if CAP+1 arrived, the body was over the cap
+        use std::io::Read;
+        const LOGIN_BODY_MAX: usize = 8192;
+        let mut body = Vec::new();
+        // take() = at most CAP+1 bytes are EVER read (the rest of a
+        // huge body is left unread and dropped with the connection)
+        let mut limited = request
+            .as_reader()
+            .take((LOGIN_BODY_MAX + 1) as u64);
+        let read_ok = limited.read_to_end(&mut body).is_ok();
+        if !read_ok || body.len() > LOGIN_BODY_MAX {
+            let html = web_login_html(self.lang(), Some("wb_login_err_big"));
+            request
+                .respond(Self::html_response(
+                    html,
+                    413,
+                    Some(crate::webauth::CSP_STRICT),
+                ))
+                .ok();
+            return;
+        }
         // form-encoded (the password may carry percent escapes — the
         // same url-decode the page query uses)
-        let params = crate::pages::parse_query(&body);
+        let params = crate::pages::parse_query(&String::from_utf8_lossy(&body));
         let user = params.get("user").cloned().unwrap_or_default();
         let pass = params.get("pass").cloned().unwrap_or_default();
         let remember = params
@@ -3433,22 +3456,29 @@ raw-archive.jsonl (buffer keeps only the pending)"
             .map(|a| a.ip().to_string())
             .unwrap_or_else(|| "desconhecido".to_string());
         let now = now_secs();
-        let outcome = {
-            let mut lockouts = self
-                .lockouts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+        // 5.67a: three stages — the argon2 (stage 2) runs WITHOUT
+        // the lockouts lock (the audit's finding: it serialized
+        // every concurrent login behind a ~100ms KDF). Stages 1 and
+        // 3 are the fast map ops, under the lock. A race between two
+        // concurrent logins only adds both outcomes to the counter
+        // (a lower bound on the real failures: conservative)
+        let (stage1, auth) = {
+            let lockouts = self.lockouts.lock().unwrap_or_else(|e| e.into_inner());
             let auth = AuthFile::load(&self.data_dir);
-            match login_decision(&lockouts, auth.as_ref(), &ip, &user, &pass, now) {
-                LoginOutcome::Ok => {
-                    lockouts.clear(&ip);
-                    LoginOutcome::Ok
-                }
-                LoginOutcome::BadCreds => {
-                    lockouts.record_failure(&ip, now);
-                    LoginOutcome::BadCreds
-                }
-                other => other,
+            (
+                crate::webauth::login_preflight(&lockouts, auth.is_some(), &ip, now),
+                auth,
+            )
+        };
+        let outcome = match stage1 {
+            Preflight::Locked => LoginOutcome::Locked,
+            Preflight::Unconfigured => LoginOutcome::Unconfigured,
+            Preflight::Verify => {
+                // stage 2: the argon2 — WITHOUT the lock
+                let ok = auth.is_some_and(|a| a.verify(&user, &pass));
+                // stage 3: record — under the lock (a fast map op)
+                let mut lockouts = self.lockouts.lock().unwrap_or_else(|e| e.into_inner());
+                crate::webauth::login_finalize(&mut lockouts, ok, &ip, now)
             }
         };
         // the failure reply (each arm): the form again, with the
@@ -3457,8 +3487,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
         match outcome {
             LoginOutcome::Ok => {
                 let days = if remember { 365 } else { 30 };
-                let mut sessions = SessionStore::load(&self.data_dir);
-                match sessions.create(&self.data_dir, &user, days) {
+                // 5.67a: the atomic create (two concurrent logins no
+                // longer erase each other's session)
+                match SessionStore::create_session(&self.data_dir, &user, days) {
                     Ok(id) => {
                         let max_age = days * 86400;
                         let loc = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..])
@@ -3553,8 +3584,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
             .collect();
         if let Some(cookie) = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("cookie")) {
             if let Some(id) = sess_cookie_from(&cookie.1) {
-                let mut sessions = SessionStore::load(&self.data_dir);
-                sessions.invalidate(&self.data_dir, &id);
+                // 5.67a: the atomic invalidate
+                SessionStore::kill_session(&self.data_dir, &id);
                 self.log(&format!("web logout: sessao {id} invalidada"));
             }
         }

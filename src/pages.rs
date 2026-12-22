@@ -712,6 +712,20 @@ pub fn write_file(
     kind: &str,
     content: &str,
 ) -> Result<PathBuf> {
+    // 5.67a: the size cap (the audit's finding: an unbounded
+    // model-written page could fill the disk). A page is a few KB;
+    // 1 MiB is 100x the realistic size. Checked FIRST (fail fast,
+    // before the render validation). `edit_file` funnels through
+    // here, so it inherits the cap
+    const PAGE_MAX_BYTES: usize = 1024 * 1024;
+    if content.len() > PAGE_MAX_BYTES {
+        return Err(anyhow!(
+            "the content is {} bytes — the page cap is {} ({} KiB)",
+            content.len(),
+            PAGE_MAX_BYTES,
+            PAGE_MAX_BYTES / 1024
+        ));
+    }
     let p = file_path(data_dir, tipo, kind)
         .ok_or_else(|| anyhow!("invalid page '{tipo}' or file '{kind}' (html, md, toml)"))?;
     match kind {
@@ -979,6 +993,23 @@ mod tests {
         assert_eq!(read_file(&d, "p", "md").unwrap(), "v2");
         let bak = std::fs::read_to_string(d.join("templates").join("p").join("p.md.bak")).unwrap();
         assert_eq!(bak, "v1");
+    }
+
+    #[test]
+    fn write_file_refuses_oversized_content() {
+        // 5.67a: the audit's finding — an unbounded model-written
+        // page could fill the disk. The cap is 1 MiB, checked FIRST
+        // (before the validation and the write)
+        let d = dir("cap");
+        std::fs::create_dir_all(d.join("templates").join("p")).unwrap();
+        let big = "a".repeat(1024 * 1024 + 1);
+        let e = write_file(&d, None, "p", "md", &big).unwrap_err();
+        assert!(format!("{e:#}").contains("the page cap"), "{e:#}");
+        assert!(read_file(&d, "p", "md").is_none(), "nada foi escrito");
+        // exactly at the cap: ok
+        let ok = "a".repeat(1024 * 1024);
+        write_file(&d, None, "p", "md", &ok).unwrap();
+        assert_eq!(read_file(&d, "p", "md").unwrap().len(), 1024 * 1024);
     }
 
     #[test]

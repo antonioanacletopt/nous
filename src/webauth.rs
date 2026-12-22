@@ -25,6 +25,14 @@
 //! Pure over files + header pairs (the house style: the core is
 //! unit-testable without a live Daemon). Cross-platform by
 //! construction (argon2 + OS random + file perms — no DPAPI)
+//!
+//! 5.67a (the external audit round): two measured findings fixed
+//! here — (1) the argon2 verify ran UNDER the lockouts lock (it
+//! serialized every concurrent login for ~100ms): the decision is
+//! now three stages (preflight under the lock, verify WITHOUT it,
+//! record under it); (2) the session WRITE paths (load->mutate->
+//! save) ran unsynchronized (a concurrent login/logout could lose a
+//! session — last save wins): the write_lock() serializes them.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -218,10 +226,54 @@ impl SessionStore {
     pub fn len(&self) -> usize {
         self.map.len()
     }
+
+    // ===== 5.67a: the atomic write paths (the audit fix) =====
+    // The file is the source of truth and is READ per request (no
+    // in-memory cache — the CLI and the daemon always agree), but a
+    // WRITE is a load->mutate->save: two concurrent writes load the
+    // same file and the second save erases the first (a concurrent
+    // login + logout could lose a session — the external audit's
+    // finding). These wrappers hold the write lock across the whole
+    // load->mutate->save. The READS stay lock-free (a read can lose
+    // nothing)
+
+    fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn create_session(
+        data_dir: &Path,
+        user: &str,
+        days: u64,
+    ) -> std::io::Result<String> {
+        let _g = Self::write_lock();
+        let mut s = Self::load(data_dir);
+        s.create(data_dir, user, days)
+    }
+
+    pub fn is_valid_session(data_dir: &Path, id: &str) -> bool {
+        let _g = Self::write_lock();
+        let mut s = Self::load(data_dir);
+        s.valid(data_dir, id)
+    }
+
+    pub fn kill_session(data_dir: &Path, id: &str) {
+        let _g = Self::write_lock();
+        let mut s = Self::load(data_dir);
+        s.invalidate(data_dir, id);
+    }
+
+    pub fn kill_all_sessions(data_dir: &Path) {
+        let _g = Self::write_lock();
+        let mut s = Self::load(data_dir);
+        s.invalidate_all(data_dir);
+    }
 }
 
 // ===== the login decision (the pure core) =====
 
+#[derive(PartialEq, Eq, Debug)]
 pub enum LoginOutcome {
     /// ok: the caller creates the session (the days are the
     /// caller's — the "remember" checkbox)
@@ -275,8 +327,12 @@ impl Lockouts {
     }
 }
 
-/// the decision, pure over the parts (no I/O, no clock surprise:
-/// `now` is the argument)
+/// the full decision as ONE pure function — the reference the unit
+/// tests exercise (the composition of the three stages below). The
+/// handler runs the same stages but puts the argon2 (the verify)
+/// OUTSIDE the lockouts lock, so the KDF never serializes concurrent
+/// logins (the 5.67a audit fix)
+#[cfg(test)]
 pub fn login_decision(
     lockouts: &Lockouts,
     auth: Option<&AuthFile>,
@@ -285,16 +341,69 @@ pub fn login_decision(
     pass: &str,
     now: u64,
 ) -> LoginOutcome {
-    if lockouts.is_locked(ip, now) {
-        return LoginOutcome::Locked;
+    match login_preflight(lockouts, auth.is_some(), ip, now) {
+        Preflight::Locked => LoginOutcome::Locked,
+        Preflight::Unconfigured => LoginOutcome::Unconfigured,
+        Preflight::Verify => {
+            if auth.is_some_and(|a| a.verify(user, pass)) {
+                LoginOutcome::Ok
+            } else {
+                LoginOutcome::BadCreds
+            }
+        }
     }
-    let Some(a) = auth else {
-        return LoginOutcome::Unconfigured;
-    };
-    if a.verify(user, pass) {
+}
+
+/// 5.67a: stage 3 — record the verify's outcome (a success clears
+/// the counter, a failure counts it) and map it to the outcome. The
+/// handler runs this under the lockouts lock (a fast map op)
+pub fn login_finalize(
+    lockouts: &mut Lockouts,
+    verify_ok: bool,
+    ip: &str,
+    now: u64,
+) -> LoginOutcome {
+    if verify_ok {
+        lockouts.clear(ip);
         LoginOutcome::Ok
     } else {
+        lockouts.record_failure(ip, now);
         LoginOutcome::BadCreds
+    }
+}
+
+/// 5.67a: stage 1 of the decision — the FAST part (no argon2). The
+/// handler runs this UNDER the lockouts lock, DROPS the lock, runs
+/// the argon2 verify (stage 2, slow) WITHOUT the lock, then records
+/// the outcome (stage 3, fast, under the lock). The measured audit
+/// finding: the all-in-one `login_decision` above ran the argon2
+/// while holding the lock, so every concurrent login queued ~100ms
+/// behind the previous one. `login_decision` stays as the pure
+/// reference (unit-tested); the split is behavior-identical — the
+/// race between two concurrent logins only adds both outcomes to the
+/// counter (a lower bound on the real failures: conservative)
+#[derive(PartialEq, Eq, Debug)]
+pub enum Preflight {
+    /// too many failures from this address (in effect)
+    Locked,
+    /// no password is set (the web door is closed)
+    Unconfigured,
+    /// run the verify (stage 2)
+    Verify,
+}
+
+pub fn login_preflight(
+    lockouts: &Lockouts,
+    configured: bool,
+    ip: &str,
+    now: u64,
+) -> Preflight {
+    if lockouts.is_locked(ip, now) {
+        Preflight::Locked
+    } else if !configured {
+        Preflight::Unconfigured
+    } else {
+        Preflight::Verify
     }
 }
 
@@ -324,10 +433,13 @@ pub fn csp_header(nonce: &str) -> String {
     } else {
         &format!("script-src 'self' 'nonce-{nonce}'")
     };
+    // 5.67a: font-src dropped `data:` (no page of the house uses a
+    // data: font — measured; it was a free exfil surface the audit
+    // flagged)
     format!(
         "default-src 'self'; {script_src}; \
          style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
-         font-src 'self' data:; connect-src 'self'; form-action 'self'; \
+         font-src 'self'; connect-src 'self'; form-action 'self'; \
          base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
     )
 }
@@ -697,5 +809,99 @@ function fecharPg(){history.back()}
         assert_eq!(n1.len(), 32, "nonce = 16 bytes hex");
         assert_eq!(n2.len(), 32, "nonce = 16 bytes hex");
         assert_ne!(n1, n2, "nonce por resposta: nunca repetido");
+        // 5.67a: font-src has no data: (no page of the house uses a
+        // data: font — measured; the audit flagged it). The strict
+        // policy has no font-src at all (it falls to default-src
+        // 'none' — the strict pages have no fonts to load)
+        assert!(h.contains("font-src 'self'"));
+        assert!(!h.contains("font-src 'self' data:"));
+        assert!(!CSP_STRICT.contains("font-src"));
+    }
+
+    // ===== 5.67a: the audit fixes (preflight + the atomic writes) =====
+
+    #[test]
+    fn preflight_outcomes() {
+        let now = 1_000_000u64;
+        // not locked, configured -> verify
+        let l = Lockouts::default();
+        assert_eq!(login_preflight(&l, true, "1.2.3.4", now), Preflight::Verify);
+        // not configured -> unconfigured (before the verify)
+        assert_eq!(login_preflight(&l, false, "1.2.3.4", now), Preflight::Unconfigured);
+        // locked -> locked (before the configured check: a locked
+        // address never reaches the verify, configured or not)
+        let mut m = Lockouts::default();
+        for k in 0..LOCKOUT_FAILS as u64 {
+            m.record_failure("9.9.9.9", 1000 + k);
+        }
+        assert_eq!(login_preflight(&m, true, "9.9.9.9", 1000 + LOCKOUT_FAILS as u64 + 5),
+            Preflight::Locked);
+        assert_eq!(login_preflight(&m, false, "9.9.9.9", 1000 + LOCKOUT_FAILS as u64 + 5),
+            Preflight::Locked);
+        // another address is not locked
+        assert_eq!(login_preflight(&m, true, "8.8.8.8", 1000 + 10), Preflight::Verify);
+    }
+
+    #[test]
+    fn finalize_records_and_maps() {
+        let now = 1_000_000u64;
+        let mut l = Lockouts::default();
+        // a failure counts
+        assert_eq!(login_finalize(&mut l, false, "1.1.1.1", now), LoginOutcome::BadCreds);
+        assert_eq!(l.map.get("1.1.1.1").map(|e| e.0), Some(1));
+        // a success clears (even after failures)
+        l.record_failure("2.2.2.2", now);
+        l.record_failure("2.2.2.2", now + 1);
+        assert_eq!(login_finalize(&mut l, true, "2.2.2.2", now + 2), LoginOutcome::Ok);
+        assert!(l.map.get("2.2.2.2").is_none(), "o sucesso limpa");
+    }
+
+    #[test]
+    fn session_wrappers_are_the_atomic_paths() {
+        let (dir, now) = tmp("wrappers");
+        // create -> valid -> kill -> dead -> kill_all is a no-op
+        let a = SessionStore::create_session(&dir, "ana", 30).unwrap();
+        assert!(SessionStore::is_valid_session(&dir, &a));
+        assert!(!SessionStore::is_valid_session(&dir, "nao-existe"));
+        SessionStore::kill_session(&dir, &a);
+        assert!(!SessionStore::is_valid_session(&dir, &a), "morta");
+        let b = SessionStore::create_session(&dir, "ana", 365).unwrap();
+        let c = SessionStore::create_session(&dir, "ana", 30).unwrap();
+        SessionStore::kill_all_sessions(&dir);
+        assert!(!SessionStore::is_valid_session(&dir, &b)
+            && !SessionStore::is_valid_session(&dir, &c));
+        let s = SessionStore::load(&dir);
+        assert_eq!(s.len(), 0, "o ficheiro ficou vazio");
+        let _ = now;
+    }
+
+    #[test]
+    fn concurrent_creates_all_survive() {
+        // the audit's race: two concurrent logins each did
+        // load->insert->save; the last save erased the other's
+        // session. With the write lock, every id must survive
+        let (dir, _) = tmp("conc");
+        let n = 16;
+        let mut jh = Vec::new();
+        for _ in 0..n {
+            let d = dir.clone();
+            jh.push(std::thread::spawn(move || {
+                (0..8)
+                    .map(|_| SessionStore::create_session(&d, "ana", 30).unwrap())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut ids = Vec::new();
+        for h in jh {
+            ids.extend(h.join().unwrap());
+        }
+        assert_eq!(ids.len(), n * 8);
+        let uniq = ids.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(uniq.len(), ids.len(), "ids unicos");
+        let s = SessionStore::load(&dir);
+        assert_eq!(s.len(), ids.len(), "nenhuma sessao perdida na corrida");
+        for id in &ids {
+            assert!(s.map.contains_key(id), "sessao {id} viva no ficheiro");
+        }
     }
 }

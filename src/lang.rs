@@ -687,6 +687,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_login_err_cred", "utilizador ou password errados.", "wrong user or password."),
     ("wb_login_err_lock", "demasiadas tentativas. espera 5 minutos.", "too many attempts. wait 5 minutes."),
     ("wb_login_err_cfg", "a porta web nao esta configurada (roda `nous auth set`).", "the web door is not configured (run `nous auth set`)."),
+    ("wb_login_err_big", "pedido demasiado grande.", "the request is too large."),
     ("wb_entrar", "entrar", "sign in"),
 ];
 

@@ -3183,8 +3183,9 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                         .ok_or_else(|| anyhow::anyhow!("falta --pass"))?;
                     let f = AuthFile::set(&data, u, pw)?;
                     // a rotation kills every live session (all browsers
-                    // re-login) — the 10-year cookie's disease
-                    SessionStore::load(&data).invalidate_all(&data);
+                    // re-login) — the 10-year cookie's disease.
+                    // 5.67a: the atomic path (the write lock)
+                    SessionStore::kill_all_sessions(&data);
                     println!("porta web: user {u} (a password fica so em hash argon2id)");
                     println!("todas as sessoes antigas morreram (re-login em todos os browsers)");
                     let _ = f;
