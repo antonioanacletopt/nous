@@ -258,11 +258,11 @@ return p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds())}
 function render(){
 fetch("/v1/rasto.json?limit=100").then(function(r){return r.json()}).then(function(d){
 var list=(d.rasto||[]).slice().reverse(); // chronological
-var html="<h1>Nous — "+L.titulo+"…</h1>";
+var html="<h1>Nous — "+L.titulo+"</h1>";
 html+="<p class='at'>"+L.atual.replace("{}",new Date().toLocaleTimeString())+"</p>";
 if(!list.length){root.innerHTML=html+"<p class='vz'>"+L.vazio+"</p>";return}
 list.forEach(function(e){
-var cls=e.estado==="erro"?"er":(e.estado==="repetida"?"rp":"ok");
+var cls=e.estado==="erro"?"er":(e.estado==="repetida"||e.estado==="recusada"?"rp":"ok");
 html+="<div class='e "+cls+"'>";
 html+="<div class='h'>"+hms(e.ts)+" <b>"+esc(e.ferramenta)+"</b> <span class='st'>"+esc(e.estado)+"</span> <i>"+(e.dur_ms||0)+"ms</i> <u>"+esc(e.rid)+"</u></div>";
 if(e.alvo){html+="<div class='a'>"+L.alvo+": <code>"+esc(e.alvo)+"</code></div>"}

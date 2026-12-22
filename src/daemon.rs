@@ -8159,6 +8159,18 @@ retry failed ({e})"
                         self.log(&format!(
                             "{rid}: tool {name}: user refusal in review"
                         ));
+                        // 5.70: the rasto (the REFUSED edit: the user
+                        // sees the change that did NOT happen, with
+                        // the diff that was on the card — the state
+                        // is "recusada")
+                        self.rasto.push(
+                            crate::rasto::TraceEntry::new(
+                                rid, name,
+                                &tool_target(name, args),
+                                "recusada", "", 0,
+                            )
+                            .com_diff(Some(preview.clone())),
+                        );
                         results[i] = Some(
                             "review: o user RECUSOU esta mudanca no ficheiro. \
 Nao a faças; explica o que querias fazer e pede ao user como \

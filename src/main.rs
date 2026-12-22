@@ -2752,6 +2752,7 @@ fn rasto_action(base: &str, face: &mut dyn face::Face, n: usize) -> Result<()> {
         let estado = match e.get("estado").and_then(|x| x.as_str()).unwrap_or("") {
             "erro" => ct("rasto_est_erro"),
             "repetida" => ct("rasto_est_rep"),
+            "recusada" => ct("rasto_est_rec"),
             _ => ct("rasto_est_ok"),
         };
         let dur = e.get("dur_ms").and_then(|x| x.as_u64()).unwrap_or(0);

@@ -35,7 +35,8 @@ pub struct TraceEntry {
     /// the target (the file, the command) — the FULL one (no cap:
     /// the user must read what was executed — the 5.69 lesson)
     pub alvo: String,
-    /// "ok" | "erro" | "repetida"
+    /// "ok" | "erro" | "repetida" | "recusada" (the edit review's
+    /// refusal: the change that did NOT happen, with its diff)
     pub estado: String,
     /// the result (cut at SAIDA_CAP)
     pub saida: String,
@@ -182,7 +183,7 @@ mod tests {
 
     #[test]
     fn states_are_the_closed_set() {
-        for s in ["ok", "erro", "repetida"] {
+        for s in ["ok", "erro", "repetida", "recusada"] {
             let e = TraceEntry::new("c1", "run", "cmd", s, "x", 0);
             assert_eq!(e.estado, s);
         }

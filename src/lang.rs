@@ -707,6 +707,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("rasto_est_ok", "ok", "ok"),
     ("rasto_est_erro", "erro", "error"),
     ("rasto_est_rep", "repetida", "repeated"),
+    ("rasto_est_rec", "recusada", "refused"),
     ("tool_fim", "[ferramenta: {} — {}]", "[tool: {} — {}]"),
     ("rasto_web_titulo", "rasto das acoes", "action trail"),
     ("rasto_web_vazio", "sem acoes registadas", "no actions recorded"),
