@@ -31,6 +31,15 @@ jobs:
           rustup update stable
           rustup default stable
 
+      # the cargo cache (the measured cost of not having it,
+      # 2026-12-22: 47.2 billable minutes per push — the windows
+      # build alone took 1456s re-downloading and re-compiling every
+      # dependency from scratch). Keyed on Cargo.lock + the
+      # toolchain version (the toolchain is installed in the step
+      # above, so the key is stable across pushes); it caches the
+      # cargo registry/git dirs and the target dir
+      - uses: Swatinem/rust-cache@v2
+
       # the OpenSSL dev headers (a dep — via native-tls on the unix
       # path — needs them to compile). ubuntu-latest usually has them,
       # but installing is the guarantee (the Windows runner uses
