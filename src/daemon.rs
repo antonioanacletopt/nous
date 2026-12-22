@@ -9747,10 +9747,13 @@ const PROC_CAP: usize = 20;
 /// 5.12 (P1.1): drain a pipe in a thread to the retained output of a
 /// background process (with a cap: the end matters more than the
 /// head)
+/// returns the drain's JoinHandle — the snapshot that persists the
+/// table must not run before the drain is done (the output has to be
+/// complete when the state flips, not "complete soon")
 fn drain_to_output(
     pipe: impl std::io::Read + Send + 'static,
     o: Arc<Mutex<String>>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut r = pipe;
@@ -9758,7 +9761,7 @@ fn drain_to_output(
         let mut g = o.lock().unwrap_or_else(|e| e.into_inner());
         g.push_str(&String::from_utf8_lossy(&buf));
         proc_cap(&mut g);
-    });
+    })
 }
 
 fn proc_cap(s: &mut String) {
@@ -9824,12 +9827,17 @@ impl ProcReg {
         });
         // drain: each pipe goes to the retained output (with a cap). The
         // stdout and stderr go to the SAME output (the user/agents
-        // don't need to know where it came from)
-        drain_to_output(
+        // don't need to know where it came from). The JoinHandles are
+        // kept: the reap must not persist the table before the drains
+        // have finished (child.wait() returns when the child DIES, not
+        // when the pipes are drained — a fast command leaves its output
+        // in the kernel buffer, and the snapshot would persist it empty;
+        // measured: proc_persist_survives_a_restart, ubuntu CI 2026-12-22)
+        let drain_out = drain_to_output(
             p.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().stdout.take().unwrap(),
             p.out.clone(),
         );
-        drain_to_output(
+        let drain_err = drain_to_output(
             p.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().stderr.take().unwrap(),
             p.out.clone(),
         );
@@ -9856,6 +9864,15 @@ impl ProcReg {
                     Some(ch) => ch.wait().ok().and_then(|s| s.code()).unwrap_or(-1),
                     None => -1,
                 };
+                // join the drains BEFORE the snapshot: child.wait() returns
+                // when the child dies, not when the pipes are drained — the
+                // output may still be in the kernel buffer (or in the drain
+                // thread's local vec, not yet pushed to p.out). The child is
+                // already dead, so both pipes are at EOF and the joins cannot
+                // hang. Without this, a fast command persists an empty obs
+                // (measured: the ubuntu CI, 2026-12-22)
+                let _ = drain_out.join();
+                let _ = drain_err.join();
                 let killed = st.load(Ordering::SeqCst) == 2;
                 code_ref.store(code, Ordering::SeqCst);
                 st.store(if killed { 2 } else { 1 }, Ordering::SeqCst);
