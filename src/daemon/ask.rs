@@ -305,6 +305,12 @@ degraded={degraded})"
                         always_proj: shell_always_load(&proj_always),
                         always_proj_path: Some(proj_always),
                         session: d.shell_session.clone(),
+                        // 5.79: the non-stream path's nudge counter
+                        // (the fail-soft refusal is also nudged — the
+                        // model adapts without a user in the loop)
+                        inline_nudges: std::sync::Arc::new(
+                            std::sync::atomic::AtomicU32::new(0),
+                        ),
                         auth: None,
                         sink: None,
                         snap_rid: snap.then(|| rid.to_string()),

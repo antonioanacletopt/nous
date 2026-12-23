@@ -3063,6 +3063,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             // 5.71b: the smart limits (the [shell] config)
                             shell_stall_secs: d.cfg.shell.stall_secs,
                             shell_cap_secs: d.cfg.shell.cap_secs,
+                            // 5.79: one nudge counter per ToolEnv (per ask)
+                            inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                             todos: None,
                             todo_key: None,
                             todos_path: None,
@@ -7654,6 +7656,9 @@ request.".to_string()
             // 5.71b: the smart limits (the [shell] config)
             shell_stall_secs: self.cfg.shell.stall_secs,
             shell_cap_secs: self.cfg.shell.cap_secs,
+            // 5.79: one nudge counter per ask (this ToolEnv is built
+            // per chat_tool_loop call — the sub-agents get their own)
+            inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             // 5.12 (P1.4): the sub-agent has its own plan (isolated —
             // it never touches the parent's)
             todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
@@ -12675,7 +12680,9 @@ enum ShellDecision {
 /// `"console.log(..."` in one project). Now: a quote state machine
 /// (single/double, with the bash-style `\"` and the PowerShell
 /// `""` / `''` escapes) and the split happens ONLY outside quotes
-fn shell_segments(cmd: &str) -> Vec<(String, String)> {
+/// 5.79: pub(super) — the inline-code nudge (tool_impls) reuses the
+/// SAME segmentation (one parser, one behavior)
+pub(super) fn shell_segments(cmd: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut cur: Vec<char> = Vec::new();
     let mut quote: Option<char> = None;
@@ -12835,7 +12842,9 @@ fn git_destructive(seg: &str) -> bool {
 /// interpreter, the segment ASKS if it carries an inline-code flag
 /// (-c / --command / -e / --eval / --exec / -EncodedCommand) or a
 /// pip/ensurepip -m. Running a FILE (`python x.py`) still runs free
-fn interp_inline(prog: &str, seg: &str) -> bool {
+/// 5.79: pub(super) — the inline-code nudge (tool_impls) reuses the
+/// SAME predicate (one definition of "inline code")
+pub(super) fn interp_inline(prog: &str, seg: &str) -> bool {
     const INTERPRETERS: &[&str] =
         &["python", "python3", "py", "node", "nodejs", "pwsh", "powershell"];
     if !INTERPRETERS.contains(&prog) {
@@ -13529,6 +13538,12 @@ pub struct ToolEnv<'a> {
     /// tool passes them to run_shell_t
     shell_stall_secs: u64,
     shell_cap_secs: u64,
+    /// 5.79: how many inline-code nudges this ask already sent
+    /// (bounded: 2, the 16j/16n pattern). One per ask: the Arc is
+    /// shared between the tool's calls of the same ask. The 3rd
+    /// inline-code command of an ask goes to the normal ask-to-the-
+    /// user flow (the user decides — the model may insist)
+    inline_nudges: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// 5.12 (P1.2): the table of plans (the `todo` tool) + the key of
     /// the ask (the body's cwd). Chat only (CODING_AGENT is the chat's)
     todos: Option<&'a Mutex<HashMap<String, Vec<Task>>>>,

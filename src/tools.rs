@@ -366,7 +366,12 @@ changes — never run git reset --hard / git checkout -- without an \
 explicit request. background=true for long commands (builds, full \
 tests, backups, deploys): the command keeps running in the background \
 and you can continue; check with process_check and stop with \
-process_kill."
+process_kill. Inline interpreter code (python -c, node -e, \
+powershell -Command) ALWAYS asks the user for authorization, even when \
+the interpreter is in the allowlist: to READ a file use the file_read \
+tool (absolute path, offset/limit — no authorization), and write \
+multi-statement logic in a FILE (file_write under .nous/scripts/) and \
+run the file (running a file does not ask)."
                 .to_string(),
             parameters: json!({
                 "type": "object",

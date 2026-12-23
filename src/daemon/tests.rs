@@ -59,6 +59,7 @@ fn the_page_tools_read_edit_and_show_files() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -1621,6 +1622,7 @@ fn test_toolenv<'a>(
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec!["echo".to_string(), "ping".to_string(), "sleep".to_string()],
         always: vec![],
@@ -1927,6 +1929,7 @@ fn run_background_without_an_interactive_session_is_an_error() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec!["echo".to_string()],
         always: vec![],
@@ -2450,6 +2453,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -2562,6 +2566,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -4263,6 +4268,133 @@ fn shell_segments_respects_quotes() {
     assert_eq!(shell_programs(r#"echo "aberta; b""#), vec!["echo"]);
 }
 
+// 5.79 (MEASURED 2026-12-23, Lysis): the inline-code nudge — the
+// model read files with `python -c "...read_text..."` (137 asks)
+// and `powershell -Command "Get-Content ... -Tail 100"` (166 asks),
+// each one interrupting the user for a command file_read does free.
+// The prompt already said so; the model ignored it (the 5.16n
+// lesson) — now it is mechanical
+#[test]
+fn the_inline_code_nudge_catches_the_measured_patterns() {
+    use InlineNudge::*;
+    // the measured Lysis reads (both are shell file READS)
+    assert_eq!(
+        inline_code_nudge(
+            r#"python -c "import pathlib; p=pathlib.Path('x.ts').read_text(encoding='utf-8').splitlines(); print(p[0])""#
+        ),
+        Some(Read)
+    );
+    assert_eq!(
+        inline_code_nudge(
+            r#"powershell -NoProfile -Command "Get-Content ..\temp\vitest_run.txt -Tail 100""#
+        ),
+        Some(Read)
+    );
+    // node reading a file
+    assert_eq!(
+        inline_code_nudge(r#"node -e "console.log(require('fs').readFileSync('a.txt'))""#),
+        Some(Read)
+    );
+    // a READ that also writes is NOT a pure read (the ask stands)
+    assert_eq!(
+        inline_code_nudge(r#"python -c "open('f','w').write('x')""#),
+        None
+    );
+    assert_eq!(
+        inline_code_nudge(r#"powershell -Command "Set-Content f.txt x""#),
+        None
+    );
+    // multi-statement, no read idiom = the script-file nudge
+    assert_eq!(
+        inline_code_nudge(r#"python -c "x=1; y=2; print(x+y)""#),
+        Some(Multi)
+    );
+    // an honest one-liner (no read idiom, one statement) = no nudge
+    // (the user authorizes it, as before)
+    assert_eq!(inline_code_nudge(r#"python -c "print(1)""#), None);
+    assert_eq!(
+        inline_code_nudge(r#"node -e "console.log(process.versions.node)""#),
+        None
+    );
+    // a FILE (not inline) never nudges: running scripts is the point
+    assert_eq!(inline_code_nudge("python script.py"), None);
+    // a non-interpreter never nudges
+    assert_eq!(inline_code_nudge("npm run test && git status"), None);
+    // a ; inside a string literal is a false positive — the safe
+    // direction (one nudge round-trip instead of a silent ask)
+    assert_eq!(
+        inline_code_nudge(r#"node -e "console.log('a; b')""#),
+        Some(Multi)
+    );
+}
+
+// 5.79: the nudge is BOUNDED per ask (2, the 16j/16n pattern) —
+// the 3rd inline-code command goes to the normal flow (the user
+// decides; the model may insist). Measured through tool_run on the
+// no-channel env (fail-soft): the nudge returns BEFORE the refusal
+#[test]
+fn the_inline_code_nudge_is_bounded_and_then_the_normal_flow_stands() {
+    let env_b = ToolEnv {
+        cwd: PathBuf::from("."),
+        allow: vec![],
+        always: vec![],
+        always_path: None,
+        always_proj: vec![],
+        always_proj_path: None,
+        session: Arc::new(Mutex::new(Vec::new())),
+        auth: None,
+        sink: None,
+        snap_rid: None,
+        cancel: None,
+        procs: None,
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        todos: None,
+        todo_key: None,
+        todos_path: None,
+        tasks: None,
+        alerts: None,
+        db: None,
+        data_dir: None,
+        eb_guard: None,
+        artifact: Arc::new(Mutex::new(None)),
+        graph: None,
+        notify: None,
+        vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
+        plugins: None,
+    };
+    let quiet = |_: &str| {};
+    let run = |env_b: &ToolEnv, cmd: &str| {
+        match tool_run(
+            Some(env_b),
+            &json!({"cmd": cmd, "motivo": "t", "resumo": "t"}),
+            &quiet,
+        ) {
+            ToolResult::Error(e) => e,
+            other => panic!("expected an Error, got {other:?}"),
+        }
+    };
+    // 1st and 2nd inline-code command = nudged (no user interruption)
+    let e1 = run(&env_b, r#"python -c "x=1; y=2; print(x+y)""#);
+    assert!(e1.contains("NUDGE (5.79 1/2)"), "{e1}");
+    assert!(e1.contains(".nous/scripts/"), "the script-file exit: {e1}");
+    let e2 = run(&env_b, r#"python -c "a=1; b=2; print(a+b)""#);
+    assert!(e2.contains("NUDGE (5.79 2/2)"), "{e2}");
+    // 3rd = the normal flow (fail-soft on this no-channel env) — the
+    // nudge is over, the refusal text is the old one
+    let e3 = run(&env_b, r#"python -c "c=1; d=2; print(c+d)""#);
+    assert!(!e3.starts_with("NUDGE"), "the 3rd is not nudged: {e3}");
+    assert!(e3.contains("not authorized"), "{e3}");
+    // a read idiom consumes the SAME counter (2 kinds, 1 budget)
+    let e4 = run(&env_b, r#"powershell -Command "Get-Content a.txt""#);
+    assert!(!e4.starts_with("NUDGE"), "budget exhausted: {e4}");
+}
+
 // 5.69: the REASONS of the ask (the machine tokens the clients
 // localize) — the user's measured "I answered sempre (neste
 // projeto) and the same ask came back": now the card says why
@@ -4971,6 +5103,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5019,6 +5152,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5065,6 +5199,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5442,6 +5577,7 @@ fn tool_todo_persists_the_plan_to_disk() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5580,6 +5716,7 @@ fn tool_run_rejects_a_nous_tool_name_without_asking_the_user() {
         cmd_now: None,
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],

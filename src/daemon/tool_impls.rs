@@ -628,6 +628,87 @@ pub(super) fn nous_tool_name_in_cmd(cmd: &str) -> Option<String> {
         .map(|d| d.name)
 }
 
+/// 5.79 (MEASURED 2026-12-23, Lysis): the model's habit is reading
+/// files through the shell — `python -c "...read_text..."` (137
+/// authorization asks in the daemon.log) and
+/// `powershell -Command "Get-Content ... -Tail 100"` (166) — each
+/// one interrupts the user for a command that file_read (or a
+/// script file) does WITHOUT an ask. The system prompt already
+/// said so (the 5.11 lines: "READING a file = ALWAYS file_read" /
+/// "Multi-statement logic goes in a FILE") — the model ignored it,
+/// the 5.16n lesson: a buried system instruction is not enough.
+/// This is the mechanical nudge (the 16j/16n pattern): it fires
+/// BEFORE the user is interrupted, is bounded (2 per ask — the 3rd
+/// inline-code command goes to the normal authorization, the model
+/// may insist), and the detection is SAFE-direction: a false
+/// positive costs the model one round-trip (no user interruption);
+/// a false negative falls back to the status quo (the ask)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InlineNudge {
+    /// the inline code is a file READ (file_read does it free)
+    Read,
+    /// the inline code is MORE than a one-liner (a script file does
+    /// it free — the prompt's rule, enforced)
+    Multi,
+}
+
+/// the 5.79 nudge for a command: Some when an inline-interpreter
+/// segment (the 5.60 predicate) carries a read idiom (Read) or more
+/// than one statement (Multi). None = the normal flow (an honest
+/// one-liner that needs inline code is authorized as before)
+pub(super) fn inline_code_nudge(cmd: &str) -> Option<InlineNudge> {
+    const READ_IDIOMS: &[&str] = &[
+        "get-content", "read_text", "readalllines", "readlines",
+        "readfile", "cat ", "type ", "head ", "tail ",
+    ];
+    const WRITE_IDIOMS: &[&str] = &[
+        "set-content", "add-content", "write", "remove-item",
+        "move-item", "rename-item", "del ", ">>",
+    ];
+    for (prog, seg) in shell_segments(cmd) {
+        if !interp_inline(&prog, &seg) {
+            continue;
+        }
+        let low = seg.to_lowercase();
+        // a read idiom that also writes (set-content, .write, ...)
+        // is NOT a pure read: the user must see it (the ask stands)
+        let is_read = READ_IDIOMS.iter().any(|m| low.contains(m))
+            && !WRITE_IDIOMS.iter().any(|m| low.contains(m));
+        if is_read {
+            return Some(InlineNudge::Read);
+        }
+        // more than a one-liner: a ; or a newline inside the inline
+        // code (the prompt's "more than a couple of statements = a
+        // file", now mechanical). A ; inside a string literal is a
+        // false positive — the safe direction (one nudge round-trip)
+        if low.contains(';') || low.contains('\n') {
+            return Some(InlineNudge::Multi);
+        }
+    }
+    None
+}
+
+/// the 5.79 nudge text (what the MODEL sees as the tool's result —
+/// the user sees only a meta line, no card)
+fn inline_nudge_text(kind: InlineNudge, k: u32) -> String {
+    match kind {
+        InlineNudge::Read => format!(
+            "NUDGE (5.79 {k}/2): that command READS a file through the \
+shell, and inline interpreter code always asks the user for \
+authorization. file_read reads files WITHOUT asking (absolute path \
+anywhere; offset/limit for a range; no shell needed): use file_read \
+instead."
+        ),
+        InlineNudge::Multi => format!(
+            "NUDGE (5.79 {k}/2): multi-statement logic goes in a FILE, \
+not inline (the coding-agent rule): write it with file_write under \
+.nous/scripts/ and run the file (e.g. `python script.py`) — running \
+a FILE does not ask the user; inline interpreter code (python -c, \
+node -e, powershell -Command) always does."
+        ),
+    }
+}
+
 /// 5.10 (A3): run — the shell as a tool. The policy holds:
 /// allowlist/"sempre" run; the rest ASKS the user (via stream)
 /// first. The output comes back truncated in the middle (head+tail, like codex)
@@ -683,6 +764,24 @@ themselves with ! <cmd>"
     );
     let mut authorized = matches!(decision, ShellDecision::Run);
     if !authorized {
+        // 5.79: the mechanical nudge BEFORE interrupting the user —
+        // the model's measured habit (file reads via inline
+        // interpreter code) has a free alternative (file_read / a
+        // script file). Bounded: 2 per ask (the 16j/16n pattern);
+        // the 3rd goes to the normal authorization (the model may
+        // insist; the user decides)
+        if let Some(kind) = inline_code_nudge(&cmd) {
+            let k = env
+                .inline_nudges
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if k <= 2 {
+                log(&format!(
+                    "shell: inline-code nudge {k}/2 ({kind:?}) — not executed, no ask (the model adapts or insists)"
+                ));
+                return ToolResult::Error(inline_nudge_text(kind, k));
+            }
+        }
         // needs authorization: only possible with a channel (stream).
         // No channel (non-interactive path) = fail-soft: does not run
         match (env.auth, env.sink.as_deref()) {
