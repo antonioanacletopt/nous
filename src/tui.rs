@@ -2941,6 +2941,50 @@ pub fn info_lines_from_data(
             }
         }
     }
+    // 5.71: the FOREGROUND command running RIGHT NOW (the agent's
+    // `run`): what it is doing + how long it runs + when the last
+    // output was (the stall is visible: no more silent freezes —
+    // the 2026-12-22 incident was 76 min without a single sign).
+    // 5.71b: + the TAIL of the output (the user sees WHAT it is
+    // doing, not just that it runs). Absent field (an old daemon)
+    // = the section drops out
+    if let Some(cc) = stats["comandos_em_curso"].as_array() {
+        for c in cc.iter().take(3) {
+            let cmdq: String = c["cmd"].as_str().unwrap_or("?").chars().take(44).collect();
+            let segs = c["segs_a_correr"].as_u64().unwrap_or(0);
+            let sem = c["sem_saida_ha"].as_u64().unwrap_or(0);
+            l.push(if sem >= 30 {
+                crate::lang::cf3(
+                    "pn_cmd_stall",
+                    cmdq,
+                    dur_disp(segs),
+                    sem.to_string(),
+                )
+            } else {
+                crate::lang::cf3(
+                    "pn_cmd_run",
+                    cmdq,
+                    dur_disp(segs),
+                    sem.to_string(),
+                )
+            });
+            // the last output (the "is it working?" made concrete)
+            if let Some(t) = c["ultimo"].as_str() {
+                if !t.is_empty() {
+                    let tq: String = t.chars().take(24).collect();
+                    l.push(crate::lang::cf1("pn_cmd_ultimo", tq));
+                }
+            }
+        }
+    }
+    // 5.71b: the user's messages waiting to be injected into the
+    // running work (the input is NOT lost in a queue until the task
+    // ends: the daemon reads it at the next step of the loop)
+    if let Some(n) = stats["na_fila"].as_u64() {
+        if n > 0 {
+            l.push(crate::lang::cf1("pn_fila", n.to_string()));
+        }
+    }
     // 5.17.2: the background — what is running NOW and the last
     // results (the user does not have to ask "is it still working
     // or did it crash?"). Absent field (an old daemon) = the

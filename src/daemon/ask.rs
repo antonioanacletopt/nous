@@ -310,6 +310,12 @@ degraded={degraded})"
                         snap_rid: snap.then(|| rid.to_string()),
                         cancel: None, // no stream: no Esc, no cancel
                         procs: None, // no stream: no background
+                        // 5.71: the visibility slot (the status's
+                        // door sees the command running)
+                        cmd_now: Some(&d.cmd_now),
+                        // 5.71b: the smart limits (the [shell] config)
+                        shell_stall_secs: d.cfg.shell.stall_secs,
+                        shell_cap_secs: d.cfg.shell.cap_secs,
                         todos: None, // only in the chat
                         todo_key: None,
                         // 5.16t: the user's door has the tasks' tools

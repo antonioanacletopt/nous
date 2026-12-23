@@ -600,6 +600,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // 5.17.5: the lost process (a daemon's restart happened while it
     // ran: the pid is shown so the user can check it)
     ("pn_f_proc_perdido", "  {}: perdido, pid {}", "  {}: lost, pid {}"),
+    // 5.71: the foreground command running NOW (the agent's `run`):
+    // what it is doing + when the last output was (the stall is
+    // visible — no more silent freezes)
+    ("pn_cmd_run", "a correr: {} ({}, saida ha {}s)", "running: {} ({}, output {}s ago)"),
+    ("pn_cmd_stall", "a correr: {} ({}, SEM SAIDA ha {}s)", "running: {} ({}, NO OUTPUT for {}s)"),
+    ("pn_cmd_ultimo", "  ultimo: {}", "  last: {}"),
+    ("pn_fila", "na fila: {} (lido a seguir)", "queued: {} (read next step)"),
     ("pn_f_ultima", "  ultima: {} {}", "  last run: {} {}"),
     ("pn_ultimo", "ultima atividade: {}", "last activity: {}"),
     ("pn_w_ativos", "ativos", "running"),
@@ -685,6 +692,10 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("wb_mcp_pausado", "pausado", "paused"),
     ("wb_mcp_fora", "fora", "down"),
     ("wb_fila", "na fila: {}", "in the queue: {}"),
+    // 5.71b: the user's message went to the RUNNING work (the daemon
+    // injects it at the next step of the loop — it does not wait for
+    // the task to end)
+    ("wb_enviada_fila", "enviada para o trabalho em curso (lida no proximo passo)", "sent to the running work (read at the next step)"),
     ("pn_pausado", "pausado", "paused"),
     ("wb_login_titulo", "Nous — entrar", "Nous — sign in"),
     ("wb_login_p", "Para entrar, usa o utilizador e a password da porta web (configurados com `nous auth set`).", "To sign in, use the web door's user and password (set with `nous auth set`)."),

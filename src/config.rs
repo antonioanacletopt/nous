@@ -262,14 +262,46 @@ fn default_chat_rounds() -> u32 {
 pub struct ShellConfig {
     #[serde(default = "default_shell_allow")]
     pub allow: Vec<String>,
+    /// 5.71: no output byte for this long (SECONDS) = the command is
+    /// stalled: the daemon kills the whole tree and the model
+    /// receives the error (partial output + how to recover:
+    /// background=true, split, or ask the user). OUTPUT is the
+    /// signal, not the clock: a backup that prints progress for 2
+    /// hours is never cut; the 2026-12-22 defect was a command
+    /// silent for 76 minutes that nobody could see or stop
+    #[serde(default = "default_shell_stall_secs")]
+    pub stall_secs: u64,
+    /// 5.71: the ABSOLUTE foreground cap (seconds). The backstop
+    /// for a command that never stops producing output (a broken
+    /// retry loop): after the cap the tree is killed and the model
+    /// is told the job belongs in background=true. Generous on
+    /// purpose — long jobs that progress are normal and legal
+    #[serde(default = "default_shell_cap_secs")]
+    pub cap_secs: u64,
 }
 
 impl Default for ShellConfig {
     fn default() -> Self {
         Self {
             allow: default_shell_allow(),
+            stall_secs: default_shell_stall_secs(),
+            cap_secs: default_shell_cap_secs(),
         }
     }
+}
+
+/// 5.71: the stall default (5 min of silence). A command that has
+/// not said anything in 5 min is indistinguishable from a dead one;
+/// the correct pattern for long jobs is background=true (the tool's
+/// description + the STALLED error tell the model)
+fn default_shell_stall_secs() -> u64 {
+    300
+}
+/// 5.71: the cap default (4 h). A foreground command that has been
+/// producing output for 4 straight hours is a job that should run
+/// in the background — the kill is a nudge, not a punishment
+fn default_shell_cap_secs() -> u64 {
+    4 * 3600
 }
 
 fn default_shell_allow() -> Vec<String> {

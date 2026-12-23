@@ -56,6 +56,9 @@ fn the_page_tools_read_edit_and_show_files() {
     let reg = Arc::new(ProcReg::new());
     let todos = Mutex::new(HashMap::new());
     let env = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -1563,6 +1566,9 @@ fn test_toolenv<'a>(
     todos: &'a Mutex<HashMap<String, Vec<Task>>>,
 ) -> ToolEnv<'a> {
     ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec!["echo".to_string(), "ping".to_string(), "sleep".to_string()],
         always: vec![],
@@ -1865,6 +1871,9 @@ fn the_validated_sink_drops_deltas_and_passes_events() {
 #[test]
 fn run_background_without_an_interactive_session_is_an_error() {
     let env = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec!["echo".to_string()],
         always: vec![],
@@ -2384,6 +2393,9 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
     // the tool doesn't have a shared env to inject the sink:
     // it builds one with the capture sink (the same path as the chat)
     let env = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -2492,6 +2504,9 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
     assert!(todos.lock().unwrap().get("c:\\projeto-a").unwrap().is_empty());
     // another CWD = independent plan (the multi-project)
     let mut env_b = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -4897,6 +4912,9 @@ fn the_notify_tool_sends_through_the_named_channel() {
         ..Default::default()
     };
     let env = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -4941,6 +4959,9 @@ fn the_notify_tool_sends_through_the_named_channel() {
     // no channels configured: the clean error (the model stops
     // offering the send)
     let env_none = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -4983,6 +5004,9 @@ fn the_notify_tool_sends_through_the_named_channel() {
     // channel is not touched)
     let alerts = Arc::new(Mutex::new(Vec::new()));
     let env_panel = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5068,4 +5092,210 @@ fn the_plugin_health_threshold_is_deterministic() {
     // empty array = empty
     let s7 = serde_json::json!([]);
     assert!(plugin_health_unhealthy(&s7).is_empty(), "{s7:?}");
+}
+
+// --- 5.71: the SMART limits (the tree dies, the drain is bounded,
+// the command is visible, the stall is logged). The signal is the
+// OUTPUT, not the clock: a job that prints runs as long as it
+// needs; a job that goes silent is STALLED; the cap is the
+// backstop for the job that never stops printing ---
+
+/// the OS's processes whose cmdline carries the marker (the tree
+/// leak is detectable: the marker is one nobody else uses)
+fn os_cmdline_has_marker(marker: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let r = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine | Out-String",
+            ])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        r.contains(marker)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut found = false;
+        if let Ok(d) = std::fs::read_dir("/proc") {
+            for e in d.flatten() {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                if !n.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let c =
+                    std::fs::read_to_string(format!("/proc/{n}/cmdline")).unwrap_or_default();
+                if c.contains(marker) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    }
+}
+
+#[test]
+fn shell_stall_kills_the_tree_and_returns_bounded() {
+    // MEASURED DEFECT (2026-12-22, session Lysis): the old 120s
+    // wall-clock timeout killed only the direct child; the orphans
+    // (npx -> node -> wrangler) held the output pipe and parked the
+    // session for 76 minutes. A SILENT command whose children keep
+    // the pipe open (a shell pipeline: both ends inherit it) must
+    // (1) return bounded, with the partial output, and (2) leave no
+    // orphan behind. The kill is the STALL (no output byte for the
+    // limit) — not the clock
+    let marker = "31337";
+    let cmd = if cfg!(windows) {
+        // ping runs forever (its output goes to NUL) and findstr
+        // waits on it: the orphans hold OUR output pipe, and nothing
+        // is printed after the echo
+        format!("echo probe571-ok && ping -n {marker} 127.0.0.1 > NUL | findstr /V \"\"")
+    } else {
+        format!("echo probe571-ok && sleep {marker} | cat")
+    };
+    let started = Instant::now();
+    let o = run_shell_t(&cmd, "", Some(2), Some(30), None, None, None).expect("run");
+    let dt = started.elapsed();
+    assert!(dt < Duration::from_secs(25), "bounded: took {dt:?}");
+    assert_eq!(o.kill, KillHow::Stalled);
+    let so = String::from_utf8_lossy(&o.stdout);
+    assert!(so.contains("probe571-ok"), "partial output: {so}");
+    // the tree is dead (the orphan was holding the pipe)
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        !os_cmdline_has_marker(marker),
+        "the orphan survived the stall kill"
+    );
+}
+
+#[test]
+fn proc_kill_kills_the_tree_and_the_state_flips() {
+    // the background's kill had the same defect (only the direct
+    // child): the orphans held the pipes, the drain never ended, and
+    // the state never flipped (the process stayed "running" forever).
+    // Now: the tree is killed, the reap is bounded, the state flips
+    let marker = "31338";
+    let reg = Arc::new(ProcReg::new());
+    let cmd = if cfg!(windows) {
+        format!("echo probe571-bg && ping -n {marker} 127.0.0.1 | findstr /V \"\"")
+    } else {
+        format!("echo probe571-bg && sleep {marker} | cat")
+    };
+    let (id, _pid) = reg.launch(&cmd, "", None, &|_| {}).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(reg.query(&id).is_some_and(|(e, _, _)| e == 0), "not running");
+    let started = Instant::now();
+    reg.kill(&id).expect("kill");
+    // the state flips BOUNDED (pre-5.71: the reap parked on the
+    // drain's unbounded join with the orphan)
+    assert!(
+        proc_wait_state(&reg, &id, 2, 20),
+        "the state did not flip in 20s"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !os_cmdline_has_marker(marker),
+        "the orphan survived the kill"
+    );
+}
+
+#[test]
+fn run_stall_registers_and_unregisters_cmd_now() {
+    // the visibility: while the command runs, the daemon's slot has
+    // it (the panel + /v1/status read it); when it ends, it is gone
+    let slot: Arc<Mutex<Vec<Arc<CmdNow>>>> = Arc::new(Mutex::new(Vec::new()));
+    let marker = "31339";
+    let cmd = if cfg!(windows) {
+        format!("ping -n {marker} 127.0.0.1 > NUL")
+    } else {
+        format!("sleep {marker}")
+    };
+    let handle = {
+        let slot2 = slot.clone();
+        let cmd2 = cmd.clone();
+        std::thread::spawn(move || {
+            run_shell_t(&cmd2, "", Some(3), Some(8), None, Some(slot2), None).expect("run")
+        })
+    };
+    // visible while it runs (poll up to 5s)
+    let mut seen = false;
+    let fim = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < fim {
+        let v = slot.lock().unwrap();
+        if v.iter().any(|c| c.cmd.contains(marker)) {
+            seen = true;
+            break;
+        }
+        drop(v);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(seen, "the running command was not registered");
+    let o = handle.join().unwrap();
+    assert_eq!(o.kill, KillHow::Stalled);
+    let v = slot.lock().unwrap();
+    assert!(v.is_empty(), "the slot was not cleaned up");
+}
+
+#[test]
+fn wait_child_logs_the_stall_warning() {
+    // the stall is ANNOUNCED before the kill ("no output for Ns —
+    // watching"): the user sees it coming (and can still Esc). A
+    // quiet command, stall 4s -> the warning at 2s, the kill at 4s
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cmd = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 > NUL"
+    } else {
+        "sleep 30"
+    };
+    let logs2 = logs.clone();
+    let o = run_shell_t(cmd, "", Some(4), Some(8), None, None, Some(&|m| {
+        logs2.lock().unwrap().push(m.to_string());
+    }))
+    .expect("run");
+    assert_eq!(o.kill, KillHow::Stalled);
+    let all = logs.lock().unwrap();
+    assert!(
+        all.iter().any(|l| l.contains("no output for")),
+        "the stall warning is missing: {all:?}"
+    );
+}
+
+#[test]
+fn a_command_with_progress_is_not_killed() {
+    // the user's standard (2026-12-23): "a command may take a very
+    // long time — that is how it is supposed to be". The signal is
+    // the OUTPUT: a command that keeps producing output (a tick per
+    // second, far below the stall's limit of 3s) runs to its NATURAL
+    // end, no matter how long (the old 120s wall-clock would have
+    // killed it mid-way — the regression this test locks out). A
+    // python one-liner: the same command on every OS (the cmd's
+    // for-loop is a no-go — its `%` handling changed between builds)
+    let cmd = "python -c \"import time; [(print('tick571p'+str(i), flush=True), time.sleep(1)) for i in range(1,6)]\"";
+    let o = run_shell_t(cmd, "", Some(3), Some(30), None, None, None).expect("run");
+    assert_eq!(o.kill, KillHow::Natural, "the progress was not honored");
+    assert!(o.status.success(), "the command must exit 0");
+    let so = String::from_utf8_lossy(&o.stdout);
+    assert!(so.contains("tick571p1") && so.contains("tick571p5"), "the ticks: {so}");
+}
+
+#[test]
+fn cap_kills_the_chatty_loop() {
+    // the backstop: a command that NEVER stops producing output (a
+    // broken retry loop) is killed at the CAP — the session is never
+    // parked forever, and the answer says where the job belongs
+    // (background=true). The cap is short here (4s); the default is
+    // 4h. A python one-liner: the same command on every OS
+    let cmd = "python -c \"import time; [(print('tick571c', flush=True), time.sleep(1)) for _ in iter(int,1)]\"";
+    let started = Instant::now();
+    let o = run_shell_t(cmd, "", Some(120), Some(4), None, None, None).expect("run");
+    let dt = started.elapsed();
+    assert!(dt < Duration::from_secs(30), "bounded: took {dt:?}");
+    assert_eq!(o.kill, KillHow::Cap, "the cap must kill the chatty loop");
+    let so = String::from_utf8_lossy(&o.stdout);
+    assert!(so.contains("tick571c"), "the partial output: {so}");
 }

@@ -1204,6 +1204,17 @@ echo/type/cat/tail/head/ls/dir/grep/findstr/wc/sort/tree/where) asks the \
 user for authorization: do not promise what they have not authorized \
 yet. Prefer non-interactive commands (explicit flags -m/-y: a command \
 that prompts gets blocked and is cut by time).\n\
+- The shell's judgment is about PROGRESS, not the clock: a command that \
+keeps producing output may run for hours (a backup, a deploy — that is \
+how it is supposed to be), but a command SILENT for 5 minutes is killed \
+(STALLED) and a command past the 4h foreground cap is killed (CAP). So \
+decide BEFORE running: a job that will take more than a few minutes \
+(build, full test, backup, deploy, migration) goes with background=true \
+from the start — then you track it with process_check / process_kill. On \
+a STALLED/CAP error, recover (re-run in background, split, or ask the \
+user) — never retry the identical command. If the stall is an environment \
+issue you expect to recur, record it with memory_record as a known error \
++ the correct approach, and keep working.\n\
 - Multi-statement logic goes in a FILE, not inline: write the script \
 with file_write (PYTHON preferred - it runs on every OS; powershell/cmd \
 do not) and run the file (`python script.py`). Inline interpreter \
@@ -1508,6 +1519,11 @@ pub struct Daemon {
     /// future client, would stay invisible). +1 at the entry of
     /// handle_ask_core, -1 by the guard's Drop (every return path)
     asks_active: Arc<AtomicI64>,
+    /// 5.71: the FOREGROUND command(s) running right now (the `run`
+    /// tool) — what the user sees in the panel + /v1/status while
+    /// the daemon waits (the command, how long it runs, how long
+    /// since the last output). Empty = no command running
+    cmd_now: Arc<Mutex<Vec<Arc<CmdNow>>>>,
     /// the stuck guard of tick_verdicts: the pending set (sorted
     /// rids) of the LAST tick. If the set does not shrink (the same
     /// turns come back because their verdict was not persisted — the
@@ -1967,6 +1983,17 @@ impl Daemon {
             // panel: the user does not have to ask "is it still
             // working or did it crash?")
             "fundo": fundo,
+            // 5.71: the FOREGROUND command running right now (the
+            // panel: "what is the agent doing + is it stalled?")
+            "comandos_em_curso": self.cmd_now_json(),
+            // 5.71b: the user's messages waiting to be injected
+            // (the panel says "it arrived, read at the next step" —
+            // the input is not lost in a black hole)
+            "na_fila": self
+                .user_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
             // 5.59: the pending authorizations (the content: the
             // kind + the payload) — the panel says "something is
             // waiting for your decision" from any surface (the web
@@ -2227,6 +2254,7 @@ impl Daemon {
             task_running: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicI64::new(0)),
             asks_active: Arc::new(AtomicI64::new(0)),
+            cmd_now: Arc::new(Mutex::new(Vec::new())),
             verdict_last_pending: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             user_queue: Arc::new(Mutex::new(Vec::new())),
             eb_guard: Arc::new(Mutex::new(())),
@@ -2995,6 +3023,10 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             snap_rid: None,
                             cancel: None,
                             procs: None,
+                            cmd_now: Some(&d.cmd_now),
+                            // 5.71b: the smart limits (the [shell] config)
+                            shell_stall_secs: d.cfg.shell.stall_secs,
+                            shell_cap_secs: d.cfg.shell.cap_secs,
                             todos: None,
                             todo_key: None,
                             tasks: Some(&d.tasks),
@@ -3093,6 +3125,40 @@ raw-archive.jsonl (buffer keeps only the pending)"
 
     fn log(&self, msg: &str) {
         append_log(&self.log_path, msg);
+    }
+
+    /// 5.71: the foreground command(s) running right now (the JSON
+    /// of /v1/status + /v1/stats): the command, the pid, how long
+    /// it runs and how long since the last output byte — the stall
+    /// is visible from any surface (the phone's door included)
+    fn cmd_now_json(&self) -> J {
+        let now = now_unix_ms();
+        let v = self.cmd_now.lock().unwrap_or_else(|e| e.into_inner());
+        let arr: Vec<J> = v
+            .iter()
+            .map(|c| {
+                // the tail (the user sees WHAT it is doing): the
+                // last 120 chars, newlines folded
+                let t = c.tail.lock().unwrap_or_else(|e| e.into_inner());
+                let s = String::from_utf8_lossy(&t);
+                let s = s.trim_end();
+                let start = s
+                    .char_indices()
+                    .rev()
+                    .nth(119)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let tail = s[start..].replace(['\n', '\r'], " ");
+                json!({
+                    "cmd": c.cmd,
+                    "pid": c.pid,
+                    "segs_a_correr": ((now - c.started_ms) / 1000).max(0),
+                    "sem_saida_ha": ((now - c.last_out_ms.load(Ordering::Relaxed)) / 1000).max(0),
+                    "ultimo": tail,
+                })
+            })
+            .collect();
+        json!(arr)
     }
 
     /// 3.5 (RAG plan): the last lint report (the sleep writes it at
@@ -5808,21 +5874,62 @@ bounded probe of the catalog (max {})",
         if !approved {
             return (json!({"error": crate::lang::t(self.lang(), "auth_necessaria")}), 403);
         }
-        // 5.60 (R18): the process runs with a REAL timeout (slightly
-        // under the handler's 120s wait). The pre-5.60 path used
-        // run_shell (timeout None): a command that outran the 120s
-        // wait left the THREAD and the PROCESS orphaned — the thread
-        // held the channel until the (unbounded) process ended, and
-        // every such timeout leaked a thread + a running process. Now
-        // wait_child kills the child at the timeout and the thread
-        // returns cleanly
-        const RUN_TIMEOUT_SECS: u64 = 115;
+        // 5.60 (R18) + 5.71b: the process runs with the SMART
+        // limits (stall = silence, cap = backstop) and the handler
+        // waits at most cap + the drain's grace — the thread and
+        // the process can never outlive the response (the pre-5.60
+        // leak, MEASURED, stays fixed)
+        let stall = self.cfg.shell.stall_secs;
+        let cap = self.cfg.shell.cap_secs;
+        // 5.71: the command is visible while it runs (the panel +
+        // /v1/status) and the stall is logged — the thread outlives
+        // this call, so it moves the Arc + the log path
+        let obs = std::sync::Arc::clone(&self.cmd_now);
+        let lp = self.log_path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let out = run_shell_t(&cmd, &cwd, Some(RUN_TIMEOUT_SECS), None);
+            let out = run_shell_t(
+                &cmd,
+                &cwd,
+                Some(stall),
+                Some(cap),
+                None,
+                Some(obs),
+                Some(&|m| append_log(&lp, m)),
+            );
             let _ = tx.send(out);
         });
-        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+        match rx.recv_timeout(std::time::Duration::from_secs(cap + 60)) {
+            Ok(Ok(out)) if out.kill == KillHow::Stalled => {
+                // 5.71b: the stall is EXPLICIT (the caller can tell
+                // "it was stuck" from "it failed")
+                let partial: String =
+                    String::from_utf8_lossy(&out.stdout).chars().take(2000).collect();
+                (
+                    json!({
+                        "ok": false,
+                        "exit": null,
+                        "saida": format!(
+                            "STALLED — no output for {stall}s: the daemon killed the whole process tree (the command is probably stuck). Partial output:\n{partial}"
+                        )
+                    }),
+                    200,
+                )
+            }
+            Ok(Ok(out)) if out.kill == KillHow::Cap => {
+                let partial: String =
+                    String::from_utf8_lossy(&out.stdout).chars().take(2000).collect();
+                (
+                    json!({
+                        "ok": false,
+                        "exit": null,
+                        "saida": format!(
+                            "CAP — the command ran {cap}s and the daemon killed the whole process tree. Long jobs belong in the background. Partial output:\n{partial}"
+                        )
+                    }),
+                    200,
+                )
+            }
             Ok(Ok(out)) => {
                 let mut output = String::from_utf8_lossy(&out.stdout).to_string();
                 let err = String::from_utf8_lossy(&out.stderr);
@@ -7433,6 +7540,12 @@ request.".to_string()
                 .and_then(|s| s.cancel.cloned())
                 .or(stream.map(|sc| sc.cancel.clone())),
             procs: has_sink.then_some(&self.procs),
+            // 5.71: the visibility slot (the user sees the command
+            // running in the panel + /v1/status)
+            cmd_now: Some(&self.cmd_now),
+            // 5.71b: the smart limits (the [shell] config)
+            shell_stall_secs: self.cfg.shell.stall_secs,
+            shell_cap_secs: self.cfg.shell.cap_secs,
             // 5.12 (P1.4): the sub-agent has its own plan (isolated —
             // it never touches the parent's)
             todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
@@ -9643,126 +9756,378 @@ fn next_bat() -> PathBuf {
         .join(format!("nous-run-{}-{}-{rnd:016x}.bat", std::process::id(), n))
 }
 
-/// build 2: run the command in the user's shell (the Windows .bat
-/// above). `timeout` Some = limit the duration (the process is killed and
-/// the partial output is returned); None = wait until the end.
-/// `cancel` 5.11 (S5): the Esc flag — when set, the child is
-/// killed on the spot (the partial output is returned, as in the timeout). The
-/// pipes are read in separate threads (a full pipe hangs the
-/// process — the wait is only safe with the output being drained)
-fn run_shell_t(
-    cmd: &str,
-    cwd: &str,
-    timeout: Option<u64>,
-    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> std::io::Result<std::process::Output> {
-    use std::io::Read;
-    fn drain(p: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut v = Vec::new();
-            let mut p = p;
-            let _ = p.read_to_end(&mut v);
-            v
-        })
-    }
-    #[cfg(windows)]
-    {
-        use std::io::Write;
-        // unique name per execution (pid + GLOBAL counter shared
-        // with the background's spawn_shell — two separate
-        // counters generate the same name and the .bat of one executes the
-        // command of the other; MEASURED in the parallel test 5.12 P1.1)
-        let bat = next_bat();
-        let written = std::fs::File::create(&bat)
-            .and_then(|mut f| {
-                f.write_all(b"@echo off\r\n")?;
-                f.write_all(cmd.as_bytes())?;
-                Ok(())
-            })
-            .is_ok();
-        let mut c = std::process::Command::new("cmd");
-        if written {
-            c.arg("/C").arg(bat.to_string_lossy().to_string());
-        } else {
-            // fallback (rare: failure to write the temp) — the
-            // old path; quotes may break, but the command runs
-            c.arg("/C").arg(cmd);
+/// 5.71: a FOREGROUND command running right now (the `run` tool).
+/// While the daemon waits for the command, the user SEES it (the
+/// TUI panel + /v1/status): what it is, how long it runs, and how
+/// long it is since the last output byte (the stall is visible, not
+/// a silent freeze — the 2026-12-22 incident: 76 min of silence)
+pub struct CmdNow {
+    pub cmd: String,
+    pub pid: u32,
+    /// unix ms of the start
+    pub started_ms: i64,
+    /// unix ms of the last output byte (the drain thread updates it)
+    pub last_out_ms: Arc<AtomicI64>,
+    /// 5.71b: the TAIL of the output (last bytes, bounded): the user
+    /// sees WHAT the command is doing, not just that it runs
+    pub tail: Arc<Mutex<Vec<u8>>>,
+}
+
+/// 5.71: how the command ended (the model and the user need the
+/// difference between "it failed" and "it was killed because it
+/// hung"). 5.71b: the kill is SMART — the signal is the OUTPUT
+/// (progress), not the clock: a job that prints for hours runs;
+/// a job that goes silent is stalled
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillHow {
+    /// it exited on its own (with an exit code)
+    Natural,
+    /// it went silent (no output byte for the stall's limit): the
+    /// daemon killed the WHOLE tree. It is probably stuck (network,
+    /// waiting for input, an interactive prompt, a missing flag)
+    Stalled,
+    /// it produced output until the absolute cap (4 h default): the
+    /// daemon killed the WHOLE tree. The job belongs in
+    /// background=true
+    Cap,
+    /// the user pressed Esc (5.11 S5)
+    Cancel,
+}
+
+/// 5.71: the result of a foreground command (the output + how it
+/// ended). `std_output` adapts it to the old signature (the callers
+/// that only want the Output: format_output, the backup's commit)
+pub struct ShellOutcome {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub pid: u32,
+    pub kill: KillHow,
+}
+
+impl ShellOutcome {
+    pub fn std_output(&self) -> std::process::Output {
+        std::process::Output {
+            status: self.status,
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
         }
-        if !cwd.is_empty() {
-            c.current_dir(cwd);
-        }
-        c.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = c.spawn()?;
-        let out_h = drain(child.stdout.take().unwrap());
-        let err_h = drain(child.stderr.take().unwrap());
-        let status = wait_child(&mut child, timeout, cancel)?;
-        let _ = std::fs::remove_file(&bat);
-        Ok(std::process::Output {
-            status,
-            stdout: out_h.join().unwrap_or_default(),
-            stderr: err_h.join().unwrap_or_default(),
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(cmd);
-        if !cwd.is_empty() {
-            c.current_dir(cwd);
-        }
-        c.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = c.spawn()?;
-        let out_h = drain(child.stdout.take().unwrap());
-        let err_h = drain(child.stderr.take().unwrap());
-        let status = wait_child(&mut child, timeout, cancel)?;
-        Ok(std::process::Output {
-            status,
-            stdout: out_h.join().unwrap_or_default(),
-            stderr: err_h.join().unwrap_or_default(),
-        })
     }
 }
 
-/// 5.10: wait for the child (poll with try_wait + deadline); without
-/// timeout, a simple wait
-fn wait_child(
-    child: &mut std::process::Child,
-    timeout: Option<u64>,
+/// 5.71: unix ms (CmdNow's clock + the stall's)
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 5.71: a "failed" ExitStatus for the rare path where `wait()`
+/// itself errors (after the kill). The stable API has no
+/// constructor: borrow one from a dummy command that exits 1
+fn dummy_failed_status() -> std::process::ExitStatus {
+    std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+        .arg(if cfg!(windows) { "/C" } else { "-c" })
+        .arg("exit 1")
+        .status()
+        .expect("no shell to run: the machine is in a state worse than a failed command")
+}
+
+/// 5.71: kill the WHOLE process tree of the pid (the direct child +
+/// everything it spawned).
+///
+/// MEASURED DEFECT (2026-12-22, session Lysis): `child.kill()` only
+/// killed the direct child (the cmd/sh wrapper); the orphans (npx ->
+/// node -> wrangler) survived holding the output pipe open, and the
+/// daemon blocked on that pipe for 76 minutes with the session
+/// frozen. The timeout was killing the one that did NOT hold the
+/// pipe, and not killing the one that did
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        // taskkill /F /T: the tree by pid. An external command, but
+        // only in the kill path (timeout / Esc / process_kill) —
+        // rare, and the correctness is worth it
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut ch) = c.spawn() {
+            // bounded: taskkill can linger on a stubborn tree
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl {
+                match ch.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => return,
+                }
+            }
+            let _ = ch.kill();
+        }
+    }
+    #[cfg(unix)]
+    {
+        // the child was born in its own session (the setsid of
+        // spawn_shell): pgid == pid. kill(-pid) = the whole tree.
+        // ESRCH (already dead) is not an error here: the goal is
+        // "the tree is dead", and it is dead when it is absent
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+/// 5.71: read the pipe in CHUNKS in a thread (the output is
+/// available WHILE the command runs: the shared buffer + the
+/// last-output mark of the stall + the tail the user reads in the
+/// panel) and signal the EOF
+fn drain_pipe(
+    pipe: impl std::io::Read + Send + 'static,
+    buf: Arc<Mutex<Vec<u8>>>,
+    last_out: Arc<AtomicI64>,
+    tail: Option<Arc<Mutex<Vec<u8>>>>,
+    done: std::sync::mpsc::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        let mut r = pipe;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]);
+                    // the tail (bounded: keep the LAST 2048 bytes —
+                    // the panel shows a few chars of it)
+                    if let Some(t) = &tail {
+                        let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
+                        g.extend_from_slice(&chunk[..n]);
+                        if g.len() > 2048 {
+                            let cut = g.len() - 2048;
+                            g.drain(..cut);
+                        }
+                    }
+                    last_out.store(now_unix_ms(), Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+}
+
+/// 5.71: the grace to finish reading the pipes after the kill (the
+/// tree is dead; the kernel buffer may still arrive). Pre-5.71 the
+/// join had NO deadline: an orphan holding the write end parked the
+/// ask's thread forever (MEASURED: 76 min, session Lysis)
+const DRAIN_GRACE_SECS: u64 = 10;
+
+/// build 2: run the command in the user's shell (the same startup as
+/// the background's spawn_shell: the .bat / sh -c). `stall`/`cap`
+/// (5.71b): the SMART limits — silence for `stall` seconds kills the
+/// WHOLE tree (`Stalled`); `cap` seconds of running kills it
+/// (`Cap`, the backstop). The partial output is always returned:
+/// the model receives an error it can react to, and the session
+/// NEVER parks. Both None = wait until the end. `cancel` 5.11 (S5):
+/// the Esc flag — the same, on the spot. `obs` 5.71: the daemon's
+/// slot of what is running (the user sees the command AND its last
+/// output in the panel + /v1/status). `log` = the stall's warning.
+/// The pipes are read in separate threads (a full pipe hangs the
+/// process — the wait is only safe with the output being drained);
+/// the drain's join is BOUNDED (the grace above)
+fn run_shell_t(
+    cmd: &str,
+    cwd: &str,
+    stall: Option<u64>,
+    cap: Option<u64>,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> std::io::Result<std::process::ExitStatus> {
-    match timeout {
-        None => child.wait(),
-        Some(secs) => {
-            let deadline = Instant::now() + Duration::from_secs(secs);
-            loop {
-                match child.try_wait()? {
-                    Some(s) => return Ok(s),
-                    None => {
-                        // 5.11 (S5): the user pressed Esc = stop NOW (the
-                        // poll was already running because of the timeout;
-                        // only the check was added)
-                        if cancel
-                            .is_some_and(|c| c.load(Ordering::SeqCst))
+    obs: Option<Arc<Mutex<Vec<Arc<CmdNow>>>>>,
+    log: Option<&dyn Fn(&str)>,
+) -> std::io::Result<ShellOutcome> {
+    let (mut child, bat) = spawn_shell(cmd, cwd)?;
+    let pid = child.id();
+    // 5.71: visibility — the command that is running registers
+    // itself (the user sees it while the daemon waits)
+    let entry = obs.as_ref().map(|o| {
+        let now = now_unix_ms();
+        let e = Arc::new(CmdNow {
+            cmd: cmd.to_string(),
+            pid,
+            started_ms: now,
+            last_out_ms: Arc::new(AtomicI64::new(now)),
+            tail: Arc::new(Mutex::new(Vec::new())),
+        });
+        o.lock().unwrap_or_else(|x| x.into_inner()).push(e.clone());
+        e
+    });
+    let last = entry
+        .as_ref()
+        .map(|e| e.last_out_ms.clone())
+        .unwrap_or_else(|| Arc::new(AtomicI64::new(now_unix_ms())));
+    let (tx_out, rx_out) = std::sync::mpsc::channel();
+    let (tx_err, rx_err) = std::sync::mpsc::channel();
+    let buf_out = Arc::new(Mutex::new(Vec::new()));
+    let buf_err = Arc::new(Mutex::new(Vec::new()));
+    let tail = entry.as_ref().map(|e| e.tail.clone());
+    drain_pipe(
+        child.stdout.take().expect("stdout piped"),
+        buf_out.clone(),
+        last.clone(),
+        tail.clone(),
+        tx_out,
+    );
+    drain_pipe(
+        child.stderr.take().expect("stderr piped"),
+        buf_err.clone(),
+        last.clone(),
+        tail,
+        tx_err,
+    );
+    let (status, kill) = wait_child_tree(&mut child, stall, cap, cancel, &last, log);
+    // 5.71: the BOUNDED drain. After the kill the tree is dead and
+    // the pipes are at EOF; the grace only guards the kernel buffer
+    // and a stubborn orphan (which can no longer park the session)
+    let dl = Instant::now() + Duration::from_secs(DRAIN_GRACE_SECS);
+    for rx in [&rx_out, &rx_err] {
+        let left = dl.saturating_duration_since(Instant::now());
+        let _ = rx.recv_timeout(left);
+    }
+    let stdout = buf_out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stderr = buf_err.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(b) = bat {
+        let _ = std::fs::remove_file(b);
+    }
+    if let (Some(o), Some(e)) = (&obs, &entry) {
+        o.lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .retain(|x| x.pid != e.pid);
+    }
+    Ok(ShellOutcome {
+        status,
+        stdout,
+        stderr,
+        pid,
+        kill,
+    })
+}
+
+/// 5.10: wait for the child (poll with try_wait); without any limit,
+/// a simple wait. 5.71b: the limits are SMART (the user's standard:
+/// "a command may take hours — that is how it is supposed to be").
+/// The signal is the OUTPUT, not the clock:
+/// - `stall` Some = no output byte for this many seconds: the
+///   command went SILENT (network, waiting for input, an
+///   interactive prompt, a missing flag). The daemon kills the
+///   WHOLE TREE (the orphans were holding the pipes — MEASURED)
+///   and returns `Stalled`. A job that keeps printing is never
+///   touched, no matter how long it runs
+/// - `cap` Some = the absolute backstop (a command that never stops
+///   producing output: a broken retry loop). After it, the tree is
+///   killed and the answer says the job belongs in background=true
+///
+/// It warns once when the command goes quiet (half of the stall):
+/// the user sees it in the log + the panel BEFORE the kill
+fn wait_child_tree(
+    child: &mut std::process::Child,
+    stall: Option<u64>,
+    cap: Option<u64>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    last_out: &Arc<AtomicI64>,
+    log: Option<&dyn Fn(&str)>,
+) -> (std::process::ExitStatus, KillHow) {
+    if stall.is_none() && cap.is_none() {
+        return (
+            child.wait().unwrap_or_else(|_| dummy_failed_status()),
+            KillHow::Natural,
+        );
+    }
+    let start = Instant::now();
+    let stall_ms = stall.map(|s| s.saturating_mul(1000).max(1000));
+    let cap_ms = cap.map(|s| s.saturating_mul(1000));
+    // the early warning: half of the stall (min 1s) — the stall is
+    // announced, not sprung (the user can still Esc before the kill)
+    let warn_ms = stall_ms.map(|s| (s / 2).max(1000));
+    let mut stall_warned = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return (s, KillHow::Natural),
+            Ok(None) => {
+                // 5.11 (S5): the user pressed Esc = stop NOW
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    let st = child.wait().unwrap_or_else(|_| dummy_failed_status());
+                    return (st, KillHow::Cancel);
+                }
+                // 5.71b: the STALL — silence is the signal of a
+                // stuck command (the 2026-12-22 defect: 76 min
+                // silent, frozen session, nothing the user could
+                // see or do)
+                if let Some(s) = stall_ms {
+                    if now_unix_ms() - last_out.load(Ordering::Relaxed) >= s as i64 {
+                        if let Some(l) = log {
+                            l(&format!(
+                                "shell: STALLED — no output for {}s (pid {}); killed the whole process tree",
+                                s / 1000,
+                                child.id()
+                            ));
+                        }
+                        kill_process_tree(child.id());
+                        let _ = child.kill();
+                        let st = child.wait().unwrap_or_else(|_| dummy_failed_status());
+                        return (st, KillHow::Stalled);
+                    }
+                    if let Some(w) = warn_ms {
+                        if !stall_warned
+                            && now_unix_ms() - last_out.load(Ordering::Relaxed) >= w as i64
                         {
-                            let _ = child.kill();
-                            return child.wait();
+                            stall_warned = true;
+                            if let Some(l) = log {
+                                l(&format!(
+                                    "shell: no output for {}s (pid {}) — watching (stalled after {}s)",
+                                    w / 1000,
+                                    child.id(),
+                                    s / 1000
+                                ));
+                            }
                         }
-                        if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            return child.wait();
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
+                // 5.71b: the CAP — the backstop for the chatty loop
+                // (output forever). Long jobs that PROGRESS are
+                // never killed here; the message says where they
+                // belong (background=true)
+                if let Some(c) = cap_ms {
+                    if start.elapsed() >= Duration::from_millis(c) {
+                        if let Some(l) = log {
+                            l(&format!(
+                                "shell: CAP — the command ran {}s (pid {}); killed the whole process tree (the job belongs in background)",
+                                c / 1000,
+                                child.id()
+                            ));
+                        }
+                        kill_process_tree(child.id());
+                        let _ = child.kill();
+                        let st = child.wait().unwrap_or_else(|_| dummy_failed_status());
+                        return (st, KillHow::Cap);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = e;
+                return (dummy_failed_status(), KillHow::Natural);
             }
         }
     }
 }
 
 fn run_shell(cmd: &str, cwd: &str) -> std::io::Result<std::process::Output> {
-    run_shell_t(cmd, cwd, None, None)
+    let o = run_shell_t(cmd, cwd, None, None, None, None, None)?;
+    Ok(o.std_output())
 }
 
 /// 5.12 (P1.1): the SAME startup as run_shell_t, but WITHOUT waiting —
@@ -9808,6 +10173,17 @@ fn spawn_shell(
         c.arg("-c").arg(cmd);
         if !cwd.is_empty() {
             c.current_dir(cwd);
+        }
+        // 5.71: its own session (pgid == pid): the tree's kill
+        // (the timeout, the Esc, the process_kill) kills the GROUP
+        // with kill(-pid) — the orphans no longer survive holding
+        // the pipes. EPERM (already a group leader) is fail-soft:
+        // the direct child's kill + the bounded drain still bound it
+        unsafe {
+            c.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
         }
         c.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -9863,13 +10239,16 @@ const PROC_CAP: usize = 20;
 /// 5.12 (P1.1): drain a pipe in a thread to the retained output of a
 /// background process (with a cap: the end matters more than the
 /// head)
-/// returns the drain's JoinHandle — the snapshot that persists the
+/// returns the drain's done channel — the snapshot that persists the
 /// table must not run before the drain is done (the output has to be
-/// complete when the state flips, not "complete soon")
+/// complete when the state flips, not "complete soon"). 5.71: the
+/// wait on it is BOUNDED (the grace): after a kill the pipes are at
+/// EOF, and a stubborn orphan can no longer park the reap thread
 fn drain_to_output(
     pipe: impl std::io::Read + Send + 'static,
     o: Arc<Mutex<String>>,
-) -> std::thread::JoinHandle<()> {
+) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut r = pipe;
@@ -9877,7 +10256,9 @@ fn drain_to_output(
         let mut g = o.lock().unwrap_or_else(|e| e.into_inner());
         g.push_str(&String::from_utf8_lossy(&buf));
         proc_cap(&mut g);
-    })
+        let _ = tx.send(());
+    });
+    rx
 }
 
 fn proc_cap(s: &mut String) {
@@ -9980,15 +10361,20 @@ impl ProcReg {
                     Some(ch) => ch.wait().ok().and_then(|s| s.code()).unwrap_or(-1),
                     None => -1,
                 };
-                // join the drains BEFORE the snapshot: child.wait() returns
-                // when the child dies, not when the pipes are drained — the
-                // output may still be in the kernel buffer (or in the drain
-                // thread's local vec, not yet pushed to p.out). The child is
-                // already dead, so both pipes are at EOF and the joins cannot
-                // hang. Without this, a fast command persists an empty obs
-                // (measured: the ubuntu CI, 2026-12-22)
-                let _ = drain_out.join();
-                let _ = drain_err.join();
+                // wait for the drains BEFORE the snapshot: child.wait()
+                // returns when the child dies, not when the pipes are
+                // drained — the output may still be in the kernel buffer
+                // (or in the drain thread's local vec, not yet pushed to
+                // p.out). Without this, a fast command persists an empty
+                // obs (measured: the ubuntu CI, 2026-12-22). 5.71: the
+                // wait is BOUNDED (the grace) — after the kill the pipes
+                // are at EOF, and a stubborn orphan can no longer park
+                // the reap (pre-5.71 the join was unbounded)
+                {
+                    let dl = Instant::now() + Duration::from_secs(DRAIN_GRACE_SECS);
+                    let _ = drain_out.recv_timeout(dl.saturating_duration_since(Instant::now()));
+                    let _ = drain_err.recv_timeout(dl.saturating_duration_since(Instant::now()));
+                }
                 let killed = st.load(Ordering::SeqCst) == 2;
                 code_ref.store(code, Ordering::SeqCst);
                 st.store(if killed { 2 } else { 1 }, Ordering::SeqCst);
@@ -10292,6 +10678,10 @@ impl ProcReg {
             ));
         }
         p.state.store(2, Ordering::SeqCst);
+        // 5.71: kill the TREE (pre-5.71: only the direct child —
+        // the orphans held the pipes, the drain never ended, and the
+        // state never flipped: the process stayed "running" forever)
+        kill_process_tree(p.pid);
         if let Some(ch) = p.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { ch.kill().map_err(|e| format!("error killing: {e}"))? }
         Ok(())
     }
@@ -12075,9 +12465,11 @@ cannot be asked on this path (no interactive client)"
 // tools=[]) the tools return an error as text to the model.
 // =====================================================================
 
-/// 5.10: the maximum duration of a command of the shell tool (the user
-/// doesn't sit watching an endless build in the chat; the partial output comes back)
-const SHELL_TIMEOUT_SECS: u64 = 120;
+// 5.71b: the shell's limits are NO LONGER a wall-clock constant:
+// they are the [shell] config's stall_secs (silence = stuck: the
+// tree is killed, the model reacts) and cap_secs (the backstop for
+// a command that never stops producing output). The defaults live
+// in config.rs — the user can tune them per machine
 /// 5.10: the time the daemon waits for the user's authorization (the
 /// last word is theirs; the timeout is treated as a refusal — fail-soft)
 /// the auth timeout (the user's standard: if the daemon opens a
@@ -12916,6 +13308,17 @@ pub struct ToolEnv<'a> {
     /// 5.12 (P1.1): the table of background processes. Some only
     /// when there is a stream (without a screen there is no one to consult/kill)
     procs: Option<&'a Arc<ProcReg>>,
+    /// 5.71: the daemon's slot of the command(s) running right now
+    /// (the `run` tool registers its foreground command: the user
+    /// sees it in the panel + /v1/status). None outside the daemon's
+    /// ask paths (the unit tests)
+    cmd_now: Option<&'a Arc<Mutex<Vec<Arc<CmdNow>>>>>,
+    /// 5.71b: the shell's SMART limits (the [shell] config): no
+    /// output for `stall` seconds = Stalled (the tree is killed);
+    /// `cap` seconds of running = Cap (the backstop). The `run`
+    /// tool passes them to run_shell_t
+    shell_stall_secs: u64,
+    shell_cap_secs: u64,
     /// 5.12 (P1.2): the table of plans (the `todo` tool) + the key of
     /// the ask (the body's cwd). Chat only (CODING_AGENT is the chat's)
     todos: Option<&'a Mutex<HashMap<String, Vec<Task>>>>,

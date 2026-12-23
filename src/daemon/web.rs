@@ -173,6 +173,7 @@ pub fn web_html(idioma: crate::lang::Idioma, nonce: &str) -> String {
         .replace("__MCP_PAUSADO__", &l("wb_mcp_pausado"))
         .replace("__MCP_FORA__", &l("wb_mcp_fora"))
         .replace("__FILA__", &l("wb_fila"))
+        .replace("__ENVIADA_FILA__", &l("wb_enviada_fila"))
         .replace("__NONCE__", nonce)
 }
 
@@ -468,7 +469,7 @@ terminais_lista:"__TERMINAIS_LISTA__",
 sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
 sessao_reaberta:"__SESSAO_REABERTA__",cmd_erro:"__CMD_ERRO__",
 mcp_pausado:"__MCP_PAUSADO__",mcp_fora:"__MCP_FORA__",
-fila:"__FILA__"};
+fila:"__FILA__",enviada_fila:"__ENVIADA_FILA__"};
 var K="nous-web-chat";
 function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
 return Array.isArray(a)?a:[]}catch(e){return[]}}
@@ -833,6 +834,21 @@ pendingQ.push({t:t,img:qimg});
 showQueue();
 add("sys",L.fila.replace("{}",String(pendingQ.length)));
 return}
+// 5.71b: the daemon is BUSY (an ask from any client, or a task) and
+// this browser has no ask in flight (and no attached image — the
+// queue is text): the message is a CORRECTION for the running work.
+// It goes to the daemon's queue: the loop reads it at its NEXT step
+// (it does not wait for the task to end — the user's standard: an
+// input given at minute 5 must reach the model at minute 5, not at
+// the end). The panel shows "na fila: N" meanwhile
+if(!curRid&&!pend&&lastStatus&&
+((lastStatus.asks_activos||0)>0||lastStatus.task_a_correr)){
+q.value="";q.style.height="auto";
+add("sys",L.enviada_fila);
+fetch("/v1/queue",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({msg:t})}).catch(function(){})
+return}
 q.value="";q.style.height="auto";
 var img=pend;pend=null;renderPrev();
 var a=load();a.push({r:"u",t:(img?L.img+" ":"")+t});save(a);
@@ -1110,6 +1126,9 @@ panel.appendChild(row)})}).catch(function(){});}
 var dot=document.getElementById("dot");
 // 5.60 (B10): pendN was written every tick and read nowhere — gone
 var pendIds={};
+// 5.71b: the last /v1/status (the ask's busy check: "is there work
+// running that this message should CORRECT?")
+var lastStatus=null;
 // 5.60 (B2): a card whose element LEFT the DOM (an old /novo, a
 // manual remove) is a dead registration: re-putting it would keep a
 // map entry with no element (orphan with live buttons, or a map
@@ -1148,10 +1167,17 @@ fetch("/health").then(function(r){return r.json()})
 return fetch("/v1/status").then(function(r){return r.json()})
 .then(function(d){
 if(seq!==tickSeq){return}
+lastStatus=d;
 var pend=pendSync(d);
 dot.className="dot "+((h.status==="ok"&&pend.length===0)?"ok":"bad");
+// 5.71: the command running RIGHT NOW (the phone: "is it working,
+// or is it stuck since when?") + the user's queued messages (the
+// input is not lost: it is read at the next step of the work)
+var cc=(d.comandos_em_curso)||[];
 dot.title=String(h.status)+": "+String(h.model||"")+" | "+
-L.a_correr+": "+(d.asks_activos||0)+" | "+L.pend+": "+pend.length;
+L.a_correr+": "+(d.asks_activos||0)+" | "+L.pend+": "+pend.length+
+(cc.length?(" | cmd: "+cc[0].cmd.slice(0,40)+" ("+cc[0].segs_a_correr+"s, sem saida "+cc[0].sem_saida_ha+"s)"):"")+
+((d.na_fila||0)?(" | fila: "+d.na_fila):"");
 }).catch(function(){
 if(seq===tickSeq){dot.className="dot bad";dot.title=L.sem_lig}})})
 .catch(function(){

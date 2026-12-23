@@ -726,29 +726,81 @@ to kill it, process_kill (id: \"{id}\").",
             Err(e) => ToolResult::Error(e),
         };
     }
-    // execute (bounded timeout; the output goes truncated in the middle;
-    // the user's Esc kills the child mid-way — 5.11 S5)
+    // execute. 5.71b: the limits are SMART (the user's standard: a
+    // command may take HOURS — that is how it is supposed to be).
+    // The signal is the OUTPUT, not the clock: a job that keeps
+    // printing runs as long as it needs; a job that goes SILENT for
+    // stall_secs is killed as STALLED (the whole tree) and the model
+    // receives the error + how to recover; cap_secs is the backstop
+    // for a command that never stops printing. The command also
+    // registers in the daemon's slot (the user sees it running —
+    // command, elapsed, last output, since-when-silent — in the
+    // panel + /v1/status), and the user's Esc kills the tree mid-way
+    // (5.11 S5). The session NEVER parks silently
     match run_shell_t(
         &cmd,
         &env.cwd.to_string_lossy(),
-        Some(SHELL_TIMEOUT_SECS),
+        Some(env.shell_stall_secs),
+        Some(env.shell_cap_secs),
         env.cancel.as_ref(),
+        env.cmd_now.cloned(),
+        Some(log),
     ) {
         Ok(o) => {
-            let output = format_output(&o);
+            let output = format_output(&o.std_output());
             let exit = o.status.code().unwrap_or(-1);
-            log(&format!(
-                "shell: executed {} (exit {exit}, {} chars)",
-                redact_for_log(env.vault, &cmd),
-                output.chars().count()
-            ));
-            if o.status.success() {
-                ToolResult::Material(tools::truncate_result(&output))
-            } else {
-                ToolResult::Error(format!(
-                    "exit {exit}\n{}",
-                    tools::truncate_result(&output)
-                ))
+            match o.kill {
+                super::KillHow::Natural => {
+                    log(&format!(
+                        "shell: executed {} (exit {exit}, {} chars)",
+                        redact_for_log(env.vault, &cmd),
+                        output.chars().count()
+                    ));
+                    if o.status.success() {
+                        ToolResult::Material(tools::truncate_result(&output))
+                    } else {
+                        ToolResult::Error(format!(
+                            "exit {exit}\n{}",
+                            tools::truncate_result(&output)
+                        ))
+                    }
+                }
+                super::KillHow::Stalled => {
+                    log(&format!(
+                        "shell: STALLED — no output for {}s (pid {}) — killed the whole process tree ({} chars partial)",
+                        env.shell_stall_secs,
+                        o.pid,
+                        output.chars().count()
+                    ));
+                    ToolResult::Error(format!(
+                        "STALLED: the command produced no output for {}s and the daemon killed the whole process tree. Long commands are FINE, but a silent one is treated as stuck (network, waiting for input, an interactive prompt, a missing flag). Partial output:\n{}\nRecover — pick one and continue: (a) if this is a legitimately long job (backup, deploy, full build/test) re-run it with background=true and track it with process_check / process_kill; (b) split it into smaller steps; (c) ask the user. Do NOT retry the identical command. If the stall is an environment issue you expect to recur, record it with the memory_record tool as a known error + the correct approach, so the next session does not repeat it.",
+                        env.shell_stall_secs,
+                        tools::truncate_result(&output)
+                    ))
+                }
+                super::KillHow::Cap => {
+                    log(&format!(
+                        "shell: CAP — the command ran {}s (pid {}) — killed the whole process tree ({} chars partial)",
+                        env.shell_cap_secs,
+                        o.pid,
+                        output.chars().count()
+                    ));
+                    ToolResult::Error(format!(
+                        "CAP: the command ran {}s producing output and the daemon killed the whole process tree. A job this long belongs in the background: re-run it with background=true and track it with process_check / process_kill. Partial output:\n{}",
+                        env.shell_cap_secs,
+                        tools::truncate_result(&output)
+                    ))
+                }
+                super::KillHow::Cancel => {
+                    log(&format!(
+                        "shell: stopped by the user (Esc) (pid {})",
+                        o.pid
+                    ));
+                    ToolResult::Error(format!(
+                        "stopped by the user (Esc). Partial output:\n{}",
+                        tools::truncate_result(&output)
+                    ))
+                }
             }
         }
         Err(e) => ToolResult::Error(format!("error running: {e}")),
@@ -2576,17 +2628,50 @@ way to ask (no interactive client). The self-update is aborted (nothing was chan
                 );
             }
     }
-    // the build (a release build is slow: a generous timeout; the partial
-    // output comes back so the user sees where it stalled)
+    // the build. 5.71b: a release build is slow AND silent (rustc
+    // prints little): the limits are its OWN (stall 15 min, cap 2 h)
+    // — the partial output comes back so the user sees where it stopped
     log(&format!("self_update: building in {}", src_path.display()));
-    let build_t = run_shell_t(cmd, src_dir, Some(SELF_UPDATE_BUILD_TIMEOUT_SECS), env.cancel.as_ref());
+    let build_t = run_shell_t(
+        cmd,
+        src_dir,
+        Some(SELF_UPDATE_BUILD_STALL_SECS),
+        Some(SELF_UPDATE_BUILD_CAP_SECS),
+        env.cancel.as_ref(),
+        env.cmd_now.cloned(),
+        Some(log),
+    );
     let build = match build_t {
+        Ok(o) if o.kill == super::KillHow::Stalled => {
+            let out = format_output(&o.std_output());
+            log(&format!(
+                "self_update: build STALLED after {}s of silence (killed the tree)",
+                SELF_UPDATE_BUILD_STALL_SECS
+            ));
+            return ToolResult::Error(format!(
+                "the build went silent for {}s and the daemon killed its process tree. The running daemon is untouched. Check the machine's load (a stuck cargo/rustc process, a full disk, the OOM killer) and retry.\n{}",
+                SELF_UPDATE_BUILD_STALL_SECS,
+                out
+            ));
+        }
+        Ok(o) if o.kill == super::KillHow::Cap => {
+            let out = format_output(&o.std_output());
+            log(&format!(
+                "self_update: build CAP after {}s (killed the tree)",
+                SELF_UPDATE_BUILD_CAP_SECS
+            ));
+            return ToolResult::Error(format!(
+                "the build ran {}s and the daemon killed its process tree. The running daemon is untouched. A normal build of this codebase is far shorter: check the machine's load and retry.\n{}",
+                SELF_UPDATE_BUILD_CAP_SECS,
+                out
+            ));
+        }
         Ok(o) if o.status.success() => {
             log("self_update: build ok");
-            format_output(&o)
+            format_output(&o.std_output())
         }
         Ok(o) => {
-            let out = format_output(&o);
+            let out = format_output(&o.std_output());
             let code = o.status.code().unwrap_or(-1);
             log(&format!("self_update: build FAILED (exit {code})"));
             return ToolResult::Error(format!(
@@ -2694,9 +2779,12 @@ re-launch (nous.exe daemon). The build's output:\n{}",
     }
 }
 
-/// 5.53: the self-update's build window (a release build is slow; the
-/// partial output comes back so the user sees where it stalled)
-const SELF_UPDATE_BUILD_TIMEOUT_SECS: u64 = 900;
+/// 5.53 + 5.71b: the self-update's build limits (a release build is
+/// slow AND silent — rustc prints little: the stall is generous, and
+/// the cap is the backstop. The partial output comes back so the
+/// user sees where it stopped)
+const SELF_UPDATE_BUILD_STALL_SECS: u64 = 900;
+const SELF_UPDATE_BUILD_CAP_SECS: u64 = 2 * 3600;
 /// 5.53: how long to wait for the new daemon's /health before rolling
 /// back (a cold start opens the graph + the vault + the tunnel; generous)
 const SELF_UPDATE_HEALTH_WINDOW_SECS: u64 = 90;

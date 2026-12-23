@@ -351,13 +351,21 @@ CWD) and returns the output (head+tail). Use for git, cargo, builds, \
 tests, and any terminal command. Commands outside the allowlist \
 ask the user for authorization before running; if the user refuses, adapt the \
 strategy (do not insist on the same command). Use NON-interactive \
-commands (explicit flags like -m or -y): a command that asks \
-for confirmation gets blocked and is cut at 120s. git: avoid commands \
-that rebase/open an editor; the user may have uncommitted changes \
-— never run git reset --hard / git checkout -- without an explicit \
-request. background=true for long commands (builds, full \
-tests): the command keeps running in the background and you can \
-continue; check with process_check and stop with \
+commands (explicit flags like -m or -y). Long commands are FINE: a job \
+that keeps producing output runs as long as it needs (a backup can take \
+hours). But a command that produces NO output for 5 minutes is treated \
+as stalled: the daemon kills the whole process tree and you receive a \
+STALLED error with the partial output — do NOT retry the identical \
+command: re-run it with background=true (the right pattern for long \
+jobs), split it, or ask the user; if the stall is an environment issue \
+that will recur, record it with memory_record as a known error + the \
+correct approach. A command that runs past the 4h foreground cap is \
+killed too (CAP error): it belongs in background=true. git: avoid \
+commands that rebase/open an editor; the user may have uncommitted \
+changes — never run git reset --hard / git checkout -- without an \
+explicit request. background=true for long commands (builds, full \
+tests, backups, deploys): the command keeps running in the background \
+and you can continue; check with process_check and stop with \
 process_kill."
                 .to_string(),
             parameters: json!({

@@ -1980,6 +1980,7 @@ dependencies = [
  "clap",
  "copilot-sdk",
  "crossterm",
+ "libc",
  "libloading 0.8.9",
  "minijinja",
  "pulldown-cmark",

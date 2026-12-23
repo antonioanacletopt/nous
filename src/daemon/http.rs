@@ -161,6 +161,16 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 "asks_activos": asks_active,
                 "task_a_correr": task_running,
                 "autorizacoes_pendentes": auths,
+                // 5.71: the command running RIGHT NOW (the phone's
+                // door: "is it working, or is it stuck since when?")
+                "comandos_em_curso": d.cmd_now_json(),
+                // 5.71b: the user's messages waiting to be injected
+                // into the running work ("it arrived, read at the
+                // next step" — the input is not lost)
+                "na_fila": d.user_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
                 "resumo": if auths.is_empty() {
                     "no pending authorizations — the task is running".to_string()
                 } else {

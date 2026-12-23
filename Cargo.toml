@@ -49,6 +49,11 @@ ammonia = "4"
 # boundary). libloading is the only unsafe point (trusted: the
 # plugins are the user's own code, like the core)
 libloading = "0.8"
+# 5.71: the process-tree kill on Linux (the child is born in its own
+# session — setsid at spawn — and the timeout kills the group:
+# kill(-pid)). On Windows the tree kill is `taskkill /F /T` (no dep)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # 7: the vendored pdf-extract is now the plugins' (the readers
 # plugin's fin_ingest + read_pdf). The core no longer uses it
