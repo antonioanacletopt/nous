@@ -5454,3 +5454,33 @@ fn tool_todo_persists_the_plan_to_disk() {
     assert!(l.is_empty(), "the cleared plan stays empty on disk: {l:?}");
     assert!(!plan_has_pending(l));
 }
+
+// --- 5.73: the weekly email's content goes in the RIGHT field of
+// the gmail send_message (MEASURED 2026-12-23: the 5.52's HTML page
+// went out in `body` — the PLAIN TEXT field — and Gmail delivered
+// the raw source instead of rendering it) ---
+
+#[test]
+fn weekly_email_content_uses_htmlbody_for_html_and_body_for_text() {
+    // the 5.52's page: HTML in htmlBody, NEVER in body (the gmail
+    // MCP's documented split: body = plain text only)
+    let page = "<!doctype html>\n<html lang=\"pt\"><body><h1>x</h1></body></html>";
+    let a = Daemon::weekly_email_content(page);
+    assert_eq!(a.get("htmlBody").and_then(|v| v.as_str()), Some(page));
+    assert!(a.get("body").is_none(), "no body for an html page: {a:?}");
+
+    // the fallback (the router's plain summary) stays in body
+    let txt = "modelo X: score 0.99 em 469 calls";
+    let b = Daemon::weekly_email_content(txt);
+    assert_eq!(b.get("body").and_then(|v| v.as_str()), Some(txt));
+    assert!(b.get("htmlBody").is_none(), "no htmlBody for text: {b:?}");
+
+    // leading whitespace does not fool the sniff (a template that
+    // renders with a blank line before the doctype is still html)
+    let c = Daemon::weekly_email_content("   \n<!doctype html>\n<p>x</p>");
+    assert!(c.get("htmlBody").is_some(), "html with leading ws: {c:?}");
+
+    // an empty summary is plain (no field may claim it as html)
+    let d = Daemon::weekly_email_content("");
+    assert!(d.get("body").is_some() && d.get("htmlBody").is_none());
+}

@@ -4010,6 +4010,24 @@ raw-archive.jsonl (buffer keeps only the pending)"
     /// WhatsApp / email endpoint — the [notify] section of the config).
     /// Fail-soft: no channel = logged only; an error never blocks the
     /// tick
+    /// 5.73: the content in the RIGHT field of the send_message.
+    /// The gmail MCP's tool is MEASURED (its documented schema,
+    /// verified 2026-12-23): `body` is PLAIN TEXT ("do NOT format
+    /// `body` with Markdown") and `htmlBody` is the rich HTML —
+    /// they are not interchangeable. MEASURED DEFECT: the 5.52's
+    /// weekly page (an HTML page, rebuilt every tick) was sent in
+    /// `body`, so Gmail delivered the RAW source as text and the
+    /// user read the `<table>` markup instead of the report. The
+    /// fallback (the router's plain summary) is text, so it stays
+    /// in `body` — one helper decides for both paths
+    pub(super) fn weekly_email_content(summary: &str) -> J {
+        if summary.trim_start().starts_with('<') {
+            json!({"htmlBody": summary})
+        } else {
+            json!({"body": summary})
+        }
+    }
+
     fn tick_weekly_report(&self) {
         let now = now_ts();
         let last = self.weekly_report_ts.load(Ordering::SeqCst);
@@ -4101,14 +4119,22 @@ raw-archive.jsonl (buffer keeps only the pending)"
             ));
             return;
         }
-        let args = serde_json::json!({
+        let mut args = serde_json::json!({
             "to": [to],
             "subject": format!(
                 "Nous - relatorio semanal de modelos ({})",
                 chrono::Local::now().format("%Y-%m-%d")
             ),
-            "body": summary,
         });
+        // 5.73: the content in the RIGHT field (see
+        // weekly_email_content — MEASURED 2026-12-23: the 5.52's HTML
+        // page went out in `body` and Gmail delivered the raw source)
+        let content = Self::weekly_email_content(summary);
+        if let Some(h) = content.get("htmlBody") {
+            args["htmlBody"] = h.clone();
+        } else {
+            args["body"] = content["body"].clone();
+        }
         match self.mcp.call_on(server, tool, &args) {
             Some(Ok(crate::mcp::McpCallResult::Text(_))) => {
                 self.log(&format!("weekly report: email sent via {server} to {to}"));
