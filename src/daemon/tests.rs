@@ -5274,9 +5274,13 @@ fn a_command_with_progress_is_not_killed() {
     // end, no matter how long (the old 120s wall-clock would have
     // killed it mid-way — the regression this test locks out). A
     // python one-liner: the same command on every OS (the cmd's
-    // for-loop is a no-go — its `%` handling changed between builds)
+    // for-loop is a no-go — its `%` handling changed between builds).
+    // The stall is GENEROUS (30s): the silence clock starts at the
+    // spawn, and on a cold CI runner the interpreter's start-up
+    // latency is the first thing to count as silence (MEASURED: the
+    // CI failed with stall=3s). The command itself takes ~5s
     let cmd = "python -c \"import time; [(print('tick571p'+str(i), flush=True), time.sleep(1)) for i in range(1,6)]\"";
-    let o = run_shell_t(cmd, "", Some(3), Some(30), None, None, None).expect("run");
+    let o = run_shell_t(cmd, "", Some(30), Some(120), None, None, None).expect("run");
     assert_eq!(o.kill, KillHow::Natural, "the progress was not honored");
     assert!(o.status.success(), "the command must exit 0");
     let so = String::from_utf8_lossy(&o.stdout);
@@ -5288,13 +5292,17 @@ fn cap_kills_the_chatty_loop() {
     // the backstop: a command that NEVER stops producing output (a
     // broken retry loop) is killed at the CAP — the session is never
     // parked forever, and the answer says where the job belongs
-    // (background=true). The cap is short here (4s); the default is
-    // 4h. A python one-liner: the same command on every OS
+    // (background=true). The cap is short here (20s); the default is
+    // 4h. A python one-liner: the same command on every OS. The cap
+    // must outlast the interpreter's start-up on a cold CI runner
+    // (MEASURED: the CI failed with cap=4s — the kill landed before
+    // the first byte, the partial output was empty), so 20s; the
+    // stall stays huge (120s) so it can never fire first
     let cmd = "python -c \"import time; [(print('tick571c', flush=True), time.sleep(1)) for _ in iter(int,1)]\"";
     let started = Instant::now();
-    let o = run_shell_t(cmd, "", Some(120), Some(4), None, None, None).expect("run");
+    let o = run_shell_t(cmd, "", Some(120), Some(20), None, None, None).expect("run");
     let dt = started.elapsed();
-    assert!(dt < Duration::from_secs(30), "bounded: took {dt:?}");
+    assert!(dt < Duration::from_secs(60), "bounded: took {dt:?}");
     assert_eq!(o.kill, KillHow::Cap, "the cap must kill the chatty loop");
     let so = String::from_utf8_lossy(&o.stdout);
     assert!(so.contains("tick571c"), "the partial output: {so}");

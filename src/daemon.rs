@@ -10169,6 +10169,10 @@ fn spawn_shell(
     }
     #[cfg(not(windows))]
     {
+        // pre_exec is a unix-only method: the trait must be in scope
+        // (the Windows branch never compiles this, so a missing import
+        // only shows up on the Linux CI)
+        use std::os::unix::process::CommandExt;
         let mut c = std::process::Command::new("sh");
         c.arg("-c").arg(cmd);
         if !cwd.is_empty() {
@@ -10178,13 +10182,14 @@ fn spawn_shell(
         // (the timeout, the Esc, the process_kill) kills the GROUP
         // with kill(-pid) — the orphans no longer survive holding
         // the pipes. EPERM (already a group leader) is fail-soft:
-        // the direct child's kill + the bounded drain still bound it
-        unsafe {
-            c.pre_exec(|| {
+        // the direct child's kill + the bounded drain still bound it.
+        // The closure runs in the child: only the setsid is unsafe
+        c.pre_exec(|| {
+            unsafe {
                 let _ = libc::setsid();
-                Ok(())
-            });
-        }
+            }
+            Ok(())
+        });
         c.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let child = c.spawn()?;
