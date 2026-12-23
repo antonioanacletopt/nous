@@ -373,7 +373,16 @@ process_kill."
                 "properties": {
                     "cmd": {
                         "type": "string",
-                        "description": "the full command line"
+                        "description": "the full command line (a SHELL command: never a \
+nous tool's name — process_check, todo, file_read... are TOOLS, \
+call them directly)"
+                    },
+                    "motivo": {
+                        "type": "string",
+                        "description": "5.74: 1 line, in the user's language: what you \
+will do with this command's output (the user sees it on the \
+authorization card and decides on it — write it so a stranger \
+could approve it without reading the code)"
                     },
                     "background": {
                         "type": "boolean",
@@ -382,7 +391,7 @@ process_kill."
 check later with process_check (default false)"
                     }
                 },
-                "required": ["cmd"]
+                "required": ["cmd", "motivo"]
             }),
         },
         // 5.12 (P1.1): background processes (launched by

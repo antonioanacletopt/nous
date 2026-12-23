@@ -295,7 +295,7 @@ fn authorize_protected(resolved: &Path, env: &ToolEnv, log: &dyn Fn(&str)) -> Re
                 "protected path: {} — asking the user",
                 resolved.display()
             ));
-            let resp = auth.ask(&msg, &[], Some(sink));
+            let resp = auth.ask(&msg, &[], "", Some(sink));
             if matches!(resp.as_str(), "s" | "sim" | "y") {
                 Ok(())
             } else {
@@ -604,6 +604,28 @@ pub(super) fn tool_file_glob(env: Option<&ToolEnv>, args: &J) -> ToolResult {
     }
 }
 
+/// 5.74: the "command" that is actually a NOUS builtin tool's name
+/// (the first token, exact, case-insensitive) is the model's
+/// confusion, not a shell command (MEASURED 2026-12-23, Lysis: the
+/// card asked the user to authorize "process_check proc-14"). The
+/// split stops at the shell's separators (a composite "x && todo"
+/// is not "todo")
+pub(super) fn nous_tool_name_in_cmd(cmd: &str) -> Option<String> {
+    let first = cmd
+        .split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '>' | '<' | '('))
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    if first.is_empty() {
+        return None;
+    }
+    crate::tools::builtin_defs()
+        .into_iter()
+        .find(|d| d.name.eq_ignore_ascii_case(first))
+        .map(|d| d.name)
+}
+
 /// 5.10 (A3): run — the shell as a tool. The policy holds:
 /// allowlist/"sempre" run; the rest ASKS the user (via stream)
 /// first. The output comes back truncated in the middle (head+tail, like codex)
@@ -615,6 +637,28 @@ pub(super) fn tool_run(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> T
     if cmd.trim().is_empty() {
         return ToolResult::Error("error: missing 'cmd' argument".to_string());
     }
+    // 5.74: MEASURED (2026-12-23, Lysis): the model tried to use the
+    // daemon's OWN tool as a shell command ("process_check proc-14")
+    // and the user was asked to authorize something meaningless
+    // ("I don't know what you're asking me to authorize"). The guard
+    // answers the MODEL before the card: the tool exists, call it
+    if let Some(name) = nous_tool_name_in_cmd(&cmd) {
+        return ToolResult::Error(format!(
+            "error: '{name}' is a NOUS tool, not a shell command: call the \
+tool '{name}' directly (it is in your tool list). If a real program \
+with that name really needs to run, say so and the user will run it \
+themselves with ! <cmd>"
+        ));
+    }
+    // 5.74: the model's intent (1 line, the user's language): the
+    // card shows WHAT the model wants to do with the command — the
+    // user's measured "I authorize blind" gets a reason to decide on
+    let motivo = args
+        .get("motivo")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let session_now = env.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let decision = shell_decision(
         &env.allow,
@@ -635,7 +679,7 @@ pub(super) fn tool_run(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> T
                 // "I end up authorizing blind")
                 let motivos =
                     shell_motivos(&env.allow, &env.always, &env.always_proj, &session_now, &cmd);
-                let resp = auth.ask(&cmd, &motivos, Some(sink));
+                let resp = auth.ask(&cmd, &motivos, &motivo, Some(sink));
                 // 5.13 (T2): the user chooses the SCOPE of the authorization —
                 // s (just this time) / sessao (until the daemon restarts)
                 // / projeto (<cwd>/.nous/shell-always.json) / global
@@ -1598,7 +1642,7 @@ that survives restarts, with no one watching:\n  texto: {}\n  frequencia: {}\nAl
                 "schedule_task: asking the user (texto {} chars, {freq_disp2})",
                 texto.chars().count()
             ));
-            let resp = auth.ask(&msg, &[], Some(sink));
+            let resp = auth.ask(&msg, &[], "", Some(sink));
             if !matches!(resp.as_str(), "s" | "sim" | "y") {
                 log("schedule_task: the user did not authorize the task — aborted");
                 return ToolResult::Error(
@@ -2624,7 +2668,7 @@ source dir that builds nous)".to_string(),
     match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
                 log(&format!("self_update: {cmd} — asking the user (always, even with cargo allowlisted)"));
-                let resp = auth.ask(cmd, &[], Some(sink));
+                let resp = auth.ask(cmd, &[], "", Some(sink));
                 match resp.as_str() {
                     "s" | "sim" | "y" => {
                         log("self_update: the user authorized this build");

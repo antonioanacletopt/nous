@@ -1003,6 +1003,11 @@ var e=document.createElement("div");e.className="err";
 e.textContent=L.erro_resp;cardEl.appendChild(e)})}}
 function authCard(j){
 var c=card(L.shell);
+// 5.74: the model's intent at the TOP (the same fix as the TUI
+// card: the user decides on WHAT the model wants to do, not only
+// on the raw command — MEASURED 2026-12-23, Lysis)
+if(j.motivo){var mm=document.createElement("div");mm.className="txt";
+mm.textContent="the model wants to: "+j.motivo;c.appendChild(mm)}
 // 5.69: the REASONS of the ask (the daemon's machine tokens; the
 // web is the operator console, English) — the user sees WHY it
 // asks, not only WHAT (the full command below)

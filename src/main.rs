@@ -1842,8 +1842,24 @@ fn ask_stream(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    // 5.74: the model's intent at the TOP of the card
+                    // (MEASURED 2026-12-23, Lysis: the card showed the
+                    // command + the policy reasons, but the user
+                    // couldn't tell WHAT THE MODEL WANTS TO DO — "I
+                    // don't know what you're asking me to authorize")
+                    let motivo = ev
+                        .get("motivo")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
                     let mut body = String::new();
                     let mut has_inline = false;
+                    if !motivo.is_empty() {
+                        body.push_str(&cf1("auth_motivo_modelo", &motivo));
+                        body.push('\n');
+                        body.push('\n');
+                    }
                     for m in &motivos {
                         let tipo = m.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
                         let det = m.get("detalhe").and_then(|t| t.as_str()).unwrap_or("");

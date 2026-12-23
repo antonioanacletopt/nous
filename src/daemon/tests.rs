@@ -5484,3 +5484,105 @@ fn weekly_email_content_uses_htmlbody_for_html_and_body_for_text() {
     let d = Daemon::weekly_email_content("");
     assert!(d.get("body").is_some() && d.get("htmlBody").is_none());
 }
+
+// --- 5.74: the authorization card shows WHAT THE MODEL WANTS TO
+// DO (MEASURED 2026-12-23, Lysis: the card showed a command —
+// "process_check proc-14", a daemon's OWN tool's name — with no
+// intent, and the user could not decide: "I don't know what
+// you're asking me to authorize") ---
+
+#[test]
+fn the_run_guard_catches_nous_tool_names_as_shell_commands() {
+    // the measured case: a tool's name with a tool's argument
+    assert_eq!(
+        nous_tool_name_in_cmd("process_check proc-14").as_deref(),
+        Some("process_check")
+    );
+    assert_eq!(
+        nous_tool_name_in_cmd("todo").as_deref(),
+        Some("todo")
+    );
+    // case-insensitive
+    assert_eq!(
+        nous_tool_name_in_cmd("Process_Check proc-1").as_deref(),
+        Some("process_check")
+    );
+    // composites are not tool names (the split stops at the
+    // separators: the FIRST token decides)
+    assert_eq!(nous_tool_name_in_cmd("git log && echo todo"), None);
+    assert_eq!(nous_tool_name_in_cmd("python -c 'print(1)'"), None);
+    assert_eq!(nous_tool_name_in_cmd("cargo build 2>&1 | tail"), None);
+    // a file named like the tool (the .sh) is NOT the tool
+    assert_eq!(nous_tool_name_in_cmd("todo.sh --flag"), None);
+    assert_eq!(nous_tool_name_in_cmd(""), None);
+}
+
+#[test]
+fn tool_run_rejects_a_nous_tool_name_without_asking_the_user() {
+    // the guard answers the MODEL before the card (no auth, no
+    // channel needed: with auth: None a normal out-of-allowlist
+    // command would say "not authorized" — the guard's message is
+    // different and corrects the model)
+    let reg = Arc::new(ProcReg::new());
+    let todos = Mutex::new(HashMap::new());
+    let env = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
+        cwd: PathBuf::from("."),
+        allow: vec![],
+        always: vec![],
+        always_path: None,
+        always_proj: vec![],
+        always_proj_path: None,
+        session: Arc::new(Mutex::new(Vec::new())),
+        auth: None,
+        sink: None,
+        snap_rid: None,
+        cancel: None,
+        procs: Some(&reg),
+        todos: Some(&todos),
+        todo_key: Some("c:\\projeto-q".to_string()),
+        todos_path: None,
+        tasks: None,
+        alerts: None,
+        db: None,
+        data_dir: None,
+        eb_guard: None,
+        artifact: Arc::new(Mutex::new(None)),
+        graph: None,
+        notify: None,
+        vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
+        plugins: None,
+    };
+    let r = tool_run(
+        Some(&env),
+        &json!({"cmd": "process_check proc-14", "motivo": "ver o build"}),
+        &|_| {},
+    );
+    let ToolResult::Error(e) = r else {
+        panic!("an error was expected: {r:?}")
+    };
+    assert!(e.contains("NOUS tool"), "{e}");
+    assert!(e.contains("process_check"), "{e}");
+    assert!(!e.contains("not authorized"), "the guard's message: {e}");
+}
+
+#[test]
+fn the_pending_auth_item_carries_the_model_motive() {
+    // the slot's info (the Daemon's ask builds it with "motivo")
+    // rides to the web's /v1/status and the panel — the web's card
+    // renders it at the top (the same fix as the TUI's)
+    let slot = AuthSlot::with_info(json!({
+        "t": "auth",
+        "cmd": "curl https://x",
+        "motivos": [],
+        "motivo": "verificar o endpoint"
+    }));
+    let v = pending_item("auth1", &slot);
+    assert_eq!(v["motivo"], "verificar o endpoint");
+    assert_eq!(v["cmd"], "curl https://x");
+}

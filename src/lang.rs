@@ -236,6 +236,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("auth_motivo_fora", "programa fora da lista: {}", "program not in the list: {}"),
     ("auth_motivo_inline", "codigo inline no interpreter: {}", "inline code in the interpreter: {}"),
     ("auth_motivo_git", "operacao git que pode destruir trabalho: {}", "git operation that can destroy work: {}"),
+    // 5.74: the model's intent (the card's top line: the user decides
+    // on WHAT the model wants to do, not only the raw command)
+    ("auth_motivo_modelo", "o que o modelo quer fazer: {}", "what the model wants to do: {}"),
     ("auth_motivo_inline_dica", "o 'sempre' nao cobre codigo inline (seguranca). para parar de ser perguntado: escreve o script num ficheiro (python de preferencia) e executa o ficheiro — essa execucao fica coberta pelos teus 'sempre'.", "the 'always' lists do not cover inline code (safety). to stop being asked: write the script to a file (python preferred) and run the file — that execution is covered by your 'always' lists."),
     ("aprovacao_pref", "[aprovacao: {} {}]", "[approval: {} {}]"),
     // 5.16m: the selection card (the OpenCode style) — the shared
