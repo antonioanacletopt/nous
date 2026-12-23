@@ -110,6 +110,31 @@ pub trait Face {
     /// 5.10 (B): the rid of the streaming ask (so Esc can cancel
     /// it in the daemon). None = the ask ended. Default: ignore
     fn stream_rid(&mut self, _rid: Option<&str>) {}
+    /// 5.75: the ACCORDION block (the OpenCode style, the user's
+    /// measured request): a tool's result — the summary is always
+    /// visible, the full content on demand. The TUI draws it
+    /// collapsed (a click on the summary or 'e' expands it in
+    /// place). Default (the text face: a pipe is not a screen —
+    /// no accordion): the summary + the first 5 lines + the
+    /// pointer to the full output
+    fn block(&mut self, tone: Tone, summary: &str, content: &str) {
+        self.line(tone, summary);
+        let total = content.lines().count();
+        let mut n = 0;
+        for l in content.lines() {
+            n += 1;
+            if n > 5 {
+                break;
+            }
+            // the cap per line (the old TUI's 200 chars: a pipe has
+            // no wrap)
+            let c: String = l.chars().take(200).collect();
+            self.line(tone, &c);
+        }
+        if total > 5 {
+            self.line(Tone::Meta, crate::lang::ct("bloco_mais"));
+        }
+    }
     /// 5.13 (new session): clear the conversation area (/novo).
     /// Default: nothing (the text face is a rolling log — there
     /// is no area to clear; only the TUI has one)

@@ -545,7 +545,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("banner_somos", " — somos tu e a memoria", " - we are you and the memory"),
     ("hint_sel", "selecao: shift+setas estende (e segue o scroll); ctrl+c copia; esc limpa", "selection: shift+arrows extends (and follows the scroll); ctrl+c copies; esc clears"),
     ("hint_insel", "selecao na pergunta: escrever/enter substitui; ctrl+c copia; esc limpa", "question selection: typing/enter replaces it; ctrl+c copies; esc clears"),
-    ("hint_foco", "shift+setas: selecionar; pgup/pgdn: pagina; setas: linha; tab: prompt", "shift+arrows: select; pgup/pgdn: page; arrows: line; tab: prompt"),
+    // 5.75: 'e' toggles the last accordion block (the tool's result)
+    ("hint_foco", "setas: linha; shift+setas: selecionar; e: bloco; tab: prompt", "arrows: line; shift+arrows: select; e: block; tab: prompt"),
     ("hint_multilinha", "shift+enter nova linha; tab: ler a resposta; esc limpar; enter envia", "shift+enter new line; tab: read the answer; esc clear; enter sends"),
     ("hint_normal", "clique: cursor; 2x: palavra; arrastar: selecionar; arrastar na resposta: copiar; f8: imagem; f3: painel", "click: cursor; 2x: word; drag: select; drag on the answer: copy; f8: image; f3: panel"),
     ("painel_titulo", " estado (F3) ", " status (F3) "),
@@ -723,6 +724,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("rasto_est_rep", "repetida", "repeated"),
     ("rasto_est_rec", "recusada", "refused"),
     ("tool_fim", "[ferramenta: {} — {}]", "[tool: {} — {}]"),
+    // 5.75: the text face's accordion default (a pipe has no
+    // screen: the summary + the first 5 lines + this pointer)
+    ("bloco_mais", "  | ...(o resto: /rasto)", "  | ...(the rest: /rasto)"),
     ("rasto_web_titulo", "rasto das acoes", "action trail"),
     ("rasto_web_vazio", "sem acoes registadas", "no actions recorded"),
     ("rasto_web_atualizado", "atualizado: {}", "updated: {}"),

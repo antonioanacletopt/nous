@@ -8689,7 +8689,9 @@ proceder."
         if let Some(sc) = stream {
             // the output's head (the user follows the call LIVE; the
             // full output stays in the daemon.log, the /rasto's entry
-            // keeps the 1500)
+            // keeps the 1500). 5.75: saida_full = the whole
+            // (already-truncated) result — the TUI's ACCORDION
+            // expands it on demand (the model saw exactly this)
             let saida_curt: String = txt.chars().take(500).collect();
             let _ = sc.sink.event(json!({
                 "t": "tool_fim",
@@ -8698,6 +8700,7 @@ proceder."
                 "estado": estado,
                 "dur_ms": dur_ms,
                 "saida": saida_curt,
+                "saida_full": txt,
                 "diff": diff,
             }));
         }

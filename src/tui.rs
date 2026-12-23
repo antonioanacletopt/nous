@@ -65,6 +65,14 @@ pub enum Request {
         dev: mpsc::Sender<Option<usize>>,
         body_max: usize,
     },
+    /// 5.75: the ACCORDION block (a tool's result): the summary +
+    /// the full content. The TUI draws it collapsed (a click on the
+    /// summary or 'e' expands it in place)
+    Block {
+        tone: Tone,
+        summary: String,
+        content: String,
+    },
     End,
 }
 
@@ -131,6 +139,15 @@ impl Face for Remote {
             .send(Request::Rid(rid.map(str::to_string)))
             .ok();
     }
+    fn block(&mut self, tone: Tone, summary: &str, content: &str) {
+        self.tx
+            .send(Request::Block {
+                tone,
+                summary: summary.to_string(),
+                content: content.to_string(),
+            })
+            .ok();
+    }
     fn todo(&mut self, tasks: &[(String, String)]) {
         self.tx
             .send(Request::Todo(tasks.to_vec()))
@@ -141,9 +158,22 @@ impl Face for Remote {
     }
 }
 
+/// 5.75: the ACCORDION block (the OpenCode style): a tool's result
+/// — the summary is always visible, the full content on demand (a
+/// click on the summary, or 'e' in the answer focus, toggles it in
+/// place). MEASURED (2026-12-23, the user): "I see everything that
+/// is running" — the full outputs flooded the screen; what he wants
+/// is the summary line and the content when he asks for it
+struct Block {
+    content: String,
+    collapsed: bool,
+}
+
 struct Msg {
     tone: Tone,
     text: String,
+    // 5.75: Some = an accordion (the text is the SUMMARY)
+    block: Option<Block>,
 }
 
 /// 5.16m: the active selection card (the OpenCode style). While
@@ -260,6 +290,10 @@ struct Tui {
     // them without recomputing the draw pipeline)
     total_disp: usize,
     w_disp: usize,
+    // 5.75: per drawn line, the msg index when the line is an
+    // ACCORDION's summary (the mouse's toggle map — rebuilt in the
+    // draw; the block's 1st drawn line only)
+    disp_block: Vec<Option<usize>>,
     // 5.13 (T4): the side status panel (F3 toggles; hidden on
     // narrow screens) + the current lines
     panel: bool,
@@ -300,6 +334,7 @@ impl Tui {
             ctrl_c_when: Instant::now(),
             total_disp: 0,
             w_disp: 80,
+            disp_block: Vec::new(),
             panel: true,
             info: vec![crate::lang::ct("carregando").to_string()],
         }
@@ -331,6 +366,7 @@ impl Tui {
                     self.msgs.push(Msg {
                         tone: Tone::Body,
                         text: String::new(),
+                        block: None,
                     });
                     self.back = 0;
                     self.in_stream = true;
@@ -408,12 +444,35 @@ impl Tui {
                 self.in_stream = false;
                 self.back = 0;
             }
+            // 5.75: the ACCORDION — like the meta's line, it CLOSES
+            // the stream (the partial narration stays visible) and
+            // the view returns to the end
+            Request::Block {
+                tone,
+                summary,
+                content,
+            } => {
+                self.in_stream = false;
+                self.msgs.push(Msg {
+                    tone,
+                    text: summary,
+                    block: Some(Block {
+                        content,
+                        collapsed: true,
+                    }),
+                });
+                self.back = 0;
+            }
             Request::End => self.done = true,
         }
     }
 
     fn msg(&mut self, tone: Tone, text: String) {
-        self.msgs.push(Msg { tone, text });
+        self.msgs.push(Msg {
+            tone,
+            text,
+            block: None,
+        });
         self.back = 0; // a new message returns to the end
     }
 
@@ -1105,7 +1164,7 @@ exit 1\r\n";
                     self.focused = !self.focused;
                 }
             }
-            _ if self.focused => self.response_key(&k),
+            _ if self.focused => self.response_key(&k, burst),
             KeyCode::Enter => {
                 if k.modifiers.contains(KeyModifiers::SHIFT) || burst {
                     self.new_line();
@@ -1385,7 +1444,7 @@ exit 1\r\n";
     /// Home/End = to the start/end of the conversation; Esc = back
     /// to the prompt. Any other key does nothing (the prompt is
     /// not touched by accident while reading the answer)
-    fn response_key(&mut self, k: &KeyEvent) {
+    fn response_key(&mut self, k: &KeyEvent, burst: bool) {
         let page = (self.vis_rows / 2).max(5);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
@@ -1416,6 +1475,17 @@ exit 1\r\n";
                     return;
                 }
                 self.focused = false;
+            }
+            // 5.75: 'e' (expand) toggles the LAST accordion block —
+            // the keyboard twin of the click (the click serves any
+            // block). A burst (a paste) must not toggle: the keys
+            // of the pasted text are not the user's intent
+            KeyCode::Char('e') if !burst => {
+                if let Some(m) = self.msgs.iter_mut().rev().find(|m| m.block.is_some()) {
+                    if let Some(b) = m.block.as_mut() {
+                        b.collapsed = !b.collapsed;
+                    }
+                }
             }
             _ => {}
         }
@@ -2297,7 +2367,7 @@ fn point_in_area(row: u16, col: u16, x: u16, y: u16, w: u16, h: u16) -> bool {
 /// area's width). The selection copies the text the user SAW: the
 /// line breaks are the screen's
 fn displayed_lines(msgs: &[Msg], w: usize) -> Vec<Vec<char>> {
-    let logical = message_lines(msgs);
+    let (logical, _b) = message_lines(msgs);
     let mut disp: Vec<Vec<char>> = Vec::new();
     for l in &logical {
         let ch = chars_of(l);
@@ -2434,11 +2504,46 @@ fn sel_runs(chars: &[char], mask: &[bool], base: Style) -> Vec<Span<'static>> {
 /// ALWAYS a blank line — the user measured it on screen: without
 /// the space, the end of one answer glued to the next question
 /// and you could not see where one ended and the other began.
-fn message_lines(msgs: &[Msg]) -> Vec<Line<'static>> {
+/// the messages' logical lines (the draw wraps them at the screen
+/// width). Returns (the lines, the BLOCK MAP): per logical line,
+/// `Some(msg_index)` when the line is an ACCORDION's summary (5.75)
+/// — the mouse's toggle target — `None` otherwise (the content's
+/// lines and the plain messages)
+fn message_lines(msgs: &[Msg]) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
     let mut logical: Vec<Line<'static>> = Vec::new();
-    for m in msgs {
+    let mut bmap: Vec<Option<usize>> = Vec::new();
+    for (idx, m) in msgs.iter().enumerate() {
         if !logical.is_empty() {
             logical.push(Line::default()); // the space between messages
+            bmap.push(None);
+        }
+        // 5.75: the ACCORDION (a tool's result). Collapsed = the
+        // summary line + the marker; expanded = the summary + the
+        // full content (the diff's lines keep the sign's color)
+        if let Some(b) = &m.block {
+            let mut spans = vec![Span::styled(m.text.clone(), style_for(m.tone))];
+            // the marker (the state, the OpenCode style) + the
+            // size (dim, on the same line)
+            let marker = if b.collapsed { "▸" } else { "▾" };
+            let n = b.content.lines().count();
+            spans.push(Span::styled(
+                format!(" {marker} {n}"),
+                Style::default().add_modifier(Modifier::DIM),
+            ));
+            logical.push(Line::from(spans));
+            bmap.push(Some(idx));
+            if !b.collapsed {
+                for cl in b.content.lines() {
+                    let st = match cl.chars().next() {
+                        Some('+') => Style::default().fg(Color::Green),
+                        Some('-') => Style::default().fg(Color::Red),
+                        _ => Style::default().add_modifier(Modifier::DIM),
+                    };
+                    logical.push(Line::from(Span::styled(cl.to_string(), st)));
+                    bmap.push(None);
+                }
+            }
+            continue;
         }
         match m.tone {
             Tone::User => {
@@ -2507,8 +2612,13 @@ fn message_lines(msgs: &[Msg]) -> Vec<Line<'static>> {
                 }
             }
         }
+        // 5.75: pad the map with the lines the match pushed (None:
+        // a plain line, not an accordion's summary)
+        while bmap.len() < logical.len() {
+            bmap.push(None);
+        }
     }
-    logical
+    (logical, bmap)
 }
 
 /// draws a frame (the TUI only draws; it decides nothing)
@@ -2607,23 +2717,31 @@ fn draw(t: &mut TScreen, tui: &mut Tui) -> Result<()> {
         ),
         Span::styled(crate::lang::ct("banner_somos"), Style::default().add_modifier(Modifier::DIM)),
     ]);
-    let logical = message_lines(&tui.msgs);
+    let (logical, bmap) = message_lines(&tui.msgs);
     // break at the screen width (drawn lines) and the scroll
     // window (0 = at the end). build 5.3.3: the rightmost column
     // of the area is the scroll bar (1 col), so the text width is
     // width-1
     let w = (parts[1].width.saturating_sub(1)).max(1) as usize;
     let mut disp: Vec<Vec<(char, Style)>> = Vec::new();
-    for l in &logical {
+    // 5.75: per drawn line, the msg index when it is an ACCORDION's
+    // summary (the mouse's toggle; the block's 1st drawn line only)
+    let mut disp_block: Vec<Option<usize>> = Vec::new();
+    for (l, b) in logical.iter().zip(bmap.iter()) {
         let ch = chars_of(l);
         if ch.is_empty() {
             disp.push(Vec::new());
+            disp_block.push(None);
             continue;
         }
+        let mut first = true;
         for (line, _, _) in wrap(&ch, w) {
             disp.push(line);
+            disp_block.push(if first { *b } else { None });
+            first = false;
         }
     }
+    tui.disp_block = disp_block;
     let vis = parts[1].height as usize;
     // the scroll page (pgup/pgdn in the answer focus)
     tui.vis_rows = vis;
@@ -3646,15 +3764,39 @@ fn run_inner(
                                         tui.in_down = Some((now_i, row, col));
                                         tui.sel = None;
                                     } else if in_messages {
+                                        let r = tui.start.saturating_add(
+                                            (m.row - msg_area.y) as usize,
+                                        );
                                         // a click on the messages
                                         // drops the INPUT selection
                                         // (one selection at a time)
                                         tui.in_clear_sel();
-                                        let r = tui.start.saturating_add(
-                                            (m.row - msg_area.y) as usize,
-                                        );
-                                        let c = m.column.saturating_sub(msg_area.x) as usize;
-                                        tui.sel = Some([r, c, r, c]);
+                                        // 5.75: a click on the ACCORDION's
+                                        // summary line toggles the block
+                                        // (the OpenCode style; the 'e' key
+                                        // serves the last one) — the
+                                        // toggle wins (no point selection:
+                                        // it would highlight a cell)
+                                        let toggled = tui
+                                            .disp_block
+                                            .get(r)
+                                            .copied()
+                                            .flatten()
+                                            .and_then(|mi| {
+                                                tui.msgs
+                                                    .get_mut(mi)
+                                                    .and_then(|m| m.block.as_mut())
+                                                    .map(|b| {
+                                                        b.collapsed = !b.collapsed;
+                                                    })
+                                            })
+                                            .is_some();
+                                        if toggled {
+                                            tui.sel = None;
+                                        } else {
+                                            let c = m.column.saturating_sub(msg_area.x) as usize;
+                                            tui.sel = Some([r, c, r, c]);
+                                        }
                                     } else {
                                         tui.in_clear_sel();
                                         tui.sel = None;
@@ -3945,6 +4087,7 @@ mod tests {
         let msgs = vec![Msg {
             tone: Tone::User,
             text: "ola".to_string(),
+            block: None,
         }];
         // w=80: no break; the "tu" line has the tone's own
         // prefix — the important thing: the text arrives whole
@@ -4670,15 +4813,15 @@ mod tests {
         // answer glued to the next question and you could not see
         // where it ended
         let two = vec![
-            Msg { tone: Tone::User, text: "ola".into() },
-            Msg { tone: Tone::Body, text: "tudo bem".into() },
+            Msg { tone: Tone::User, text: "ola".into(), block: None },
+            Msg { tone: Tone::Body, text: "tudo bem".into(), block: None },
         ];
-        let l = message_lines(&two);
+        let (l, _b) = message_lines(&two);
         assert_eq!(l.len(), 3, "tu + espaco + nous: {l:?}");
         assert!(l[1].spans.is_empty(), "a linha do meio e branca");
-        let one = vec![Msg { tone: Tone::User, text: "ola".into() }];
-        assert_eq!(message_lines(&one).len(), 1);
-        assert!(message_lines(&[]).is_empty());
+        let one = vec![Msg { tone: Tone::User, text: "ola".into(), block: None }];
+        assert_eq!(message_lines(&one).0.len(), 1);
+        assert!(message_lines(&[]).0.is_empty());
     }
 
     // 5.16p: the label and the text are separated by ':' (the user
@@ -4687,10 +4830,10 @@ mod tests {
     #[test]
     fn the_labels_are_separated_from_the_text_by_a_colon() {
         let two = vec![
-            Msg { tone: Tone::User, text: "ola".into() },
-            Msg { tone: Tone::Body, text: "tudo bem".into() },
+            Msg { tone: Tone::User, text: "ola".into(), block: None },
+            Msg { tone: Tone::Body, text: "tudo bem".into(), block: None },
         ];
-        let l = message_lines(&two);
+        let (l, _b) = message_lines(&two);
         let user_txt: String = l[0]
             .spans
             .iter()
@@ -5559,5 +5702,105 @@ mod tests {
         t.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         t.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(rx.recv().unwrap(), Some(1));
+    }
+
+    // ===== 5.75: the accordion (the OpenCode style, the user's
+    // measured request: the summary line, the content on demand) =====
+
+    fn accordion_msg(collapsed: bool) -> Msg {
+        Msg {
+            tone: Tone::Meta,
+            text: "[ferramenta: run — ok (10ms)]".into(),
+            block: Some(Block {
+                content: "linha 1\nlinha 2\nlinha 3\nlinha 4\nlinha 5".into(),
+                collapsed,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_accordion_collapses_and_expands() {
+        // collapsed = the summary line only (the marker + the size)
+        let msgs = vec![accordion_msg(true)];
+        let (l, b) = message_lines(&msgs);
+        assert_eq!(l.len(), 1, "collapsed: only the summary: {l:?}");
+        let t = text_of(&l[0]);
+        assert!(t.contains("▸"), "the collapsed marker: {t:?}");
+        assert!(t.contains("5"), "the size (the 5 lines): {t:?}");
+        assert_eq!(b, vec![Some(0)], "the summary is the toggle target");
+        // expanded = the summary + the full content
+        let msgs = vec![accordion_msg(false)];
+        let (l, b) = message_lines(&msgs);
+        assert_eq!(l.len(), 6, "expanded: summary + 5 lines: {l:?}");
+        assert!(text_of(&l[0]).contains("▾"), "the expanded marker");
+        assert_eq!(
+            b,
+            vec![Some(0), None, None, None, None, None],
+            "only the summary toggles"
+        );
+        // the content's lines arrive whole (the copy sees them)
+        let disp = displayed_lines(&msgs, 80);
+        assert!(disp
+            .iter()
+            .any(|c| c.iter().collect::<String>() == "linha 4"));
+    }
+
+    #[test]
+    fn the_block_request_makes_a_collapsed_message() {
+        let mut t = Tui::new();
+        t.request(Request::Block {
+            tone: Tone::Meta,
+            summary: "[ferramenta: run — ok (10ms)]".into(),
+            content: "a\nb\nc".into(),
+        });
+        assert_eq!(t.msgs.len(), 1);
+        assert!(t.msgs[0].block.is_some(), "a block msg");
+        assert!(
+            t.msgs[0].block.as_ref().unwrap().collapsed,
+            "collapsed by default (the user's request: the summary first)"
+        );
+    }
+
+    #[test]
+    fn the_e_key_toggles_the_last_block_in_the_answer_focus() {
+        let mut t = Tui::new();
+        t.msgs.push(accordion_msg(true));
+        // the answer's focus (TAB)
+        t.last_key = Instant::now() - Duration::from_millis(500);
+        t.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(t.focused);
+        // 'e' (a human key, not a burst) expands
+        t.last_key = Instant::now() - Duration::from_millis(500);
+        t.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(
+            !t.msgs[0].block.as_ref().unwrap().collapsed,
+            "e expands the last block"
+        );
+        // and collapses again
+        t.last_key = Instant::now() - Duration::from_millis(500);
+        t.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(
+            t.msgs[0].block.as_ref().unwrap().collapsed,
+            "e collapses it again"
+        );
+    }
+
+    #[test]
+    fn a_paste_burst_does_not_toggle_the_block() {
+        // the pasted text is hundreds of keys in milliseconds: its
+        // 'e' is not the user's intent (the same 5.3 burst rule)
+        let mut t = Tui::new();
+        t.msgs.push(accordion_msg(true));
+        t.last_key = Instant::now() - Duration::from_millis(500);
+        t.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(t.focused);
+        // a burst: keys <30ms apart
+        t.last_key = Instant::now();
+        t.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        t.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(
+            t.msgs[0].block.as_ref().unwrap().collapsed,
+            "the burst's 'e' does not expand"
+        );
     }
 }

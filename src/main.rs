@@ -1648,30 +1648,40 @@ fn ask_stream(
                         _ => ct("rasto_est_ok"),
                     };
                     let dur = ev.get("dur_ms").and_then(|d| d.as_u64()).unwrap_or(0);
-                    face.line(
-                        face::Tone::Meta,
-                        &cf2("tool_fim", nm, format!("{estado} ({dur}ms)")),
-                    );
-                    // the output's head (5 lines, 200 chars each —
-                    // the daemon already cut at 500)
-                    let saida = ev
-                        .get("saida")
+                    // 5.75: the ACCORDION (the OpenCode style, the
+                    // user's measured request): the tool's result is
+                    // a collapsible block — the summary is always
+                    // visible, the full content (saida_full + the
+                    // full diff) on demand (a click or 'e'). Small
+                    // results (<=2 lines) stay plain lines (an
+                    // accordion of one line is noise)
+                    let full = ev
+                        .get("saida_full")
+                        .or_else(|| ev.get("saida"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("");
-                    let mut n = 0usize;
-                    for l in saida.lines() {
-                        n += 1;
-                        if n > 5 {
-                            break;
-                        }
-                        let c: String = l.chars().take(200).collect();
-                        face.line(face::Tone::Meta, &format!("  | {c}"));
-                    }
-                    // the file's diff (the review's tone: the color
-                    // by sign, like the edit review)
                     let diff = ev.get("diff").and_then(|d| d.as_str()).unwrap_or("");
-                    for l in diff.lines() {
-                        face.line(face::Tone::Diff, l);
+                    let mut content = full.to_string();
+                    if !diff.is_empty() {
+                        if !content.is_empty() {
+                            content.push('\n');
+                        }
+                        content.push_str(diff);
+                    }
+                    let n = content.lines().count();
+                    let summary = cf2("tool_fim", nm, format!("{estado} ({dur}ms)"));
+                    if n <= 2 {
+                        face.line(face::Tone::Meta, &summary);
+                        for l in content.lines() {
+                            let tone = if l.starts_with('+') || l.starts_with('-') {
+                                face::Tone::Diff
+                            } else {
+                                face::Tone::Meta
+                            };
+                            face.line(tone, l);
+                        }
+                    } else {
+                        face.block(face::Tone::Meta, &summary, &content);
                     }
                 }
                 // 5.12 (P1.1): a background process changed
