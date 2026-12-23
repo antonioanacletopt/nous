@@ -5005,22 +5005,65 @@ raw-archive.jsonl (buffer keeps only the pending)"
         let self2 = self.clone();
         let cancel2 = cancel.clone();
         let rid2 = rid.clone();
-        let ask_h = std::thread::spawn(move || {
-            // 5.16n: the chat path's sink drops the text deltas (the
-            // preview is not validated yet — see ValidatedSink); the
-            // final answer is delivered by the "f" event below
-            let http: Arc<dyn StreamSink> = Arc::new(HttpSink {
-                tx,
-                cancel: cancel2.clone(),
-            });
-            let sink: Arc<dyn StreamSink> = Arc::new(ValidatedSink { real: http });
-            let ctx = StreamCtx {
-                sink: sink.clone(),
-                cancel: cancel2,
-            };
-            let (payload, _status) = self2.handle_ask_core(&v, &rid2, Some(&ctx));
-            let _ = sink.event(json!({"t": "f", "payload": payload}));
+        // 5.78: the ask thread is NAMED (the measured panics said
+        // "thread <sem nome>" and it took the log forensics to find
+        // out which thread it was) and CAUGHT (MEASURED 2026-12-23:
+        // the 5.41 verification panicked on a byte slice in the
+        // middle of a UTF-8 char and the thread died: the "f" event
+        // never came, the stream ended silently, the TUI's fallback
+        // also failed and the TUI EXITED — "o nous rebentou a meio").
+        // A caught panic now ends the ask with an explicit error
+        // final event: the TUI shows it and stays open, the plan is
+        // persisted, "continua" resumes (the same pattern as the
+        // compaction, eval and scheduler threads)
+        let spawn_r = std::thread::Builder::new().name("nous-ask".into()).spawn({
+            let tx_err = tx.clone();
+            let d_err = self2.clone();
+            let rid_err = rid2.clone();
+            move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // 5.16n: the chat path's sink drops the text deltas (the
+                    // preview is not validated yet — see ValidatedSink); the
+                    // final answer is delivered by the "f" event below
+                    let http: Arc<dyn StreamSink> = Arc::new(HttpSink {
+                        tx,
+                        cancel: cancel2.clone(),
+                    });
+                    let sink: Arc<dyn StreamSink> = Arc::new(ValidatedSink { real: http });
+                    let ctx = StreamCtx {
+                        sink: sink.clone(),
+                        cancel: cancel2,
+                    };
+                    let (payload, _status) = self2.handle_ask_core(&v, &rid2, Some(&ctx));
+                    let _ = sink.event(json!({"t": "f", "payload": payload}));
+                }));
+                if r.is_err() {
+                    // the sink (with the channel) unwound with the
+                    // panic — the error goes out through a clone of
+                    // the channel that survived
+                    d_err.log(&format!(
+                        "{rid_err}: ask: panic caught in the ask thread — the answer never finished; the client gets an error event ('continua' resumes from the plan)"
+                    ));
+                    let _ = tx_err.send(
+                        json!({"t": "f", "payload": {"error": crate::lang::t(
+                            d_err.lang(),
+                            "ask_panic_caught"
+                        )}})
+                        .to_string(),
+                    );
+                }
+            }
         });
+        // spawn failure is almost impossible; without the thread the
+        // tx is dropped with the closure and the stream loop ends
+        // cleanly (the TUI falls back)
+        let ask_h = match spawn_r {
+            Ok(h) => Some(h),
+            Err(e) => {
+                self.log(&format!("{rid}: ask: could not spawn the ask thread: {e}"));
+                None
+            }
+        };
         // 5.12 (P2.5, MEASURED): tiny_http's respond() puts the body
         // into a 1024-byte BufWriter that only empties when full or
         // when the ask ends: during a stream pause (tool running,
@@ -5156,7 +5199,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
             drop(rx);
         }
         drop(w);
-        ask_h.join().ok();
+        if let Some(h) = ask_h {
+            h.join().ok();
+        }
         self.cancel_flags.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
     }
 
@@ -8556,9 +8601,16 @@ proceder."
                 continue;
             };
             // check the 40 chars BEFORE the name for an action verb
-            // (the model says "chamei a tool X" / "a tool X foi usada")
-            let start = pos.saturating_sub(40);
-            let window = &lower[start..pos];
+            // (the model says "chamei a tool X" / "a tool X foi usada").
+            // 5.78: CHAR-SAFE (MEASURED 2026-12-23: 3 panics in
+            // daemon.log at this exact line — the old
+            // pos.saturating_sub(40) was a 40-BYTE offset and the
+            // slice &lower[start..pos] panicked when a multi-byte
+            // char (an accent) sat at bytes 1136..1138, killing the
+            // ask at the very end of the loop: the user's Lysis ask
+            // died mid-task and the TUI's stream closed with it —
+            // "o nous rebentou a meio")
+            let window = preceding_chars_window(&lower, pos, 40);
             let has_action = action_verbs.iter().any(|v| window.contains(v));
             if has_action {
                 self.log(&format!(
@@ -8747,10 +8799,26 @@ proceder."
         for batch in sub_batch(fresh.len()) {
             let idxs: Vec<usize> = batch.into_iter().map(|p| fresh[p]).collect();
             if idxs.len() == 1 {
-                // one alone: inline (no thread)
+                // one alone: inline (no thread). 5.78: caught — the
+                // parallel path already survives a sub-agent panic
+                // (the join's Err becomes the tool's error result;
+                // MEASURED 2026-12-23: two such panics, the parent
+                // carried on) but an INLINE one ran on the parent's
+                // ask thread and would have killed it, like the
+                // 21:28 parent panic
                 let i = idxs[0];
-                results[i] =
-                    Some(self.subagent_run(up, &parsed[i], model, cwd, rid, stream));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.subagent_run(up, &parsed[i], model, cwd, rid, stream)
+                }));
+                results[i] = Some(match r {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.log(&format!(
+                            "{rid}: sub-agent: panic caught (inline) — the task continues with the error"
+                        ));
+                        "error: the sub-agent crashed (panic caught; see the daemon log)".to_string()
+                    }
+                });
             } else {
                 // 2 in parallel (the thread receives references: the
                 // Daemon is Sync — the asks already run in threads)
@@ -15124,6 +15192,30 @@ fn final_answer_content(resp: &J) -> String {
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// 5.78: the `n` chars BEFORE the char boundary at byte index `pos`,
+/// char-safe. The old 5.41 code did
+/// `&lower[pos.saturating_sub(40)..pos]` — a 40-BYTE window that
+/// PANICS when the start lands inside a multi-byte char (an accent).
+/// MEASURED 2026-12-23: 8 panics of this class in daemon.log, 3 at
+/// the 5.41 verification alone (13:34, 13:50 — two sub-agents, the
+/// parents carried on; 21:28 — the user's 7h44m Lysis ask at its
+/// very end: the "f" event never came, the stream ended silently and
+/// the TUI exited — "o nous rebentou a meio"). `pos` comes from
+/// `str::find` (a boundary), so the prefix slice and every walked
+/// index are boundaries by construction
+fn preceding_chars_window(text: &str, pos: usize, n: usize) -> &str {
+    if n == 0 {
+        return "";
+    }
+    let start = text[..pos]
+        .char_indices()
+        .rev()
+        .nth(n - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    &text[start..pos]
 }
 
 /// 5.16n: the deterministic signal of the GATE registration lie —

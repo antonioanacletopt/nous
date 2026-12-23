@@ -702,6 +702,57 @@ fn the_gate_claim_guard_reads_the_content_and_the_nudge_is_bounded() {
     assert_eq!(final_answer_content(&r2), "");
 }
 
+// 5.78: the 5.41 verification's window — char-safe. The old code
+// (pos.saturating_sub(40) + &lower[start..pos]) PANICKED 3 times in
+// daemon.log (2026-12-23) when a multi-byte char (an accent) sat on
+// the byte boundary — the 21:28 one killed the user's 7h44m Lysis
+// ask at its very end and the TUI closed with it
+#[test]
+fn the_preceding_window_is_char_safe_and_matches_bytes_on_ascii() {
+    // ascii: identical to the old byte window
+    let s = "chamei a tool web_search na resposta".to_string();
+    let pos = s.find("web_search").unwrap();
+    assert_eq!(
+        preceding_chars_window(&s, pos, 40),
+        &s[pos.saturating_sub(40)..pos]
+    );
+    // 40+ chars available: exactly 40 chars
+    let s2 = "x".repeat(60);
+    assert_eq!(preceding_chars_window(&s2, 60, 40), "x".repeat(40));
+    // fewer than 40 chars before: the whole prefix
+    assert_eq!(preceding_chars_window("abc", 3, 40), "abc");
+    // the edges: nothing before / zero chars
+    assert_eq!(preceding_chars_window("abc", 0, 40), "");
+    assert_eq!(preceding_chars_window("abc", 3, 0), "");
+    // THE MEASURED SHAPE: a 2-byte char (an accent) sitting exactly
+    // where the old byte window started (byte 60 of 100): the old
+    // &s[60..100] panics, the new window is the 40 chars before
+    let s3 = format!("{}é{}", "a".repeat(59), "b".repeat(39));
+    assert_eq!(s3.len(), 100);
+    assert_eq!(preceding_chars_window(&s3, 100, 40), format!("é{}", "b".repeat(39)));
+    // a 3-byte char on the boundary (the old &s[60..100] panics too)
+    let s4 = format!("{}€{}", "a".repeat(58), "b".repeat(39));
+    assert_eq!(s4.len(), 100);
+    assert_eq!(
+        preceding_chars_window(&s4, 100, 40),
+        format!("€{}", "b".repeat(39))
+    );
+    // a 4-byte char on the boundary (an emoji)
+    let s5 = format!("{}🚀{}", "a".repeat(57), "b".repeat(39));
+    assert_eq!(s5.len(), 100);
+    assert_eq!(
+        preceding_chars_window(&s5, 100, 40),
+        format!("🚀{}", "b".repeat(39))
+    );
+    // the window is always a valid slice of the original (a char
+    // boundary by construction): it ends at s.len() and its start
+    // never lands inside a char
+    for s in [&s, &s2, &s3, &s4, &s5].iter().map(|x| x.as_str()) {
+        let w = preceding_chars_window(s, s.len(), 40);
+        assert_eq!(&s[s.len() - w.len()..], w);
+    }
+}
+
 // 5.16n: the fabricated-reference guard — the claim ids the
 // answer quotes must exist in the conversation's authorities
 // (the prompt, the user, the tool results); a word containing
