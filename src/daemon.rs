@@ -10183,13 +10183,22 @@ fn spawn_shell(
         // with kill(-pid) — the orphans no longer survive holding
         // the pipes. EPERM (already a group leader) is fail-soft:
         // the direct child's kill + the bounded drain still bound it.
-        // The closure runs in the child: only the setsid is unsafe
-        c.pre_exec(|| {
-            unsafe {
-                let _ = libc::setsid();
-            }
-            Ok(())
-        });
+        // pre_exec is unsafe (the closure runs in the child after
+        // the fork: anything that can fail or touch the parent's
+        // state is off-limits in there). The closure does exactly
+        // one thing — the setsid — and ignores its result (fail-soft)
+        // both unsafes are needed: the pre_exec CALL is unsafe
+        // (E0133), and the closure runs in the child after the fork,
+        // so the setsid inside it carries its own block (the outer
+        // one does not reach into the closure body)
+        unsafe {
+            c.pre_exec(|| {
+                unsafe {
+                    let _ = libc::setsid();
+                }
+                Ok(())
+            });
+        }
         c.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let child = c.spawn()?;
