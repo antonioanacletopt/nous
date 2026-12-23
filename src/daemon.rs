@@ -10187,15 +10187,14 @@ fn spawn_shell(
         // the fork: anything that can fail or touch the parent's
         // state is off-limits in there). The closure does exactly
         // one thing — the setsid — and ignores its result (fail-soft)
-        // both unsafes are needed: the pre_exec CALL is unsafe
-        // (E0133), and the closure runs in the child after the fork,
-        // so the setsid inside it carries its own block (the outer
-        // one does not reach into the closure body)
+        // the pre_exec CALL is the only unsafe here (E0133: the
+        // closure runs in the child after the fork). The setsid
+        // inside it is a SAFE fn in the libc crate (0.2.186), so
+        // the closure needs no block of its own — a nested one is
+        // an unused_unsafe under -D warnings
         unsafe {
             c.pre_exec(|| {
-                unsafe {
-                    let _ = libc::setsid();
-                }
+                let _ = libc::setsid();
                 Ok(())
             });
         }
