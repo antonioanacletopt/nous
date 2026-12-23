@@ -1863,8 +1863,27 @@ fn ask_stream(
                         .unwrap_or("")
                         .trim()
                         .to_string();
+                    // 5.77: WHAT THE COMMAND DOES (plain words, the
+                    // user's language) — the card's FIRST line.
+                    // MEASURED 2026-12-23 (the user): the project is
+                    // SHARED, "for me it is not necessary, but the
+                    // people must know what they are authorizing" —
+                    // the raw command below is meaningless to a
+                    // stranger; the resumo is not (motivo says WHY
+                    // the model needs it; resumo says WHAT it does)
+                    let resumo = ev
+                        .get("resumo")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
                     let mut body = String::new();
                     let mut has_inline = false;
+                    if !resumo.is_empty() {
+                        body.push_str(&cf1("auth_resumo_cmd", &resumo));
+                        body.push('\n');
+                        body.push('\n');
+                    }
                     if !motivo.is_empty() {
                         body.push_str(&cf1("auth_motivo_modelo", &motivo));
                         body.push('\n');

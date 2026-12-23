@@ -13087,12 +13087,19 @@ trait AskAuth: Send + Sync {
     /// the command and the policy reasons, but not WHAT THE MODEL
     /// WANTS TO DO with it, so the user could not decide ("I don't
     /// know what you're asking me to authorize"). The card shows
-    /// it at the top
+    /// it at the top. 5.77: `resumo` is WHAT THE COMMAND DOES in
+    /// plain words (the run tool's argument, the user's language)
+    /// — MEASURED 2026-12-23 (the user): the project is SHARED,
+    /// "the people must know what they are authorizing"; a raw
+    /// command (`python -c "import os; ..."`) is meaningless to a
+    /// stranger. The card shows it as the FIRST line (before the
+    /// model's intent); empty for the self-explanatory asks
     fn ask(
         &self,
         cmd: &str,
         motivos: &[J],
         motivo: &str,
+        resumo: &str,
         sink: Option<&dyn StreamSink>,
     ) -> String;
 }
@@ -13137,6 +13144,7 @@ impl AskAuth for Daemon {
         cmd: &str,
         motivos: &[J],
         motivo: &str,
+        resumo: &str,
         sink: Option<&dyn StreamSink>,
     ) -> String {
         // 5.60: a UNIQUE id. The pre-5.60 `auth<unix-sec>` collided
@@ -13154,7 +13162,10 @@ impl AskAuth for Daemon {
             // 5.74: the model's intent (the card shows it at the top:
             // the user decides on WHAT the model wants to do, not
             // only on the raw command)
-            "motivo": motivo
+            "motivo": motivo,
+            // 5.77: what the command DOES (plain words — the shared-
+            // project approver's 1st line)
+            "resumo": resumo
         })));
         self.auth_pending
             .lock()
@@ -13162,7 +13173,7 @@ impl AskAuth for Daemon {
             .insert(id.clone(), slot.clone());
         // if there is no stream (or the client already left), there is no way to ask
         let alive = match sink {
-            Some(s) => s.event(json!({"t": "auth", "id": id, "cmd": cmd, "motivos": motivos, "motivo": motivo})),
+            Some(s) => s.event(json!({"t": "auth", "id": id, "cmd": cmd, "motivos": motivos, "motivo": motivo, "resumo": resumo})),
             None => false,
         };
         if !alive {
@@ -14058,7 +14069,8 @@ fn exec_tool_1(p: ExecToolParams<'_>) -> ToolResult {
                         "plugin_reload: the following crates will be COMPILED AND LOADED into the daemon (model-written Rust): {list}. Allow?"
                     );
                     log(&format!("plugin_reload: {list} — asking the user"));
-                    let resp = auth.ask(&msg, &[], "", Some(sink));
+                    // 5.77: the self-explanatory ask (empty resumo)
+                    let resp = auth.ask(&msg, &[], "", "", Some(sink));
                     if !matches!(resp.as_str(), "s" | "sim" | "y") {
                         log("plugin_reload: the user did not authorize the reload — aborted");
                         return ToolResult::Error(
@@ -14286,7 +14298,8 @@ way to ask (no interactive client). Aborted: nothing was compiled or loaded.".to
                             log(&format!(
                                 "mcp: write-class tool {other} — asking the user"
                             ));
-                            let resp = auth.ask(&msg, &[], "", Some(sink));
+                            // 5.77: the self-explanatory ask (empty resumo)
+                            let resp = auth.ask(&msg, &[], "", "", Some(sink));
                             if !matches!(resp.as_str(), "s" | "sim" | "y") {
                                 log(&format!(
                                     "mcp: {other} refused by the user"

@@ -295,7 +295,9 @@ fn authorize_protected(resolved: &Path, env: &ToolEnv, log: &dyn Fn(&str)) -> Re
                 "protected path: {} — asking the user",
                 resolved.display()
             ));
-            let resp = auth.ask(&msg, &[], "", Some(sink));
+            // 5.77: the self-explanatory ask (the resumo is empty:
+            // the msg already says what it does)
+            let resp = auth.ask(&msg, &[], "", "", Some(sink));
             if matches!(resp.as_str(), "s" | "sim" | "y") {
                 Ok(())
             } else {
@@ -659,6 +661,18 @@ themselves with ! <cmd>"
         .unwrap_or("")
         .trim()
         .to_string();
+    // 5.77: what the command DOES (plain words, the user's
+    // language). MEASURED 2026-12-23 (the user): the project is
+    // SHARED — "for me it is not necessary, but the people who
+    // will see this project must know what they are authorizing".
+    // The 5.74 motivo says WHY the model needs the result; the
+    // resumo says WHAT the command does (the card's 1st line)
+    let resumo = args
+        .get("resumo")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let session_now = env.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let decision = shell_decision(
         &env.allow,
@@ -679,7 +693,7 @@ themselves with ! <cmd>"
                 // "I end up authorizing blind")
                 let motivos =
                     shell_motivos(&env.allow, &env.always, &env.always_proj, &session_now, &cmd);
-                let resp = auth.ask(&cmd, &motivos, &motivo, Some(sink));
+                let resp = auth.ask(&cmd, &motivos, &motivo, &resumo, Some(sink));
                 // 5.13 (T2): the user chooses the SCOPE of the authorization —
                 // s (just this time) / sessao (until the daemon restarts)
                 // / projeto (<cwd>/.nous/shell-always.json) / global
@@ -1642,7 +1656,9 @@ that survives restarts, with no one watching:\n  texto: {}\n  frequencia: {}\nAl
                 "schedule_task: asking the user (texto {} chars, {freq_disp2})",
                 texto.chars().count()
             ));
-            let resp = auth.ask(&msg, &[], "", Some(sink));
+            // 5.77: the self-explanatory ask (the resumo is empty:
+            // the msg already says what it does)
+            let resp = auth.ask(&msg, &[], "", "", Some(sink));
             if !matches!(resp.as_str(), "s" | "sim" | "y") {
                 log("schedule_task: the user did not authorize the task — aborted");
                 return ToolResult::Error(
@@ -2668,7 +2684,8 @@ source dir that builds nous)".to_string(),
     match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
                 log(&format!("self_update: {cmd} — asking the user (always, even with cargo allowlisted)"));
-                let resp = auth.ask(cmd, &[], "", Some(sink));
+                // 5.77: the self-explanatory ask (empty resumo)
+                let resp = auth.ask(cmd, &[], "", "", Some(sink));
                 match resp.as_str() {
                     "s" | "sim" | "y" => {
                         log("self_update: the user authorized this build");

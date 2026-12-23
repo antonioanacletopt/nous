@@ -5573,16 +5573,44 @@ fn tool_run_rejects_a_nous_tool_name_without_asking_the_user() {
 
 #[test]
 fn the_pending_auth_item_carries_the_model_motive() {
-    // the slot's info (the Daemon's ask builds it with "motivo")
-    // rides to the web's /v1/status and the panel — the web's card
-    // renders it at the top (the same fix as the TUI's)
+    // the slot's info (the Daemon's ask builds it with "motivo" +
+    // the 5.77 "resumo") rides to the web's /v1/status and the
+    // panel — the web's card renders it at the top (the same fix
+    // as the TUI's)
     let slot = AuthSlot::with_info(json!({
         "t": "auth",
         "cmd": "curl https://x",
         "motivos": [],
-        "motivo": "verificar o endpoint"
+        "motivo": "verificar o endpoint",
+        "resumo": "liga ao endpoint e mostra o codigo de resposta"
     }));
     let v = pending_item("auth1", &slot);
     assert_eq!(v["motivo"], "verificar o endpoint");
+    // 5.77: the plain summary rides too (the web's card's 1st line:
+    // the shared-project approver reads it before the raw command)
+    assert_eq!(v["resumo"], "liga ao endpoint e mostra o codigo de resposta");
     assert_eq!(v["cmd"], "curl https://x");
+}
+
+#[test]
+fn the_run_schema_requires_the_plain_summary() {
+    // 5.77: the approver is a STRANGER (the user: the project is
+    // shared, "the people must know what they are authorizing").
+    // The model is FORCED to write the resumo (the required
+    // argument) — so the card's 1st line is never empty on a run
+    // ask (the 5.74 motivo says WHY the model needs the result;
+    // the resumo says WHAT the command does)
+    let run = crate::tools::builtin_defs()
+        .into_iter()
+        .find(|d| d.name == "run")
+        .expect("the run tool");
+    let req = run.parameters["required"].as_array().expect("required");
+    assert!(
+        req.iter().any(|v| v == "resumo"),
+        "resumo e obrigatorio no schema: {req:?}"
+    );
+    assert!(
+        run.parameters["properties"]["resumo"].is_object(),
+        "a propriedade resumo existe no schema"
+    );
 }

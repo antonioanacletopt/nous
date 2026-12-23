@@ -1003,6 +1003,12 @@ var e=document.createElement("div");e.className="err";
 e.textContent=L.erro_resp;cardEl.appendChild(e)})}}
 function authCard(j){
 var c=card(L.shell);
+// 5.77: WHAT THE COMMAND DOES (plain words, the user's language)
+// — the FIRST line: the project is shared, the approver must
+// understand the command without reading it (the model's intent
+// below says WHY it is needed)
+if(j.resumo){var rr=document.createElement("div");rr.className="txt";
+rr.textContent="the command does: "+j.resumo;c.appendChild(rr)}
 // 5.74: the model's intent at the TOP (the same fix as the TUI
 // card: the user decides on WHAT the model wants to do, not only
 // on the raw command — MEASURED 2026-12-23, Lysis)

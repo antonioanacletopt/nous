@@ -384,6 +384,17 @@ will do with this command's output (the user sees it on the \
 authorization card and decides on it — write it so a stranger \
 could approve it without reading the code)"
                     },
+                    "resumo": {
+                        "type": "string",
+                        "description": "5.77: 1 line, in the user's language: what the \
+command DOES, in plain words (a stranger must understand it \
+WITHOUT reading the command itself — e.g. 'mostra os ficheiros \
+por commitar e verifica se a pasta .github/workflows existe'). \
+'motivo' says WHY you need the result; 'resumo' says WHAT the \
+command does. It is the FIRST line of the authorization card: \
+this project is shared and the approver may never have seen your \
+work"
+                    },
                     "background": {
                         "type": "boolean",
                         "description": "true = launch in the background \
@@ -391,7 +402,7 @@ could approve it without reading the code)"
 check later with process_check (default false)"
                     }
                 },
-                "required": ["cmd", "motivo"]
+                "required": ["cmd", "motivo", "resumo"]
             }),
         },
         // 5.12 (P1.1): background processes (launched by
