@@ -582,13 +582,14 @@ repaired; state: {input:?}",
             // /v1/queue) so the daemon can read it and inject
             // corrections/hints into the prompt immediately
             let base = self.base.clone();
+            let body = queue_body(&to_send);
             std::thread::spawn(move || {
                 let _ = reqwest::blocking::Client::builder()
                     .timeout(Duration::from_secs(5))
                     .build()
                     .and_then(|c| {
                         c.post(format!("{base}/v1/queue"))
-                            .body(format!(r#"{{"msg":"{}"}}"#, to_send.replace('"', "\\\"")))
+                            .body(body)
                             .send()
                     })
                     .ok();
@@ -2504,6 +2505,20 @@ fn sel_runs(chars: &[char], mask: &[bool], base: Style) -> Vec<Span<'static>> {
 /// ALWAYS a blank line — the user measured it on screen: without
 /// the space, the end of one answer glued to the next question
 /// and you could not see where one ended and the other began.
+/// 5.76: the JSON body of the POST /v1/queue (MEASURED, 2026-12-23,
+/// the user's dica never reached the daemon): the old body was a
+/// format! that escaped only the double quotes — a Windows path
+/// ("C:\Users\...") produced an INVALID escape (\U), the daemon
+/// answered 400 (json_invalido) and the TUI's fire-and-forget
+/// thread discarded the response. The dica sat in the TUI's local
+/// queue ("fila: 1 na espera") without ever being injectable into
+/// the running ask. serde_json escapes everything (0 "queue: added
+/// message" lines in the whole daemon.log = the POST had never
+/// succeeded)
+fn queue_body(msg: &str) -> String {
+    serde_json::json!({"msg": msg}).to_string()
+}
+
 /// the messages' logical lines (the draw wraps them at the screen
 /// width). Returns (the lines, the BLOCK MAP): per logical line,
 /// `Some(msg_index)` when the line is an ACCORDION's summary (5.75)
@@ -2523,11 +2538,20 @@ fn message_lines(msgs: &[Msg]) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
         if let Some(b) = &m.block {
             let mut spans = vec![Span::styled(m.text.clone(), style_for(m.tone))];
             // the marker (the state, the OpenCode style) + the
-            // size (dim, on the same line)
+            // size (dim, on the same line). 5.76: the SELF-
+            // EXPLANATORY hint (MEASURED, 2026-12-23, the user's
+            // screenshot: the "▸ 84" was there but he could not
+            // tell it was expandable — "não vejo como eu posso ver
+            // o que está a correr"): the line says it
             let marker = if b.collapsed { "▸" } else { "▾" };
             let n = b.content.lines().count();
+            let hint = if b.collapsed {
+                crate::lang::ct("bloco_abrir")
+            } else {
+                crate::lang::ct("bloco_fechar")
+            };
             spans.push(Span::styled(
-                format!(" {marker} {n}"),
+                format!(" {marker} {n} · {hint}"),
                 Style::default().add_modifier(Modifier::DIM),
             ));
             logical.push(Line::from(spans));
@@ -5727,12 +5751,23 @@ mod tests {
         let t = text_of(&l[0]);
         assert!(t.contains("▸"), "the collapsed marker: {t:?}");
         assert!(t.contains("5"), "the size (the 5 lines): {t:?}");
+        // 5.76: the SELF-EXPLANATORY hint (the user measured he
+        // could not tell the block was expandable)
+        assert!(
+            t.contains("abrir") || t.contains("expand"),
+            "the hint says how to open it: {t:?}"
+        );
         assert_eq!(b, vec![Some(0)], "the summary is the toggle target");
         // expanded = the summary + the full content
         let msgs = vec![accordion_msg(false)];
         let (l, b) = message_lines(&msgs);
         assert_eq!(l.len(), 6, "expanded: summary + 5 lines: {l:?}");
-        assert!(text_of(&l[0]).contains("▾"), "the expanded marker");
+        let t = text_of(&l[0]);
+        assert!(t.contains("▾"), "the expanded marker");
+        assert!(
+            t.contains("fechar") || t.contains("collapse"),
+            "the hint flips to close: {t:?}"
+        );
         assert_eq!(
             b,
             vec![Some(0), None, None, None, None, None],
@@ -5783,6 +5818,27 @@ mod tests {
             t.msgs[0].block.as_ref().unwrap().collapsed,
             "e collapses it again"
         );
+    }
+
+    // ===== 5.76: the queue's body (the dica that never reached
+    // the daemon: a Windows path broke the hand-built JSON) =====
+
+    #[test]
+    fn the_queue_body_survives_paths_quotes_and_unicode() {
+        // MEASURED (2026-12-23, the user's own dica): a path with
+        // backslashes + double quotes. The old format! escaped only
+        // the quotes -> "C:\Users\..." -> the invalid escape \U ->
+        // the daemon answered 400 and the TUI discarded the error
+        let msg = "a documentacao esta aqui: \"C:\\Users\\z004zz3y\\source\\Lysis\\Docs\"";
+        let body = queue_body(msg);
+        let v: serde_json::Value =
+            serde_json::from_str(&body).expect("o corpo tem de ser JSON valido");
+        assert_eq!(v["msg"], msg, "round-trip: o daemon le exatamente o que o user digitou");
+        // newlines (the multi-line input) and accents too
+        let msg2 = "linha 1\nlinha 2 — çãõ";
+        let v2: serde_json::Value =
+            serde_json::from_str(&queue_body(msg2)).expect("valid");
+        assert_eq!(v2["msg"], msg2);
     }
 
     #[test]

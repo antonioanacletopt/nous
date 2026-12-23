@@ -727,6 +727,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // 5.75: the text face's accordion default (a pipe has no
     // screen: the summary + the first 5 lines + this pointer)
     ("bloco_mais", "  | ...(o resto: /rasto)", "  | ...(the rest: /rasto)"),
+    // 5.76: the accordion's self-explanatory hint on the summary
+    // line (the user measured he could not tell the block was
+    // expandable)
+    ("bloco_abrir", "clique para abrir", "click to expand"),
+    ("bloco_fechar", "clique para fechar", "click to collapse"),
     ("rasto_web_titulo", "rasto das acoes", "action trail"),
     ("rasto_web_vazio", "sem acoes registadas", "no actions recorded"),
     ("rasto_web_atualizado", "atualizado: {}", "updated: {}"),
