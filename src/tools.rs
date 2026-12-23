@@ -437,7 +437,10 @@ it in a block on the screen). Tasks with more than 3 steps: create the plan \
 BEFORE starting (all 'pending') and keep updating: 1 step \
 'in_progress' at a time; 'done' only after verified with a \
 tool (build/test/re-read). Always send the COMPLETE list (the \
-call replaces the previous one); empty list = clear the plan."
+call replaces the previous one); empty list = clear the plan. \
+The plan is PERSISTED: it survives the daemon's restart, so a \
+resumed task continues from the CURRENT PLAN — do not rebuild a \
+plan that already exists."
                 .to_string(),
             parameters: json!({
                 "type": "object",

@@ -881,9 +881,14 @@ pub(super) fn tool_process_kill(env: Option<&ToolEnv>, args: &J) -> ToolResult {
 /// project), emits the event to the TUI (the fixed block) and returns the
 /// rendered plan (the model checks what was left)
 pub(super) fn tool_todo(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> ToolResult {
-    let (todos, key, sink) = match env {
-        Some(e) => match (e.todos, e.todo_key.clone(), e.sink.clone()) {
-            (Some(t), Some(k), s) => (t, k, s),
+    let (todos, key, sink, todos_path) = match env {
+        Some(e) => match (
+            e.todos,
+            e.todo_key.clone(),
+            e.sink.clone(),
+            e.todos_path,
+        ) {
+            (Some(t), Some(k), s, p) => (t, k, s, p),
             _ => {
                 return ToolResult::Error(
                     "the plan tool only exists in an interactive conversation (with the user's CWD)"
@@ -906,6 +911,19 @@ pub(super) fn tool_todo(env: Option<&ToolEnv>, args: &J, log: &dyn Fn(&str)) -> 
         .lock()
         .unwrap()
         .insert(key.clone(), tasks.clone());
+    // 5.72: the plan is persisted (data/todos.json) — the
+    // continuity survives the daemon's restart. Fail-soft: a
+    // failed write is LOGGED, the plan stays in memory and the
+    // next todo call retries (the 5.60 lesson: a swallowed
+    // persist reverts silently on the next restart)
+    if let Some(p) = todos_path {
+        let snapshot = todos.lock().unwrap().clone();
+        if let Err(e) = super::todos_save(p, &snapshot) {
+            log(&format!(
+                "plan: persist failed ({e}) — the plan is in memory only until the next write"
+            ));
+        }
+    }
     let done = tasks
         .iter()
         .filter(|t| t.state == "done")

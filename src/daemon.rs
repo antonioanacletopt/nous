@@ -1660,6 +1660,11 @@ pub struct Daemon {
     /// 5.12 (P1.2): the plans per user CWD (the agent's tool; the
     /// session is per project) — key = the cwd the ask brings in the body
     todos: Mutex<HashMap<String, Vec<Task>>>,
+    /// 5.72: the plans' persistence (data/todos.json) — the plan
+    /// survives the daemon's restart (the 2026-12-23 lesson: an
+    /// in-memory plan died with the 5.71 deploy and the running
+    /// task's work had to be rebuilt from the conversation)
+    todos_path: PathBuf,
 }
 
 /// 5.10 (A3): an authorization in progress (the user has not answered yet).
@@ -2194,6 +2199,31 @@ impl Daemon {
                 &format!("tasks: file corrupt, starting empty: {e}"),
             );
         }
+        // 5.72: the plans' load at boot (fail-soft: missing file =
+        // no plans; corrupt file = no plans + the VISIBLE error —
+        // the 5.60 lesson, same as tasks.json)
+        let todos_path = data_dir.join("todos.json");
+        let (todos_map, todos_err) = todos_load(&todos_path);
+        if let Some(e) = &todos_err {
+            append_log(
+                &data_dir.join("daemon.log"),
+                &format!("todos: {e} — starting empty (the plans were dropped)"),
+            );
+        }
+        if !todos_map.is_empty() {
+            let pending: usize = todos_map
+                .values()
+                .filter(|t| t.iter().any(|x| x.state != "done"))
+                .count();
+            append_log(
+                &data_dir.join("daemon.log"),
+                &format!(
+                    "todos: restored {} plan(s) from disk ({} with pending sub-tasks)",
+                    todos_map.len(),
+                    pending
+                ),
+            );
+        }
         Ok(Self {
             cfg: Arc::new(cfg.clone()),
             config_path: config_path.to_string(),
@@ -2222,7 +2252,13 @@ impl Daemon {
             // 5.17.5: the table persists (a restart is no longer
             // amnesia about what was running in the background)
             procs: Arc::new(ProcReg::with_path(data_dir.join("procs.json"))),
-            todos: Mutex::new(HashMap::new()),
+            // 5.72: the plans persist (a restart is no longer
+            // amnesia about the pending work — MEASURED 2026-12-23:
+            // the in-memory plan died with the 5.71 deploy and the
+            // running task's plan had to be rebuilt from the
+            // conversation)
+            todos: Mutex::new(todos_map),
+            todos_path,
             mpath,
             log_path: data_dir.join("daemon.log"),
             metrics: Arc::new(Mutex::new(m)),
@@ -3029,6 +3065,7 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             shell_cap_secs: d.cfg.shell.cap_secs,
                             todos: None,
                             todo_key: None,
+                            todos_path: None,
                             tasks: Some(&d.tasks),
                             alerts: Some(&d.alerts),
                             db: d.db.as_ref(),
@@ -7550,6 +7587,9 @@ request.".to_string()
             // it never touches the parent's)
             todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
             todo_key,
+            // 5.72: only the chat's own plan is persisted (the
+            // sub-agent's local plan is never written to disk)
+            todos_path: sub.is_none().then_some(self.todos_path.as_path()),
             // 5.16t: the chat (and the sub-agents) have the tasks'
             // tools — the model creates the task the user asked for
             tasks: Some(&self.tasks),
@@ -13171,8 +13211,9 @@ impl AskAuth for Daemon {
 /// 5.12 (P1.2): the conversation's plan (the agent's `todo` tool) —
 /// the list of tasks with state, keyed by the user's CWD (the session
 /// is per project). The model sends the COMPLETE list on each
-/// call (replacement — no delta, no drift)
-#[derive(Clone)]
+/// call (replacement — no delta, no drift). 5.72: serde — the plan
+/// is persisted (todos.json) so it survives the daemon's restart
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Task {
     pub(super) text: String,
     /// "pending" | "in_progress" | "done"
@@ -13249,6 +13290,42 @@ pub(super) fn plan_for(d: &Daemon, cwd: &str) -> Option<Vec<Task>> {
         .unwrap_or_else(|e| e.into_inner())
         .get(cwd)
         .cloned()
+}
+
+/// 5.72: the plans' persistence (data/todos.json) — the SAME map as
+/// the in-memory table (key = the ask's cwd). MEASURED DEFECT
+/// (2026-12-23): the map was in memory only, so the 5.71 deploy's
+/// restart killed a running task's plan and the work had to be
+/// rebuilt from the conversation. Now the plan is on disk: the
+/// continuity survives the restart
+pub(super) fn todos_load(
+    path: &Path,
+) -> (HashMap<String, Vec<Task>>, Option<String>) {
+    let Ok(s) = std::fs::read_to_string(path) else {
+        return (HashMap::new(), None); // missing = no plans yet
+    };
+    match serde_json::from_str(&s) {
+        Ok(m) => (m, None),
+        // 5.60's lesson: a corrupt state file is fail-soft (the
+        // daemon boots) but VISIBLE (the user knows the plans were
+        // dropped — the pre-5.60 path swallowed it silent)
+        Err(e) => (HashMap::new(), Some(format!("todos.json corrupt: {e}"))),
+    }
+}
+
+/// 5.72: persist the plans (ATOMIC: tmp + rename — a hard kill
+/// mid-write must not leave a half-written file that the next boot
+/// reads as zero plans; the same 5.60 lesson as tasks.json/procs.json)
+pub(super) fn todos_save(
+    path: &Path,
+    plans: &HashMap<String, Vec<Task>>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let out = serde_json::to_string_pretty(plans)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::fstools::write_atomic(path, out)
 }
 
 /// does the plan have any sub-task that is NOT done (the auto-continue
@@ -13336,6 +13413,11 @@ pub struct ToolEnv<'a> {
     /// the ask (the body's cwd). Chat only (CODING_AGENT is the chat's)
     todos: Option<&'a Mutex<HashMap<String, Vec<Task>>>>,
     todo_key: Option<String>,
+    /// 5.72: where the plan is persisted (data/todos.json). Some
+    /// only on the chat's OWN path: the sub-agent's plan is isolated
+    /// (it never touches the parent's) and is never written to disk
+    /// (it would clobber the user's plan)
+    todos_path: Option<&'a Path>,
     /// 5.16t: the scheduled tasks (the `schedule_task` tool; None
     /// outside the daemon's ask paths = the tool answers the error)
     tasks: Option<&'a Arc<Mutex<crate::tasks::TaskStore>>>,

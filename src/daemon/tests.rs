@@ -73,6 +73,7 @@ fn the_page_tools_read_edit_and_show_files() {
         procs: Some(&reg),
         todos: Some(&todos),
         todo_key: None,
+        todos_path: None,
         tasks: None,
         alerts: None,
         db: Some(&db),
@@ -1583,6 +1584,7 @@ fn test_toolenv<'a>(
         procs: Some(reg),
         todos: Some(todos),
         todo_key: Some("c:\\projeto-teste".to_string()),
+        todos_path: None,
         tasks: None,
         alerts: None,
         db: None,
@@ -1888,6 +1890,7 @@ fn run_background_without_an_interactive_session_is_an_error() {
         procs: None, // no stream: no background
         todos: None,
         todo_key: None,
+        todos_path: None,
         tasks: None,
         alerts: None,
         db: None,
@@ -2410,6 +2413,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         procs: Some(&reg),
         todos: Some(&todos),
         todo_key: Some("c:\\projeto-a".to_string()),
+        todos_path: None,
         tasks: None,
         alerts: None,
         db: None,
@@ -2521,6 +2525,7 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         procs: Some(&reg),
         todos: Some(&todos),
         todo_key: Some("c:\\projeto-b".to_string()),
+        todos_path: None,
         tasks: None,
         alerts: None,
         db: None,
@@ -4929,6 +4934,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         procs: None,
         todos: None,
         todo_key: None,
+        todos_path: None,
         tasks: None,
         alerts: None,
         db: None,
@@ -4976,6 +4982,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         procs: None,
         todos: None,
         todo_key: None,
+        todos_path: None,
         tasks: None,
         alerts: None,
         db: None,
@@ -5021,6 +5028,7 @@ fn the_notify_tool_sends_through_the_named_channel() {
         procs: None,
         todos: None,
         todo_key: None,
+        todos_path: None,
         tasks: None,
         alerts: Some(&alerts),
         db: None,
@@ -5306,4 +5314,143 @@ fn cap_kills_the_chatty_loop() {
     assert_eq!(o.kill, KillHow::Cap, "the cap must kill the chatty loop");
     let so = String::from_utf8_lossy(&o.stdout);
     assert!(so.contains("tick571c"), "the partial output: {so}");
+}
+
+// --- 5.72: the plan is persisted (data/todos.json) — the
+// continuity survives the daemon's restart (MEASURED 2026-12-23:
+// the 5.71 deploy killed a running task's plan, which was in
+// memory only, and the work had to be rebuilt from the
+// conversation) ---
+
+/// a unique temp dir per test (the tests run in parallel in the
+/// same process — a shared file would contaminate the loads)
+fn todos572_dir() -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!(
+        "nous-todos572-{}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn todos_persist_roundtrip_and_corrupt_is_fail_soft() {
+    let d = todos572_dir();
+    let p = d.join("todos.json");
+
+    // a missing file = no plans (the normal first boot), no error
+    let (m, e) = todos_load(&p);
+    assert!(m.is_empty());
+    assert!(e.is_none());
+
+    // the roundtrip: what the model saved is exactly what the next
+    // boot reads (the whole map, several CWDs — the multi-project)
+    let mut plans: HashMap<String, Vec<Task>> = HashMap::new();
+    plans.insert(
+        "c:\\projeto-a".to_string(),
+        vec![
+            Task { text: "passo 1".into(), state: "done".into() },
+            Task { text: "passo 2".into(), state: "in_progress".into() },
+            Task { text: "passo 3".into(), state: "pending".into() },
+        ],
+    );
+    plans.insert(
+        "c:\\projeto-b".to_string(),
+        vec![Task { text: "x".into(), state: "pending".into() }],
+    );
+    todos_save(&p, &plans).unwrap();
+    let (m2, e2) = todos_load(&p);
+    assert!(e2.is_none(), "a valid file loads clean: {e2:?}");
+    assert_eq!(m2, plans, "the roundtrip must be lossless");
+    // the atomic write left no tmp sibling behind
+    let leftovers: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(leftovers, vec!["todos.json".to_string()], "{leftovers:?}");
+
+    // a corrupt file = no plans + a VISIBLE error (the 5.60 lesson:
+    // a swallowed corruption drops the user's plans silent)
+    std::fs::write(&p, "{ not json at all").unwrap();
+    let (m3, e3) = todos_load(&p);
+    assert!(m3.is_empty());
+    assert!(e3.is_some(), "the corruption must be visible: {e3:?}");
+}
+
+#[test]
+fn tool_todo_persists_the_plan_to_disk() {
+    let d = todos572_dir();
+    let p = d.join("todos.json");
+    let reg = Arc::new(ProcReg::new());
+    let todos = Mutex::new(HashMap::new());
+    let env = ToolEnv {
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
+        cwd: PathBuf::from("."),
+        allow: vec![],
+        always: vec![],
+        always_path: None,
+        always_proj: vec![],
+        always_proj_path: None,
+        session: Arc::new(Mutex::new(Vec::new())),
+        auth: None,
+        sink: None,
+        snap_rid: None,
+        cancel: None,
+        procs: Some(&reg),
+        todos: Some(&todos),
+        todo_key: Some("c:\\projeto-p".to_string()),
+        todos_path: Some(&p),
+        tasks: None,
+        alerts: None,
+        db: None,
+        data_dir: None,
+        eb_guard: None,
+        artifact: Arc::new(Mutex::new(None)),
+        graph: None,
+        notify: None,
+        vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
+        plugins: None,
+    };
+    // the plan is created: it lands on DISK (not only in memory)
+    let r = tool_todo(
+        Some(&env),
+        &json!({"tasks": [
+            {"text": "passo 1", "state": "in_progress"},
+            {"text": "passo 2", "state": "pending"}
+        ]}),
+        &|_| {},
+    );
+    assert!(matches!(r, ToolResult::Material(_)), "{r:?}");
+    assert!(p.exists(), "the plan must be on disk");
+    let (m, _) = todos_load(&p);
+    assert_eq!(m.get("c:\\projeto-p").unwrap().len(), 2);
+    // an update rewrites the file (the next boot sees the latest)
+    let _ = tool_todo(
+        Some(&env),
+        &json!({"tasks": [
+            {"text": "passo 1", "state": "done"},
+            {"text": "passo 2", "state": "in_progress"}
+        ]}),
+        &|_| {},
+    );
+    let (m, _) = todos_load(&p);
+    let l = m.get("c:\\projeto-p").unwrap();
+    assert_eq!(l[0].state, "done");
+    assert_eq!(l[1].state, "in_progress");
+    // a CLEARED plan persists as empty (a boot must not resurrect
+    // it: plan_has_pending(empty) = false, the prompt skips it)
+    let _ = tool_todo(Some(&env), &json!({"tasks": []}), &|_| {});
+    let (m, _) = todos_load(&p);
+    let l = m.get("c:\\projeto-p").unwrap();
+    assert!(l.is_empty(), "the cleared plan stays empty on disk: {l:?}");
+    assert!(!plan_has_pending(l));
 }

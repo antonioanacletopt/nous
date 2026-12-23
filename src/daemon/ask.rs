@@ -318,6 +318,7 @@ degraded={degraded})"
                         shell_cap_secs: d.cfg.shell.cap_secs,
                         todos: None, // only in the chat
                         todo_key: None,
+                        todos_path: None,
                         // 5.16t: the user's door has the tasks' tools
                         tasks: Some(&d.tasks),
                         alerts: Some(&d.alerts),
