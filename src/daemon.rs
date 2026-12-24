@@ -8023,7 +8023,7 @@ retry failed ({e})"
                         quoted_commit_hashes(&final_answer_content(resp));
                     let fabricated_hashes: Vec<String> = final_hashes
                         .iter()
-                        .filter(|h| !authorized_hashes.contains(*h))
+                        .filter(|h| !hash_authorized(h, &authorized_hashes))
                         .cloned()
                         .collect();
                     if !fabricated_hashes.is_empty() {
@@ -15409,6 +15409,22 @@ fn authorized_commit_hashes(messages: &J) -> std::collections::HashSet<String> {
         }
     }
     out
+}
+
+/// 5.81a: the prefix rule of the hash guard (MEASURED live in the
+/// 5.81 smoke test). git ABBREVIATES: `git log -1` prints the full
+/// 40-char hash, the model quotes the short form (7 chars). A quoted
+/// short hash is AUTHORIZED when it is a prefix of an authorized
+/// full hash (git's own abbreviation rule, the same 7-char floor the
+/// extractor uses). The reverse does NOT hold: a quote LONGER than
+/// anything the tools produced carries unobserved chars (the model
+/// could have completed the hash from its own prior) and stays
+/// flagged. Pure: the guard uses it on the answer's quotes vs. the
+/// conversation's authorities
+fn hash_authorized(h: &str, authorized: &std::collections::HashSet<String>) -> bool {
+    authorized.iter().any(|a| {
+        a == h || (h.len() >= 7 && a.starts_with(h))
+    })
 }
 
 /// 5.81: the nudge that bounces a fabricated commit hash (the same

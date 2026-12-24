@@ -4622,6 +4622,33 @@ fn the_quoted_commit_hashes_read_only_real_hashes() {
     assert!(n.contains("git log"));
 }
 
+// 5.81a: the prefix rule (MEASURED live in the 5.81 smoke): git
+// log -1 prints the FULL 40-char hash, the model quotes the short
+// form (7 chars) — the short quote must be authorized by the full
+// result (git's own abbreviation). The reverse stays flagged (a
+// longer quote carries unobserved chars)
+#[test]
+fn the_hash_guard_prefix_rule_matches_git_abbreviations() {
+    let full = "4e0e6cf1a2b3c4d5e6f708192a3b4c5d6e7f8a9b";
+    let mut auth = std::collections::HashSet::new();
+    auth.insert(full.to_string());
+    // exact match
+    assert!(hash_authorized(full, &auth));
+    // the short form (7 chars) is a prefix of the authorized full
+    assert!(hash_authorized("4e0e6cf", &auth));
+    // a longer abbreviation (12 chars) is still a prefix
+    assert!(hash_authorized("4e0e6cf1a2b3", &auth));
+    // NOT a prefix: a different commit that shares no prefix
+    assert!(!hash_authorized("9a9f8f0", &auth));
+    // the reverse does NOT hold: a quote LONGER than the authorized
+    // short hash carries unobserved chars (git log --oneline prints
+    // the short form; the model must not complete it from its prior)
+    let mut short_only = std::collections::HashSet::new();
+    short_only.insert("4e0e6cf".to_string());
+    assert!(hash_authorized("4e0e6cf", &short_only));
+    assert!(!hash_authorized(full, &short_only));
+}
+
 // 5.13 (fix, the user's MEASURED): the ALLOWLIST BY DEFAULT covers the
 // harmless programs (the composites with echo/tail stop
 // asking) and keeps asking on the rest (execute/network/delete)
