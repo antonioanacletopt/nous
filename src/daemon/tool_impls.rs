@@ -784,6 +784,32 @@ themselves with ! <cmd>"
         }
         // needs authorization: only possible with a channel (stream).
         // No channel (non-interactive path) = fail-soft: does not run
+        // 5.80 (MEASURED 2026-12-24): AUTONOMOUS mode — the user is
+        // unavailable (asleep, away; "decide for me"). auth.ask BLOCKS
+        // up to AUTH_HARD_TIMEOUT_SECS = 2h waiting for the answer
+        // (MEASURED: the Lysis task parked for hours on one unanswered
+        // authorization — "tudo parou por eu não ter dado uma
+        // decisão"). Here we do NOT block: fail soft immediately (the
+        // SAFE direction — the command does NOT run; the policy is
+        // unchanged, nothing unauthorized runs). The model adapts
+        // (allowlist / file tools) and the work continues. The refusal
+        // is logged for the user's morning review. Placed BEFORE the
+        // channel match so it holds on every path (and is testable)
+        if env.autonomous.load(std::sync::atomic::Ordering::Relaxed) {
+            log(&format!(
+                "shell: {} outside the allowlist — AUTONOMOUS mode (user unavailable) — not executed, no block (the model adapts)",
+                redact_for_log(env.vault, &cmd)
+            ));
+            return ToolResult::Error(
+                "the user is unavailable (autonomous mode is ON). This command needs authorization and will NOT run now. \
+Adapt and keep working: use an allowlist command (git, cargo, ...) or \
+the file tools (file_read / file_write). If this command is truly \
+essential and cannot be done another way, do NOT retry it — record it \
+in your final answer so the user can run it with ! <cmd> when back.".to_string(),
+            );
+        }
+        // needs authorization: only possible with a channel (stream).
+        // No channel (non-interactive path) = fail-soft: does not run
         match (env.auth, env.sink.as_deref()) {
             (Some(auth), Some(sink)) => {
                 log(&format!("shell: {} outside the allowlist — asking the user", redact_for_log(env.vault, &cmd)));

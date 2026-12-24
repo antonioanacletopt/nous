@@ -160,6 +160,10 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
             let payload = json!({
                 "asks_activos": asks_active,
                 "task_a_correr": task_running,
+                // 5.80: autonomous mode (live flag) — the user's "I'm
+                // going to sleep, decide for me". When on, commands
+                // that would ask the user fail soft instead of blocking
+                "autonomo": d.autonomous.load(std::sync::atomic::Ordering::Relaxed),
                 "autorizacoes_pendentes": auths,
                 // 5.71: the command running RIGHT NOW (the phone's
                 // door: "is it working, or is it stuck since when?")
@@ -178,6 +182,51 @@ pub(super) fn dispatch(d: &Arc<Daemon>, mut request: tiny_http::Request) {
                 }
             });
             request.respond(tiny_http::Response::from_string(payload.to_string())).ok();
+        } else if is_post && url == "/v1/autonomous" {
+            // 5.80: toggle AUTONOMOUS mode (the user's "I'm going to
+            // sleep, decide for me"). Body optional: {"on": true|false};
+            // no body / no field = TOGGLE. Live (no restart). The safe
+            // direction: autonomous only changes how a WOULD-ASK
+            // command is handled (fail soft, not block) — it never
+            // auto-runs an unauthorized command
+            let body = Daemon::read_body(&mut request);
+            let current = d
+                .autonomous
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let new_val = match body {
+                Some(b) => {
+                    let v: serde_json::Value =
+                        serde_json::from_str(&b).unwrap_or(serde_json::Value::Null);
+                    v.get("on")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(!current)
+                }
+                None => !current,
+            };
+            d.autonomous.store(new_val, std::sync::atomic::Ordering::Relaxed);
+            d.log(&format!(
+                "autonomous mode: {} (set via /v1/autonomous)",
+                if new_val { "ON" } else { "OFF" }
+            ));
+            let payload = json!({
+                "autonomo": new_val,
+                "resumo": if new_val {
+                    "modo autonomo LIGADO: comandos que pediam autorizacao falham suave (nao bloqueiam); o trabalho continua, o modelo adapta"
+                } else {
+                    "modo autonomo DESLIGADO: o fluxo normal (pede ao user) volta"
+                }
+            });
+            let header = tiny_http::Header::from_bytes(
+                &b"Content-Type"[..],
+                &b"application/json"[..],
+            )
+            .expect("header estatico valido");
+            request
+                .respond(
+                    tiny_http::Response::from_string(payload.to_string())
+                        .with_header(header),
+                )
+                .ok();
         } else if is_post && url == "/v1/sleep" {
             // on-demand sleep: the daemon is the single writer of the graph,
             // so the CLI (and any client) dreams HERE. It returns

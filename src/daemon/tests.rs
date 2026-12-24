@@ -60,6 +60,8 @@ fn the_page_tools_read_edit_and_show_files() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -1623,6 +1625,8 @@ fn test_toolenv<'a>(
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec!["echo".to_string(), "ping".to_string(), "sleep".to_string()],
         always: vec![],
@@ -1930,6 +1934,8 @@ fn run_background_without_an_interactive_session_is_an_error() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec!["echo".to_string()],
         always: vec![],
@@ -2454,6 +2460,8 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -2567,6 +2575,8 @@ fn tool_todo_saves_replaces_clears_and_emits_event() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -4351,6 +4361,8 @@ fn the_inline_code_nudge_is_bounded_and_then_the_normal_flow_stands() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         todos: None,
         todo_key: None,
         todos_path: None,
@@ -4393,6 +4405,75 @@ fn the_inline_code_nudge_is_bounded_and_then_the_normal_flow_stands() {
     // a read idiom consumes the SAME counter (2 kinds, 1 budget)
     let e4 = run(&env_b, r#"powershell -Command "Get-Content a.txt""#);
     assert!(!e4.starts_with("NUDGE"), "budget exhausted: {e4}");
+}
+
+// 5.80 (MEASURED 2026-12-24, Lysis): AUTONOMOUS mode — a command that
+// would ASK the user fails soft IMMEDIATELY (no block) when autonomous
+// is on. auth.ask blocked up to AUTH_HARD_TIMEOUT_SECS = 2h on an
+// unanswered authorization (the task parked for hours). The SAFE
+// direction holds: the command does NOT run (the policy is unchanged);
+// the model adapts and the work continues
+#[test]
+fn the_autonomous_mode_fails_soft_without_blocking() {
+    let quiet = |_: &str| {};
+    // a ToolEnv builder (the two arms differ only in `autonomous`)
+    let build = |autonomous: bool| ToolEnv {
+        cwd: PathBuf::from("."),
+        allow: vec![],
+        always: vec![],
+        always_path: None,
+        always_proj: vec![],
+        always_proj_path: None,
+        session: Arc::new(Mutex::new(Vec::new())),
+        auth: None,
+        sink: None,
+        snap_rid: None,
+        cancel: None,
+        procs: None,
+        cmd_now: None,
+        shell_stall_secs: 300,
+        shell_cap_secs: 14400,
+        inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(autonomous)),
+        todos: None,
+        todo_key: None,
+        todos_path: None,
+        tasks: None,
+        alerts: None,
+        db: None,
+        data_dir: None,
+        eb_guard: None,
+        artifact: Arc::new(Mutex::new(None)),
+        graph: None,
+        notify: None,
+        vault: None,
+        exe: None,
+        self_update_cfg: None,
+        api_port: 8642,
+        plugins: None,
+    };
+    let run = |env: &ToolEnv, cmd: &str| {
+        match tool_run(
+            Some(env),
+            &json!({"cmd": cmd, "motivo": "t", "resumo": "t"}),
+            &quiet,
+        ) {
+            ToolResult::Error(e) => e,
+            other => panic!("expected an Error, got {other:?}"),
+        }
+    };
+    // autonomous ON: a command outside the allowlist (no channel) ->
+    // the autonomous message, NOT the generic no-channel one
+    let env_on = build(true);
+    let m = run(&env_on, "curl http://example.com");
+    assert!(m.contains("autonomous mode is ON"), "{m}");
+    assert!(m.contains("will NOT run now"), "{m}");
+    assert!(m.contains("record it"), "the model records the essential cmd: {m}");
+    // autonomous OFF (the default) -> the old no-channel message
+    let env_off = build(false);
+    let m_off = run(&env_off, "curl http://example.com");
+    assert!(!m_off.contains("autonomous mode is ON"), "{m_off}");
+    assert!(m_off.contains("not authorized"), "{m_off}");
 }
 
 // 5.69: the REASONS of the ask (the machine tokens the clients
@@ -5104,6 +5185,8 @@ fn the_notify_tool_sends_through_the_named_channel() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5153,6 +5236,8 @@ fn the_notify_tool_sends_through_the_named_channel() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5200,6 +5285,8 @@ fn the_notify_tool_sends_through_the_named_channel() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5578,6 +5665,8 @@ fn tool_todo_persists_the_plan_to_disk() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],
@@ -5717,6 +5806,8 @@ fn tool_run_rejects_a_nous_tool_name_without_asking_the_user() {
         shell_stall_secs: 300,
         shell_cap_secs: 14400,
         inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        // 5.80: autonomous mode (off in tests unless a test sets it)
+        autonomous: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cwd: PathBuf::from("."),
         allow: vec![],
         always: vec![],

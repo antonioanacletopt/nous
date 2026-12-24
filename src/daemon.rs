@@ -1519,6 +1519,13 @@ pub struct Daemon {
     /// future client, would stay invisible). +1 at the entry of
     /// handle_ask_core, -1 by the guard's Drop (every return path)
     asks_active: Arc<AtomicI64>,
+    /// 5.80: AUTONOMOUS mode (the user's "I'm going to sleep, decide
+    /// for me"). Live flag (the /v1/autonomous endpoint toggles it
+    /// without a restart). When on, a command that would ask the user
+    /// fails soft immediately instead of blocking up to 2h (see
+    /// ToolEnv.autonomous). Default off (the safe direction: the
+    /// normal ask-the-user flow)
+    autonomous: Arc<AtomicBool>,
     /// 5.71: the FOREGROUND command(s) running right now (the `run`
     /// tool) — what the user sees in the panel + /v1/status while
     /// the daemon waits (the command, how long it runs, how long
@@ -2290,6 +2297,9 @@ impl Daemon {
             task_running: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicI64::new(0)),
             asks_active: Arc::new(AtomicI64::new(0)),
+            // 5.80: autonomous mode — off by default (the safe
+            // direction: the normal ask-the-user flow)
+            autonomous: Arc::new(AtomicBool::new(false)),
             cmd_now: Arc::new(Mutex::new(Vec::new())),
             verdict_last_pending: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             user_queue: Arc::new(Mutex::new(Vec::new())),
@@ -3065,6 +3075,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
                             shell_cap_secs: d.cfg.shell.cap_secs,
                             // 5.79: one nudge counter per ToolEnv (per ask)
                             inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                            // 5.80: autonomous mode (live flag)
+                            autonomous: d.autonomous.clone(),
                             todos: None,
                             todo_key: None,
                             todos_path: None,
@@ -3846,7 +3858,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
             .and_then(|x| x.as_str())
             .and_then(rid_safe)
             .unwrap_or_else(|| format!("cli{}", now_ts()));
-        self.handle_ask_core(&v, &rid, None)
+        // 5.80: top-level ask (continuation=false) — counts as in-flight
+        self.handle_ask_core(&v, &rid, None, false)
     }
 
     /// 5.10 (B): the shared body of the ask — buffered (the /v1/ask)
@@ -3859,8 +3872,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
         v: &J,
         rid: &str,
         stream: Option<&StreamCtx>,
+        continuation: bool,
     ) -> (J, u16) {
-        ask::handle_ask_core(self, v, rid, stream)
+        ask::handle_ask_core(self, v, rid, stream, continuation)
     }
 
     // 5.16t: the scheduled tasks (the user's approved design): ONE
@@ -4426,7 +4440,8 @@ raw-archive.jsonl (buffer keeps only the pending)"
         // runs one task at a time, so the flag is unambiguous)
         *self.task_running.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_string(), Instant::now()));
         let t0 = Instant::now();
-        let (payload, status) = self.handle_ask_core(&v, &rid, None);
+        // 5.80: top-level ask (continuation=false) — counts as in-flight
+        let (payload, status) = self.handle_ask_core(&v, &rid, None, false);
         *self.task_running.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let obs = if status == 200 {
             payload
@@ -5036,7 +5051,9 @@ raw-archive.jsonl (buffer keeps only the pending)"
                         sink: sink.clone(),
                         cancel: cancel2,
                     };
-                    let (payload, _status) = self2.handle_ask_core(&v, &rid2, Some(&ctx));
+                    // 5.80: top-level ask (continuation=false) — the
+                    // auto-continue steps inside pass true
+                    let (payload, _status) = self2.handle_ask_core(&v, &rid2, Some(&ctx), false);
                     let _ = sink.event(json!({"t": "f", "payload": payload}));
                 }));
                 if r.is_err() {
@@ -7659,6 +7676,8 @@ request.".to_string()
             // 5.79: one nudge counter per ask (this ToolEnv is built
             // per chat_tool_loop call — the sub-agents get their own)
             inline_nudges: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            // 5.80: autonomous mode (live flag)
+            autonomous: self.autonomous.clone(),
             // 5.12 (P1.4): the sub-agent has its own plan (isolated —
             // it never touches the parent's)
             todos: Some(sub.map(|s| s.todos).unwrap_or(&self.todos)),
@@ -13490,6 +13509,20 @@ pub(super) fn plan_done_count(tasks: &[Task]) -> usize {
 /// the answer says what is pending
 pub(super) const AUTO_CONTINUE_MAX_STEPS: usize = 200;
 
+/// 5.80 (MEASURED 2026-12-24, Lysis): the DONE-COUNT no-progress guard.
+/// The old guard compared the plan's byte signature — but the model
+/// REPHRASES the in_progress sub-task every step (MEASURED: "(makeDb,
+/// crypto, r implicit any)" -> "(remove makeDb/db2, r: Record)"), so
+/// the signature changed every step and the guard never fired, and the
+/// task ran 35+ steps without completing a sub-task. The done COUNT
+/// cannot be rephrased: a step only counts as progress if a sub-task
+/// actually moved to done. N consecutive steps with the same done count
+/// = the model is not finishing anything -> stop and say so (the user
+/// or the supervisor decides: more context, another model, or stop).
+/// 15 steps (~30-60 min of real work) is generous for one sub-task and
+/// far below the 35+ of the measured spin
+pub(super) const AUTO_CONTINUE_NO_PROGRESS_DONE_STEPS: usize = 15;
+
 /// 5.10: the execution context of the new tools — the caller's CWD
 /// (relative paths resolve here; the shell runs
 /// here) + the shell policy. `auth`/`emit` are Some only on the path that
@@ -13544,6 +13577,17 @@ pub struct ToolEnv<'a> {
     /// inline-code command of an ask goes to the normal ask-to-the-
     /// user flow (the user decides — the model may insist)
     inline_nudges: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// 5.80: AUTONOMOUS mode (the user's "I'm going to sleep, decide
+    /// for me"). When true, a command that would ASK the user does NOT
+    /// block on the answer (MEASURED: auth.ask waits up to
+    /// AUTH_HARD_TIMEOUT_SECS = 2h — the task parked for hours on one
+    /// unanswered authorization). Instead it fails soft immediately:
+    /// the command does NOT run (the policy is unchanged — nothing
+    /// unauthorized runs), the model adapts (allowlist / file tools),
+    /// and the refusal is logged for the user's morning review. Live
+    /// (Arc<AtomicBool>): the user toggles it mid-session via
+    /// /v1/autonomous without a restart
+    autonomous: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 5.12 (P1.2): the table of plans (the `todo` tool) + the key of
     /// the ask (the body's cwd). Chat only (CODING_AGENT is the chat's)
     todos: Option<&'a Mutex<HashMap<String, Vec<Task>>>>,

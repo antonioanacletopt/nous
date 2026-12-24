@@ -6,7 +6,7 @@
 use super::{
     append_log, ask_once, ctx_with_cwd, is_degenerate_answer, plan_done_count, plan_for,
     plan_has_pending, plan_next_task, shell_always_load, AskGuard, AskParams,
-    AUTO_CONTINUE_MAX_STEPS, Daemon, ToolEnv,
+    AUTO_CONTINUE_MAX_STEPS, AUTO_CONTINUE_NO_PROGRESS_DONE_STEPS, Daemon, ToolEnv,
 };
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -16,13 +16,25 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// the ask's core (the signature's `d` is the daemon)
-pub(super) fn handle_ask_core(d: &Arc<Daemon>, v: &J, rid: &str, stream: Option<&super::StreamCtx>) -> (J, u16) {
+pub(super) fn handle_ask_core(d: &Arc<Daemon>, v: &J, rid: &str, stream: Option<&super::StreamCtx>, continuation: bool) -> (J, u16) {
         // 5.17.2: the heartbeat (the panel shows when the house
         // last moved; one stamp, at the single entry of every ask) +
         // the in-flight count (the guard un-counts on every return)
         d.last_activity.store(now_ts(), Ordering::Relaxed);
-        d.asks_active.fetch_add(1, Ordering::Relaxed);
-        let _in_flight = AskGuard(d.asks_active.clone());
+        // 5.80 (MEASURED 2026-12-24, Lysis): only TOP-LEVEL asks count
+        // as in-flight. The auto-continue steps are the SAME logical
+        // ask, recursed (line ~551) — counting them made asks_active
+        // equal the RECURSION DEPTH (MEASURED: the panel said "35 asks
+        // ativos" for ONE task at step 35, and the count only ever
+        // rose: 20 -> 35 in 2h, never down). Now a continuation step
+        // neither adds nor is guarded: the single top-level guard
+        // covers the whole chain and drops when it unwinds
+        let _in_flight: Option<AskGuard> = if continuation {
+            None
+        } else {
+            d.asks_active.fetch_add(1, Ordering::Relaxed);
+            Some(AskGuard(d.asks_active.clone()))
+        };
         let raw_q = v.get("pergunta").and_then(|x| x.as_str()).unwrap_or("").to_string();
         // 5.50: the house rule (the user's standard): every secret in
         // the question goes to the vault WITHOUT being asked, and the
@@ -311,6 +323,8 @@ degraded={degraded})"
                         inline_nudges: std::sync::Arc::new(
                             std::sync::atomic::AtomicU32::new(0),
                         ),
+                        // 5.80: autonomous mode (live flag)
+                        autonomous: d.autonomous.clone(),
                         auth: None,
                         sink: None,
                         snap_rid: snap.then(|| rid.to_string()),
@@ -501,9 +515,22 @@ degraded={degraded})"
             // Two such steps in a row = the continuation STOPS and the
             // answer says the task is stuck (the user decides what to
             // do). This prevents a stuck model from burning 200 steps
-            // without moving the plan
+            // without moving the plan.
+            //
+            // 5.80 (MEASURED 2026-12-24, Lysis): the signature guard
+            // alone was DEFEATED — the model REPHRASES the in_progress
+            // sub-task every step (MEASURED: "(makeDb, crypto, r
+            // implicit any)" -> "(remove makeDb/db2, r: Record)"), so
+            // the signature changed every step, the guard reset, and
+            // the task spun 35+ steps without completing anything.
+            // The second guard tracks the DONE COUNT (a sub-task that
+            // actually moved to done): N consecutive steps with the
+            // same done count = not finishing anything -> stop. The
+            // done count cannot be rephrased
             let mut prev_sig: Option<String> = None;
             let mut no_progress = 0usize;
+            let mut prev_done: Option<usize> = None;
+            let mut no_done_progress = 0usize;
             while let Some(c) = &cwd {
                 // read the plan ONCE (the progress + the next sub-task
                 // the user sees in the feedback)
@@ -547,8 +574,11 @@ degraded={degraded})"
                     "ctx": ctx_raw.clone(),
                     "cwd": c
                 });
+                // 5.80: continuation step (continuation=true) — does NOT
+                // add to asks_active (the single top-level guard covers
+                // the whole chain; see the counter's comment at entry)
                 let (cont_payload, cont_status) =
-                    handle_ask_core(d, &cont_v, rid, stream);
+                    handle_ask_core(d, &cont_v, rid, stream, true);
                 if cont_status != 200 {
                     d.log(&format!(
                         "{rid}: auto-continue: step {steps} failed ({cont_status}) — stopping the continuation"
@@ -594,6 +624,42 @@ degraded={degraded})"
                     no_progress = 0;
                 }
                 prev_sig = Some(sig);
+                // 5.80: the DONE-COUNT no-progress guard (the
+                // rephrase-proof one): did the step COMPLETE any
+                // sub-task? Track the done count across steps. N
+                // consecutive steps with the same done count = the
+                // model is touching the plan (rephrasing the in_progress
+                // text) but not FINISHING anything -> stop and say so.
+                // The signature guard above resets on rephrase; this
+                // one does not (the done count cannot be rephrased)
+                let done_now = plan_done_count(&plan_after);
+                if let Some(pd) = prev_done {
+                    if done_now > pd {
+                        no_done_progress = 0;
+                    } else {
+                        no_done_progress += 1;
+                        d.log(&format!(
+                            "{rid}: auto-continue: step {steps} — NO DONE PROGRESS ({no_done_progress}/{AUTO_CONTINUE_NO_PROGRESS_DONE_STEPS} in a row, done={done_now})"
+                        ));
+                        if no_done_progress >= AUTO_CONTINUE_NO_PROGRESS_DONE_STEPS {
+                            d.log(&format!(
+                                "{rid}: auto-continue: STUCK ({no_done_progress} steps, no sub-task completed) — stopping the continuation, the user decides"
+                            ));
+                            if let Some(s) = stream {
+                                let _ = s.sink.event(json!({
+                                    "t": "status",
+                                    "msg": format!("sem subtarefas concluídas em {no_done_progress} passos — parei. Diz-me como continuar (mais contexto, outro modelo, ou parar)")
+                                }));
+                            }
+                            final_ans = format!(
+                                "{}\n\n[O Nous parou a continuação automática: {no_done_progress} passos seguidos sem concluir nenhuma subtarefa (o modelo actualiza o plano mas não termina nada). Diz-me como quer continuar — mais contexto, outro modelo, ou parar.]",
+                                final_ans
+                            );
+                            break;
+                        }
+                    }
+                }
+                prev_done = Some(done_now);
                 // accumulate the step's answer (the user sees ALL steps, not
                 // just the last one — the complete history of the task)
                 if let Some(a) = cont_payload.get("resposta").and_then(|x| x.as_str()) {
