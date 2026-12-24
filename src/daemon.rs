@@ -1249,6 +1249,15 @@ tool (type explore, autonomous request with paths and context) and work \
 with the summary - do not read file by file in the main thread.\n\
 - The user's memory is in the system claims; for detail, use \
 memory_search.\n\
+- Before declaring a CODING task done, do the PRE-CLOSE REVIEW: \
+re-read every file you changed (file_read); run the project's real \
+checks (build/tests) and quote the ACTUAL numbers from the output; \
+look at your own diff (git diff) as an enemy would — YOUR OWN TESTS \
+DO NOT PROVE THE CODE IS RIGHT, you wrote both and the test can be \
+as wrong as the code. For a BIG change (3+ files), the final review \
+goes to a sub-agent (task tool, a fresh context) with the diff. \
+Anything you did not run: say NAO VERIFICADO in the final answer, \
+with the exact step that would prove it.\n\
 - Final answer: in plain text (no JSON), no padding. For a CODING task \
 (change, build, fix): short, start with the RESULT (what changed and \
 where), not the steps - do not paste file content in the chat, reference \
@@ -1257,6 +1266,21 @@ memory: answer COMPLETE and direct - the full answer in plain text, not \
 a one-line fragment and not a 'Nao sei' when you can look it up; the \
 user reads this as the final answer. If you cannot run the build/test, \
 say so and suggest the verification step.";
+
+/// 5.81: the TRUTH TAIL — the last rule of the chat's system prompt
+/// (after the date: the END is what the model follows — the measured
+/// lesson of the identity bridges and TAIL_INTERNET). The user's
+/// "never invent" rule, made mechanical at the prompt level: every
+/// claimed action must exist in a tool result of THIS conversation.
+/// The gate c18850 says it in the RULES section; this says it at the
+/// very end (both: the rule is binding, the tail is what holds)
+pub const TAIL_TRUTH: &str = "\nTRUTH TAIL (the last rule; it binds): \
+never claim an action (a commit, a push, a deploy, a test run, a \
+file) unless its result appears in this conversation's tool results. \
+A commit hash, a test count, an id, a number: only if a tool produced \
+it. If there is no result, say NAO VERIFICADO and name the step that \
+would prove it. Claiming what you did not do is the worst failure: \
+it breaks the trust that makes you the user's right hand.\n";
 
 /// Walks up from the CWD looking for .git (bounded: 12 levels)
 fn git_root(cwd: &Path) -> Option<PathBuf> {
@@ -1737,6 +1761,9 @@ struct FinishToolParams<'a> {
     stream: Option<&'a StreamCtx>,
     run: ToolRun,
     authorized: &'a mut std::collections::HashSet<String>,
+    /// 5.81: the fabricated-hash guard's authorized set (grown by
+    /// every tool result, like the claim ids)
+    authorized_hashes: &'a mut std::collections::HashSet<String>,
     results: &'a mut [Option<String>],
     idx: usize,
     /// 5.70: the call's duration (the rasto's entry)
@@ -7607,6 +7634,12 @@ request.".to_string()
         let mut authorized: std::collections::HashSet<String> =
             authorized_claim_ids(b2.get("messages").unwrap_or(&J::Null));
         let mut id_nudges = 0;
+        // 5.81: the same for commit hashes (the fabricated-hash
+        // guard — the 16n pattern extended: the Lysis session's
+        // failure class, an action claimed without a tool result)
+        let mut authorized_hashes: std::collections::HashSet<String> =
+            authorized_commit_hashes(b2.get("messages").unwrap_or(&J::Null));
+        let mut hash_nudges = 0;
         // the loop broke on a failed re-call (the router's quality)
         let mut recall_failed = false;
         // 5.10: the context of the new tools (files + shell).
@@ -7980,6 +8013,73 @@ retry failed ({e})"
                             ));
                         }
                     }
+                    // 5.81: the fabricated commit hash — the final
+                    // answer quotes a hash no authority produced
+                    // (the measured failure class of the Lysis
+                    // session: an action claimed without a tool
+                    // result). The 16n pattern: 2 nudges; then the
+                    // honest warning
+                    let final_hashes =
+                        quoted_commit_hashes(&final_answer_content(resp));
+                    let fabricated_hashes: Vec<String> = final_hashes
+                        .iter()
+                        .filter(|h| !authorized_hashes.contains(*h))
+                        .cloned()
+                        .collect();
+                    if !fabricated_hashes.is_empty() {
+                        if hash_nudges < 2 {
+                            hash_nudges += 1;
+                            self.log(&format!(
+                                "{rid}: hashes inventados: the answer quotes {} — no tool result produced it — nudge {hash_nudges}/2",
+                                fabricated_hashes.join(", ")
+                            ));
+                            if let Some(ms) = b2
+                                .get_mut("messages")
+                                .and_then(|m| m.as_array_mut())
+                            {
+                                ms.push(json!({
+                                    "role": "user",
+                                    "content": hash_nudge_text(&fabricated_hashes)
+                                }));
+                            }
+                            {
+                                let _t = Instant::now();
+                                let _r = upstream_call(
+                                    up,
+                                    "chat",
+                                    rid,
+                                    b2,
+                                    stream.map(|sc| sc.sink.as_ref()),
+                                );
+                                llm_ms += _t.elapsed().as_millis() as u64;
+                                match _r {
+                                    Ok(r) => *resp = r,
+                                    Err(e) => {
+                                        self.log(&format!(
+                                            "{rid}: hashes inventados: the nudge call failed ({e})"
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        self.log(&format!(
+                            "{rid}: hashes inventados: the answer quotes {} (2 nudges) — the answer is replaced by the warning",
+                            fabricated_hashes.join(", ")
+                        ));
+                        if let Some(content) = resp
+                            .get_mut("choices")
+                            .and_then(|c| c.get_mut(0))
+                            .and_then(|c| c.get_mut("message"))
+                            .and_then(|m| m.get_mut("content"))
+                        {
+                            *content = json!(crate::lang::t(
+                                self.lang(),
+                                "hash_inventado_recusado"
+                            ));
+                        }
+                    }
                     // 5.16j: mechanical enforcement — the question
                     // mentions a connected MCP server and the model
                     // answered WITHOUT calling any of its tools:
@@ -8338,6 +8438,7 @@ retry failed ({e})"
                                 args: &parsed[k].2, stream,
                                 run: res,
                                 authorized: &mut authorized,
+                                authorized_hashes: &mut authorized_hashes,
                                 results: &mut results,
                                 idx: k,
                                 dur_ms: batch_t0.elapsed().as_millis() as u64,
@@ -8450,6 +8551,7 @@ proceder."
                     rid, name, args, stream,
                     run: res,
                     authorized: &mut authorized,
+                    authorized_hashes: &mut authorized_hashes,
                     results: &mut results,
                     idx: i,
                     dur_ms: t0.elapsed().as_millis() as u64,
@@ -8462,10 +8564,13 @@ proceder."
             }
             // 5.16n: the results that did not go through the
             // sequential execution (the sub-agents) authorize their
-            // ids the same way
+            // ids the same way (5.81: and their hashes)
             for r in results.iter().flatten() {
                 for id in quoted_claim_ids(r) {
                     authorized.insert(id);
+                }
+                for h in quoted_commit_hashes(r) {
+                    authorized_hashes.insert(h);
                 }
             }
             // the OpenAI protocol wants one result per call, in
@@ -8721,7 +8826,7 @@ proceder."
     /// authorized (the answer may quote what the tool really said —
     /// 5.16n) and stored at the call's index (the OpenAI protocol)
     fn finish_tool_call(&self, p: FinishToolParams<'_>) {
-        let FinishToolParams { rid, name, args, stream, run, authorized, results, idx, dur_ms, file } = p;
+        let FinishToolParams { rid, name, args, stream, run, authorized, authorized_hashes, results, idx, dur_ms, file } = p;
         let (txt, estado) = match run {
             ToolRun::Done(t) => (t, "ok"),
             ToolRun::Failed(t) => (t, "erro"),
@@ -8736,6 +8841,11 @@ proceder."
         let txt = tools::truncate_result(&txt);
         for id in quoted_claim_ids(&txt) {
             authorized.insert(id);
+        }
+        // 5.81: the hashes the tool REALLY produced (the answer may
+        // quote what the tool really said — the same rule)
+        for h in quoted_commit_hashes(&txt) {
+            authorized_hashes.insert(h);
         }
         // 5.70: the rasto — the user's view of the call (the target,
         // the state, the output, the file's diff) + the live event
@@ -15238,6 +15348,86 @@ fn authorized_claim_ids(messages: &J) -> std::collections::HashSet<String> {
         }
     }
     out
+}
+
+/// 5.81: the commit hashes quoted in a text (a maximal run of 7..40
+/// hex chars). The boundaries: the char before must not be
+/// alphanumeric or a dash (a word containing the run is not a quote;
+/// a dash before = a UUID segment, not a hash) and the char after
+/// must not be alphanumeric or a dash (a dash after = the same — a
+/// full UUID never counts). Pure: the fabricated-hash guard uses it
+/// on BOTH sides (the answer's quotes vs. the conversation's
+/// authorities), so a hash that appears in a tool result authorizes
+/// exactly the same tokens the answer quotes
+fn quoted_commit_hashes(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-');
+            if prev_ok {
+                let start = i;
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                let len = j - start;
+                let next_ok = j >= bytes.len()
+                    || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-');
+                if (7..=40).contains(&len) && next_ok {
+                    out.push(text[start..j].to_string());
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 5.81: the commit hashes the conversation's AUTHORITIES produced
+/// (the same rules as the claim ids of 5.16n: system prompt = the
+/// memory's lines, the user's messages; this ask's tool results are
+/// added as the loop runs)
+fn authorized_commit_hashes(messages: &J) -> std::collections::HashSet<String> {
+    let mut out: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(arr) = messages.as_array() {
+        for m in arr {
+            let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+            if role != "system" && role != "user" {
+                continue;
+            }
+            if let Some(c) = m.get("content").and_then(|c| c.as_str()) {
+                for h in quoted_commit_hashes(c) {
+                    out.insert(h);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 5.81: the nudge that bounces a fabricated commit hash (the same
+/// mechanical pattern as the claim ids of 5.16n). The model resolves
+/// it either way: show the tool result that produced the hash, or
+/// remove the invented reference and mark the action NAO VERIFICADO
+fn hash_nudge_text(hashes: &[String]) -> String {
+    format!(
+        "MECHANICAL RULE (you must obey it): your last answer quotes \
+the commit hash(es) {} — and none of the conversation's \
+authorities (the prompt's memory lines, the user's messages, this \
+turn's tool results) ever produced them. They are invented, or the \
+action they describe did not happen. Either show the tool call whose \
+result really contains the hash (git log / git commit / the runner's \
+output), or correct the answer: remove the invented hash(es) and say \
+NAO VERIFICADO for the action. Never quote a hash you did not \
+observe, and never report an action you did not perform.\n",
+        hashes.join(", ")
+    )
 }
 
 /// 5.16n: the final answer's text (the empty string when the

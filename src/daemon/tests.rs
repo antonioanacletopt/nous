@@ -4546,6 +4546,82 @@ fn the_prompt_sends_scripts_to_files() {
     assert!(CODING_AGENT.contains("ALWAYS asks the user for authorization"));
 }
 
+// 5.81: the TRUTH TAIL — the last rule of the prompt (the user's
+// "never invent" rule at the END, where the model follows) and the
+// pre-close review (the bug-lets-through the measured Lysis class:
+// the model's own tests do not prove its own code)
+#[test]
+fn the_truth_tail_is_the_last_rule_and_binds() {
+    assert!(TAIL_TRUTH.contains("TRUTH TAIL"));
+    assert!(TAIL_TRUTH.contains("never claim an action"));
+    assert!(TAIL_TRUTH.contains("this conversation's tool results"));
+    assert!(TAIL_TRUTH.contains("NAO VERIFICADO"));
+    assert!(TAIL_TRUTH.contains("worst failure"));
+    // the pre-close review in the CODING AGENT (re-read, real
+    // checks, the enemy-eye diff, the sub-agent for the big change)
+    assert!(CODING_AGENT.contains("PRE-CLOSE REVIEW"));
+    assert!(CODING_AGENT.contains("DO NOT PROVE THE CODE IS RIGHT"));
+    assert!(CODING_AGENT.contains("git diff"));
+    assert!(CODING_AGENT.contains("NAO VERIFICADO"));
+}
+
+// 5.81: the fabricated-hash guard — the commit hashes the answer
+// quotes must exist in the conversation's authorities (the same
+// rules as the claim ids of 5.16n). A word/UUID containing the
+// pattern is not a quote
+#[test]
+fn the_quoted_commit_hashes_read_only_real_hashes() {
+    // a real short hash, alone or in a sentence
+    assert_eq!(quoted_commit_hashes("031a32b"), vec!["031a32b"]);
+    assert_eq!(
+        quoted_commit_hashes("commit 031a32b pushado; CI green"),
+        vec!["031a32b"]
+    );
+    // a full 40-char hash
+    let full = "903d45f1a2b3c4d5e6f708192a3b4c5d6e7f8a9b";
+    assert_eq!(quoted_commit_hashes(&format!("commit {full} ok")), vec![full]);
+    // a word containing the run is not a quote (alphanumeric before)
+    assert_eq!(
+        quoted_commit_hashes("x031a32b nao e um hash"),
+        Vec::<String>::new()
+    );
+    // under the floor (6 chars) is not a hash
+    assert_eq!(quoted_commit_hashes("abc123 so seis"), Vec::<String>::new());
+    // a full UUID never counts (the dashes stop every segment: the
+    // 4-char middle ones are under the floor, the ends are
+    // dash-bounded)
+    assert_eq!(
+        quoted_commit_hashes("d1 8da42fec-9a79-4da7-8add-b33d50e74a8b"),
+        Vec::<String>::new()
+    );
+    // a pure decimal CI run id IS a hex run (11 digits): it counts,
+    // and it is authorized when a tool result carried it
+    assert_eq!(
+        quoted_commit_hashes("CI 51465378194 green"),
+        vec!["51465378194"]
+    );
+    // the authorities at the snapshot: the system's lines + the
+    // user's messages. The model's own answers AND the session's
+    // PREVIOUS tool results are NOT (they could carry a stale hash)
+    let msgs = json!([
+        {"role": "system", "content": "memoria: commit 96d1652 do 5.65"},
+        {"role": "user", "content": "e o 031a32b?"},
+        {"role": "assistant", "content": "commit deadbeef feito"},
+        {"role": "tool", "content": "[main 1234567] fix"},
+    ]);
+    let auth = authorized_commit_hashes(&msgs);
+    assert!(auth.contains("96d1652"), "the system's lines are an authority");
+    assert!(auth.contains("031a32b"), "the user's quotes are trusted");
+    assert!(!auth.contains("deadbeef"), "the model's own answer is not");
+    assert!(!auth.contains("1234567"), "a previous turn's tool result is not");
+    // the nudge names the invented hash and the two exits
+    let n = hash_nudge_text(&["deadbeef".to_string()]);
+    assert!(n.contains("MECHANICAL RULE"));
+    assert!(n.contains("deadbeef"));
+    assert!(n.contains("NAO VERIFICADO"));
+    assert!(n.contains("git log"));
+}
+
 // 5.13 (fix, the user's MEASURED): the ALLOWLIST BY DEFAULT covers the
 // harmless programs (the composites with echo/tail stop
 // asking) and keeps asking on the rest (execute/network/delete)

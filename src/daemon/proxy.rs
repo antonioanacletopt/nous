@@ -13,7 +13,8 @@ use super::{
     mandatory_tools_section, plan_body, plan_steps,
     sse_message, sse_stream, session_messages, shared_tail_sections,
     tool_truth_section, todo_render, upstream_call, AskMode, AskParams,
-    CODING_AGENT, Daemon, RouteHit, RouteRecord, StreamCtx, ToolLoopParams,
+    CODING_AGENT, Daemon, RouteHit, RouteRecord, StreamCtx, TAIL_TRUTH,
+    ToolLoopParams,
 };
 use crate::feedback;
 use crate::secrets;
@@ -512,6 +513,10 @@ tool; always send the complete list):\n");
                 "\n\nTODAY: {}",
                 chrono::Local::now().format("%Y-%m-%d (%A)")
             ));
+            // 5.81: the TRUTH TAIL — the LAST rule of the prompt (the
+            // end is what the model follows, measured). The user's
+            // "never invent" rule at the very end, after the date
+            s.push_str(TAIL_TRUTH);
             s
         } else {
             sys_text
