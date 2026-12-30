@@ -337,6 +337,25 @@ pub fn render_for_prompt(doc: &WebDoc) -> String {
     out
 }
 
+/// The WebDoc rendered for MEMORY (the user's `web <url>` door): the
+/// Markdown body (its inline `<data: json block>` pointers removed —
+/// they are provenance, not content), then each JSON block as a
+/// labelled fenced block. The caller keeps the body and the JSON
+/// blocks SEPARATE so a JSON payload is never split by the chunker.
+pub fn render_for_memory(doc: &WebDoc) -> (String, Vec<String>) {
+    let body = strip_data_pointers(&doc.body);
+    (body, doc.json_blocks.clone())
+}
+
+/// Remove the inline `<data: json block>` pointers (the body's stand-in
+/// for a JSON that is stored on its own). They carry no content.
+fn strip_data_pointers(s: &str) -> String {
+    s.lines()
+        .filter(|l| !l.trim_start().starts_with("<data: json block"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Collapse 3+ newlines to 2 and trim trailing spaces per line.
 fn collapse_blank(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -451,6 +470,24 @@ mod tests {
         let d = extract_markdown("<html><head></head><body></body></html>");
         assert!(d.body.trim().is_empty(), "{:?}", d.body);
         assert!(d.json_blocks.is_empty());
+    }
+
+    #[test]
+    fn memory_render_keeps_json_blocks_separate_and_strips_pointers() {
+        let json = r#"{ "nome": "X", "valor": 42 }"#;
+        let html = format!(
+            "<body><p>prosa da pagina</p><pre>{json}</pre></body>"
+        );
+        let d = extract_markdown(&html);
+        let (body, blocks) = render_for_memory(&d);
+        // the body has the prose, not the raw JSON dump
+        assert!(body.contains("prosa da pagina"), "{:?}", body);
+        assert!(!body.contains("\"valor\": 42"), "{:?}", body);
+        // the inline <data: json block> pointer is removed
+        assert!(!body.contains("<data: json block"), "{:?}", body);
+        // the JSON is kept WHOLE, in its own block
+        assert_eq!(blocks.len(), 1, "{:?}", blocks);
+        assert!(blocks[0].contains("\"valor\": 42"));
     }
 
     #[test]

@@ -1080,7 +1080,16 @@ fn web_action(base: &str, face: &mut dyn face::Face, url: &str) -> Result<()> {
     match v["claim_ids"].as_array() {
         Some(ids) => {
             let chars = v["chars"].as_u64().unwrap_or(0);
-            face.line(face::Tone::Meta, &cf2("pagina_guardada", chars.to_string(), ids.len().to_string()));
+            let json = v["json"].as_u64().unwrap_or(0);
+            face.line(
+                face::Tone::Meta,
+                &cf3(
+                    "pagina_guardada",
+                    chars.to_string(),
+                    ids.len().to_string(),
+                    json.to_string(),
+                ),
+            );
         }
         None => face.line(face::Tone::Error, &cf1("web_pref", v["error"].as_str().unwrap_or(ct("falha_busca")))),
     }

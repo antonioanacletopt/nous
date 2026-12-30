@@ -5762,19 +5762,26 @@ bounded probe of the catalog (max {})",
         // as the fallback — the memory keeps the page's shape, not soup
         let raw = String::from_utf8_lossy(&bytes);
         let doc = crate::webmd::extract_markdown(&raw);
-        let extracted = if doc.body.trim().is_empty() && doc.json_blocks.is_empty() {
-            extract_html_text(&raw)
+        // the body is chunked (prose); the JSON blocks are stored WHOLE
+        // (data, not prose — a chunker would split a payload in two)
+        let (body, json_blocks) = if doc.body.trim().is_empty() && doc.json_blocks.is_empty() {
+            let t = extract_html_text(&raw);
+            (t, Vec::new())
         } else {
-            crate::webmd::render_for_prompt(&doc)
+            crate::webmd::render_for_memory(&doc)
         };
-        if extracted.chars().count() < WEB_MIN_CHARS {
+        if body.chars().count() < WEB_MIN_CHARS && json_blocks.is_empty() {
             return fail(
                 crate::lang::t(self.lang(), "sem_texto_pagina").to_string(),
                 422,
             );
         }
-        let text: String = extracted.chars().take(WEB_MAX_CHARS).collect();
-        let chunks = cut_into_chunks(&text, WEB_CHUNK_CHARS);
+        let text: String = body.chars().take(WEB_MAX_CHARS).collect();
+        let chunks: Vec<String> = if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            cut_into_chunks(&text, WEB_CHUNK_CHARS)
+        };
         let host = url
             .split("://")
             .nth(1)
@@ -5817,6 +5824,28 @@ bounded probe of the catalog (max {})",
             }
             ids.push(id);
         }
+        // the JSON blocks: stored WHOLE, one claim each (data, not prose)
+        for (n, j) in json_blocks.iter().enumerate() {
+            let id = match self.graph.next_claim_id() {
+                Ok(id) => id,
+                Err(e) => return fail(crate::lang::tf1(self.lang(), "grafo_erro", e.to_string()), 500),
+            };
+            let draft = ClaimDraft {
+                text: j.clone(),
+                status: "verified".into(),
+                score: 0.9,
+                source: "web".into(),
+                domain: host.clone(),
+                kind: "fact".into(),
+                sensitivity: "public".into(),
+                attrs: serde_json::json!({"url": url, "json": n}).to_string(),
+                event_time: now,
+            };
+            if let Err(e) = self.graph.create_claim(&id, &draft) {
+                return fail(crate::lang::tf1(self.lang(), "grafo_erro", e.to_string()), 500);
+            }
+            ids.push(id);
+        }
         for v in &old {
             for n in &ids {
                 let _ = self
@@ -5825,13 +5854,15 @@ bounded probe of the catalog (max {})",
             }
             let _ = self.graph.update_claim(v, Some("superseded"), None);
         }
+        let json_count = json_blocks.len();
         self.log(&format!(
-            "web: {url} -> {} chunk(s), {} chars (host: {host})",
-            ids.len(),
+            "web: {url} -> {} chunk(s), {} json block(s), {} chars (host: {host})",
+            chunks.len(),
+            json_count,
             text.chars().count()
         ));
         (
-            json!({"ok": true, "claim_ids": ids, "chars": text.chars().count(), "host": host}),
+            json!({"ok": true, "claim_ids": ids, "chars": text.chars().count(), "json": json_count, "host": host}),
             200,
         )
     }

@@ -188,7 +188,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("erro_canvas", "erro no canvas: {}", "canvas error: {}"),
     ("falha_w", "falha", "failure"),
     ("a_buscar", "a buscar a pagina", "fetching the page"),
-    ("pagina_guardada", "memoria: pagina guardada ({} chars, {} pedaco(s)) — posso responder sobre ela", "memory: page stored ({} chars, {} piece(s)) - I can answer about it"),
+    ("pagina_guardada", "memoria: pagina guardada ({} chars, {} pedaco(s), {} json) — posso responder sobre ela", "memory: page stored ({} chars, {} piece(s), {} json) - I can answer about it"),
     ("falha_busca", "falha na busca", "fetch failed"),
     ("web_pref", "web: {}", "web: {}"),
     ("a_listar_mem", "a listar os ficheiros na memoria", "listing the files in memory"),
