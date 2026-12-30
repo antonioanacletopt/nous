@@ -3042,6 +3042,24 @@ fn web_html_has_the_commands_and_the_clearing_novo() {
     assert!(!e.contains("comando desconhecido"), "no pt in the en build");
 }
 
+// 6.7b: the web's vault-unlock field (the user is far from the PC, no
+// console) — shown in the panel while locked; the passphrase goes to
+// the same /v1/vault/unlock door the CLI uses
+#[test]
+fn web_html_has_the_vault_unlock_field() {
+    let h = web_html(crate::lang::Idioma::Pt, "nonce");
+    assert!(h.contains("id=\"vault\""), "the vault's block");
+    assert!(h.contains("id=\"vaultpp\""), "the passphrase's input");
+    assert!(h.contains("type=\"password\""), "the input is hidden");
+    assert!(h.contains("id=\"vaultbtn\""), "the unlock's button");
+    assert!(h.contains("/v1/vault/unlock"), "the unlock's door");
+    assert!(h.contains("/v1/vault\""), "the vault's state door");
+    assert!(h.contains("passphrase"), "the pt's label");
+    let e = web_html(crate::lang::Idioma::En, "nonce");
+    assert!(e.contains("unlock"), "the en's button");
+    assert!(e.contains("wrong passphrase"), "the en's error");
+}
+
 // 5.23: the web's image (the paste and the + door: the camera,
 // the gallery, the file) — the preview, the language, the send
 // with the image

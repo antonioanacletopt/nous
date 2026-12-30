@@ -174,6 +174,12 @@ pub fn web_html(idioma: crate::lang::Idioma, nonce: &str) -> String {
         .replace("__MCP_FORA__", &l("wb_mcp_fora"))
         .replace("__FILA__", &l("wb_fila"))
         .replace("__ENVIADA_FILA__", &l("wb_enviada_fila"))
+        .replace("__VAULT_TITULO__", &l("wb_vault_titulo"))
+        .replace("__VAULT_PP__", &l("wb_vault_pp"))
+        .replace("__VAULT_BTN__", &l("wb_vault_btn"))
+        .replace("__VAULT_OK__", &l("wb_vault_ok"))
+        .replace("__VAULT_ERRO__", &l("wb_vault_erro"))
+        .replace("__VAULT_30__", &l("wb_vault_30"))
         .replace("__NONCE__", nonce)
 }
 
@@ -326,6 +332,21 @@ overflow-y:auto;padding:.8rem}
 #side .t-ok .pvl{color:#3fb950}
 #side .t-bad .pvl{color:#f85149}
 #side .t-warn .pvl{color:#d29922}
+/* 6.7b: the vault-unlock field (top of the panel; shown only while the
+   vault is locked — the user is far from the PC, no console) */
+#vault{margin-bottom:.8rem;padding:.6rem .7rem;border:1px solid #d29922;
+border-radius:8px;background:rgba(210,153,34,.08)}
+#vault[hidden]{display:none}
+#vault .vt{color:#d29922;font-weight:600;margin-bottom:.5rem}
+#vault .vr{display:flex;gap:.4rem}
+#vault input{flex:1;min-width:0;background:#0d1117;border:1px solid #30363d;
+border-radius:6px;color:#e8eef4;padding:.35rem .5rem;font-size:.78rem}
+#vault button{background:#238636;border:1px solid #2ea043;border-radius:6px;
+color:#fff;padding:.35rem .6rem;font-size:.78rem;cursor:pointer;white-space:nowrap}
+#vault button:hover{background:#2ea043}
+#vault .vm{margin-top:.45rem;color:#5c7285;font-size:.72rem;min-height:1em}
+#vault .vm.ok{color:#3fb950}
+#vault .vm.bad{color:#f85149}
 #col{flex:1;display:flex;flex-direction:column;min-width:0}
 #alertas{flex:none}
 .alert{display:flex;align-items:center;gap:.6rem;padding:.5rem 1rem;
@@ -437,7 +458,17 @@ fill="none" stroke="#79b8ff" stroke-width="5" stroke-linecap="round"/>
 </nav>
 </header>
 <div id="row">
-<aside id="side" hidden><div id="panel"></div></aside>
+<aside id="side" hidden>
+<div id="vault" hidden>
+<div class="vt">__VAULT_TITULO__</div>
+<div class="vr">
+<input id="vaultpp" type="password" autocomplete="off" placeholder="__VAULT_PP__">
+<button id="vaultbtn" type="button">__VAULT_BTN__</button>
+</div>
+<div class="vm" id="vaultmsg"></div>
+</div>
+<div id="panel"></div>
+</aside>
 <div id="col">
 <div id="alertas"></div>
 <div id="msgs"></div>
@@ -469,7 +500,9 @@ terminais_lista:"__TERMINAIS_LISTA__",
 sessoes_lista:"__SESSOES_LISTA__",sessao_atual:"__SESSAO_ATUAL__",
 sessao_reaberta:"__SESSAO_REABERTA__",cmd_erro:"__CMD_ERRO__",
 mcp_pausado:"__MCP_PAUSADO__",mcp_fora:"__MCP_FORA__",
-fila:"__FILA__",enviada_fila:"__ENVIADA_FILA__"};
+fila:"__FILA__",enviada_fila:"__ENVIADA_FILA__",
+vault_pp:"__VAULT_PP__",vault_ok:"__VAULT_OK__",
+vault_erro:"__VAULT_ERRO__",vault_30:"__VAULT_30__",erro_resp:"__ERRO_RESP__"};
 var K="nous-web-chat";
 function load(){try{var a=JSON.parse(localStorage.getItem(K)||"[]");
 return Array.isArray(a)?a:[]}catch(e){return[]}}
@@ -1119,8 +1152,8 @@ showDoc("/v1/rasto")});
 function pollPanel(){
 fetch("/v1/painel").then(function(r){return r.json()}).then(function(d){
 var rows=d.linhas_stil;
-if(!rows){panel.textContent=(d.linhas||[]).join("\n");return}
-panel.innerHTML="";
+if(!rows){panel.textContent=(d.linhas||[]).join("\n")}
+else{panel.innerHTML="";
 rows.forEach(function(x){
 var row=document.createElement("div");
 row.className="prow t-"+x.t;
@@ -1128,7 +1161,43 @@ if(x.l){var lb=document.createElement("span");
 lb.className="plb";lb.textContent=x.l+": ";row.appendChild(lb)}
 var vl=document.createElement("span");
 vl.className="pvl";vl.textContent=x.v;row.appendChild(vl);
-panel.appendChild(row)})}).catch(function(){});}
+panel.appendChild(row)})}
+}).catch(function(){});}
+// 6.7b: the vault-unlock field — shown in the panel while the vault is
+// LOCKED (the user is far from the PC, no console to re-run a command).
+// The passphrase goes to /v1/vault/unlock (the same door the CLI uses).
+var vaultEl=document.getElementById("vault");
+var vaultPp=document.getElementById("vaultpp");
+var vaultMsg=document.getElementById("vaultmsg");
+var vaultBusy=false;
+function pollVault(){
+fetch("/v1/vault").then(function(r){return r.json()}).then(function(d){
+if(d.bloqueado&&d.modo==="passphrase"){vaultEl.hidden=false}
+else{vaultEl.hidden=true;vaultPp.value="";vaultMsg.textContent="";
+vaultMsg.className="vm"}
+}).catch(function(){vaultEl.hidden=true});}
+function vaultSet(m,cls){vaultMsg.textContent=m;
+vaultMsg.className="vm"+(cls?(" "+cls):"");}
+document.getElementById("vaultbtn").addEventListener("click",vaultUnlock);
+vaultPp.addEventListener("keydown",function(e){
+if(e.key==="Enter"){e.preventDefault();vaultUnlock()}});
+function vaultUnlock(){
+if(vaultBusy)return;
+var pp=vaultPp.value;
+if(!pp){vaultSet(L.vault_pp,"bad");return}
+vaultBusy=true;
+vaultSet("");
+fetch("/v1/vault/unlock",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({passphrase:pp})})
+.then(function(r){return r.json().then(function(j){return{ok:r.ok,j:j}})})
+.then(function(x){
+if(x.ok){vaultSet(L.vault_ok+" ("+L.vault_30+")","ok");
+vaultPp.value="";setTimeout(function(){pollVault()},1500)}
+else{vaultSet(L.vault_erro+(x.j&&x.j.erro?(" — "+x.j.erro):""),"bad")}
+})
+.catch(function(){vaultSet(L.erro_resp,"bad")})
+.finally(function(){vaultBusy=false});}
 // 5.59: the pending authorizations from ANY client — the cards of
 // this stream are already in the chat (they register in pendIds);
 // the poll renders the ones that arrived elsewhere (TUI, OpenCode,
@@ -1205,7 +1274,7 @@ headers:{"Content-Type":"application/json"},
 body:JSON.stringify({lido:true})}).then(function(){tick()})};
 row.appendChild(tx);row.appendChild(b);a.appendChild(row)})}).
 catch(function(){a.innerHTML=""});
-pollPanel();}
+pollPanel();pollVault();}
 tick();
 setInterval(tick,10000);
 render();

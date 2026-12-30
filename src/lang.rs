@@ -710,6 +710,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // injects it at the next step of the loop — it does not wait for
     // the task to end)
     ("wb_enviada_fila", "enviada para o trabalho em curso (lida no proximo passo)", "sent to the running work (read at the next step)"),
+    // 6.7b: the web's vault-unlock field (the user is far from the PC,
+    // no console — the passphrase goes in the browser, not the terminal)
+    ("wb_vault_titulo", "cofre bloqueado", "vault locked"),
+    ("wb_vault_pp", "passphrase", "passphrase"),
+    ("wb_vault_btn", "desbloquear", "unlock"),
+    ("wb_vault_ok", "cofre desbloqueado", "vault unlocked"),
+    ("wb_vault_erro", "passphrase incorrecta", "wrong passphrase"),
+    ("wb_vault_30", "sessao de 30min", "30min session"),
     ("pn_pausado", "pausado", "paused"),
     ("wb_login_titulo", "Nous — entrar", "Nous — sign in"),
     ("wb_login_p", "Para entrar, usa o utilizador e a password da porta web (configurados com `nous auth set`).", "To sign in, use the web door's user and password (set with `nous auth set`)."),
