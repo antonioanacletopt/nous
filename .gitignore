@@ -4,3 +4,6 @@ plugins/*/target
 /config.toml
 /migration
 __pycache__/
+
+# copilot-sdk CLI download cache (see .cargo/config.toml): a cache, not source
+vendor/copilot-cli-cache/

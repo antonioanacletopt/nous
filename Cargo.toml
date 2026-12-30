@@ -7,6 +7,22 @@ rust-version = "1.94"
 description = "Nous - prototipo P5 do projeto Modelo Bebe: memoria em grafo que classifica, contradiz e guarda o falso"
 license = "MIT"
 
+# the release build: the copilot-sdk codegen at opt-level=3 exhausts the
+# build machine's RAM (rustc-LLVM out of memory, measured 2026-12-30 on a
+# 32 GB box); opt-level=2 links and runs just as well. The sccache wrapper
+# (the user's global cargo config) adds a process layer that also OOMs on
+# this crate, so the release build must run without it (RUSTC_WRAPPER="").
+[profile.release]
+opt-level = 2
+
+# the copilot-sdk's CLI download cache, OUTSIDE target/ (so a failed/OOM
+# build or a cargo clean never invalidates it): the SDK downloads the
+# Copilot CLI runtime at build time and caches it per OUT_DIR by default,
+# which means every re-run after an invalidated target re-downloads it.
+# (see .cargo/config.toml: BUNDLED_CLI_CACHE_DIR points the SDK's CLI
+# download cache at a stable folder OUTSIDE target/, so it downloads once
+# and survives a failed/OOM build or a cargo clean — the SDK honors this
+# var in its build.rs)
 [dependencies]
 anyhow = "1"
 crossterm = "0.28"

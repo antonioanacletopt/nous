@@ -1,0 +1,15 @@
+# Build configuration for the nous crate (this repo).
+#
+# The copilot-sdk downloads the Copilot CLI runtime at build time and, by
+# default, caches it inside the build's OUT_DIR (target/...). That means an
+# invalidated target (a failed/OOM build, a cargo clean, a feature or
+# opt-level change) re-downloads the CLI on the next run. Pinning
+# BUNDLED_CLI_CACHE_DIR to a stable folder that OUTLIVES target/ makes it
+# download ONCE and reuse forever.
+#
+# The value is relative to this .cargo/ dir (cargo's config-relative path
+# rule), so it is portable: it resolves to <repo>/vendor/copilot-cli-cache
+# on every machine that builds this repo. That folder is gitignored (it is
+# a cache, not source).
+[env]
+BUNDLED_CLI_CACHE_DIR = { value = "../vendor/copilot-cli-cache", relative = true }
