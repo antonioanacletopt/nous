@@ -194,3 +194,25 @@ impl Face for Text {
     fn thinking(&mut self, _label: &str) {}
     fn stop_thinking(&mut self) {}
 }
+
+/// 6.7b: prompt for a SECRET (the vault's master passphrase) in the
+/// terminal — the user stops re-running a command with --passphrase and
+/// just types it where they already are. Hidden input: the passphrase
+/// is never echoed to the screen (rpassword). On a non-tty (a pipe)
+/// rpassword would read visibly, so fall back to a plain read_line; the
+/// value is returned trimmed. Empty = the user pressed Enter (the
+/// caller treats it as cancel).
+pub fn secret_prompt(label: &str) -> Result<String> {
+    let s = match rpassword::prompt_password(label) {
+        Ok(s) => s,
+        Err(_) => {
+            // no tty (piped/ssh non-interactive): a plain read
+            print!("{label}");
+            std::io::Write::flush(&mut std::io::stdout())?;
+            let mut r = String::new();
+            std::io::stdin().read_line(&mut r)?;
+            r
+        }
+    };
+    Ok(s.trim().to_string())
+}

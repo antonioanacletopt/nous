@@ -57,6 +57,11 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "time"] }
 minijinja = { version = "3", features = ["serde"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
+# the vault's interactive passphrase prompt (6.7b): `vault unlock`/
+# `rotate`/`get`/`enable` without --passphrase now PROMPTS in the
+# terminal instead of telling the user to re-run with the flag. Hidden
+# input (no echo) — a passphrase is never shown on screen.
+rpassword = "8"
 # the web extractor (src/webmd.rs): a real HTML tree parser so a page
 # becomes Markdown WITH its tables (and the JSON blocks) — the old
 # hand-rolled tag stripper lost the table shape. scraper = html5ever + css.

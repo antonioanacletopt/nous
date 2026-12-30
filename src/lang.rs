@@ -353,6 +353,10 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("daemon_para_sessao", "o daemon precisa estar a correr (a sessao de 30min vive nele)", "the daemon must be running (the 30min session lives in it)"),
     ("falta_pp_unlock", "falta a passphrase: nous vault unlock --passphrase <pp>", "missing the passphrase: nous vault unlock --passphrase <pp>"),
     ("cofre_desbloqueado", "cofre desbloqueado (sessao de {}s).", "vault unlocked ({}s session)."),
+    // 6.7b: the interactive passphrase prompt (typed in the terminal,
+    // hidden input — no more "re-run with --passphrase")
+    ("pp_prompt", "passphrase do cofre (Enter cancela): ", "vault passphrase (Enter cancels): "),
+    ("pp_cancelada", "cancelado (sem passphrase).", "canceled (no passphrase)."),
     ("rotacao_lbl", "rotacao: {}", "rotation: {}"),
     ("cofre_reencryptado", "cofre re-encryptado", "vault re-encrypted"),
     ("falta_pp_rotate", "modo passphrase: falta --passphrase <pp> para a rotacao", "passphrase mode: missing --passphrase <pp> for the rotation"),

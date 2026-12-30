@@ -3467,14 +3467,23 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                         anyhow::bail!("{}", ct("vault_daemon_ligado"));
                     }
                     if vault.is_locked() {
-                        let pp = passphrase.as_deref().ok_or_else(|| {
-                            anyhow::anyhow!("{}", ct("falta_pp_get"))
-                        })?;
+                        // 6.7b: no flag = prompt in the terminal
+                        let pp = match passphrase.as_deref().filter(|s| !s.trim().is_empty()) {
+                            Some(p) => p.to_string(),
+                            None => {
+                                let p = face::secret_prompt(ct("pp_prompt"))?;
+                                if p.is_empty() {
+                                    println!("{}", ct("pp_cancelada"));
+                                    return Ok(());
+                                }
+                                p
+                            }
+                        };
                         let salt = graph
                             .as_ref()
                             .and_then(secrets::SecretStore::read_salt)
                             .unwrap_or_default();
-                        vault.unlock(pp, &salt)?;
+                        vault.unlock(&pp, &salt)?;
                     }
                     match vault.retrieve(want)? {
                         Some(v) => println!("{v}"),
@@ -3494,14 +3503,23 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                         anyhow::bail!("{}", ct("vault_daemon_ligado"));
                     }
                     if vault.is_locked() {
-                        let pp = passphrase.as_deref().ok_or_else(|| {
-                            anyhow::anyhow!("{}", ct("falta_pp_get"))
-                        })?;
+                        // 6.7b: no flag = prompt in the terminal
+                        let pp = match passphrase.as_deref().filter(|s| !s.trim().is_empty()) {
+                            Some(p) => p.to_string(),
+                            None => {
+                                let p = face::secret_prompt(ct("pp_prompt"))?;
+                                if p.is_empty() {
+                                    println!("{}", ct("pp_cancelada"));
+                                    return Ok(());
+                                }
+                                p
+                            }
+                        };
                         let salt = graph
                             .as_ref()
                             .and_then(secrets::SecretStore::read_salt)
                             .unwrap_or_default();
-                        vault.unlock(pp, &salt)?;
+                        vault.unlock(&pp, &salt)?;
                     }
                     vault.delete(want)?;
                     println!("{}", cf1("vault_apagado", want));
@@ -3537,14 +3555,20 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                     if daemon_base(&cfg).is_some() {
                         anyhow::bail!("{}", ct("para_daemon"));
                     }
-                    let pp = passphrase
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("{}", ct("falta_pp_enable"))
-                        })?;
+                    // 6.7b: no flag = prompt in the terminal (hidden input)
+                    let pp = match passphrase.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(p) => p.to_string(),
+                        None => {
+                            let p = face::secret_prompt(ct("pp_prompt"))?;
+                            if p.is_empty() {
+                                println!("{}", ct("pp_cancelada"));
+                                return Ok(());
+                            }
+                            p
+                        }
+                    };
                     let g = graph.as_ref().unwrap_or_else(|| panic!("{}", ct("grafo_short")));
-                    secrets::enable_passphrase(g, &vault, pp)?;
+                    secrets::enable_passphrase(g, &vault, &pp)?;
                     println!("{}", ct("pp_ativada"));
                     println!("{}", ct("reboot_bloqueado"));
                     println!("{}", ct("unlock_30min"));
@@ -3553,12 +3577,18 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                     let base = daemon_base(&cfg).ok_or_else(|| {
                         anyhow::anyhow!("{}", ct("daemon_para_sessao"))
                     })?;
-                    let pp = passphrase
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("{}", ct("falta_pp_unlock"))
-                        })?;
+                    // 6.7b: no flag = prompt in the terminal (hidden input)
+                    let pp = match passphrase.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(p) => p.to_string(),
+                        None => {
+                            let p = face::secret_prompt(ct("pp_prompt"))?;
+                            if p.is_empty() {
+                                println!("{}", ct("pp_cancelada"));
+                                return Ok(());
+                            }
+                            p
+                        }
+                    };
                     let v: serde_json::Value = house_client()
                         .post(format!("{base}/v1/vault/unlock"))
                         .json(&serde_json::json!({"passphrase": pp}))
@@ -3568,12 +3598,37 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                     println!("{}", cf1("cofre_desbloqueado", v["sessao_segundos"].as_u64().unwrap_or(secrets::SESSION_TTL_SECS as u64).to_string()));
                 }
                 "rotate" => {
+                    // 6.7b: no flag = prompt in the terminal (hidden input).
+                    // Only asked when the vault actually uses a passphrase.
+                    let pp_rotate: Option<String> = match passphrase
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(p) => Some(p.to_string()),
+                        None => {
+                            let is_pp_mode = daemon_base(&cfg).is_some()
+                                || graph
+                                    .as_ref()
+                                    .and_then(secrets::SecretStore::read_salt)
+                                    .is_some();
+                            if is_pp_mode {
+                                let p = face::secret_prompt(ct("pp_prompt"))?;
+                                if p.is_empty() {
+                                    println!("{}", ct("pp_cancelada"));
+                                    return Ok(());
+                                }
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        }
+                    };
                     if let Some(base) = daemon_base(&cfg) {
                         // the house re-encrypts (single writer of the vault)
                         let v: serde_json::Value = house_client()
                             .post(format!("{base}/v1/vault/rotate"))
                             .json(&serde_json::json!({
-                                "passphrase": passphrase.as_deref().unwrap_or("")
+                                "passphrase": pp_rotate.as_deref().unwrap_or("")
                             }))
                             .send()?
                             .error_for_status()?
@@ -3583,7 +3638,8 @@ let raw = raw::RawLog::open(data.join("raw.jsonl"));
                     }
                     let g = graph.as_ref().unwrap_or_else(|| panic!("{}", ct("grafo_short")));
                     if secrets::SecretStore::read_salt(g).is_some() {
-                        let pp = passphrase
+                        // 6.7b: the prompt already ran above (pp_rotate)
+                        let pp = pp_rotate
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                             .ok_or_else(|| {
