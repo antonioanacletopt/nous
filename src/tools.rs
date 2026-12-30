@@ -1256,7 +1256,15 @@ pub fn web_fetch(url: &str) -> Result<String, String> {
     if bytes.len() > WEB_FETCH_MAX_BYTES {
         return Err("page over the cap (5 MB)".to_string());
     }
-    let text = crate::daemon::extract_html_text(&String::from_utf8_lossy(&bytes));
+    // the structured extractor (tables + JSON) with the old stripper as
+    // the fallback (a page the tree parser rejects still yields text)
+    let raw = String::from_utf8_lossy(&bytes);
+    let doc = crate::webmd::extract_markdown(&raw);
+    let text = if doc.body.trim().is_empty() && doc.json_blocks.is_empty() {
+        crate::daemon::extract_html_text(&raw)
+    } else {
+        crate::webmd::render_for_prompt(&doc)
+    };
     let text: String = text.chars().take(WEB_FETCH_CAP).collect();
     if text.trim().is_empty() {
         // 5.12 (P2.6): no text = orientation (the next step, not

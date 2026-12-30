@@ -69,6 +69,7 @@ mod tools;
 mod tui;
 mod verdict;
 mod webauth;
+mod webmd;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

@@ -5758,7 +5758,15 @@ bounded probe of the catalog (max {})",
         if bytes.len() > WEB_MAX_BYTES {
             return fail(crate::lang::t(self.lang(), "pagina_teto").to_string(), 413);
         }
-        let extracted = extract_html_text(&String::from_utf8_lossy(&bytes));
+        // the structured extractor (tables + JSON) with the old stripper
+        // as the fallback — the memory keeps the page's shape, not soup
+        let raw = String::from_utf8_lossy(&bytes);
+        let doc = crate::webmd::extract_markdown(&raw);
+        let extracted = if doc.body.trim().is_empty() && doc.json_blocks.is_empty() {
+            extract_html_text(&raw)
+        } else {
+            crate::webmd::render_for_prompt(&doc)
+        };
         if extracted.chars().count() < WEB_MIN_CHARS {
             return fail(
                 crate::lang::t(self.lang(), "sem_texto_pagina").to_string(),
