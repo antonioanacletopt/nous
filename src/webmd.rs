@@ -250,10 +250,10 @@ fn looks_like_json(s: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(t).is_ok()
 }
 
-/// Collect the JSON payloads of a page:
+/// Collect the JSON payloads of a page, deduplicated (the same object
+/// in a script and a <pre> is one block):
 /// - <script type="application/ld+json"> (schema.org),
 /// - any <pre> whose content parses as JSON.
-/// Deduplicated (the same object in a script and a <pre> is one block).
 pub fn collect_json(doc: &Html) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let push = |out: &mut Vec<String>, s: &str| {
